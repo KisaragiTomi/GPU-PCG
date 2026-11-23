@@ -13,12 +13,12 @@ class FRDGBuilder;
 // -----------------------------------------------------------------------------
 // Shared GPU-mesh buffer-set types
 //
-// The GPU-resident mesh base (FCSGpuMeshSceneProxy / UCSGpuMeshComponent) owns a
-// *descriptor-driven* buffer set: each vertex/index/indirect/aux buffer is described
-// by an FCSGpuStreamDesc, and the base allocates, binds the vertex factory, and reads
-// back the set by iterating the descriptors. Adding a new buffer later is one more
-// AddStream(...) call in a leaf's RegisterStreams() — the alloc / VF-bind / readback /
-// save code never has to change.
+// A GPU-resident mesh is a *descriptor-driven* buffer set: each vertex/index/indirect/aux
+// buffer is described by an FCSGpuStreamDesc. FCSMeshResident (CSMesh.h) allocates and reads
+// back the set by iterating the descriptors, and FCSGpuMeshSceneProxy, which only borrows a
+// resident set, binds the vertex factory the same way. Adding a new buffer is one more
+// descriptor in the mesh's stream layout (FCSMeshStreamLayout::ExtraStreams) — the alloc /
+// VF-bind / readback / save code never has to change.
 // -----------------------------------------------------------------------------
 
 // Thin FRenderResource wrappers that expose a pooled buffer's RHI object as a vertex /
@@ -105,8 +105,8 @@ enum class ECSGpuMeshSemantic : uint8
 	               //    the readback layer never resolves it to a UMaterialInterface.
 };
 
-// One buffer in the GPU-mesh set. Leaves push these in RegisterStreams(); the base
-// consumes them for allocation, vertex-factory binding, and readback.
+// One buffer in the GPU-mesh set. A mesh's stream layout lists these; the resident set
+// consumes them for allocation and readback, the scene proxy for vertex-factory binding.
 struct FCSGpuStreamDesc
 {
 	const TCHAR* DebugName = TEXT("CSGpuStream");
@@ -244,8 +244,9 @@ namespace CSGpuMeshStreams
 		uint32 NumIndirectDraws = 1;
 
 		/** Add a per-triangle material-registry id stream (readback semantic MaterialId).
-		 *  Off for the proxy-owned leaves: none of them fills such a buffer, and an
-		 *  unfilled readback stream would hand the saver garbage material slots. */
+		 *  Off by default; the resident set forces it on (FCSMeshResident::BuildStandardStreamDescs),
+		 *  since every CSMeshOps operator fills it. An unfilled readback stream would hand the saver
+		 *  garbage material slots. */
 		bool bMaterialIds = false;
 
 		/** Carry vertex colours through the CPU readback. Colours have always existed on

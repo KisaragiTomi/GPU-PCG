@@ -1,4 +1,4 @@
-﻿# 实例路性能基线 / A-B 的包装脚本（InstanceCullingOptimization.md §4.1、§9.1）。
+﻿# 实例路性能基线 / A-B 的包装脚本（CSGpuInstancedMeshComponent.h、§9.1）。
 #
 # 起一个 -game 进程跑 `CSGpuInstanced.Bench`（Source/ComputeShaderGenerator/Private/Bench/CSGpuInstancedBench.cpp），
 # 等它自己退出，产物在 <工程>/Saved/InstanceCullOpt/Bench/<Name>/：summary.json、每个机位一份 CsvProfile 的 .csv、

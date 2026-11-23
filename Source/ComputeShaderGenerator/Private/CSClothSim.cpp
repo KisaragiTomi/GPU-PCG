@@ -23,6 +23,18 @@ uint64 CSCloth_EdgeKey(uint32 A, uint32 B)
 	return A < B ? (uint64(A) << 32) | uint64(B) : (uint64(B) << 32) | uint64(A);
 }
 
+/** 块号 → [0, 1) 的随机数（murmur3 的 32 位收尾混合），同一块每次 setup 都一样。 */
+float CSCloth_PieceRandom(uint32 Piece)
+{
+	uint32 H = Piece * 0x9E3779B9u + 0x85EBCA6Bu;
+	H ^= H >> 16;
+	H *= 0x85EBCA6Bu;
+	H ^= H >> 13;
+	H *= 0xC2B2AE35u;
+	H ^= H >> 16;
+	return float(H >> 8) * (1.0f / 16777216.0f);
+}
+
 /** 一条边两侧的对顶点。非流形边（≥ 3 个三角）只记前两个，并且不出弯曲约束。 */
 struct FCSClothEdgeAdjacency
 {
@@ -49,7 +61,8 @@ bool CSCloth_BindingMatches(const FCSClothVertexBinding& Binding, int32 NumVerti
 	const bool bAnchorArrays = Binding.AnchorParams.Num() == 0
 		|| (Binding.AnchorSources.Num() == Binding.AnchorParams.Num() && Binding.AnchorWeights.Num() == Binding.AnchorParams.Num())
 		|| (Binding.AnchorSources.IsEmpty() && Binding.AnchorWeights.IsEmpty());
-	return Fits(Binding.WeldKeys.Num()) && Fits(Binding.AnchorParams.Num()) && Fits(Binding.SwirlDirs.Num()) && bAnchorArrays;
+	return Fits(Binding.WeldKeys.Num()) && Fits(Binding.AnchorParams.Num()) && Fits(Binding.SwirlDirs.Num())
+		&& Fits(Binding.StripCoords.Num()) && bAnchorArrays;
 }
 
 /** 多源 Dijkstra：从全部钉住粒子出发沿拉伸边走，得到每个粒子到最近钉点的测地距离与那个钉点。 */
@@ -151,11 +164,11 @@ int32 CSCloth_GreedyColor(int32 NumParticles, const TArray<float>& InvMass, cons
 int64 FCSClothSetupData::GetGpuBytes() const
 {
 	// 粒子域：Positions / PrevPositions / RestPositions / ParticleNormals / RestNormals 各 float4，
-	// NormalAccum int3，PinGroups uint。约束域：uint4 记录 + float λ。
+	// NormalAccum int3，DeltaAccum int4（Jacobi），PinGroups uint。约束域：uint4 记录 + float λ + float RestCapture。
 	// 映射域：CornerToParticle uint + RestTangents 2 uint。三角：3 uint。见 CSClothSimRender.cpp 的分配。
 	// 带锚点时另有 AnchorParams / FieldDirs / AnchorTargets / PrevAnchorTargets 各 float4。
-	const int64 PerParticle = 5 * 16 + 12 + 4 + (HasAnchors() ? 4 * 16 : 0);
-	const int64 PerConstraint = 16 + 4;
+	const int64 PerParticle = 5 * 16 + 12 + 16 + 4 + (HasAnchors() ? 4 * 16 : 0);
+	const int64 PerConstraint = 16 + 4 + 4;
 	const int64 PerRenderVertex = 4 + 8;
 	return int64(NumParticles) * PerParticle
 		+ int64(Constraints.Num()) * PerConstraint
@@ -293,6 +306,44 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 		return false;
 	}
 
+	// --- 块：三角连通的粒子归一块（带状分块里就是一段条带），用胶粘着的两截也算同一块。根取块里最小的粒子号，
+	// 结果与三角的顺序无关。锚点的逐块随机数（绳的刚度 / 收回快慢的差别）与胶的逐条带断开时刻都按它算。
+	// 两截各拿各的随机数时，断开前一截的绳可以比另一截硬到 8 倍，两截被往两边扯，胶合不上（2026-11-10 实测）；
+	// 同一块随机数则断开前整条带一起动、断开后两截仍按这条带的快慢收回。
+	TArray<int32> PieceRoot;
+	PieceRoot.SetNumUninitialized(NumParticles);
+	for (int32 P = 0; P < NumParticles; ++P) PieceRoot[P] = P;
+	auto FindRoot = [&PieceRoot](int32 P)
+	{
+		while (PieceRoot[P] != P)
+		{
+			PieceRoot[P] = PieceRoot[PieceRoot[P]];
+			P = PieceRoot[P];
+		}
+		return P;
+	};
+	{
+		auto Unite = [&PieceRoot, &FindRoot](int32 X, int32 Y)
+		{
+			X = FindRoot(X);
+			Y = FindRoot(Y);
+			if (X != Y) PieceRoot[FMath::Max(X, Y)] = FMath::Min(X, Y);
+		};
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			Unite(int32(OutData.TriangleParticles[Tri * 3 + 0]), int32(OutData.TriangleParticles[Tri * 3 + 1]));
+			Unite(int32(OutData.TriangleParticles[Tri * 3 + 0]), int32(OutData.TriangleParticles[Tri * 3 + 2]));
+		}
+		if (Binding)
+		{
+			for (const FIntPoint& Pair : Binding->GluePairs)
+			{
+				if (!OutData.CornerToParticle.IsValidIndex(Pair.X) || !OutData.CornerToParticle.IsValidIndex(Pair.Y)) continue;
+				Unite(int32(OutData.CornerToParticle[Pair.X]), int32(OutData.CornerToParticle[Pair.Y]));
+			}
+		}
+	}
+
 	// --- 质量：相邻三角面积的 1/3（cm² → m²）
 	TArray<double> Mass;
 	Mass.SetNumZeroed(NumParticles);
@@ -391,6 +442,33 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 	}
 	OutData.NumBend = OutData.Constraints.Num() - OutData.NumStretch;
 
+	// --- 胶：绑定给的渲染顶点对 → 粒子对，长度 0。断开时刻按条带取：两截各是一块，块对相同的胶拿同一个随机比例，
+	// 一条带的整条切口同时断开。
+	if (Binding && Binding->GluePairs.Num() > 0)
+	{
+		TSet<uint64> GlueSeen;
+		GlueSeen.Reserve(Binding->GluePairs.Num());
+		const bool bEarlyFlags = Binding->GlueEarly.Num() == Binding->GluePairs.Num();
+		for (int32 PairIndex = 0; PairIndex < Binding->GluePairs.Num(); ++PairIndex)
+		{
+			const FIntPoint& Pair = Binding->GluePairs[PairIndex];
+			if (!OutData.CornerToParticle.IsValidIndex(Pair.X) || !OutData.CornerToParticle.IsValidIndex(Pair.Y)) continue;
+			const uint32 A = OutData.CornerToParticle[Pair.X];
+			const uint32 B = OutData.CornerToParticle[Pair.Y];
+			if (A == B || (InvMass[A] <= 0.0f && InvMass[B] <= 0.0f)) continue;
+			bool bDuplicate = false;
+			GlueSeen.Add(CSCloth_EdgeKey(A, B), &bDuplicate);
+			if (bDuplicate) continue;
+			// 闭合的圈上先断的那条切口存 −1（shader 按 GlueRingOpenTime 断），其余存这一条带的断开比例 [0, 1)。
+			const uint32 RootA = uint32(FindRoot(int32(A)));
+			const uint32 RootB = uint32(FindRoot(int32(B)));
+			const bool bEarly = bEarlyFlags && Binding->GlueEarly[PairIndex] != 0;
+			const float Break = bEarly ? -1.0f : CSCloth_PieceRandom(HashCombineFast(FMath::Min(RootA, RootB), FMath::Max(RootA, RootB)));
+			OutData.Constraints.Add(FUintVector4(A, B, CSCloth_FloatBits(Break), CS_CLOTH_CONSTRAINT_GLUE));
+		}
+	}
+	OutData.NumGlue = OutData.Constraints.Num() - OutData.NumStretch - OutData.NumBend;
+
 	TArray<float> Geodesic;
 	TArray<int32> Anchor;
 	CSCloth_GeodesicFromPins(NumParticles, AllEdges, InvMass, Geodesic, Anchor);
@@ -405,26 +483,34 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 				CSCloth_FloatBits(Geodesic[P] * TetherScale), CS_CLOTH_CONSTRAINT_TETHER));
 		}
 	}
-	OutData.NumTether = OutData.Constraints.Num() - OutData.NumStretch - OutData.NumBend;
+	OutData.NumTether = OutData.Constraints.Num() - OutData.NumStretch - OutData.NumBend - OutData.NumGlue;
 
-	// --- Gauss-Seidel 上色：两段各自上色、各自占一组颜色 —— 拉伸 + 弯曲在前，tether 整段排在最后，
-	// 每个 substep 都以「把超出上限的拉回来」收尾（长程约束的惯常用法）。每个自由粒子只有一条 tether、
-	// 另一端是钉住的，所以 tether 通常只占一种颜色。
+	// --- Gauss-Seidel 上色：三段各自上色、各自占一组颜色，按求解顺序 —— 拉伸 + 弯曲在前；tether 其次，
+	// 「把超出上限的拉回来」（长程约束的惯常用法）；胶最后，每次迭代都以把切口粘死收尾。胶不能排在 tether 前面：
+	// tether 只沿网格边走、过不了切口，只有连着钉点的那一截有，它把这一截往回拽、另一截不动，切口又裂开
+	// （2026-11-10 实测，胶排在 tether 前时断开前最大裂缝 5.8 cm）。切口上的粒子只有一个胶伙伴、每个自由粒子
+	// 只有一条 tether，所以这两段通常各占一种颜色。
 	TArray<int32> Color;
 	Color.SetNumUninitialized(OutData.Constraints.Num());
 	const int32 NumDistance = OutData.NumStretch + OutData.NumBend;
 	const int32 DistanceColors = CSCloth_GreedyColor(NumParticles, InvMass, OutData.Constraints, 0, NumDistance, 0, Color);
 	const int32 TetherColors = DistanceColors == INDEX_NONE ? INDEX_NONE
-		: CSCloth_GreedyColor(NumParticles, InvMass, OutData.Constraints, NumDistance, OutData.NumTether, DistanceColors, Color);
-	if (TetherColors == INDEX_NONE)
+		: CSCloth_GreedyColor(NumParticles, InvMass, OutData.Constraints, NumDistance + OutData.NumGlue, OutData.NumTether,
+			DistanceColors, Color);
+	const int32 GlueColors = TetherColors == INDEX_NONE ? INDEX_NONE
+		: CSCloth_GreedyColor(NumParticles, InvMass, OutData.Constraints, NumDistance, OutData.NumGlue,
+			DistanceColors + TetherColors, Color);
+	if (GlueColors == INDEX_NONE)
 	{
 		UE_LOG(LogCSCloth, Warning, TEXT("[CSCloth] Setup refused: a particle carries more than 256 constraints, which is not a cloth mesh."));
 		OutData = FCSClothSetupData();
 		return false;
 	}
+	OutData.GlueColorBegin = DistanceColors + TetherColors;
+	OutData.GlueColorEnd = OutData.GlueColorBegin + GlueColors;
 
 	// 按颜色稳定排序（计数排序），同色约束连续存放；ColorRanges 就是每次派发的 [Offset, Count)。
-	const int32 NumColors = DistanceColors + TetherColors;
+	const int32 NumColors = DistanceColors + GlueColors + TetherColors;
 	TArray<int32> Cursor;
 	Cursor.SetNumZeroed(NumColors);
 	for (const int32 C : Color) ++Cursor[C];
@@ -466,8 +552,10 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 	// --- 锚点与场：每粒子取它焊接簇里第一个渲染顶点的绑定。钉住的粒子不挂锚点（它们已经是运动学的了）。
 	if (Binding && Binding->HasAnchors())
 	{
+		// 每一块（一段条带）一个随机数，打包进 w = 1 + 它（> 0.5 仍表示有锚点）：收回段按它让一部分条带的绳更硬、收得更快。
 		const bool bSources = Binding->AnchorSources.Num() == NumVertices;
 		const bool bField = Binding->SwirlDirs.Num() == NumVertices;
+		const bool bStrip = Binding->StripCoords.Num() == NumVertices;
 		OutData.AnchorParams.SetNumUninitialized(NumParticles);
 		OutData.FieldDirs.SetNumZeroed(NumParticles);
 		OutData.AnchorSources.Init(FIntVector(INDEX_NONE), NumParticles);
@@ -478,14 +566,32 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 			const FVector4f& Params = Binding->AnchorParams[Vertex];
 			const bool bAnchored = InvMass[P] > 0.0f;
 			OutData.AnchorParams[P] = FVector4f(FMath::Clamp(Params.X, 0.0f, 1.0f), FMath::Clamp(Params.Y, 0.0f, 1.0f),
-				Params.Z < 0.0f ? -1.0f : 1.0f, bAnchored ? 1.0f : 0.0f);
+				Params.Z < 0.0f ? -1.0f : 1.0f, bAnchored ? 1.0f + CSCloth_PieceRandom(uint32(FindRoot(P))) : 0.0f);
 			if (bAnchored) ++OutData.NumAnchored;
 			if (bField) OutData.FieldDirs[P] = FVector4f(Binding->SwirlDirs[Vertex].GetSafeNormal(), 0.0f);
+			if (bStrip) OutData.FieldDirs[P].W = Binding->StripCoords[Vertex];
 			if (bSources)
 			{
 				OutData.AnchorSources[P] = Binding->AnchorSources[Vertex];
 				OutData.AnchorWeights[P] = Binding->AnchorWeights[Vertex];
 			}
+		}
+
+		// 场绕竖轴的转向：每个粒子的 rest 场方向投到「绕质心竖轴的单位切向」上，按和的正负取（带状分块的旋流在身体上基本同向地绕着转）。
+		if (bField)
+		{
+			FVector2D Centroid = FVector2D::ZeroVector;
+			for (int32 P = 0; P < NumParticles; ++P) Centroid += FVector2D(SimPositions[P].X, SimPositions[P].Y);
+			Centroid /= double(FMath::Max(NumParticles, 1));
+			double Turn = 0.0;
+			for (int32 P = 0; P < NumParticles; ++P)
+			{
+				const FVector2D Radial = FVector2D(SimPositions[P].X, SimPositions[P].Y) - Centroid;
+				const double Len = Radial.Size();
+				if (Len < 1e-3) continue;
+				Turn += (double(OutData.FieldDirs[P].Y) * Radial.X - double(OutData.FieldDirs[P].X) * Radial.Y) / Len;   // dir · (Z × r̂)
+			}
+			OutData.VortexSense = Turn >= 0.0 ? 1.0f : -1.0f;
 		}
 	}
 

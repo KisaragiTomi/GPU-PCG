@@ -180,7 +180,7 @@ def module_boxes():
     out["Parapet"] = [("Plaster", (0, -T, 0), (W, 0, 100)),
                       ("Trim", (0, -T, 100), (W, 0, 110))]           # coping
     out["Roof"] = [("Roof", (0, 0, -20), (W, W, 0))]
-    # Under the base, where the ground falls away (GroundJoin_Plan.md 11.1). The steps' top is at the box's top at -Y.
+    # Under the base, where the ground falls away (CSCityGround.h). The steps' top is at the box's top at -Y.
     out["Plinth"] = [("Trim", (0, -T, 0), (W, 0, 100))]
     out["Platform"] = [("Trim", (0, 0, -15), (W, W, 0))]
     out["Stair"] = [("Trim", (0, k * 30, -75), (W, (k + 1) * 30, -k * 15)) for k in range(5)]

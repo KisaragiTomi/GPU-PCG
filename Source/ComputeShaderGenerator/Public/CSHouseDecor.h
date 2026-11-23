@@ -17,7 +17,7 @@
  * 对位物**：TG 的 `system_clutter::autoclutter` 是**七家锚点生产者**（围着已放的窗/门/树/
  * 水/屋顶长）＋**候选点烘在资产里**（`*_flowerbed_locations` 是零三角形的纯点集），密度由
  * **锚点数量**决定，全程不存在任何场。两套方案的取舍是**挂起的决策 C2**
- * （`Docs/TinyGlade/Progress_ModuleComparison.md（卷零）`「待用户拍板」），本模块**只实现锚点这一半** ——
+ * （`Docs/TinyGlade/index.md（卷零）`「待用户拍板」），本模块**只实现锚点这一半** ——
  * 那是 TG 的做法，也是两个候选方案共同的地基。**这里不实现复杂度场，也不替 C2 下结论。**
  *
  * -----------------------------------------------------------------------------
@@ -284,7 +284,7 @@ COMPUTESHADERGENERATOR_API void BuildPlan(const TArray<FAnchor>& Anchors, const 
  * 上界由 `CSGroundDecor::MaxRecordsBound` 另算（同一条纪律，不同的输入）。
  *
  * ⚠️ 它是 `Footprint` 的**连续函数**（周长 / 间距），所以调用方**必须**再把它过一遍
- * `CSShaperSteps::ReserveCount`（×1.5 对齐 4096）—— 藤蔓那轮就是漏了这一步：`ReserveCapacity`
+ * `UCSMesh::ReserveCount`（×1.5 对齐 4096）—— 藤蔓那轮就是漏了这一步：`ReserveCapacity`
  * 只对齐到 64，拖尺寸时每涨过一根藤的间距就重新分配一次，实测一段拖动累计 21 次阻塞刷新。
  */
 COMPUTESHADERGENERATOR_API int32 MaxRecordsBound(const FCSHouseFootprint& Footprint, float Overhang, float PierWidth,

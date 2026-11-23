@@ -1,4 +1,4 @@
-// GPU 布料：XPBD 常驻算子逐帧驱动 UCSMesh 形变（Docs/GpuClothSim_Plan.md，D3 的 pass 序）。
+// GPU 布料：XPBD 常驻算子逐帧驱动 UCSMesh 形变（CSClothSim.h，D3 的 pass 序）。
 //
 //   for s in Substeps:                     small-steps XPBD：substep 数替代迭代数
 //     PredictCS             1 线程/粒子    Verlet 式预测；钉住粒子按钉组变换做运动学跟随；带锚点的布放开前跟着锚点走
@@ -6,14 +6,20 @@
 //                                          排在布的约束之前，让刚得多的布最后说话（见 CSClothSimRender.cpp）
 //     for i in Iterations:
 //       for c in Colors:
-//         SolveColorCS      1 线程/约束    一种颜色的 XPBD 距离约束（拉伸 / 弯曲 / tether），直接改写两端位置
+//         SolveColorCS      1 线程/约束    一种颜色的 XPBD 距离约束（拉伸 / 弯曲 / 胶 / tether），直接改写两端位置
+//       —— 或 Jacobi（Solver = Jacobi）：
+//       SolveJacobiCS       1 线程/约束    胶以外的全部约束一次，按派发前的位置算，两端的位移原子累加进 DeltaAccum
+//       ApplyJacobiCS       1 线程/粒子    取平均 × JacobiRelaxation 写回，清零 DeltaAccum
+//       for c in GlueColors:
+//         SolveColorCS      1 线程/约束    胶逐色解，把切成两截的条带按回同一个位置（断开时刻之前）
 //     CollideCS             1 线程/粒子    解析碰撞（有碰撞体时）
 //   AccumulateNormalsCS     1 线程/三角    角度加权的单位面法线 → NormalAccum（定点原子累加）
 //   FinalizeNormalsCS       1 线程/粒子    归一化 → ParticleNormals，清零 NormalAccum
 //   SkinBackCS              1 线程/渲染顶点 位置 + 旋转后的切线基写回 UCSMesh 的常驻流
 //
-// 约束是上过色的 Gauss-Seidel（同色约束两两不共享可动粒子，见 FCSClothSetupData::ColorRanges），不是计划原先的
-// Jacobi + 原子累加：后者每个粒子的修正要除以挂在它身上的约束数，拉伸收敛太慢，过不了边长误差 < 5% 的验收。
+// 约束默认是上过色的 Gauss-Seidel（同色约束两两不共享可动粒子，见 FCSClothSetupData::ColorRanges）。Jacobi + 原子累加
+// 是可选项：每个粒子的修正要除以挂在它身上的约束数，拉伸收敛慢得多（21² 悬挂布边长误差 12.8%，过不了 < 5% 的验收），
+// 但每次迭代只有两次派发，不随颜色数增长。
 //
 // 粒子位置一律在 sim 空间（相对 SimOrigin，见 FCSClothSetupOptions::SimOrigin），只有 SkinBack 加回原点。
 // 共用常量（定点比例、约束类型、碰撞体 / 钉组布局）在 CSClothLayout.ush，与 C++ 同一份。
@@ -43,6 +49,8 @@ StructuredBuffer<float4>   RestNormals;        // setup 时同一套 pass 算出
 // --- 约束域 --------------------------------------------------------------------
 StructuredBuffer<uint4>    Constraints;        // (A, B, asuint(RestLength), Type)，按颜色连续存放
 RWStructuredBuffer<float>  RW_Lambdas;         // XPBD 的 λ，每 substep 第一次迭代视为 0
+RWStructuredBuffer<float>  RW_RestCapture;     // 圈开口那一刻这条约束被拉到原长的几倍；0 = 还没记（setup 与重置时清零）
+RWStructuredBuffer<int>    RW_DeltaAccum;      // Jacobi：4 int / 粒子，定点位移和 xyz + 本轮挂上的约束数
 StructuredBuffer<uint>     TriangleParticles;  // 3 粒子号 / 三角
 
 // --- 映射域与网格常驻流 ----------------------------------------------------------
@@ -57,8 +65,8 @@ StructuredBuffer<float4>   PinTransforms;      // CS_CLOTH_PIN_GROUP_FLOAT4S / �
 StructuredBuffer<float4>   Colliders;          // CS_CLOTH_COLLIDER_FLOAT4S / 碰撞体
 
 // --- 锚点与场（带锚点的布才有；否则绑的是 1 个元素的占位 buffer，bAnchors = 0）--------
-StructuredBuffer<float4>   AnchorParams;       // (High, RandomU, ReleaseSign, 有锚点 ? 1 : 0)
-StructuredBuffer<float4>   FieldDirs;          // (场方向, 0)，sim 空间、setup 时刻的单位向量
+StructuredBuffer<float4>   AnchorParams;       // (High, RandomU, ReleaseSign, 有锚点 ? 1 + 所在那一块的随机数 : 0)
+StructuredBuffer<float4>   FieldDirs;          // (场方向, 条带坐标 ±(1 + S))，场方向是 sim 空间、setup 时刻的单位向量
 StructuredBuffer<float4>   AnchorTargets;      // 本帧末的锚点位置（sim 空间），bExternalAnchors 时用
 StructuredBuffer<float4>   PrevAnchorTargets;  // 上一帧末的锚点位置
 
@@ -68,6 +76,8 @@ uint NumRenderVertices;
 uint NumColliders;
 uint ColorOffset;          // 本次派发的颜色在 Constraints 里的起点
 uint ColorCount;
+uint NumConstraints;       // Jacobi：一次派发全部约束
+float JacobiRelaxation;    // Jacobi：平均后的位移再乘它（SOR 的 ω，1 = 纯平均）
 
 float SubstepDt;
 float InvPrevSubstepDt;    // 上一个 substep 的 1/dt：帧长变化时速度 = 位移 / 上一步的步长
@@ -104,15 +114,115 @@ uint bAnchors;
 uint bExternalAnchors;     // 1 = 锚点读 AnchorTargets；0 = rest 位置随钉组 0（宿主）刚体走
 uint ReleaseState;         // CS_CLOTH_RELEASE_*
 float ReleaseKick;         // 放开那一刻：速度 × 它 × ReleaseSign（Houdini：trail 速度 × 5，条带一半取反）
-float AnchorCompliance;    // 1 / 刚度（s²/kg）
+float AnchorStiffness;          // 绳当前的基础刚度（N/m）：AnchorMaxStiffness × (1 − stiffnesschange)
+float AnchorReturnStiffness;    // 收回段走完时的刚度
+float AnchorReturn;             // 收回段的全局进度 [0, 1]
+float AnchorStrengthSpread;     // 每块绳的刚度倍数在 [1, 它] 里按块的随机数取
+float AnchorReturnSpeedSpread;  // 每块收回的快慢倍数在 [1, 它] 里取（与刚度同一个随机数：硬的也收得快）
+float ReturnTowDelay;           // 沿条带从被拽的那端往另一端延后的比例 [0, 1)：0 = 整段一起收
+uint ReturnTowEnd;              // CS_CLOTH_TOW_*：先拽哪一端
+uint AnchorReturnEase;          // CS_CLOTH_EASE_*：每一块收回进度的形状
+float3 VortexCenter;            // 收回段旋涡的竖轴过的点（sim 空间）
+float VortexSense;              // 旋涡转向 ±1（+1 = 从上往下看逆时针），与放开时的旋流一致
+float ReturnVortexSpeed;        // 旋涡的切向速度（cm/s），0 = 不加
+float ReturnVortexWeight;       // 旋涡的全局强度 [0, 1]，所有粒子一起；< 0 = 每一块按自己的收回进度在前 1/8 里渐入
+float SinkSpeed;                // 下沉场：场里竖直向下的速度（cm/s，已乘 SinkRamp），0 = 不加
+float AnchorNearLength;         // 近约束段：本帧的绳长下限（cm），0 = 不加
+float AnchorNearPush;           // 下限起作用时绳往外推的比例 [0, 1]：1 = 双边
+float AnchorNearCeiling;        // 近约束段的绳长上限 = 它 × 下限，0 = 不限
+float NearSwirlSpeed;           // 下限起作用的粒子照旧受的旋流（cm/s），0 = 不加
 float AnchorLengthMin;     // cm：每个粒子的绳长在 [Min, Max] 里按 RandomU 取
 float AnchorLengthMax;
 float AnchorReelIn;        // Houdini restlengthchange：绳长 × saturate(High + 1 − 它)
 float FieldSwirlSpeed;     // cm/s
-float FieldOutwardSpeed;   // cm/s：沿 rest 法线向外
+float FieldOutwardSpeed;   // cm/s：沿 rest 法线向外（已乘 OutwardRamp），只推到这根绳当前的长度
 float FieldBlend;          // 本 substep 速度往场速度收敛的比例：1 − exp(−FieldDrag·dt)
+float TimeSinceRelease;    // 放开后的秒数（还没放开时为 0）
+float GlueBreakMin;        // 胶的断开时刻（放开后的秒数）在 [Min, Max] 里按条带取
+float GlueBreakMax;
+float GlueRingOpenTime;    // 闭合的圈上先断的那条切口（断开比例存成负数）在这一刻断：圈胀到最大以后开口
+float RingOpenStretchKeep; // 那一刻布被拉长的部分留下多少当原长 [0, 1]：0 = 不留（不记），1 = 那一刻的边长就是新原长
+uint bClothRestScale;      // 1 = 布的边长跟着 restlengthchange 胀缩（放开后的带锚点布）
+float ClothRestScaleMin;   // 每条约束的胀大倍数在 [Min, Max] 里按约束号的哈希取（Houdini restlengthnoise：1.9~2）
+float ClothRestScaleMax;
+float ClothRestScaleBlend; // 放开后的渐入 [0, 1]
 
 // ---------------------------------------------------------------- helpers
+
+// 所在那一块的随机数（setup 时打包在 w = 1 + 它里）。
+float CSCloth_PieceRandom(float4 Params)
+{
+	return saturate(Params.w - 1.0f);
+}
+
+// 这一块的收回进度：全局进度 × 它的快慢倍数，先走到 1 的块先贴回身上。两头过 smoothstep：开始收和贴回身上时绳长的速度
+// 从 0 起、落到 0，不跟着全局曲线的折角或截断跳 —— 不沿条带延后时整块同一刻起步、同一刻到家，直接截断会让整片布一帧从
+// 0.7 加速到 2.8 身高/秒、到家那一帧从 1.5 停到 0（2026-11-13 逐帧实测）。0、0.5、1 三处不变。
+// AnchorReturnEase = CS_CLOTH_EASE_OUT 时换成 1 − (1 − x)³：每一块一开始就收得最快、越近家越慢（原片「收得早、拖得长」；
+// smoothstep 下收得慢的块 —— 圆罩最外那层 —— 要到全局进度过半才最快，看着像收缩开始十几二十帧以后才加速，用户 2026-11-16
+// 「88 帧开始似乎有一个加速，我希望加速从刚开始收缩的时候就产生」）。到家时速度仍为 0；起步不再缓，要靠 AnchorReturn 曲线自己
+// 从 0 斜率起步。
+float CSCloth_PieceReturn(float4 Params)
+{
+	const float X = saturate(AnchorReturn * lerp(1.0f, AnchorReturnSpeedSpread, CSCloth_PieceRandom(Params)));
+	if (AnchorReturnEase == CS_CLOTH_EASE_OUT)
+	{
+		const float Rest = 1.0f - X;
+		return 1.0f - Rest * Rest * Rest;
+	}
+	return X * X * (3.0f - 2.0f * X);
+}
+
+// 沿条带离「被拽的那一端」有多远，T ∈ [0, 1]。FieldDirs.w 打包的是 ±(1 + S)（FCSClothVertexBinding::StripCoords）：
+// S = 0 在外端、1 在另一端（切口），正号 = 外端在旋流上游。没有条带坐标时返回 −1。
+float CSCloth_TowCoord(uint P)
+{
+	const float W = FieldDirs[P].w;
+	if (abs(W) < 0.5f) return -1.0f;
+	const float S = saturate(abs(W) - 1.0f);
+	const bool bTowOuter = ReturnTowEnd == CS_CLOTH_TOW_OUTER ? true
+		: ReturnTowEnd == CS_CLOTH_TOW_CUT ? false
+		: W > 0.0f;   // 旋流上游的那端先被拽，尾巴顺着旋流甩在后面
+	return bTowOuter ? S : 1.0f - S;
+}
+
+// 这个粒子自己的收回进度：这一块的进度沿条带延后 —— 被拽的那端先收（这一块走到 1 − Delay 时已收完），
+// 另一端等这一块走到 Delay 才开始，中间这段先被布拖着走（用户 2026-11-10「往回拽的时候只有一边受到牵引，牵引成螺旋形态」）。
+// 没有条带坐标或 Delay = 0 时就是这一块的进度。绳长、绳的刚度、布的胀缩都按它；只拉不推、修正不攒速度、场去掉背离分量
+// 这三个开关仍按这一块的进度：还没轮到的那段同样不能被推开。
+float CSCloth_ParticleReturn(uint P, float4 Params)
+{
+	const float Piece = CSCloth_PieceReturn(Params);
+	const float T = ReturnTowDelay > 0.0f ? CSCloth_TowCoord(P) : -1.0f;
+	if (T < 0.0f) return Piece;
+	return saturate((Piece - ReturnTowDelay * T) / max(1.0f - ReturnTowDelay, 1e-3f));
+}
+
+// 由收回进度派生的那些切换（绳的刚度往 AnchorReturnStiffness 走、只拉不推与修正不攒速度、布的胀缩缩回、旋流与下沉渐停）用的
+// 进度。SmoothStep 形状下就是进度本身（进度已经从 0 斜率起步）；EaseOut 形状下进度一开始斜率就是 3，而收回刚度比胀开时的
+// 刚度大几百倍，照搬时收回头一帧刚度就翻倍、软绳把布一下子拽到绳长上（2026-11-16 实测：第 65–66 帧逐粒子加速度 p90
+// 8.5 cm/帧²、和旧版差到 23 cm，前后帧 2）—— 这时换成它的 smoothstep：同样从 0 走到 1，起步斜率为 0。绳长仍按进度本身走。
+float CSCloth_ReturnBlend(float Progress)
+{
+	return AnchorReturnEase == CS_CLOTH_EASE_OUT ? Progress * Progress * (3.0f - 2.0f * Progress) : Progress;
+}
+
+// 绳长：全长 = 随机长度 × saturate(High + 1 − AnchorReelIn)；收回段按这个粒子的收回进度从全长走向近约束段的下限
+// （AnchorNearLength，不超过全长；没有下限时走向 0），给了上限倍数（AnchorNearCeiling）时也不长于下限的那么多倍。
+// 走向下限而不是走向 0 再被下限截住：每一块按自己的进度形状落到那一层上，到那一层时速度为 0 —— 截住的做法里收得快的块
+// 带着全速撞上下限、一帧停住（2026-11-16 实测：EaseOut 下第 75–76 帧逐粒子加速度 p90 11.9 cm/帧²，前后 3.8）。
+// Near ∈ [0, 1] 是下限起作用的程度：离那一层不到下限的 1/4 时开始、落到那一层上时到 1。胀开时收回进度为 0、绳长就是全长。
+float CSCloth_AnchorRestLength(uint P, float4 Params, out float Near)
+{
+	const float Full = lerp(AnchorLengthMin, AnchorLengthMax, Params.y) * saturate(Params.x + 1.0f - AnchorReelIn);
+	const float Floor = min(AnchorNearLength, Full);
+	const float Own = CSCloth_ParticleReturn(P, Params);
+	const float Returning = lerp(Full, Floor, Own);
+	const float Ceiling = (AnchorNearCeiling > 0.0f && AnchorNearLength > 0.0f) ? max(AnchorNearCeiling * AnchorNearLength, Floor) : Full;
+	// 只在收回段里：胀开时绳的全长还没放到下限那么长，全长 = 下限会被误当成「落到那一层上」。
+	Near = (AnchorNearLength > 0.0f && Floor > 0.0f && Own > 0.0f) ? saturate(1.0f - (Returning - Floor) / max(0.25f * Floor, 1.0f)) : 0.0f;
+	return min(Returning, Ceiling);
+}
 
 // 定点编码（法线累加用）。clamp 只是兜底：每角的贡献 ≤ π。
 int CSCloth_Encode(float Value)
@@ -123,6 +233,17 @@ int CSCloth_Encode(float Value)
 float CSCloth_Decode(int Value)
 {
 	return float(Value) * (1.0f / float(CS_CLOTH_FIXED_SCALE));
+}
+
+// Jacobi 位移的定点编码（cm）。clamp 只是兜底：每条约束每端的修正已被 MaxCorrection 截断。
+int CSCloth_EncodeDelta(float Value)
+{
+	return int(round(clamp(Value, -1024.0f, 1024.0f) * float(CS_CLOTH_DELTA_FIXED_SCALE)));
+}
+
+float CSCloth_DecodeDelta(int Value)
+{
+	return float(Value) * (1.0f / float(CS_CLOTH_DELTA_FIXED_SCALE));
 }
 
 float3 CSCloth_TransformPoint(float4 Row0, float4 Row1, float4 Row2, float3 P)
@@ -241,15 +362,46 @@ float3 CSCloth_AnchorPosition(uint P)
 	return lerp(From, To, SubstepAlpha);
 }
 
-// 场速度：setup 时刻的场方向与 rest 法线，跟着宿主的转动转（钉组 0 本帧变换的线性部分，去掉缩放）。
-float3 CSCloth_FieldVelocity(uint P)
+// setup 时刻（宿主局部）的方向跟着宿主的转动转：钉组 0 本帧变换的线性部分，去掉缩放。
+float3 CSCloth_HostRotate(float3 Local)
 {
-	const float3 Swirl = FieldDirs[P].xyz;
-	const float3 Normal = RestNormals[P].xyz;
-	const float3 Local = Swirl * FieldSwirlSpeed + Normal * FieldOutwardSpeed;
 	const float3 Rotated = float3(dot(PinTransforms[3].xyz, Local), dot(PinTransforms[4].xyz, Local), dot(PinTransforms[5].xyz, Local));
 	const float Scale = length(PinTransforms[3].xyz);
 	return Scale > 1e-6f ? Rotated / Scale : Local;
+}
+
+// 旋流场速度：setup 时刻的场方向，跟着宿主转。往外的那一份（FieldOutwardSpeed）在 PredictCS 里按绳长另加。
+float3 CSCloth_FieldVelocity(uint P)
+{
+	return CSCloth_HostRotate(FieldDirs[P].xyz * FieldSwirlSpeed);
+}
+
+// 收回段的旋涡离锚点这么近（cm）时开始减弱，到锚点上为零：回到身上的布不再被带着转。
+#define CS_CLOTH_VORTEX_FADE_CM 40.0f
+
+// 往外的场（FieldOutwardSpeed）离这根绳当前的长度不到这么多（cm）时开始减弱，到绳长上为零。
+#define CS_CLOTH_OUTWARD_REACH_CM 20.0f
+
+// 收回段的旋涡：绕过 VortexCenter 的竖轴的水平切向，切向速度处处是 ReturnVortexSpeed（内圈角速度大，条带被绕成螺旋）。
+float3 CSCloth_ReturnVortex(float3 X)
+{
+	const float2 R = X.xy - VortexCenter.xy;
+	const float Len = length(R);
+	if (!(Len > 1e-3f)) return float3(0.0f, 0.0f, 0.0f);
+	return float3(-R.y, R.x, 0.0f) * (VortexSense * ReturnVortexSpeed / Len);
+}
+
+// 收回段里场不再把粒子往离锚点更远的方向吹：去掉场速度里背离锚点的那一份，只留绕着锚点转的部分。绳在收回段只拉不推，
+// 旋流照旧吹的话，已经回到身上（在绳长以内）的条带又被吹开 —— 用户看到的「收束时的推开感」就是它（2026-11-10 对照：
+// 关掉旋流后收回段离锚点变远的粒子 18% → 2%，关掉胀缩不变）。Weight 从 0 渐入到 1，圆罩不会在收回开始的那一下塌掉。
+float3 CSCloth_FieldWithoutAway(float3 Field, float3 X, uint P, float Weight)
+{
+	const float3 Home = CSCloth_AnchorPosition(P) - X;
+	const float Len = length(Home);
+	if (!(Len > 1e-3f)) return Field * (1.0f - Weight);   // 就在锚点上：往哪吹都是离开
+	const float3 U = Home / Len;
+	const float Away = -dot(Field, U);
+	return Away > 0.0f ? Field + U * (Away * Weight) : Field;
 }
 
 // ---------------------------------------------------------------- kernels
@@ -298,8 +450,53 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	if (bAnchored)
 	{
 		if (ReleaseState == CS_CLOTH_RELEASE_KICK) V *= ReleaseKick * AnchorParams[P].z;
-		// 场（Houdini 的 popadvectbyvolumes 当风用）：速度按比例往场速度收敛。
-		if (FieldBlend > 0.0f) V = lerp(V, CSCloth_FieldVelocity(P), FieldBlend);
+		// 场（Houdini 的 popadvectbyvolumes 当风用）：速度按比例往场速度收敛；收回段里这一块的旋流跟着停下，
+		// 并且不再往离锚点更远的方向吹（这一块的进度到 1/8 时完全去掉）。
+		if (FieldBlend > 0.0f)
+		{
+			// 收回段：场按这一块的进度（前 1/8）从 rest 时刻的旋流换成绕身体竖轴的旋涡。旋涡不按收回进度停，按离家的距离停
+			// （最后 CS_CLOTH_VORTEX_FADE_CM 里渐弱）：被拽的那端边收边转，走的是螺旋，后面被拖着的部分顺着这条路跟进来；
+			// 按进度停时被拽的那端一收就不转，径直冲回身上，整条被拖成一根根刺（2026-11-11 对照）。
+			// 背离锚点的那份同样按这一块的进度去掉（谁都不往外吹）。
+			// 全局强度（ReturnVortexWeight ≥ 0）时旋涡对所有粒子一起渐入，还没开始收的那段也被带着转（用户 2026-11-12）。
+			const float4 Params = AnchorParams[P];
+			const float Return = CSCloth_ReturnBlend(CSCloth_PieceReturn(Params));
+			const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturn(P, Params));
+			const float PieceRamp = saturate(Return * 8.0f);
+			const float VortexRamp = ReturnVortexWeight >= 0.0f ? saturate(ReturnVortexWeight) : PieceRamp;
+			float3 Field = CSCloth_FieldVelocity(P) * (1.0f - Own);
+			if (VortexRamp > 0.0f && ReturnVortexSpeed > 0.0f)
+			{
+				const float Home = length(CSCloth_AnchorPosition(P) - X.xyz);
+				Field = lerp(Field, CSCloth_ReturnVortex(X.xyz) * saturate(Home / CS_CLOTH_VORTEX_FADE_CM), VortexRamp);
+			}
+			const float NoAway = max(VortexRamp, PieceRamp);
+			if (NoAway > 0.0f) Field = CSCloth_FieldWithoutAway(Field, X.xyz, P, NoAway);
+			// 往外的场（FieldOutwardSpeed，已乘 OutwardRamp）：沿 rest 法线往外冲，只推到这根绳当前的长度为止（离绳长不到
+			// CS_CLOTH_OUTWARD_REACH_CM 时渐弱、到了就停）—— 圆罩多大、多快到顶仍由绳长（AnchorLengthRamp）定。胀开时绳几乎没有
+			// 刚度（Houdini 的 stiffnesschange 从 1 起），光靠旋流时条带前十帧只是贴着身体滑（2026-11-16 实测：第 31–40 帧离锚点
+			// 只有绳长的一半）；Houdini 那边把条带甩出去的是 BackVel 里沿法线出去的流线（×5），这一项是它的替身。
+			// 放在旋涡换场与去掉背离分量之后：旋涡从放开起就有一点时（用户 2026-11-17「旋转场初始就存在，只是比较弱只有 20%」），
+			// 这一份不该跟着被换掉 / 去掉 —— 它只推到绳长、收回段之前已渐出，不会在收回时往外吹。
+			if (FieldOutwardSpeed > 0.0f)
+			{
+				float OutwardNear;
+				const float Gap = CSCloth_AnchorRestLength(P, Params, OutwardNear) - length(X.xyz - CSCloth_AnchorPosition(P));
+				Field += CSCloth_HostRotate(RestNormals[P].xyz)
+					* (FieldOutwardSpeed * saturate(Gap / CS_CLOTH_OUTWARD_REACH_CM) * (1.0f - Own));
+			}
+			// 下沉场（SinkSpeed，已乘 SinkRamp）：竖直向下，这个粒子收回时跟着停。放在去掉背离分量之后，只由自己的曲线管。
+			if (SinkSpeed > 0.0f) Field.z -= SinkSpeed * (1.0f - Own);
+			// 近约束段（绳长下限起作用的粒子）：rest 时刻的旋流照旧推（Houdini 的 BackVel 一直没停），也不去掉背离锚点的那份 ——
+			// 这一段的绳是双边的，条带被顶在那一层上，被它推着在层里爬。
+			if (NearSwirlSpeed > 0.0f && AnchorNearLength > 0.0f)
+			{
+				float Near;
+				CSCloth_AnchorRestLength(P, Params, Near);
+				if (Near > 0.0f) Field += CSCloth_HostRotate(FieldDirs[P].xyz) * (NearSwirlSpeed * Near);
+			}
+			V = lerp(V, Field, FieldBlend);
+		}
 	}
 	float3 Accel = Gravity;
 	if (bWind != 0u) Accel += CSCloth_WindAcceleration(X.xyz, V, ParticleNormals[P].xyz);
@@ -312,25 +509,81 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	RW_Positions[P] = float4(X.xyz + V * SubstepDt, X.w);
 }
 
-[numthreads(THREADGROUPSIZE_X, 1, 1)]
-void SolveColorCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+// [0, 1) 的整数哈希（PCG），每条约束一个与帧无关的随机数。
+float CSCloth_Hash01(uint Value)
 {
-	const uint Local = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
-	if (Local >= ColorCount) return;
-	const uint C = ColorOffset + Local;
+	const uint State = Value * 747796405u + 2891336453u;
+	uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+	Word = (Word >> 22u) ^ Word;
+	return float(Word >> 8u) * (1.0f / 16777216.0f);
+}
 
-	// 同色约束不共享可动粒子：两端由本线程独占读改写。钉住的端点可能被多条同色约束读，但没人写它。
-	const uint4 Record = Constraints[C];
-	const float4 XA = RW_Positions[Record.x];
-	const float4 XB = RW_Positions[Record.y];
+// Houdini sopsolver1/attribwrangle3（组 clothstretch）：布自己的边长也跟着 restlengthchange 走，
+//   restlength = lerp(orig, restlengthnoise × orig, clamp(high + 1 − restlengthchange, 0, 1))，restlengthnoise ∈ [1.9, 2]
+// —— 放开时条带整体胀到约两倍大，restlengthchange 走到 1 时从低处往上缩回原长。噪声取约束号的哈希，high 取两端的平均；
+// 弯曲（跨边距离）按同一倍数缩放，整条带是相似放大，不会皱。ClothRestScaleBlend 是放开后的渐入。
+// 圈开口那一刻（GlueRingOpenTime）比这还长的边，按 RingOpenStretchKeep 把多出来的那份留成原长（RW_RestCapture，
+// 只留伸长、不留压缩）：被胀缩与绳拉到十几倍长的布不再像橡皮筋一样往回收，开口的两端也不会猛地弹开（用户 2026-11-11）。
+float CSCloth_RestScale(uint C, uint4 Record)
+{
+	if (bClothRestScale == 0u && !(RingOpenStretchKeep > 0.0f)) return 1.0f;
+	const float4 ParamsA = AnchorParams[Record.x];
+	const float4 ParamsB = AnchorParams[Record.y];
+	if (ParamsA.w < 0.5f || ParamsB.w < 0.5f) return 1.0f;
+	float Scale = 1.0f;
+	if (bClothRestScale != 0u)
+	{
+		const float High = 0.5f * (ParamsA.x + ParamsB.x);
+		const float Noise = lerp(ClothRestScaleMin, ClothRestScaleMax, CSCloth_Hash01(C));
+		Scale = lerp(1.0f, Noise, saturate(High + 1.0f - AnchorReelIn) * ClothRestScaleBlend);
+	}
+	if (RingOpenStretchKeep > 0.0f)
+	{
+		const float Captured = RW_RestCapture[C];
+		if (Captured > Scale) Scale = lerp(Scale, Captured, RingOpenStretchKeep);
+	}
+	// 收回段里缩回原长，沿条带跟着各自的进度缩：被拽的那端先缩，还没轮到的那段仍胀着、拖得更长。
+	const float Keep = 1.0f - 0.5f * (CSCloth_ReturnBlend(CSCloth_ParticleReturn(Record.x, ParamsA)) + CSCloth_ReturnBlend(CSCloth_ParticleReturn(Record.y, ParamsB)));
+	return lerp(1.0f, Scale, Keep);
+}
+
+// 一条 XPBD 距离约束（拉伸 / 弯曲 / tether）：更新它的 λ，给出两端各自的位移（已按 MaxCorrection 截断）。
+// 不需要动时返回 false。上色的 Gauss-Seidel 与 Jacobi 共用这一份。
+bool CSCloth_SolveDistance(uint C, uint4 Record, float4 XA, float4 XB, out float3 DeltaA, out float3 DeltaB)
+{
+	DeltaA = float3(0.0f, 0.0f, 0.0f);
+	DeltaB = float3(0.0f, 0.0f, 0.0f);
 	const float WSum = XA.w + XB.w;
-	if (!(WSum > 0.0f)) return;
+	if (!(WSum > 0.0f)) return false;
 
 	const float3 D = XA.xyz - XB.xyz;
 	const float Len = length(D);
-	if (!(Len > 1e-6f)) return;   // 两点重合时方向未定义；NaN 也在这里挡掉
+	if (!(Len > 1e-6f)) return false;   // 两点重合时方向未定义；NaN 也在这里挡掉
 
-	const float Violation = Len - asfloat(Record.z);
+	float RestLength = asfloat(Record.z);
+	if (Record.w == CS_CLOTH_CONSTRAINT_GLUE)
+	{
+		// 胶：断开时刻之前把两截粘成一条（长度 0，按拉伸的柔度）；之后什么都不做，条带断成两截。
+		// 比例为负的是闭合的圈上先断的那条切口：圈胀到最大以后就开口，不再像橡皮筋一样往回收。
+		const float BreakAt = RestLength < 0.0f ? GlueRingOpenTime : lerp(GlueBreakMin, GlueBreakMax, RestLength);
+		if (TimeSinceRelease >= BreakAt)
+		{
+			RW_Lambdas[C] = 0.0f;
+			return false;
+		}
+		RestLength = 0.0f;
+	}
+	else
+	{
+		// 圈开口那一刻记下这条边（拉伸与弯曲）此时是原长的几倍，只记一次。
+		if (RingOpenStretchKeep > 0.0f && TimeSinceRelease >= GlueRingOpenTime && Record.w != CS_CLOTH_CONSTRAINT_TETHER
+			&& RestLength > 1e-6f && !(RW_RestCapture[C] > 0.0f))
+		{
+			RW_RestCapture[C] = Len / RestLength;
+		}
+		RestLength *= CSCloth_RestScale(C, Record);
+	}
+	const float Violation = Len - RestLength;
 	float Lambda = (bFirstIteration != 0u) ? 0.0f : RW_Lambdas[C];
 
 	float Compliance = StretchCompliance;
@@ -340,7 +593,7 @@ void SolveColorCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 		if (Violation <= 0.0f)
 		{
 			RW_Lambdas[C] = 0.0f;
-			return;
+			return false;
 		}
 		Compliance = TetherCompliance;
 	}
@@ -358,8 +611,77 @@ void SolveColorCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	RW_Lambdas[C] = Lambda + DeltaLambda;
 
 	const float3 Dir = D / Len;
-	if (XA.w > 0.0f) RW_Positions[Record.x] = float4(XA.xyz + CSCloth_ClampLength(Dir * (XA.w * DeltaLambda), MaxCorrection), XA.w);
-	if (XB.w > 0.0f) RW_Positions[Record.y] = float4(XB.xyz - CSCloth_ClampLength(Dir * (XB.w * DeltaLambda), MaxCorrection), XB.w);
+	// 胶是零长的焊点，不按 MaxCorrection 截断：截断时一次最多合拢 2 × MaxCorrection，放开后胀开的那一阵两截被往两边
+	// 拽得比这还远，切口就裂开几十厘米（2026-11-10 实测）。不截断也不会炸：结果总是两端按质量加权的同一个点。
+	const float Limit = (Record.w == CS_CLOTH_CONSTRAINT_GLUE) ? 3.0e38f : MaxCorrection;
+	DeltaA = CSCloth_ClampLength(Dir * (XA.w * DeltaLambda), Limit);
+	DeltaB = -CSCloth_ClampLength(Dir * (XB.w * DeltaLambda), Limit);
+	return true;
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void SolveColorCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Local = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (Local >= ColorCount) return;
+	const uint C = ColorOffset + Local;
+
+	// 同色约束不共享可动粒子：两端由本线程独占读改写。钉住的端点可能被多条同色约束读，但没人写它。
+	const uint4 Record = Constraints[C];
+	const float4 XA = RW_Positions[Record.x];
+	const float4 XB = RW_Positions[Record.y];
+	float3 DeltaA, DeltaB;
+	if (!CSCloth_SolveDistance(C, Record, XA, XB, DeltaA, DeltaB)) return;
+	if (XA.w > 0.0f) RW_Positions[Record.x] = float4(XA.xyz + DeltaA, XA.w);
+	if (XB.w > 0.0f) RW_Positions[Record.y] = float4(XB.xyz + DeltaB, XB.w);
+}
+
+void CSCloth_AccumulateDelta(uint P, float3 Delta)
+{
+	InterlockedAdd(RW_DeltaAccum[P * 4 + 0], CSCloth_EncodeDelta(Delta.x));
+	InterlockedAdd(RW_DeltaAccum[P * 4 + 1], CSCloth_EncodeDelta(Delta.y));
+	InterlockedAdd(RW_DeltaAccum[P * 4 + 2], CSCloth_EncodeDelta(Delta.z));
+	InterlockedAdd(RW_DeltaAccum[P * 4 + 3], 1);
+}
+
+// Jacobi 第一步：全部约束一次派发，都按派发前的位置算，谁也看不见别人这一轮的修正；两端的位移原子累加。
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void SolveJacobiCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint C = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (C >= NumConstraints) return;
+
+	const uint4 Record = Constraints[C];
+	if (Record.w == CS_CLOTH_CONSTRAINT_GLUE) return;   // 胶在平均之后另按颜色解（见 CSClothSimRender.cpp）
+	const float4 XA = Positions[Record.x];
+	const float4 XB = Positions[Record.y];
+	float3 DeltaA, DeltaB;
+	if (!CSCloth_SolveDistance(C, Record, XA, XB, DeltaA, DeltaB)) return;
+	if (XA.w > 0.0f) CSCloth_AccumulateDelta(Record.x, DeltaA);
+	if (XB.w > 0.0f) CSCloth_AccumulateDelta(Record.y, DeltaB);
+}
+
+// Jacobi 第二步：每个粒子取挂在它身上的修正的平均 × JacobiRelaxation，写回并清零累加器（下一轮从零起）。
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void ApplyJacobiCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (P >= NumParticles) return;
+
+	const int Count = RW_DeltaAccum[P * 4 + 3];
+	if (Count > 0)
+	{
+		const float3 Sum = float3(
+			CSCloth_DecodeDelta(RW_DeltaAccum[P * 4 + 0]),
+			CSCloth_DecodeDelta(RW_DeltaAccum[P * 4 + 1]),
+			CSCloth_DecodeDelta(RW_DeltaAccum[P * 4 + 2]));
+		const float4 X = RW_Positions[P];
+		RW_Positions[P] = float4(X.xyz + Sum * (JacobiRelaxation / float(Count)), X.w);
+	}
+	RW_DeltaAccum[P * 4 + 0] = 0;
+	RW_DeltaAccum[P * 4 + 1] = 0;
+	RW_DeltaAccum[P * 4 + 2] = 0;
+	RW_DeltaAccum[P * 4 + 3] = 0;
 }
 
 [numthreads(THREADGROUPSIZE_X, 1, 1)]
@@ -377,17 +699,48 @@ void SolveAnchorsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	float4 X = RW_Positions[P];
 	if (!(X.w > 0.0f)) return;
 
+	// 收回段（这边加的）：这一块的进度到 1 时绳长归零（近约束段的下限还在时停在下限上）；刚度从基础值往 AnchorReturnStiffness
+	// 走，再乘这一块的倍数 —— 一部分条带的绳更硬、收得更快（块的随机数同时决定两者）。
+	// 绳长与刚度按粒子自己的进度（沿条带延后：被拽的那端先收）；只拉不推、修正不攒速度按这一块的进度。刚度与这两个开关用
+	// CSCloth_ReturnBlend 过一遍（EaseOut 形状下从 0 斜率起），绳长在 CSCloth_AnchorRestLength 里按进度本身走。
+	const float Piece = CSCloth_PieceRandom(Params);
+	const float Return = CSCloth_ReturnBlend(CSCloth_PieceReturn(Params));
+	const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturn(P, Params));
+	const float Spread = lerp(1.0f, AnchorStrengthSpread, Piece);
+	const float Stiffness = lerp(AnchorStiffness, AnchorReturnStiffness, Own) * Spread;
+	if (!(Stiffness > 0.0f)) return;
+
 	const float3 Anchor = CSCloth_AnchorPosition(P);
-	const float RestLength = lerp(AnchorLengthMin, AnchorLengthMax, Params.y) * saturate(Params.x + 1.0f - AnchorReelIn);
+	float Near;
+	const float RestLength = CSCloth_AnchorRestLength(P, Params, Near);
 	const float3 D = X.xyz - Anchor;
 	const float Len = length(D);
 	// 与锚点重合时方向未定义：沿粒子法线推出去（绳长 > 0 时条带从身上鼓起来，而不是随机方向）。
 	const float3 Dir = Len > 1e-4f ? D / Len : CSCloth_SafeNormalize(ParticleNormals[P].xyz, float3(0.0f, 0.0f, 1.0f));
 	const float Violation = Len - RestLength;
-	const float AlphaTilde = AnchorCompliance * InvSubstepDtSq;
-	const float DeltaLambda = -Violation / (X.w + AlphaTilde);
-	X.xyz += CSCloth_ClampLength(Dir * (X.w * DeltaLambda), MaxCorrection);
+	// 收回段里绳只拉不推：在绳长以内的粒子不再被往外顶（双边的绳在刚度越收越大时会把里面的条带推开）。
+	// 这处和下面「修正不攒成速度」两处切换按这一块的进度在前 1/8 里渐入（同场里去掉背离分量的那个坡），不在进度刚过 0 时一下子切：
+	// 收回段紧接着胀满开始时，布还在被绳接住，一下子切会让整片布一帧变向（2026-11-13 实测：绳以内那两成粒子沿绳的速度一帧变
+	// −266 cm/s，前后是 −51；整片布的平均速度一帧变 (−14, +6, −25) cm/s）。
+	const float Switch = saturate(Return * 8.0f);
+	// 每个 substep 修正掉违反量的比例（XPBD 单次迭代：w / (w + 1 / (刚度 · dt²))）。绳拆成两份：胀开时的那根（基础刚度，
+	// 双边，修正照常变成速度）在收回段里按 Switch 渐出；收回段加上去的那份（刚度往 AnchorReturnStiffness 走的增量）只拉、
+	// 修正从不变成速度。推力不跟着收回刚度变硬：变硬的双边绳会在切换前把本该落在绳长以内的条带顶在绳长上，Switch 到 1 时
+	// 一下子松开，两帧里往里掉 4–5 cm（2026-11-16 实测：EaseOut 下第 71–75 帧各组沿绳的速度比绳长快 30–45%）。
+	const float Full = X.w / (X.w + InvSubstepDtSq / Stiffness);
+	const float BaseStiffness = AnchorStiffness * Spread;
+	const float Base = BaseStiffness > 0.0f ? X.w / (X.w + InvSubstepDtSq / BaseStiffness) : 0.0f;
+	// 近约束段（绳长下限起作用）又是双边的、按全刚度推：Houdini 的 stitch 一直双边，条带被顶在离锚点下限那么远的一层上。
+	const float Fraction = Violation < 0.0f ? max((1.0f - Switch) * Base, AnchorNearPush * Near * Full) : Full;
+	if (!(Fraction > 0.0f)) return;
+	const float3 Delta = CSCloth_ClampLength(Dir * (-Violation * Fraction), MaxCorrection);
+	X.xyz += Delta;
 	RW_Positions[P] = X;
+	// 收回段里绳的修正不攒成速度（上一步位置一起挪）：否则这一拽带出的速度把粒子甩进绳长以内，只拉不推的绳接不住，
+	// 粒子停在里面等绳长缩过来再被拽一下 —— 两帧一顿的「一拽一停」（2026-11-10 实测：收回段帧间二阶差分 0.03 → 3 cm、
+	// 方向反转 2% → 74%）。只有胀开时那根绳的那份（Base / Fraction，再乘 1 − Switch）还变成速度。
+	const float Kept = (1.0f - Switch) * min(Base / Fraction, 1.0f);
+	if (Kept < 1.0f) RW_PrevPositions[P] = float4(RW_PrevPositions[P].xyz + Delta * (1.0f - Kept), 0.0f);
 }
 
 [numthreads(THREADGROUPSIZE_X, 1, 1)]

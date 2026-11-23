@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-地被改走 Nanite 之后的出图验收（2026-09-29，见 Docs/TinyGlade/Ground_Cover.md）。**不存盘**。
+地被改走 Nanite 之后的出图验收（2026-09-29，见 Docs/TinyGlade/index.md）。**不存盘**。
 
 回答三个只有像素答得了的问题：
 

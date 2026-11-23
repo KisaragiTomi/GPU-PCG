@@ -68,6 +68,8 @@ struct FLotSettings
 	// slot, is left out. Without it, plots take MinDepth..MaxDepth and give way whole.
 	bool bFill = true;
 	double FillDepth = 4000.0;
+	// A plot narrower or shallower than this (its Width by Depth rectangle) is left out: no slivers of building. 0: none is.
+	double MinSize = 0.0;
 	int32 Seed = 1;
 };
 
@@ -159,26 +161,22 @@ double AnchorReach(const FLotSettings& Settings, double HalfWidth, double Setbac
 double RoadReach(const FLotSettings& Settings, double HalfWidth, double Setback = -1.0);
 double ReservedReach(const FLotSettings& Settings);
 
-// The batch buildings between two layouts, so that the second lays out only the tiles near what
-// changed: what every input could change last time (tiles, inclusive, by the input's fingerprint),
-// and the tiles laid out but not written yet, of them those an edit dirtied (they go first).
+// The batch buildings' tiles as the network has written them (CityEditGpu C1: the plots are the GPU's, CSCityLotsGpu.h; these are what came
+// back): what the base was laid out from and whether its plots are back (until then no tile counts as written), the tiles the GPU found changed
+// and not written yet, and the plots with a building on them, by tile: what the ground of a tile and its neighbours goes by. The network owns
+// the persistent inputs and their reverse tile index.
 struct FLotState
 {
 	uint64 Signature = 0;
 	bool bValid = false;
-	TMap<uint64, FIntRect> Reach;
 	TSet<FIntPoint> Pending;
-	TSet<FIntPoint> Edited;
-	// The plots with a building on them, by tile: what the ground of a tile and its neighbours goes by.
 	TMap<FIntPoint, TArray<FLot>> TileLots;
 
 	void Reset()
 	{
 		Signature = 0;
 		bValid = false;
-		Reach.Reset();
 		Pending.Reset();
-		Edited.Reset();
 		TileLots.Reset();
 	}
 };

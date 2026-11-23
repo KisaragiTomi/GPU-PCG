@@ -1,0 +1,55 @@
+// GPU 肉块（VBD 四面体）的 C++ 与 .usf 共用布局常量（CSFleshSim.usf ↔ CSFleshSim*.cpp，设计见 Docs/GpuFleshSim_Survey.md）。
+//
+// 规矩同 CSClothLayout.ush：只许有 #define 与注释，字面量不带类型后缀；着色器按
+// "/Plugin/PCGPlugins/Shaders/Private/CSFleshLayout.ush" include，C++ 按 "CSFleshLayout.ush"。
+// 不并进 CSGpuSharedLayout.ush 的理由同布料：那一份进了顶点工厂的哈希，改一行全工程材质 shader 重编。
+
+#pragma once
+
+// 每个表面顶点（作为「点」）最多记几条点-三角接触；超出时留最近的那几条，并计入状态 [1]。
+#define CS_FLESH_MAX_VT 16
+
+// 每个表面三角（作为「三角」）最多记几个接触点；超出的丢掉，并计入状态 [3]。
+#define CS_FLESH_MAX_TV 16
+
+// 宽相哈希桶的槽数：桶满了的三角不进这个桶，并计入状态 [2]。64 槽时十块肉落箱每次检测仍有上千次溢出（接触区的 4 cm 格里
+// 挤着三四块肉的表面，三角的 AABB 又跨好几格），2026-11-12 实测后加到 128。
+#define CS_FLESH_BUCKET_SLOTS 128
+
+// 一个三角在宽相里每个轴最多跨几格；更大的三角（网格已经炸了）只登记前几格，并计入状态 [2]。
+#define CS_FLESH_MAX_CELL_SPAN 4
+
+// 法线定点累加器的比例（同 CS_CLOTH_FIXED_SCALE）：单位长度 = 16384 个计数。
+#define CS_FLESH_FIXED_SCALE 16384
+
+// 不在表面上的粒子的表面槽号。
+#define CS_FLESH_NOT_SURFACE 0xFFFFFFFF
+
+// 状态 buffer 的 uint 数与各项下标。
+#define CS_FLESH_STATUS_UINTS 4
+#define CS_FLESH_STATUS_NONFINITE 0
+#define CS_FLESH_STATUS_VT_OVERFLOW 1
+#define CS_FLESH_STATUS_BUCKET_OVERFLOW 2
+#define CS_FLESH_STATUS_TV_OVERFLOW 3
+
+// 解析平面（地面、墙）最多几个。
+#define CS_FLESH_MAX_PLANES 8
+
+// 运动学胶囊（抓手）：每个 4 个 float4 = 上一帧 (端点 A, 半径)(端点 B, 0)、本帧 (A, 半径)(B, 0)，sim 空间。
+#define CS_FLESH_CAPSULE_FLOAT4S 4
+#define CS_FLESH_MAX_CAPSULES 16
+
+// 胶囊对表面三角的接触：每个三角 4 个采样点，各算这么多份顶点接触（一个三角整个压上去时合起来 = 一个顶点）。
+#define CS_FLESH_CAPSULE_FACE_WEIGHT 0.25
+
+// 每块肉的动画：6 个 float4 = 上一帧末的 3×4 仿射三行 + 本帧末三行（sim → sim，作用在 rest 位置上）。
+#define CS_FLESH_BODY_ANIM_FLOAT4S 6
+
+// 每块肉的标志位。
+#define CS_FLESH_BODY_KINEMATIC 1
+
+// 局部模拟的区域数上限（ParticleRegions 里区域号占 8 位）。
+#define CS_FLESH_MAX_REGIONS 64
+
+// 最近距离的初值：FLT_MAX 的位（非负 float 的位按 uint 比较与按 float 比较同序，InterlockedMin 直接用）。
+#define CS_FLESH_FLT_MAX_BITS 0x7F7FFFFF

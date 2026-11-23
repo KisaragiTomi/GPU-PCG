@@ -4,7 +4,6 @@
 #include "CSVineTube.h"
 #include "CSVineTriangleSurface.h"
 #include "CSVineGlobalDistanceField.h"
-#include "CSGroundShaperSteps.h"   // CSShaperSteps::ReserveCount —— 管子容量的台阶（unity 构建下别指望别人替你带进来）
 
 #include "EngineUtils.h"
 #include "Engine/StaticMesh.h"
@@ -4745,7 +4744,7 @@ bool BuildTubeIntoMesh(
 	if (bGrowth) Input.PathPointGrowth = PathPointGrowth;
 	if (!UCSMeshOps::EnsureTexCoordSets(Target, int32(Input.NumTexCoordSets))) return false;
 
-	// ⚠️ **容量按 `CSShaperSteps::ReserveCount` 的台阶预留，不按精确数要**（2026-09-14 回归
+	// ⚠️ **容量按 `UCSMesh::ReserveCount` 的台阶预留，不按精确数要**（2026-09-14 回归
 	// `dragging FootprintSize for 12 frames blocks the game thread zero times flushes=1` 的根因）。
 	// 下面 `BuildVineGeometryIntoMeshAsync` 里那次 `EnsureCapacitySync` 要的是**精确**顶点/索引数，
 	// 而管子的点数是 footprint 的非单调函数（拖 5 cm 可能多出几段藤）⇒ 只要这一帧的管子比网格
@@ -4763,7 +4762,7 @@ bool BuildTubeIntoMesh(
 	const int32 ExactVertices = int32(FMath::Min<uint32>(Input.OutputVertexCount, uint32(MAX_int32)));
 	const int32 ExactIndices = int32(FMath::Min<uint32>(Input.OutputIndexCount, uint32(MAX_int32)));
 	if ((Target->GetVertexCapacity() < ExactVertices || Target->GetIndexCapacity() < ExactIndices)
-		&& !Target->EnsureCapacitySync(CSShaperSteps::ReserveCount(ExactVertices), CSShaperSteps::ReserveCount(ExactIndices)))
+		&& !Target->EnsureCapacitySync(UCSMesh::ReserveCount(ExactVertices), UCSMesh::ReserveCount(ExactIndices)))
 	{
 		UE_LOG(LogTemp, Warning,
 			TEXT("[CSVineTube] 管子容量预留被拒（%u 顶点 / %u 索引，含台阶余量），未生成管子。"),
@@ -4777,6 +4776,6 @@ bool BuildTubeIntoMesh(
 	// 台阶值同时交给完成回调当"缩容时至少留下"的量：不交的话，上面刚要足的余量会在这一趟构建完成时被
 	// 缩回精确数（回调按精确数缩），下一帧长一点点的管子照样扩容 —— 预留等于白做。
 	return BuildVineGeometryIntoMeshAsync(Target, MoveTemp(Input), MoveTemp(OnBuilt),
-		uint32(CSShaperSteps::ReserveCount(ExactVertices)), uint32(CSShaperSteps::ReserveCount(ExactIndices)));
+		uint32(UCSMesh::ReserveCount(ExactVertices)), uint32(UCSMesh::ReserveCount(ExactIndices)));
 }
 }

@@ -101,6 +101,11 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "City Building")
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Facade;
 
+	/** Why it is not built, when it is not: over a path or across a terrace's side, which no building on the ground stands on
+	 *  (CSCityGround.h). Empty when it is. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "City Building")
+	FString Status;
+
 	// World space (cm), counter-clockwise from above.
 	TArray<FVector2D> Footprint() const;
 	// The footprint grown by Setback.
@@ -112,8 +117,12 @@ public:
 	// Writes its modules again (drawn a few frames later, no wait for the render thread or the GPU), and tells the road network
 	// its plot may have moved.
 	void Rebuild();
-	// Only writes them: what the field asks of it may have changed.
+	// Only writes them (or, over a path or across a terrace's side, lets them go): what the field, the paths or the terraces ask of
+	// it may have changed.
 	void WriteModules();
+	// The field, a path or a terrace changed over a world box (ACSCityFieldActor::GroundChanged): written again only where the box
+	// reaches it and what it was written from there changed.
+	void FieldChanged(const FBox2D& Box);
 
 	UFUNCTION()
 	TArray<FString> GetRoadPrefabOptions() const;
@@ -128,6 +137,10 @@ public:
 
 private:
 	TSharedPtr<CSCity::FFacadeGpu> FacadeGpu;
+	// What the last write was made from of the ground's rules and the field (GroundKey).
+	uint64 WrittenGroundKey = 0;
 
 	void NotifyNetwork() const;
+	// Where it stands among the paths and terraces, and the field's facade layers round it, hashed (0 for nothing there).
+	uint64 GroundKey(bool& bOutBuildable) const;
 };

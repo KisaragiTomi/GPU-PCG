@@ -1,4 +1,13 @@
 #pragma once
+
+// Landscape 图层编辑框架（原 Docs/CSLandscapeLayer_Framework.md，2026-11-12 删除）：
+//  AComputeShaderMeshGenerator → ACSLandscapeEditLayerBase（ILandscapeEditLayerRenderer）→ ACSLandscape → ACSLandscapeRiver /
+//  ACSLandscapeRoad；旧的 ACSLandscapeTempLayer 经 Config/DefaultPCGPlugins.ini 重定向到 ACSLandscape。
+//  EnsureEditLayer() 让 actor 在 Landscape 上拥有一个 UCSLandscapeEditLayer（GUID 存 OwnedEditLayerGuid）；
+//  GetEditLayerRendererStates 只给 GUID 对得上的 actor；RequestLandscapeUpdate() 触发 Merge；EditLayerAlpha 是整层透明度，
+//  LayerAlpha 是 actor 的实时混合。高度源 SourceMode = FlatOffset / ProceduralNoise / ExternalRT；RT_Result 由
+//  PersistentResult 序列化、PostLoad 恢复。烘焙 BakeLandscape：实时路 BakePackedHeightToLandscape，结果路 BakeResultToLandscape
+//  （写 Box 内高度、移除当前 Edit Layer）。整套只在编辑器模块里，游戏运行时没有 Landscape 修改接口。
 //
 #include "CoreMinimal.h"
 #include "Engine/TextureRenderTarget2D.h"

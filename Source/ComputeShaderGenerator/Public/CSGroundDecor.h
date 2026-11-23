@@ -131,7 +131,7 @@ COMPUTESHADERGENERATOR_API void BuildSkirtAnchors(const FSite& Site, const CSHou
  * —— 每座按整圈算，一件都不减。
  *
  * ⚠️ 它是半径的**连续函数**（周长 / 间距），所以调用方**必须**再把它过一遍
- * `CSShaperSteps::ReserveCount`（×1.5 对齐 4096）：`ReserveCapacity` 只对齐到 64，
+ * `UCSMesh::ReserveCount`（×1.5 对齐 4096）：`ReserveCapacity` 只对齐到 64，
  * 拖半径时每涨过一个间距就重新分配一次。藤蔓那轮漏了这一步，实测一段拖动 21 次阻塞刷新。
  */
 COMPUTESHADERGENERATOR_API int32 MaxRecordsBound(const FSite& Site, const CSHouseDecor::FParams& Params);

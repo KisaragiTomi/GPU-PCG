@@ -128,7 +128,7 @@
 | H01 | redundant-logic（缺陷） | `Private/CSHouseActor.cpp:3886, 3895, 4041, 4061` | 尖顶 / 门扇的 `bAllValid` 短路（3859 / 4025）本意是组件被销毁后自愈，但循环只在 `!IsValidIndex` 时新建，失效旧项直接 `continue`；`Discard` 只删下标 ≥ WantCount 的项，计数照样记成 WantCount（3911、4126）——失效组件永远补不回来 | 失效项原位重建并删掉 `continue`；或删掉 `bAllValid` 并改正注释 | medium |
 | H02 | redundant-logic（缺陷） | `Private/CSHouseActor.cpp:730-733` | 注释说这次 `Sort` 只是兜底，不成立：环形求解会把 S0<0 的绕回段排最前（`CSHouseDoorRuns.h:140, 236-239`），596-619 先切出 0 号边、再切 N−1 号边，716 行判窗时 `CurrentOpenings` 是乱序的；而 `QueryFeatureReject` 的墩跨度判据要求按 (Edge, CenterS) 升序（`CSHouseProfile.h:1493-1496, 1541-1554`） | 在 702 之后、窗循环之前先排一次序，保留现在这次，改正 730-732 的注释 | medium（已复核） |
 | H03 | dead-code | `Public/CSHouseSeam.h:370, 114` | `BuildCornerElements` / `SeamSeed` 只有单测引用；生产路径 `BuildSeamBricks`（`CSHouseActor.cpp:2658-2677`）和 `FCSHouseContact::Seed()` 各自又写了一份，单测测的不是生产路径 | 生产与单测共用一个 helper，或让单测改测生产路径 | medium |
-| H04 | duplicate | `Public/CSHouseQuoin.h:98` | `IsQuoinCorner` 生产代码 0 引用（只有 `CSWallUnifyTests.cpp:394`）；`CSWall.cpp:702, 727` 把同一判据内联了两遍（阈值 1e-4 与 1e-3 不一致） | 抽共享判据，三处都调它 | high |
+| H04 | duplicate | `Public/CSHouseQuoin.h:98` | `IsQuoinCorner` 生产代码 0 引用（只有 `CSWallUnifyTests.cpp:394`）；`CSWall.cpp:702, 727` 把同一判据内联了两遍（阈值 1e-4 与 1e-3 不一致） | 抽共享判据，三处都调它 | high · 🟡 2026-11-16 复查：重复仍在；「阈值不一致」不成立，1e-4 是凸性阈值、1e-3 是半角阈值，各自一致（见 [房屋审查 4.4](Review_HouseRedundancy.md#44-tiny-glade-房子墙与楼梯)） |
 | H05 | duplicate | `Private/CSHouseActor.cpp:3445-3476` | 藤的三条材质判据重写了 `UCSGpuInstancedMeshComponent::GetMaterialUndrawableReason`（其余三类已改用组件版），口径已分叉：只看 `InstanceMaterial`，"还在编译"也报红 | 改调 `Component->GetMaterialUndrawableReason()` | medium |
 | H06 | null-unnecessary | `Private/CSHouseActor.cpp:2217` | `!FrameComponent`：2185 的 `EnsureInstancedComponent(this, …)` 保证非空（`CSGroundShaperSteps.cpp:126-135`），2188-2189 已解引用 | 删掉 `\|\| !FrameComponent` | high |
 | H07 | null-unnecessary | `Private/CSHouseActor.cpp:2009` | `!PillarBrickComponent`：1985 已 Ensure，1987-1988 已解引用 | 删掉这一项 | high |
@@ -171,7 +171,7 @@ C++、Python、资产都没有引用、但按口径不建议直接删的 UFUNCTI
 
 | ID | 类别 | 位置 | 问题与证据 | 建议 | 置信度 |
 | --- | --- | --- | --- | --- | --- |
-| G2-01 | duplicate | `Private/CSStairsActor.cpp:421-498, 512-515` ↔ `Private/CSWallActor.cpp:127-208`（头 278-297 ↔ 314-335） | 楼梯与墙的"标脏 → 编辑器 ticker → 补票"和样条 / 根组件变换订阅逐行同构；`CSHouseActor.cpp:989-1003` 是第三份延迟补票；EndPlay / Destroyed 也两两相同。三者唯一公共基类是 `ACSTinyGlade`（楼梯不经过 `ACSWallBase`） | 延迟补票上提到 `ACSTinyGlade`（仍由 actor 自己 Tick 兑现）；样条观测抽成非 UObject 的 `FCSSplineChangeObserver` | high |
+| G2-01 | duplicate | `Private/CSStairsActor.cpp:421-498, 512-515` ↔ `Private/CSWallActor.cpp:127-208`（头 278-297 ↔ 314-335） | 楼梯与墙的"标脏 → 编辑器 ticker → 补票"和样条 / 根组件变换订阅逐行同构；`CSHouseActor.cpp:989-1003` 是第三份延迟补票；EndPlay / Destroyed 也两两相同。三者唯一公共基类是 `ACSTinyGlade`（楼梯不经过 `ACSWallBase`） | 延迟补票上提到 `ACSTinyGlade`（仍由 actor 自己 Tick 兑现）；样条观测抽成非 UObject 的 `FCSSplineChangeObserver` | high · 🟡 2026-11-16 复查：补票已上提到 `ACSGpuMeshActor`；样条观测、EndPlay / Destroyed 等仍重复，尾巴见[房屋审查](Review_HouseRedundancy.md#44-tiny-glade-房子墙与楼梯) D01–D03、D16 |
 | G2-02 | duplicate | `Private/CSGroundActor.cpp:570-575, 603-618, 1006-1010, 1051-1060, 3223`（另有 371-384） | 同一条派生链重建序列手写 5 份，611-612 注释"只有一个位置要维护"不成立；补画循环两遍（564-568 ↔ 594-598） | 抽 `RebuildDerivedChains(bIncludeMask)` | high |
 | G2-03 | null-unnecessary | `Private/CSWallBase.cpp:74-77` | 71-73 刚对三个组件调过 `EnsureInstancedComponent(this, …)`（无效就 `NewObject`），`NotReady` 分支不可达 | 删除或改 `check` | high（已复核） |
 | G2-04 | null-unnecessary | `Private/CSWallBase.cpp:90` | `if (VineLeafSeasonMID)` 紧跟 `UMaterialInstanceDynamic::Create`，引擎实现末尾无条件 `NewObject` 并返回（`MaterialInstanceDynamic.cpp:120-122`） | 去掉 if | high（已复核） |
@@ -218,14 +218,14 @@ C++、Python、资产都没有引用、但按口径不建议直接删的 UFUNCTI
 
 | ID | 类别 | 位置 | 问题与证据 | 建议 | 置信度 |
 | --- | --- | --- | --- | --- | --- |
-| G3-01 | redundant-logic | `Private/CSGpuMeshSceneProxy.cpp:341-343, 362-377, 512-520`；`Public/CSGpuMeshSceneProxy.h:212, 217` | "代理自持 buffer"模式已无使用者：子类只有 `FCSMeshRenderSceneProxy` 与 `FCSGpuInstancedMeshSceneProxy`，都是 final，都在构造时以非空 resident 调 `SetExternalStreams`，`RegisterStreams` / `BuildGeometry` 都是空实现。owned 分支、`bAllocateBuffers` 分配块、`GatherDrawArgs` owned 尾段都到不了；`FDrawDesc::NumPrimitives` 无写入恒 0 | 收敛成"只借用常驻集"：删两个纯虚 hook、分配块、owned 尾段与恒零字段，改写类注释 | high（子类已复核） |
+| G3-01 | redundant-logic | `Private/CSGpuMeshSceneProxy.cpp:341-343, 362-377, 512-520`；`Public/CSGpuMeshSceneProxy.h:212, 217` | "代理自持 buffer"模式已无使用者：子类只有 `FCSMeshRenderSceneProxy` 与 `FCSGpuInstancedMeshSceneProxy`，都是 final，都在构造时以非空 resident 调 `SetExternalStreams`，`RegisterStreams` / `BuildGeometry` 都是空实现。owned 分支、`bAllocateBuffers` 分配块、`GatherDrawArgs` owned 尾段都到不了；`FDrawDesc::NumPrimitives` 无写入恒 0 | 收敛成"只借用常驻集"：删两个纯虚 hook、分配块、owned 尾段与恒零字段，改写类注释 | high（子类已复核） · ✅ 2026-11-21 已删（CityEditGpu M6）：两个纯虚 hook、分配块、owned 尾段、恒零字段（`NumPrimitives` / `FirstIndex` / `MinVertexIndex` / `IndirectArgsOffset`）与随之零调用的 `SetExternalStreams` / `AddStream`；常驻集改由基类构造函数接收，实例叶子那份重复的 `Resident` 一并删去；三处类注释已改 |
 | G3-02 | dead-code | `Public/CSGpuMeshSceneProxy.h:130-131, 241, 244`；`.cpp:264-274, 283-287` | 代理版 `AddStandardTriangleStreams` / `GetStreamBuffer` / `GetVertexCapacity` / `GetIndexCapacity` 零调用（同名调用都在 `FCSMeshResident` / `UCSMesh` 上） | 删除（owned 模式残留） | high · ✅ 2026-11-05 已删 |
 | G3-03 | dead-code | `Public/CSGpuMeshTypes.h:294-304`；`.cpp:165-182` | 导出函数 `SetStandardStreamAccessFinal` 只有声明和定义，其余提及都是"这里不调它"的注释 | 删除，注释改指 `RestoreStreamAccess` | high（已复核） · ✅ 2026-11-05 已删 |
 | G3-04 | dead-code | `Public/CSMesh.h:188-196`；`Private/CSMesh.cpp:378-389` | `FCSMeshResident::AddStream` 零调用，函数体与 `CSMesh_AppendUniqueStreamDesc`（:143-155）逐字重复 | 删除并更新引用它的注释 | high（已复核） · ✅ 2026-11-05 已删 |
-| G3-05 | duplicate | `Private/CSMesh.cpp:869-924` | `ReadCountersSync` 就是 `ReadUintBufferSync(…, 2, MeshCounters, …)` 的展开（约 45 行）；"消费回读"在 `CSMeshOps.cpp:1777-1796`、`StaticMeshRenderDataPointSampler.cpp:354-422` 还各有一份 | 改为转调；再抽 `ConsumeReadbackSync` | high |
+| G3-05 | duplicate | `Private/CSMesh.cpp:869-924` | `ReadCountersSync` 就是 `ReadUintBufferSync(…, 2, MeshCounters, …)` 的展开（约 45 行）；"消费回读"在 `CSMeshOps.cpp:1777-1796`、`StaticMeshRenderDataPointSampler.cpp:354-422` 还各有一份 | 改为转调；再抽 `ConsumeReadbackSync` | high · 🟡 2026-11-18 部分处理（CityEditGpu M3）：`ReadCountersSync` 改为转调 `ReadUintBufferSync`；`CSMesh.cpp` 里三条回读共用拷贝与等待 GPU 的两个 helper，各一条渲染命令、一次 flush；`CSMeshOps.cpp`、`StaticMeshRenderDataPointSampler.cpp` 那两份"消费回读"当时未动 · ✅ 2026-11-21（CityEditGpu M3 余下部分）：两份"消费回读"改走 `CSMeshReadback::ReadGraphSync`（调用方录图、一条渲染命令、一次计数 flush），`ReadUintBufferSync` 也改为转调它；`ComputeWorldBoundsSync` 3 → 2 次 flush（归约不再是一次编辑），`SamplePointsSync` 2 → 1 次 |
 | G3-06 | duplicate | `Private/StaticMeshRenderDataPointSampler.cpp:93-159` | `ResolveRequest` / `CreateIndexBufferSRV` ≈ `ComputeShaderMeshGenerator.cpp:779-845`；建索引 SRV 在 `CSMeshOps.cpp:662-671` 是第三份 | 抽模块内共享头 `ResolveResidentLOD` + `CreateIndexBufferSRV` | high |
 | G3-07 | duplicate | `Private/CSGpuInstancedMeshComponent.cpp:52-59, 1142-1147` | `PackSnorm8888` ≡ `CSMeshOps.cpp:472` 的版本；解包在 `CSMesh.cpp:46` 与本文件各一份（后者不钳 -128） | 在 `CSGpuMeshStreams` 放一组 inline Pack/Unpack | high |
-| G3-08 | redundant-logic | `Private/CSGpuMeshSceneProxy.cpp:109`（另有 608、798、865，`CSGpuInstancedMeshSceneProxy.cpp:907`，`CSMeshRenderComponent.cpp:49`） | `bValid := (IndexBuffer != nullptr)`（:467），叶子不写 DrawDesc，`IndexBuffer == nullptr` 多余 | 删 6 处 IndexBuffer 判断 | high |
+| G3-08 | redundant-logic | `Private/CSGpuMeshSceneProxy.cpp:109`（另有 608、798、865，`CSGpuInstancedMeshSceneProxy.cpp:907`，`CSMeshRenderComponent.cpp:49`） | `bValid := (IndexBuffer != nullptr)`（:467），叶子不写 DrawDesc，`IndexBuffer == nullptr` 多余 | 删 6 处 IndexBuffer 判断 | high · ✅ 2026-11-21 已删（6 处，随 G3-01） |
 | G3-09 | null-unnecessary | `Private/CSMesh.cpp:1170, 1230` | `Doomed` 是刚判过有效的 Resident `MoveTemp` 来、按值捕获的，lambda 里 `IsValid()` 恒真 | 去掉判断 | high |
 | G3-10 | null-unnecessary | `Private/CSGpuMeshComponent.cpp:339` | 对 `NewObject` 结果判空（`UObjectGlobals.cpp:4964` 先 `check` 再构造，不返回空） | 删掉 | high |
 | G3-11 | null-unnecessary | `Private/CSMeshBuild.cpp:194` | `AllocateGpuMesh` 无条件返回 `NewObject` 结果（`CSMeshOps.cpp:557`），头文件"分配失败返回 null"的说法不对 | 删掉并改头注释 | high |
@@ -244,7 +244,7 @@ C++、Python、资产都没有引用、但按口径不建议直接删的 UFUNCTI
 | G3-24 | duplicate | `Private/StaticMeshRenderDataPointSampler.cpp:371-421` | `delete PointReadback; delete CountReadback;` 在 5 条退出路径各写一遍 | `ON_SCOPE_EXIT` 或 `TUniquePtr` | medium |
 | G3-25 | alias | `Private/CSMeshOps.cpp:518` | `UCSMeshOps::InvalidateSections` 纯转发 `Context.InvalidateSections()`，9 个调用点 | 内联（也可为可发现性保留） | medium |
 | G3-26 | alias | `Private/ComputeShaderMeshGenerator.cpp:3937-3980` | 三个 `Add*ToRDG` 纯转发，各只在 `ComputeShaderMeshBoolean.cpp:721/731/809` 用一次（同 A01） | 改直调后删除 | medium |
-| G3-27 | duplicate | `Private/CSMeshOps.cpp:1175-1181` | `EnsureTexCoordSets` 又拼了一遍 `CSMesh_BuildStandardDescs` 的强制选项，两边漂移会让 `SetStreamLayoutSync` 因重复流拒掉整套布局 | 由 CSMesh 侧导出 `BuildStandardStreamDescs` | medium |
+| G3-27 | duplicate | `Private/CSMeshOps.cpp:1175-1181` | `EnsureTexCoordSets` 又拼了一遍 `CSMesh_BuildStandardDescs` 的强制选项，两边漂移会让 `SetStreamLayoutSync` 因重复流拒掉整套布局 | 由 CSMesh 侧导出 `BuildStandardStreamDescs` | medium · ✅ 2026-11-21：导出为 `FCSMeshResident::BuildStandardStreamDescs`，`SetStreamLayoutSync` 与 `EnsureTexCoordSets` 共用 |
 | G3-28 | dead-code | `Private/CSGpuInstancedMeshVertexFactory.h:100` | `GetInstanceCustomDataSRV` 零调用 | 删掉 | high（已复核） · ✅ 2026-11-05 已删 |
 | G3-29 | redundant-logic | `Private/CSMeshVisibilityCull.cpp:304-305`（另有 `CSGpuInstancedMeshComponent.cpp:889, 1194, 1231, 1256`） | `ReadUintBufferSync` 成功时恰好返回 NumUints 个值且自己拒绝无效 buffer，调用方后置检查多余 | 删掉或在函数头写明契约 | medium |
 | G3-30 | redundant-logic | `Private/CSGpuInstancedNaniteComponent.cpp:126, 175` | 唯一上游 `IssueGpuSceneWrite` 已保证槽数 > 0 且 Feed 有效 | 删掉两项 | medium |
@@ -253,13 +253,13 @@ C++、Python、资产都没有引用、但按口径不建议直接删的 UFUNCTI
 | G3-33 | null-unnecessary | `Private/CSPointArrowMesh.cpp:90` | 模块内部函数，两个调用点都先用 `NewObject` 兜底 | 改 `check` / `ensure` | medium |
 | G3-34 | null-unnecessary | `Private/CSGpuMeshComponent.cpp:333` | private 函数，3 个上游调用点都传非空 Outer（但 `BuildStaticMesh` 是公开 API） | 判断提到 `BuildStaticMesh` 入口 | medium |
 | G3-35 | duplicate | `Private/CSGpuInstancedMeshComponent.cpp:1817-1825` ↔ `CSPointArrowMesh.cpp:136-144` 等 12 处 | 私有 `EditMeshSync` lambda 里对标准流的判空恒不成立（`IsAllocated` + 全掩码登记 + 标准 8 条流必在），`CSMeshVisibilityCull.cpp:377` 那条警告打不出来 | 提升 `CSMeshOps_HasVertexStreams` 为 `FCSMeshEditContext::HasStandardStreams()` + `ensure` | medium |
-| G3-36 | duplicate | `Private/CSMesh.cpp:702-710` | `FCSMeshEditContext::Find` 重写了 `FindStreamIndex`（:608）；第三份在 `CSGpuMeshSceneProxy.cpp:276-281` | 改为转调 | medium |
+| G3-36 | duplicate | `Private/CSMesh.cpp:702-710` | `FCSMeshEditContext::Find` 重写了 `FindStreamIndex`（:608）；第三份在 `CSGpuMeshSceneProxy.cpp:276-281` | 改为转调 | medium · ✅ 2026-11-21：`Find` 转调 `FindStreamIndex`；代理那份保留（它查的是自己接过来的流表，常驻集重分配后表可能已换，转调会拿新表的下标取旧数组） |
 | G3-37 | duplicate | `Private/CSMesh.cpp:173-180` | `CSMesh_RequiredBytesForDescs` 与 `GetRequiredBytes`（:638-646）只差输入容器 | 合并（价值低） | medium |
 | G3-38 | redundant-logic | `Private/CSGpuInstancedMeshComponent.cpp:1045` | 与 `ResolveSlotMaterial` 第一行（:1037）是同一个 `InstanceMaterial` 判断 | 删掉 | high |
 | G3-39 | redundant-logic | `Public/CSGpuInstancedMeshComponent.h:872` | `RebuildInstanceData(bRebuildGpuMesh = true)` 的 8 个调用点全用默认值 | 删参数 | high |
 | G3-40 | redundant-logic | `Private/CSGpuMeshComponent.cpp:108` | `NameSuffix` 参数唯一调用点从未传值 | 删参数 | high |
-| G3-41 | redundant-logic | `Private/CSMeshPool.cpp:86` | `MoveTemp` 后的 `ActiveMeshes.Reset()` 无效 | 删掉（价值低） | high |
-| G3-42 | dead-code | `Public/CSMesh.h:459-460` | `FCSMeshRenderThreadEdit` 的 `Get()` / `operator*` 零调用，8 个使用点只用 `operator->` | 删掉（价值低） | high |
+| G3-41 | redundant-logic | `Private/CSMeshPool.cpp:86` | `MoveTemp` 后的 `ActiveMeshes.Reset()` 无效 | 删掉（价值低） | high · ✅ 2026-11-18 作废：`UCSMeshPool` 已整个删除（CityEditGpu M5） |
+| G3-42 | dead-code | `Public/CSMesh.h:459-460` | `FCSMeshRenderThreadEdit` 的 `Get()` / `operator*` 零调用，8 个使用点只用 `operator->` | 删掉（价值低） | high · ✅ 2026-11-21 已删 |
 | G3-43 | alias | `Private/CSGpuMeshComponent.cpp:417-420` | 默认材质包装函数与直调引擎函数两种写法混用 | 统一一种（价值低） | medium |
 
 ### 4.4 生成器框架与核心
@@ -602,7 +602,7 @@ C++、Python、资产都没有引用、但按口径不建议直接删的 UFUNCTI
 `AMeshGeneratorBrushCache` 里的「体素分页三角形缓存」（`EnsureTriangleCache*`、`UpdateMeshGeneratorCacheByBox`、`ClearMeshGeneratorCache`、`DrawDebugActiveVoxels` 等 9 个 UFUNCTION，`FCSMeshGeneratorTriangleCacheRequest` / `Handle` / `VoxelCacheState`、`FCSDebugActiveVoxelOptions` 四个结构体，以及 `StaticMeshPointSampler.usf` 的 `ClearDirtyVoxelCacheCS`、`ScatterTrianglesToVoxelCacheCS`）：
 
 - 2026-08-12 `fd95aff` 以「产出无人消费」删过一次；2026-08-14 的工作区快照提交 `bd46db7` 把另一份旧工作区原样提交上来，整套又回来了（`MeshGeneratorBrushCache.cpp` +969 行）。本审查 10-24 的 X01（三张缓存 RT 不是 `UPROPERTY`）修的就是它。
-- 2026-11-05 复核：C++ 唯一调用点是藤蔓表面体素调试箭头（`AVineContainer::DrawDebugVineSurfaceVoxelArrows`），只为把 `GeneratorBounds` 摆好；主生成路早就改成直接摆盒子。工程与插件 Content 二进制检索 9 个 UFUNCTION 名与结构体名零命中（阳性对照 `GenerateMapCliff` 命中 `UEW_CliffGenerate`）。已删除（`862e3d8`），调试那条路改为直接摆盒子。设计文档保留为历史：[ComputeShaderMeshGeneratorVoxelTriangleCache.md](ComputeShaderMeshGeneratorVoxelTriangleCache.md)。
+- 2026-11-05 复核：C++ 唯一调用点是藤蔓表面体素调试箭头（`AVineContainer::DrawDebugVineSurfaceVoxelArrows`），只为把 `GeneratorBounds` 摆好；主生成路早就改成直接摆盒子。工程与插件 Content 二进制检索 9 个 UFUNCTION 名与结构体名零命中（阳性对照 `GenerateMapCliff` 命中 `UEW_CliffGenerate`）。已删除（`862e3d8`），调试那条路改为直接摆盒子。设计文档保留为历史：ComputeShaderMeshGeneratorVoxelTriangleCache.md。
 - 教训：快照式提交会把别处删掉的东西带回来。合并他处工作区之前，先对照 `git log --diff-filter=D` 看有没有「复活」的文件块。
 
 ### 8.2 旧审计（2026-08）遗留候选

@@ -5,7 +5,7 @@
   python <this file> --preview <png>     (no engine: the layout as a picture)
 
 One ACSRoadNetworkActor, built in 256 m tiles and baked to Nanite, takes the spline roads of four
-groups of scenes, each scene apart from the others and labelled in the level (Docs/CS2RoadsGpu.md,
+groups of scenes, each scene apart from the others and labelled in the level (CSRoadNet.h,
 "问题场景关卡", says what each one is there for):
 
 - A, alleys giving way to main roads (the cases of the Splines.Alleys test), including two main

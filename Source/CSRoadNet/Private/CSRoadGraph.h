@@ -89,11 +89,12 @@ public:
 
 	bool Has(int32 Entity, uint32 Component) const { return Entity > 0 && Entity < Mask.Num() && (Mask[Entity] & Component) != 0; }
 	int32 NumEntities() const { return Mask.Num(); }
+	int32 NumSavedNodes() const { return SavedNodeEntities.Num(); }
 
 private:
 	TMap<FIntVector, int32> PositionNodes;
-	// Per saved node, its entity once a spec reached it (0: not yet).
-	TArray<int32> SavedNodeEntities;
+	// Only saved nodes reached by this graph; source indices may be sparse in a local build.
+	TMap<int32, int32> SavedNodeEntities;
 	TMap<FString, int32> PrefabIndices;
 	TMap<const FComposition*, int32> CompositionIndices;
 

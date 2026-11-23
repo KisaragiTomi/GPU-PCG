@@ -1,0 +1,778 @@
+// CityEditGpu wave 7 T7: terraces cut by roads, the largest piece kept. The passes and what each does: CSCityTerraceCut.h; the rule:
+// CSCityTerrace.h. Cells are in the layout of the painted pages, a slot a page (row by row): a cell's index is its slot x 16384 + its row x 128 +
+// its column. A cell's class (TCLevel): its level as painted in the low 16 bits (an int16's bits), then whether it is painted, under a road, cut,
+// a root of its block's region, of its block's piece, and (at a region's root) whether a piece of it is dropped.
+#include "/Engine/Public/Platform.ush"
+
+#define TC_THREADS 64
+#define TC_GROUP 256
+#define TC_PAGE_SIZE 16384u
+#define TC_PAGE_WORDS 8192u
+#define TC_PAGE_UNIFORM 0x80000000u
+#define TC_CELL 50.0f
+#define TC_NONE_BITS 0x8000u
+#define TC_INVALID 0xFFFFFFFFu
+#define TC_KEEP 0x7FFFFFFFu
+// As CSCity::TerraceCut's.
+#define TC_FIND_HOPS 4096u
+#define TC_UNION_TRIES 256u
+#define TC_QUAD_CELLS 65536u
+#define TC_BLOCK_ROUNDS 260u
+#define TC_VOTE_LEVELS 8u
+#define TC_SHARE_REACH 64
+#define TC_OUT_HEAD 6u
+
+#define TC_PAINTED 0x10000u
+#define TC_UNDER 0x20000u
+#define TC_CUT 0x40000u
+#define TC_ROOT_R 0x80000u
+#define TC_ROOT_P 0x100000u
+#define TC_HAS_DROP 0x200000u
+
+#define TC_F_WORK 1u
+#define TC_F_QUAD 2u
+#define TC_F_VOTE 4u
+#define TC_F_DROPS 8u
+#define TC_F_CELLS 16u
+
+// TCCounters.
+#define TC_C_FLAGS 0u
+#define TC_C_DROPS 1u
+#define TC_C_CHANGED 2u
+
+StructuredBuffer<uint> TCPaintTable;      // the painted copy (CSCityTerraceGpu.h): an entry a page of TCPaintPages' box
+StructuredBuffer<uint> TCPaintPool;       // its cells, two to a word
+StructuredBuffer<int> TCSlotTable;        // the layout: a page's slot over TCSlotBox (-1: not a painted page)
+StructuredBuffer<int4> TCSlotPages;       // a slot's page (x, y)
+StructuredBuffer<float4> TCQuads;         // 3 a quad: corners 0, 1 (xy, relative to the layout's corner, cm), corners 2, 3, their heights (cm)
+StructuredBuffer<uint4> TCCandidates;     // a tile compared: its key x, y (ints), its slot, flags (1 fresh, 2 read back)
+StructuredBuffer<uint> TCTable;           // the field's sums: two words a slot
+int4 TCPaintPages;                        // the painted copy's first page x, y; pages x, y
+int4 TCSlotBox;                           // the layout's first page x, y; pages x, y
+uint TCNumSlots;
+uint TCNumQuads;
+uint TCNumCandidates;
+int TCTileCells;
+float TCStep;
+float TCRise;
+uint TCCapDrops;
+uint TCCapCells;
+
+RWStructuredBuffer<uint> TCLevel;         // a cell's class
+RWStructuredBuffer<uint> TCRoad;          // the least quad whose triangles take a cell's middle (TC_INVALID: none)
+RWStructuredBuffer<uint> TCRegion;        // union-find over the regions (a set's root: its least cell)
+RWStructuredBuffer<uint> TCPiece;         // and over the pieces
+RWStructuredBuffer<uint> TCArea;          // a piece's cells, at its root
+RWStructuredBuffer<uint> TCBest;          // at a region's root: its most area, the least root of a piece with it
+RWStructuredBuffer<uint> TCDrop;          // at a dropped piece's root: its id + 1
+RWStructuredBuffer<uint> TCVote;          // a dropped piece's levels: TC_VOTE_LEVELS of (level's bits + 1, sides)
+RWStructuredBuffer<uint> TCPick;          // a dropped piece's level now (its bits; TC_KEEP: kept)
+RWStructuredBuffer<uint> TCFinal;         // a cell's level now (its bits)
+RWStructuredBuffer<uint> TCCutPool;       // the cut copy's cells, two to a word, a slot a page of the layout
+RWStructuredBuffer<uint> TCPrints;        // a candidate's sums (two words)
+RWStructuredBuffer<uint> TCCounters;
+RWStructuredBuffer<uint> TCOut;           // the readback: TC_OUT_HEAD words, a word a candidate, then the cells read back (two words each)
+RWStructuredBuffer<uint> TCOffsets;       // a candidate's first cell among those read back
+
+// The commit (CommitTerraceCut): its own parameters.
+StructuredBuffer<uint> TCCommitPrints;    // the landed stage's sums
+StructuredBuffer<uint2> TCCommits;        // (slot, candidate)
+uint TCNumCommits;
+RWStructuredBuffer<uint> TCTableRW;
+
+uint TCHash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+int TCLevelOf(uint Bits)
+{
+	return Bits >= 32768u ? int(Bits) - 65536 : int(Bits);
+}
+
+// A world cell's level's bits as painted (TC_NONE_BITS: none), from the painted copy.
+uint TCPaintedBits(int2 C)
+{
+	const int PX = (C.x >> 7) - TCPaintPages.x;
+	const int PY = (C.y >> 7) - TCPaintPages.y;
+	if (PX < 0 || PY < 0 || PX >= TCPaintPages.z || PY >= TCPaintPages.w) return TC_NONE_BITS;
+	const uint Entry = TCPaintTable[uint(PY * TCPaintPages.z + PX)];
+	if (Entry == 0u) return TC_NONE_BITS;
+	if ((Entry & TC_PAGE_UNIFORM) != 0u) return Entry & 0xFFFFu;
+	const uint I = (Entry - 1u) * TC_PAGE_SIZE + uint(C.y & 127) * 128u + uint(C.x & 127);
+	return (TCPaintPool[I >> 1u] >> ((I & 1u) * 16u)) & 0xFFFFu;
+}
+
+// A world cell's index in the layout (TC_INVALID: on no painted page).
+uint TCIndexOf(int2 C)
+{
+	const int PX = (C.x >> 7) - TCSlotBox.x;
+	const int PY = (C.y >> 7) - TCSlotBox.y;
+	if (PX < 0 || PY < 0 || PX >= TCSlotBox.z || PY >= TCSlotBox.w) return TC_INVALID;
+	const int Slot = TCSlotTable[uint(PY * TCSlotBox.z + PX)];
+	if (Slot < 0) return TC_INVALID;
+	return uint(Slot) * TC_PAGE_SIZE + uint(C.y & 127) * 128u + uint(C.x & 127);
+}
+
+int2 TCCellOf(uint I)
+{
+	const int4 Page = TCSlotPages[I >> 14u];
+	return int2(Page.x * 128 + int(I & 127u), Page.y * 128 + int((I >> 7u) & 127u));
+}
+
+// A cell's middle relative to the layout's corner (cm), exact in floats.
+float2 TCMiddle(int2 C)
+{
+	return float2(float(C.x - TCSlotBox.x * 128) + 0.5f, float(C.y - TCSlotBox.y * 128) + 0.5f) * TC_CELL;
+}
+
+void TCQuadOf(uint Q, out float3 C0, out float3 C1, out float3 C2, out float3 C3)
+{
+	const float4 A = TCQuads[Q * 3u];
+	const float4 B = TCQuads[Q * 3u + 1u];
+	const float4 Z = TCQuads[Q * 3u + 2u];
+	C0 = float3(A.x, A.y, Z.x);
+	C1 = float3(A.z, A.w, Z.y);
+	C2 = float3(B.x, B.y, Z.z);
+	C3 = float3(B.z, B.w, Z.w);
+}
+
+// CSCityGroundQuery.ush's GroundInTriangle, its arithmetic (the CPU's twin does the same, in floats).
+bool TCInTriangle(float2 P, float3 A, float3 B, float3 C, out float Z)
+{
+	Z = 0.0f;
+	precise const float V0x = B.x - A.x;
+	precise const float V0y = B.y - A.y;
+	precise const float V1x = C.x - A.x;
+	precise const float V1y = C.y - A.y;
+	precise const float V2x = P.x - A.x;
+	precise const float V2y = P.y - A.y;
+	precise const float Den = V0x * V1y - V1x * V0y;
+	if (abs(Den) < 1e-2f) return false;
+	precise const float U = (V2x * V1y - V1x * V2y) / Den;
+	precise const float V = (V0x * V2y - V2x * V0y) / Den;
+	if (U < -1e-5f || V < -1e-5f || U + V > 1.0f + 1e-5f) return false;
+	precise const float Height = A.z + U * (B.z - A.z) + V * (C.z - A.z);
+	Z = Height;
+	return true;
+}
+
+void TCFlag(uint Flag)
+{
+	InterlockedOr(TCCounters[TC_C_FLAGS], Flag);
+}
+
+// A set's root (bPiece: the pieces'), TC_FIND_HOPS hops at the most (past them FlagWork, and the run is dropped).
+uint TCFind(bool bPiece, uint X)
+{
+	for (uint K = 0u; K < TC_FIND_HOPS; K++)
+	{
+		const uint P = bPiece ? TCPiece[X] : TCRegion[X];
+		if (P == X) return X;
+		X = P;
+	}
+	TCFlag(TC_F_WORK);
+	return X;
+}
+
+// A and B's sets joined: the greater root under the lesser, by atomic min, tried again where another thread moved a root meanwhile.
+void TCUnite(bool bPiece, uint A, uint B)
+{
+	for (uint Try = 0u; Try < TC_UNION_TRIES; Try++)
+	{
+		A = TCFind(bPiece, A);
+		B = TCFind(bPiece, B);
+		if (A == B) return;
+		const uint Low = min(A, B);
+		const uint High = max(A, B);
+		uint Old = 0u;
+		if (bPiece) InterlockedMin(TCPiece[High], Low, Old);
+		else InterlockedMin(TCRegion[High], Low, Old);
+		if (Old == High) return;
+		A = Low;
+		B = Old;
+	}
+	TCFlag(TC_F_WORK);
+}
+
+#define TC_CELL_INDEX(Gid, GTid) (Gid.y * TC_PAGE_SIZE + Gid.x * TC_THREADS + GTid.x)
+
+// 1. Each cell's level as painted; the rest cleared.
+[numthreads(TC_THREADS, 1, 1)]
+void TCUnpackCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Bits = TCPaintedBits(TCCellOf(I));
+	TCLevel[I] = Bits | (Bits != TC_NONE_BITS ? TC_PAINTED : 0u);
+	TCRoad[I] = TC_INVALID;
+	TCRegion[I] = I;
+	TCPiece[I] = I;
+	TCArea[I] = 0u;
+	TCBest[I * 2u] = 0u;
+	TCBest[I * 2u + 1u] = TC_INVALID;
+	TCDrop[I] = 0u;
+	TCFinal[I] = Bits;
+}
+
+// How far either side of a row a quad's edges are taken in (cm): past TCInTriangle's tolerance, which takes middles a hair outside a triangle.
+#define TC_BAND 25.0f
+
+// The least and most x (layout cm) of the segment P..Q within TC_BAND of y = Y, widening Lo..Hi.
+void TCEdgeInBand(float2 P, float2 Q, float Y, inout float Lo, inout float Hi)
+{
+	const float Bottom = Y - TC_BAND;
+	const float Top = Y + TC_BAND;
+	if (max(P.y, Q.y) < Bottom || min(P.y, Q.y) > Top) return;
+	const float Dy = Q.y - P.y;
+	float T0 = 0.0f;
+	float T1 = 1.0f;
+	if (abs(Dy) > 1e-3f)
+	{
+		T0 = saturate((Bottom - P.y) / Dy);
+		T1 = saturate((Top - P.y) / Dy);
+	}
+	const float X0 = P.x + T0 * (Q.x - P.x);
+	const float X1 = P.x + T1 * (Q.x - P.x);
+	Lo = min(Lo, min(X0, X1));
+	Hi = max(Hi, max(X0, X1));
+}
+
+// The cells of a row of the layout (its middles at y = (Row + 0.5) x TC_CELL) that a quad's triangles may take: those within a cell of where
+// its five edges (both triangles') lie within TC_BAND of the row, kept within FirstX..LastX (its box's); none: To < From. Every middle the
+// triangles take lies among them, so that a row's cells past them need no test.
+void TCRowSpan(float3 C0, float3 C1, float3 C2, float3 C3, int Row, int FirstX, int LastX, out int From, out int To)
+{
+	const float Y = (float(Row) + 0.5f) * TC_CELL;
+	float Lo = 3.0e38f;
+	float Hi = -3.0e38f;
+	TCEdgeInBand(C0.xy, C1.xy, Y, Lo, Hi);
+	TCEdgeInBand(C1.xy, C2.xy, Y, Lo, Hi);
+	TCEdgeInBand(C2.xy, C3.xy, Y, Lo, Hi);
+	TCEdgeInBand(C3.xy, C0.xy, Y, Lo, Hi);
+	TCEdgeInBand(C0.xy, C2.xy, Y, Lo, Hi);
+	From = FirstX;
+	To = FirstX - 1;
+	if (Hi < Lo) return;
+	From = max(FirstX, int(clamp(ceil((Lo - TC_BAND) / TC_CELL - 0.5f), -1.0e7f, 1.0e7f)) - 1);
+	To = min(LastX, int(clamp(floor((Hi + TC_BAND) / TC_CELL - 0.5f), -1.0e7f, 1.0e7f)) + 1);
+}
+
+groupshared uint GsQuadCells;
+
+// 2. A group a quad: the cells whose middles its triangles take, each the least quad's. The cells of its box over the layout, row by row, a
+// thread a row, each row's cells only where the quad's edges lie (TCRowSpan): a long road at a slant takes a few cells of each row of a box it
+// fills little of. Past TC_QUAD_CELLS cells in all, FlagQuad.
+[numthreads(TC_THREADS, 1, 1)]
+void TCRoadsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	const uint Q = Gid.y * 1024u + Gid.x;
+	if (Q >= TCNumQuads) return;
+	float3 C0, C1, C2, C3;
+	TCQuadOf(Q, C0, C1, C2, C3);
+	const float2 Lo = min(min(C0.xy, C1.xy), min(C2.xy, C3.xy));
+	const float2 Hi = max(max(C0.xy, C1.xy), max(C2.xy, C3.xy));
+	// The cells whose middles lie in the box round it, of the layout's (counted from its corner; the CPU's twin takes the same).
+	const float2 Cells = float2(TCSlotBox.zw * 128);
+	const int2 First = int2(clamp(ceil(Lo / TC_CELL - 0.5f), 0.0f, Cells));
+	const int2 Last = int2(clamp(floor(Hi / TC_CELL - 0.5f), -1.0f, Cells - 1.0f));
+	if (Last.x < First.x || Last.y < First.y) return;
+	if (GTid.x == 0u) GsQuadCells = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	uint Mine = 0u;
+	for (int Row = First.y + int(GTid.x); Row <= Last.y; Row += TC_THREADS)
+	{
+		int From, To;
+		TCRowSpan(C0, C1, C2, C3, Row, First.x, Last.x, From, To);
+		if (To >= From) Mine += uint(To - From + 1);
+	}
+	InterlockedAdd(GsQuadCells, Mine);
+	GroupMemoryBarrierWithGroupSync();
+	if (GsQuadCells > TC_QUAD_CELLS)
+	{
+		if (GTid.x == 0u) TCFlag(TC_F_QUAD);
+		return;
+	}
+	const int2 Base = TCSlotBox.xy * 128;
+	for (int Row = First.y + int(GTid.x); Row <= Last.y; Row += TC_THREADS)
+	{
+		int From, To;
+		TCRowSpan(C0, C1, C2, C3, Row, First.x, Last.x, From, To);
+		for (int X = From; X <= To; X++)
+		{
+			const int2 Cell = Base + int2(X, Row);
+			const uint I = TCIndexOf(Cell);
+			if (I == TC_INVALID) continue;
+			const float2 P = TCMiddle(Cell);
+			float Z = 0.0f;
+			if (TCInTriangle(P, C0, C1, C2, Z) || TCInTriangle(P, C0, C2, C3, Z)) InterlockedMin(TCRoad[I], Q);
+		}
+	}
+}
+
+// 3. A painted cell under a road: cut where the surface over its middle is TCRise or more off its top.
+[numthreads(TC_THREADS, 1, 1)]
+void TCClassifyCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	const uint Q = TCRoad[I];
+	if ((Class & TC_PAINTED) == 0u || Q == TC_INVALID) return;
+	float3 C0, C1, C2, C3;
+	TCQuadOf(Q, C0, C1, C2, C3);
+	const float2 P = TCMiddle(TCCellOf(I));
+	float Z = 0.0f;
+	if (!TCInTriangle(P, C0, C1, C2, Z)) TCInTriangle(P, C0, C2, C3, Z);
+	precise const float Top = float(TCLevelOf(Class & 0xFFFFu)) * TCStep;
+	precise const float Off = abs(Z - Top);
+	TCLevel[I] = Class | TC_UNDER | (Off >= TCRise ? TC_CUT : 0u);
+}
+
+groupshared uint GsClass[TC_GROUP];
+groupshared uint GsR[TC_GROUP];
+groupshared uint GsQ[TC_GROUP];
+groupshared uint GsChanged;
+
+// 4. A group a 16 x 16 block: its regions and pieces, each cell labelled with its own least cell.
+[numthreads(TC_GROUP, 1, 1)]
+void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint T = GTid.x;
+	const uint LX = T & 15u;
+	const uint LY = T >> 4u;
+	const uint Base = Gid.y * TC_PAGE_SIZE + (Gid.x >> 3u) * 16u * 128u + (Gid.x & 7u) * 16u;
+	const uint I = Base + LY * 128u + LX;
+	const uint Class = TCLevel[I];
+	const bool bPainted = (Class & TC_PAINTED) != 0u;
+	const bool bPiece = bPainted && (Class & TC_CUT) == 0u;
+	const uint Me = Class & 0xFFFFu;
+	GsClass[T] = Class;
+	GsR[T] = bPainted ? T : TC_INVALID;
+	GsQ[T] = bPiece ? T : TC_INVALID;
+	if (T == 0u) GsChanged = 1u;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Round = 0u; Round < TC_BLOCK_ROUNDS; Round++)
+	{
+		// Every lane reads the same: the last round's writes are behind a barrier.
+		if (GsChanged == 0u) break;
+		GroupMemoryBarrierWithGroupSync();
+		if (T == 0u) GsChanged = 0u;
+		const uint R = GsR[T];
+		const uint Q = GsQ[T];
+		uint NR = R;
+		uint NQ = Q;
+		if (bPainted)
+		{
+			[unroll] for (uint D = 0u; D < 4u; D++)
+			{
+				const int NX = int(LX) + (D == 0u ? 1 : (D == 1u ? -1 : 0));
+				const int NY = int(LY) + (D == 2u ? 1 : (D == 3u ? -1 : 0));
+				if (NX < 0 || NY < 0 || NX > 15 || NY > 15) continue;
+				const uint N = uint(NY) * 16u + uint(NX);
+				const uint NC = GsClass[N];
+				if ((NC & TC_PAINTED) == 0u || (NC & 0xFFFFu) != Me) continue;
+				NR = min(NR, GsR[N]);
+				if (bPiece && (NC & TC_CUT) == 0u) NQ = min(NQ, GsQ[N]);
+			}
+			NR = min(NR, GsR[NR]);
+			if (bPiece) NQ = min(NQ, GsQ[NQ]);
+		}
+		GroupMemoryBarrierWithGroupSync();
+		if (NR != R || NQ != Q)
+		{
+			GsR[T] = NR;
+			GsQ[T] = NQ;
+			GsChanged = 1u;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (T == 0u && GsChanged != 0u) TCFlag(TC_F_WORK);
+	if (!bPainted) return;
+	const uint R = GsR[T];
+	uint Out = Class;
+	TCRegion[I] = Base + (R >> 4u) * 128u + (R & 15u);
+	if (R == T) Out |= TC_ROOT_R;
+	if (bPiece)
+	{
+		const uint Q = GsQ[T];
+		TCPiece[I] = Base + (Q >> 4u) * 128u + (Q & 15u);
+		if (Q == T) Out |= TC_ROOT_P;
+	}
+	TCLevel[I] = Out;
+}
+
+// 5. The cells on a block's right and lower edges joined to those across.
+[numthreads(TC_THREADS, 1, 1)]
+void TCUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const bool bRight = (I & 15u) == 15u;
+	const bool bDown = ((I >> 7u) & 15u) == 15u;
+	if (!bRight && !bDown) return;
+	const uint Class = TCLevel[I];
+	if ((Class & TC_PAINTED) == 0u) return;
+	const int2 Cell = TCCellOf(I);
+	[unroll] for (uint D = 0u; D < 2u; D++)
+	{
+		if (D == 0u ? !bRight : !bDown) continue;
+		const uint J = TCIndexOf(Cell + (D == 0u ? int2(1, 0) : int2(0, 1)));
+		if (J == TC_INVALID) continue;
+		const uint NC = TCLevel[J];
+		if ((NC & TC_PAINTED) == 0u || (NC & 0xFFFFu) != (Class & 0xFFFFu)) continue;
+		TCUnite(false, I, J);
+		if ((Class & TC_CUT) == 0u && (NC & TC_CUT) == 0u) TCUnite(true, I, J);
+	}
+}
+
+// 6. Each block's roots to their sets' roots, then every cell (two hops: its block's root, then its set's).
+[numthreads(TC_THREADS, 1, 1)]
+void TCRootsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	if ((Class & TC_ROOT_R) != 0u) TCRegion[I] = TCFind(false, I);
+	if ((Class & TC_ROOT_P) != 0u) TCPiece[I] = TCFind(true, I);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCFlattenCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	if ((Class & TC_PAINTED) == 0u) return;
+	TCRegion[I] = TCFind(false, I);
+	if ((Class & TC_CUT) == 0u) TCPiece[I] = TCFind(true, I);
+}
+
+bool TCIsPieceCell(uint Class)
+{
+	return (Class & TC_PAINTED) != 0u && (Class & TC_CUT) == 0u;
+}
+
+// 7. A piece's area at its root; a region's most, the least root with it, every other piece dropped.
+[numthreads(TC_THREADS, 1, 1)]
+void TCAreaCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (TCIsPieceCell(TCLevel[I])) InterlockedAdd(TCArea[TCPiece[I]], 1u);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCBestCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (!TCIsPieceCell(TCLevel[I]) || TCPiece[I] != I) return;
+	InterlockedMax(TCBest[TCRegion[I] * 2u], TCArea[I]);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCTieCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (!TCIsPieceCell(TCLevel[I]) || TCPiece[I] != I) return;
+	const uint R = TCRegion[I];
+	if (TCArea[I] == TCBest[R * 2u]) InterlockedMin(TCBest[R * 2u + 1u], I);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCDropCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (!TCIsPieceCell(TCLevel[I]) || TCPiece[I] != I) return;
+	const uint R = TCRegion[I];
+	if (TCBest[R * 2u + 1u] == I) return;
+	uint Id = 0u;
+	InterlockedAdd(TCCounters[TC_C_DROPS], 1u, Id);
+	if (Id < TCCapDrops) TCDrop[I] = Id + 1u;
+	else TCFlag(TC_F_DROPS);
+	InterlockedOr(TCLevel[R], TC_HAS_DROP);
+}
+
+// 8. A dropped piece's sides facing another region or no terrace, by the level beyond.
+[numthreads(TC_THREADS, 1, 1)]
+void TCVoteCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	if (!TCIsPieceCell(Class)) return;
+	const uint Drop = TCDrop[TCPiece[I]];
+	if (Drop == 0u) return;
+	const uint Id = Drop - 1u;
+	const int2 Cell = TCCellOf(I);
+	[unroll] for (uint D = 0u; D < 4u; D++)
+	{
+		const int2 Step = D == 0u ? int2(1, 0) : (D == 1u ? int2(-1, 0) : (D == 2u ? int2(0, 1) : int2(0, -1)));
+		const uint J = TCIndexOf(Cell + Step);
+		uint Bits = TC_NONE_BITS;
+		if (J != TC_INVALID)
+		{
+			const uint NC = TCLevel[J];
+			if ((NC & TC_PAINTED) != 0u)
+			{
+				if ((NC & 0xFFFFu) == (Class & 0xFFFFu)) continue;
+				Bits = NC & 0xFFFFu;
+			}
+		}
+		bool bIn = false;
+		for (uint K = 0u; K < TC_VOTE_LEVELS && !bIn; K++)
+		{
+			const uint At = (Id * TC_VOTE_LEVELS + K) * 2u;
+			uint Was = 0u;
+			InterlockedCompareExchange(TCVote[At], 0u, Bits + 1u, Was);
+			if (Was == 0u || Was == Bits + 1u)
+			{
+				InterlockedAdd(TCVote[At + 1u], 1u);
+				bIn = true;
+			}
+		}
+		if (!bIn) TCFlag(TC_F_VOTE);
+	}
+}
+
+// A thread a dropped piece: the level most of its sides face, a painted one before none, then the lower; with no side, kept.
+[numthreads(TC_THREADS, 1, 1)]
+void TCPickCS(uint3 DTid : SV_DispatchThreadID)
+{
+	const uint Id = DTid.x;
+	if (Id >= min(TCCounters[TC_C_DROPS], TCCapDrops)) return;
+	bool bAny = false;
+	bool bBestPainted = false;
+	uint BestSides = 0u;
+	int BestLevel = 0;
+	uint BestBits = TC_KEEP;
+	for (uint K = 0u; K < TC_VOTE_LEVELS; K++)
+	{
+		const uint At = (Id * TC_VOTE_LEVELS + K) * 2u;
+		const uint Key = TCVote[At];
+		if (Key == 0u) continue;
+		const uint Bits = Key - 1u;
+		const uint Sides = TCVote[At + 1u];
+		const bool bPainted = Bits != TC_NONE_BITS;
+		const int Level = TCLevelOf(Bits);
+		bool bBetter = !bAny;
+		if (bAny && bPainted != bBestPainted) bBetter = bPainted;
+		else if (bAny) bBetter = Sides > BestSides || (Sides == BestSides && Level < BestLevel);
+		if (!bBetter) continue;
+		bAny = true;
+		bBestPainted = bPainted;
+		BestSides = Sides;
+		BestLevel = Level;
+		BestBits = Bits;
+	}
+	TCPick[Id] = BestBits;
+}
+
+// 9. A dropped piece's cells to its level; each cut cell of a region with a piece dropped with the piece nearest along its row and column.
+[numthreads(TC_THREADS, 1, 1)]
+void TCMoveCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (!TCIsPieceCell(TCLevel[I])) return;
+	const uint Drop = TCDrop[TCPiece[I]];
+	if (Drop == 0u) return;
+	const uint Pick = TCPick[Drop - 1u];
+	if (Pick != TC_KEEP) TCFinal[I] = Pick;
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCShareCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	if ((Class & TC_PAINTED) == 0u || (Class & TC_CUT) == 0u) return;
+	const uint R = TCRegion[I];
+	if ((TCLevel[R] & TC_HAS_DROP) == 0u) return;
+	const uint Kept = TCBest[R * 2u + 1u];
+	const uint Me = Class & 0xFFFFu;
+	const int2 Cell = TCCellOf(I);
+	uint Best = TC_INVALID;
+	int BestAt = TC_SHARE_REACH + 1;
+	[unroll] for (uint D = 0u; D < 4u; D++)
+	{
+		const int2 Step = D == 0u ? int2(1, 0) : (D == 1u ? int2(-1, 0) : (D == 2u ? int2(0, 1) : int2(0, -1)));
+		for (int S = 1; S <= TC_SHARE_REACH; S++)
+		{
+			const uint J = TCIndexOf(Cell + Step * S);
+			if (J == TC_INVALID) break;
+			const uint NC = TCLevel[J];
+			if ((NC & TC_PAINTED) == 0u || (NC & 0xFFFFu) != Me) break;
+			if ((NC & TC_CUT) != 0u) continue;
+			const uint P = TCPiece[J];
+			if (S < BestAt || (S == BestAt && P != Best && (P == Kept || (Best != Kept && P < Best))))
+			{
+				BestAt = S;
+				Best = P;
+			}
+			break;
+		}
+	}
+	if (Best == TC_INVALID) return;
+	const uint Drop = TCDrop[Best];
+	if (Drop == 0u) return;
+	const uint Pick = TCPick[Drop - 1u];
+	if (Pick != TC_KEEP) TCFinal[I] = Pick;
+}
+
+// 10. The cut copy's cells, two to a word.
+[numthreads(TC_THREADS, 1, 1)]
+void TCPackCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint W = Gid.x * TC_THREADS + GTid.x;
+	const uint I = Gid.y * TC_PAGE_SIZE + W * 2u;
+	TCCutPool[Gid.y * TC_PAGE_WORDS + W] = (TCFinal[I] & 0xFFFFu) | ((TCFinal[I + 1u] & 0xFFFFu) << 16u);
+}
+
+groupshared uint GsSum[3];
+
+// Whether a tile's cell K (row by row) is moved, and its level now.
+bool TCMovedIn(int2 Tile, uint S, uint K, out uint Now, out int2 Cell)
+{
+	Now = 0u;
+	Cell = Tile * int(S) + int2(int(K % S), int(K / S));
+	const uint I = TCIndexOf(Cell);
+	if (I == TC_INVALID) return false;
+	Now = TCFinal[I] & 0xFFFFu;
+	return Now != (TCLevel[I] & 0xFFFFu);
+}
+
+// A group a tile compared: its sums against the table's.
+[numthreads(TC_GROUP, 1, 1)]
+void TCPrintCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	const uint C = Gid.y * 1024u + Gid.x;
+	if (C >= TCNumCandidates) return;
+	const uint4 Cand = TCCandidates[C];
+	const int2 Tile = int2(int(Cand.x), int(Cand.y));
+	const uint S = uint(TCTileCells);
+	if (GTid.x == 0u)
+	{
+		GsSum[0] = 0u;
+		GsSum[1] = 0u;
+		GsSum[2] = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint Lo = 0u;
+	uint Hi = 0u;
+	uint Count = 0u;
+	for (uint K = GTid.x; K < S * S; K += TC_GROUP)
+	{
+		uint Now = 0u;
+		int2 Cell = int2(0, 0);
+		if (!TCMovedIn(Tile, S, K, Now, Cell)) continue;
+		const uint H = TCHash(uint(Cell.x) * 0x9E3779B1u ^ TCHash(uint(Cell.y) ^ TCHash(Now + 0x7F4A7C15u)));
+		Lo += H;
+		Hi += TCHash(H ^ 0x85EBCA6Bu);
+		Count++;
+	}
+	InterlockedAdd(GsSum[0], Lo);
+	InterlockedAdd(GsSum[1], Hi);
+	InterlockedAdd(GsSum[2], Count);
+	GroupMemoryBarrierWithGroupSync();
+	if (GTid.x != 0u) return;
+	const bool bFresh = (Cand.w & 1u) != 0u;
+	const bool bRead = (Cand.w & 2u) != 0u;
+	const uint WasLo = bFresh ? 0u : TCTable[Cand.z * 2u];
+	const uint WasHi = bFresh ? 0u : TCTable[Cand.z * 2u + 1u];
+	const bool bChanged = GsSum[0] != WasLo || GsSum[1] != WasHi;
+	TCPrints[C * 2u] = GsSum[0];
+	TCPrints[C * 2u + 1u] = GsSum[1];
+	if (bChanged) InterlockedAdd(TCCounters[TC_C_CHANGED], 1u);
+	TCOut[TC_OUT_HEAD + C] = (bChanged ? 0x80000000u : 0u) | ((bChanged || bRead) ? GsSum[2] : 0u);
+}
+
+groupshared uint GsScan[TC_GROUP];
+
+// Where each tile read back puts its cells (a prefix in the candidates' order), and the head.
+[numthreads(TC_GROUP, 1, 1)]
+void TCOutScanCS(uint3 GTid : SV_GroupThreadID)
+{
+	const uint T = GTid.x;
+	const uint Per = (TCNumCandidates + TC_GROUP - 1u) / TC_GROUP;
+	const uint From = min(T * Per, TCNumCandidates);
+	const uint To = min(From + Per, TCNumCandidates);
+	uint Sum = 0u;
+	for (uint C = From; C < To; C++) Sum += TCOut[TC_OUT_HEAD + C] & 0x7FFFFFFFu;
+	GsScan[T] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < TC_GROUP; Step <<= 1u)
+	{
+		const uint Add = T >= Step ? GsScan[T - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsScan[T] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint At = GsScan[T] - Sum;
+	for (uint C = From; C < To; C++)
+	{
+		TCOffsets[C] = At;
+		At += TCOut[TC_OUT_HEAD + C] & 0x7FFFFFFFu;
+	}
+	if (T != TC_GROUP - 1u) return;
+	const uint Total = GsScan[T];
+	uint Flags = TCCounters[TC_C_FLAGS];
+	if (Total > TCCapCells) Flags |= TC_F_CELLS;
+	TCOut[0] = Flags;
+	TCOut[1] = TCCounters[TC_C_CHANGED];
+	TCOut[2] = Total;
+	TCOut[3] = TCNumCandidates;
+	TCOut[4] = TCCounters[TC_C_DROPS];
+	TCOut[5] = TCNumSlots;
+}
+
+groupshared uint GsAt;
+
+// A group a tile read back: its moved cells (each its place in the tile, row by row, and its level's bits), in any order.
+[numthreads(TC_GROUP, 1, 1)]
+void TCOutCellsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	const uint C = Gid.y * 1024u + Gid.x;
+	if (C >= TCNumCandidates) return;
+	const uint Count = TCOut[TC_OUT_HEAD + C] & 0x7FFFFFFFu;
+	const uint Offset = TCOffsets[C];
+	if (Count == 0u || Offset + Count > TCCapCells) return;
+	const uint4 Cand = TCCandidates[C];
+	const int2 Tile = int2(int(Cand.x), int(Cand.y));
+	const uint S = uint(TCTileCells);
+	if (GTid.x == 0u) GsAt = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	const uint Head = TC_OUT_HEAD + TCNumCandidates;
+	for (uint K = GTid.x; K < S * S; K += TC_GROUP)
+	{
+		uint Now = 0u;
+		int2 Cell = int2(0, 0);
+		if (!TCMovedIn(Tile, S, K, Now, Cell)) continue;
+		uint Index = 0u;
+		InterlockedAdd(GsAt, 1u, Index);
+		if (Index >= Count) continue;
+		TCOut[Head + 2u * (Offset + Index)] = K;
+		TCOut[Head + 2u * (Offset + Index) + 1u] = Now;
+	}
+}
+
+// The commit: a landed stage's sums written into the table.
+[numthreads(TC_THREADS, 1, 1)]
+void TCCommitCS(uint3 DTid : SV_DispatchThreadID)
+{
+	if (DTid.x >= TCNumCommits) return;
+	const uint2 Entry = TCCommits[DTid.x];
+	TCTableRW[Entry.x * 2u] = TCCommitPrints[Entry.y * 2u];
+	TCTableRW[Entry.x * 2u + 1u] = TCCommitPrints[Entry.y * 2u + 1u];
+}

@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 860" width="1200" height="860" font-family="Microsoft YaHei, PingFang SC, sans-serif">
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#5b6470;--line:#8a93a0;--cpu:#e8f0fb;--cpuS:#3b6fb6;--gpu:#e6f4ea;--gpuS:#2f8a4c;--bad:#fbe9e7;--badS:#c0503a;--box:#ffffff;--boxS:#c4cad3;--road:#b9c0c9;--lot:#d9c7a3;--air:#e39a3b}
+@media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e8eb;--mut:#9aa3ad;--line:#6b7480;--cpu:#1d2a3d;--cpuS:#6c9be0;--gpu:#1b3123;--gpuS:#5cc07c;--bad:#3a2020;--badS:#e07a62;--box:#22252a;--boxS:#454b54;--road:#4a525c;--lot:#6b5a3a;--air:#d08830}}
+.h{fill:var(--fg);font-size:22px;font-weight:700}.h2{fill:var(--fg);font-size:17px;font-weight:700}
+.t{fill:var(--fg);font-size:14px;font-weight:700}.d{fill:var(--fg);font-size:13px}.s{fill:var(--mut);font-size:12px}
+.ar{stroke:var(--line);stroke-width:1.6;fill:none}.scan{stroke:var(--badS);stroke-width:1;fill:none;opacity:.55}
+</style>
+<rect width="1200" height="860" fill="var(--bg)"/>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--line)"/></marker></defs>
+<text class="h" x="40" y="44">悬空体量布局：现在（CPU）与计划 C2（GPU）</text>
+<text class="s" x="40" y="68">C2 未开工，归「房屋模组拼接分析」会话；做完消审查 A24（AirLotId 多余导出）与 C16 的悬空体量部分（CPU 上重复的 splitmix64 / 外包盒 / 折线行走）</text>
+<text class="h2" x="40" y="108">现在：游戏线程上的 LayoutAirLots</text>
+<text class="h2" x="620" y="108">计划 C2：GPU 并行打分 + 多轮互斥</text>
+<rect x="40" y="125" width="540" height="96" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="54" y="149">① 收集输入（每批 ≤16 个楼 tile）</text>
+<text class="d" x="54" y="173">本批 tile 涉及的路线 → 采样折线（Anchors / Lines）</text>
+<text class="d" x="54" y="194">挡路地块 Clear = 保留地 + 本批及相邻 tile 的地块</text>
+<path class="ar" d="M310.0 221 L310.0 243" marker-end="url(#a)"/>
+<rect x="40" y="245" width="540" height="96" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="54" y="269">② 沿每条锚定路两侧切槽位</text>
+<text class="d" x="54" y="293">每 Frontage 一个槽位，按 Chance 抽签</text>
+<text class="d" x="54" y="314">定盒子：开间数、进深、层数、起始层（种子）</text>
+<path class="ar" d="M310.0 341 L310.0 363" marker-end="url(#a)"/>
+<rect x="40" y="365" width="540" height="118" rx="8" fill="var(--bad)" stroke="var(--badS)" stroke-width="1.5"/>
+<text class="t" x="54" y="389">③ 每个候选逐个检查（瓶颈）</text>
+<text class="d" x="54" y="413">扫所有路带：不能压别的路、离横路 ≥ 半宽 + JunctionMargin</text>
+<text class="d" x="54" y="434">扫所有挡路地块：地块伸进上空就不放</text>
+<text class="d" x="54" y="455">扫已放下的块：不叠放（顺序放置）</text>
+<text class="s" x="54" y="471">候选 × (路带 + 地块 + 已放块) → 全图近似 O(n²)（估算，未实测）</text>
+<path class="ar" d="M310.0 483 L310.0 505" marker-end="url(#a)"/>
+<rect x="40" y="507" width="540" height="76" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="54" y="531">④ 按 Base 所在 tile 分组 → WriteFacade</text>
+<text class="d" x="54" y="555">指纹不含悬空体量：开着时 GPU 看过的 tile 全部重写</text>
+<rect x="620" y="125" width="540" height="96" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="634" y="149">① 常驻输入（沿用 G2 + tile 索引）</text>
+<text class="d" x="634" y="173">路带、挡路地块常驻 GPU，增量 Put / Remove</text>
+<text class="d" x="634" y="194">tile → 路带 / 地块索引，候选只看邻近 tile</text>
+<path class="ar" d="M890.0 221 L890.0 243" marker-end="url(#a)"/>
+<rect x="620" y="245" width="540" height="96" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="634" y="269">② 候选生成：每个槽位一线程</text>
+<text class="d" x="634" y="293">槽位、抽签、盒子尺寸在着色器里用同一套种子</text>
+<text class="d" x="634" y="314">CPU 上的 splitmix64 / 折线行走副本删掉（C16）</text>
+<path class="ar" d="M890.0 341 L890.0 363" marker-end="url(#a)"/>
+<rect x="620" y="365" width="540" height="118" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="634" y="389">③ 并行打分</text>
+<text class="d" x="634" y="413">每个候选只查索引里邻近的路带与地块</text>
+<text class="d" x="634" y="434">压路 / 近路口 / 地块伸入 → 淘汰；其余给分</text>
+<text class="s" x="634" y="471">候选 × 邻近常数 → 近似 O(n)</text>
+<path class="ar" d="M890.0 483 L890.0 505" marker-end="url(#a)"/>
+<rect x="620" y="507" width="540" height="96" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="634" y="531">④ 多轮互斥去重叠（附属件那套）</text>
+<text class="d" x="634" y="555">每轮：重叠的候选里分高者胜，败者出局</text>
+<text class="d" x="634" y="576">几轮后剩下的互不重叠，结果与顺序无关</text>
+<path class="ar" d="M890.0 603 L890.0 625" marker-end="url(#a)"/>
+<rect x="620" y="627" width="540" height="76" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="634" y="651">⑤ 直接给立面写入 / 参与判脏</text>
+<text class="d" x="634" y="675">悬空体量进 tile 指纹 → 不再整批重写</text>
+<text class="t" x="40" y="632">示意：一个候选要比对谁</text>
+<rect x="40" y="640" width="540" height="180" rx="8" fill="var(--box)" stroke="var(--boxS)"/>
+<rect x="60" y="660" width="500" height="10" fill="var(--road)"/>
+<rect x="60" y="692" width="500" height="10" fill="var(--road)"/>
+<rect x="60" y="724" width="500" height="10" fill="var(--road)"/>
+<rect x="60" y="756" width="500" height="10" fill="var(--road)"/>
+<rect x="60" y="788" width="500" height="10" fill="var(--road)"/>
+<rect x="70" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="70" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="70" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="70" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="126" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="126" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="126" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="126" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="182" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="182" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="182" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="182" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="238" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="238" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="238" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="238" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="294" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="294" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="294" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="294" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="350" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="350" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="350" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="350" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="406" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="406" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="406" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="406" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="462" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="462" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="462" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="462" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="518" y="674" width="40" height="14" fill="var(--lot)"/>
+<rect x="518" y="706" width="40" height="14" fill="var(--lot)"/>
+<rect x="518" y="738" width="40" height="14" fill="var(--lot)"/>
+<rect x="518" y="770" width="40" height="14" fill="var(--lot)"/>
+<rect x="290" y="678" width="34" height="10" fill="var(--air)" stroke="var(--badS)"/>
+<path class="scan" d="M307 683 L90 681"/>
+<path class="scan" d="M307 683 L90 713"/>
+<path class="scan" d="M307 683 L90 745"/>
+<path class="scan" d="M307 683 L90 777"/>
+<path class="scan" d="M307 683 L146 681"/>
+<path class="scan" d="M307 683 L146 713"/>
+<path class="scan" d="M307 683 L146 745"/>
+<path class="scan" d="M307 683 L146 777"/>
+<path class="scan" d="M307 683 L202 681"/>
+<path class="scan" d="M307 683 L202 713"/>
+<path class="scan" d="M307 683 L202 745"/>
+<path class="scan" d="M307 683 L202 777"/>
+<path class="scan" d="M307 683 L258 681"/>
+<path class="scan" d="M307 683 L258 713"/>
+<path class="scan" d="M307 683 L258 745"/>
+<path class="scan" d="M307 683 L258 777"/>
+<path class="scan" d="M307 683 L314 681"/>
+<path class="scan" d="M307 683 L314 713"/>
+<path class="scan" d="M307 683 L314 745"/>
+<path class="scan" d="M307 683 L314 777"/>
+<path class="scan" d="M307 683 L370 681"/>
+<path class="scan" d="M307 683 L370 713"/>
+<path class="scan" d="M307 683 L370 745"/>
+<path class="scan" d="M307 683 L370 777"/>
+<path class="scan" d="M307 683 L426 681"/>
+<path class="scan" d="M307 683 L426 713"/>
+<path class="scan" d="M307 683 L426 745"/>
+<path class="scan" d="M307 683 L426 777"/>
+<path class="scan" d="M307 683 L482 681"/>
+<path class="scan" d="M307 683 L482 713"/>
+<path class="scan" d="M307 683 L482 745"/>
+<path class="scan" d="M307 683 L482 777"/>
+<path class="scan" d="M307 683 L538 681"/>
+<path class="scan" d="M307 683 L538 713"/>
+<path class="scan" d="M307 683 L538 745"/>
+<path class="scan" d="M307 683 L538 777"/>
+<text class="s" x="54" y="812">现在：橙色候选连向全部地块与路带</text>
+<text class="s" x="620" y="820">计划：只连 tile 索引里相邻 3×3 tile 的那几个</text>
+<text class="s" x="40" y="844">数据来源：CSCityAirLots.h、CSRoadNetworkActor.cpp（LayoutAirLots 调用处）、CityEditGpu_Plan.md 2.3 节与 C2 行。</text>
+</svg>

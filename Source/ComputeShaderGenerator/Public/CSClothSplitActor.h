@@ -75,6 +75,18 @@ public:
 
 	UPROPERTY()
 	TArray<FVector3f> SwirlDirs;
+
+	/** 沿条带的坐标，含义同 FCSClothVertexBinding::StripCoords。2026-11-11 之前烘的没有它（收回时整段一起收），要重烘。 */
+	UPROPERTY()
+	TArray<float> StripCoords;
+
+	/** 胶（两截之间的切口顶点对），存的是烘焙顶点号；含义同 FCSClothVertexBinding::GluePairs。 */
+	UPROPERTY()
+	TArray<FIntPoint> GluePairs;
+
+	/** 与 GluePairs 一一对应，含义同 FCSClothVertexBinding::GlueEarly。2026-11-11 之前烘的没有它（圈不先开口），要重烘。 */
+	UPROPERTY()
+	TArray<uint8> GlueEarly;
 };
 
 namespace CSClothSkinning
@@ -89,7 +101,7 @@ COMPUTESHADERGENERATOR_API void ComputeSkinnedPositions(const FSkeletalMeshLODRe
 }
 
 /**
- * 骨骼网格角色碎成布条：Houdini 场景 AnimationFallSplit 的 UE 移植（Docs/HoudiniFallSplit_Port.md）。
+ * 骨骼网格角色碎成布条：Houdini 场景 AnimationFallSplit 的 UE 移植（CSClothBandSplit.h）。
  *
  * Body 播一段动画；重建时取它此刻的蒙皮姿态，按到起点的测地距离切成一圈圈条带（CSClothBandSplit），上传成布。
  * Body 随后藏起来但接着播 —— 它只用来每帧算锚点；布在放开之前硬跟着锚点走，看上去就是那个角色在动。
@@ -133,6 +145,48 @@ public:
 	/** > 0：每隔这么多秒 Replay() 一次（编辑器里反复看效果）。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split", meta = (ClampMin = "0.0", Units = "s"))
 	float LoopPeriod = 6.0f;
+
+	/**
+	 * 放开以后身体不再自己往下播：先接着播到 HoldPoseTime（蹲着的那一刻）停住，一直不动，等布料的收回段（AnchorReturn）
+	 * 开始，再按收回的进度从 HoldPoseTime 播到 StandUpEndTime 站起来。Houdini 里这个爆开效果的角色就是这样：先蹲下、
+	 * 一直不动、收缩时才站起来（用户 2026-11-11）。关掉时动画照常往下播，条带会被站起来的身体带着动。
+	 * 起身从哪一刻开始、播多快见 StandUpStartTime / StandUpAtReturnEnd；只用起身那一段（不播前面的动作）见 bStartOnHoldPose。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation")
+	bool bHoldPoseUntilReturn = true;
+
+	/** 停住的那一刻（动画时间，秒）。< 0 = 就停在放开那一刻的姿势上。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (Units = "s", EditCondition = "bHoldPoseUntilReturn"))
+	float HoldPoseTime = -1.0f;
+
+	/** 收回段走完时动画到哪一刻（站直了，秒）。< 0 = 动画的末尾。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (Units = "s", EditCondition = "bHoldPoseUntilReturn"))
+	float StandUpEndTime = -1.0f;
+
+	/**
+	 * 动画直接从 HoldPoseTime（开始起身的那一刻）起播，放开之前就停在那里，不播前面那段动作（切分仍在 StartTime 的姿态上做）。
+	 * Houdini 里这个效果只用了起身那一段（用户 2026-11-12）：角色蹲着放开、一直不动，收缩时才起身。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (EditCondition = "bHoldPoseUntilReturn"))
+	bool bStartOnHoldPose = false;
+
+	/** 起身从放开后的第几秒开始，按时间匀速播（速度见 StandUpSeconds / StandUpAtReturnEnd）。< 0 = 跟着收回段（AnchorReturn）的进度站起来，收回段走完时站直。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (Units = "s", EditCondition = "bHoldPoseUntilReturn"))
+	float StandUpStartTime = -1.0f;
+
+	/**
+	 * StandUpStartTime ≥ 0 时：收回段走完（布料组件 AnchorReturn 曲线的最后一个键）那一刻，起身（HoldPoseTime → StandUpEndTime）
+	 * 恰好播到几成 —— 播放速度按它定，之后同一速度播到站直。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (ClampMin = "0.01", ClampMax = "1.0", EditCondition = "bHoldPoseUntilReturn"))
+	float StandUpAtReturnEnd = 1.0f;
+
+	/**
+	 * StandUpStartTime ≥ 0 时：起身（HoldPoseTime → StandUpEndTime）在世界时间里播多少秒。> 0 时按它定速度，与收回段无关
+	 * —— 改布料收回的节奏不会带动角色；≤ 0 时按 StandUpAtReturnEnd 跟收回段的末尾对齐。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Animation", meta = (Units = "s", EditCondition = "bHoldPoseUntilReturn"))
+	float StandUpSeconds = -1.0f;
 
 	/** 条带的材质。为空用 Body 的第 0 号材质。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split")
@@ -227,6 +281,9 @@ private:
 	/** 把本帧的蒙皮位置交给布料组件当锚点源。 */
 	void PushAnchors();
 
+	/** bHoldPoseUntilReturn：放开以后由本 actor 定动画时间（停住 / 按收回进度站起来），当场求一次骨骼。 */
+	void DriveHeldPose();
+
 	/** 现场切：抓 Body 快照 → 重网格（RemeshEdgeLength > 0）→ 切分 → primuv 绑回 LOD 0。网格在世界空间。 */
 	bool BuildSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVertexBinding& OutBinding);
 
@@ -244,6 +301,8 @@ private:
 	bool bRebuildPending = true;
 	bool bWarnedNoCpuData = false;
 	double TimeSinceRestart = 0.0;
+	/** 放开那一帧的动画时间；还没放开时 < 0。 */
+	float ReleaseAnimTime = -1.0f;
 	int32 NumPieces = 0;
 	int32 NumBands = 0;
 	TArray<FMatrix44f> CachedRefToLocals;

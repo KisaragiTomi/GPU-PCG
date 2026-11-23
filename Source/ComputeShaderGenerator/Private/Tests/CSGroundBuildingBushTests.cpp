@@ -94,7 +94,7 @@ bool FCSGroundBuildingBushRingTest::RunTest(const FString& Parameters)
 	// ② 房子落在地面正中：它自己把外皮推给地面。
 	ACSHouseActor* House = World->SpawnActor<ACSHouseActor>(FVector(1600.0, 1600.0, 0.0), FRotator(0.0, 25.0, 0.0));
 	if (!TestNotNull(TEXT("House actor"), House)) return false;
-	House->FlushPendingReevaluate();
+	House->FlushPendingUpdate();
 	TestEqual(TEXT("房子登记了外皮"), Ground->GetBuildingFootprintCount(), 1);
 	const TArray<FVector2D> Footprint = CSBushTest_WorldFootprint(House);
 
@@ -132,8 +132,8 @@ bool FCSGroundBuildingBushRingTest::RunTest(const FString& Parameters)
 	Ground->RemoveBuildingFootprint(House);
 	TArray<FVector> Empty;
 	TestEqual(TEXT("摘掉外皮：灌木归零"), Ground->DebugReadBuildingBushOriginsSync(0, Empty), 0);
-	House->RequestReevaluate();
-	House->FlushPendingReevaluate();
+	House->RequestUpdate();
+	House->FlushPendingUpdate();
 	TArray<FVector> Again;
 	Ground->DebugReadBuildingBushOriginsSync(0, Again);
 	const TArray<FVector> SortedA = CSBushTest_Sorted(Body);
@@ -199,7 +199,7 @@ bool FCSGroundBuildingBushNaniteTest::RunTest(const FString& Parameters)
 	Ground->RebuildGroundMesh();
 	ACSHouseActor* House = World->SpawnActor<ACSHouseActor>(FVector(1600.0, 1600.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("House actor"), House)) return false;
-	House->FlushPendingReevaluate();
+	House->FlushPendingUpdate();
 
 	UCSGpuInstancedMeshComponent* Component = Ground->GetBuildingBushComponent(0);
 	if (!TestNotNull(TEXT("灌木组件"), Component)) return false;

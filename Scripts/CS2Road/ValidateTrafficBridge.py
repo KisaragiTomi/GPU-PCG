@@ -6,6 +6,13 @@ UnrealEditor.exe <project> /Engine/Maps/Templates/Template_Default
 
 Writes Saved/CodexTrafficBridge/editor-validation.json and four rendered views.
 Requires the updated editor DLLs. A missing/failed report is NOT a passing test.
+
+CityEditGpu C4: the cars live on the GPU (CSRoadTrafficGpu.h), drawn by two GPU instanced components on the network
+itself (TrafficBodies, TrafficCabins), with no CPU instances. What this script can see of them is the network's
+counts (num_traffic_vehicles, read back once a second; traffic_steps) and the components' visibility; where the cars
+are, and that the same seed puts them in the same places, the C++ tests check (PCGPlugins.CSRoadNet.Traffic.*). The
+bridge piers, still CPU instances on the network's content, are checked here as before (their layout on its own is
+Bridge.Placement).
 """
 import json
 import os
@@ -49,6 +56,20 @@ def set_property(obj, name, value):
     obj.set_editor_property(name, value, notify_mode=NEVER)
 
 
+def traffic_components(network):
+    """The network's two traffic components (bodies, cabins), or None for one not made yet."""
+    found = {}
+    for component in network.get_components_by_class(unreal.CSGpuInstancedMeshComponent):
+        for name in ("TrafficBodies", "TrafficCabins"):
+            if component.get_name().startswith(name):
+                found[name] = component
+    return found.get("TrafficBodies"), found.get("TrafficCabins")
+
+
+def steps(network):
+    return network.get_editor_property("traffic_steps")
+
+
 def setup():
     network = ACTORS.spawn_actor_from_class(unreal.load_class(None, "/Script/CSRoadNet.CSRoadNetworkActor"), unreal.Vector(12000, -7000, 200))
     CREATED.append(network)
@@ -85,48 +106,48 @@ def setup():
     piers = network.get_content().get_editor_property("bridge_piers")
     check(piers.get_instance_count() == network.get_editor_property("num_bridge_piers") * 3, "each pier has column, cap and footing")
     network.set_editor_property("show_traffic", True)
-    bodies = network.get_editor_property("traffic_bodies")
-    STATE["bodies"] = bodies
-    check(0 < bodies.get_instance_count() <= 32, "show switch creates a bounded car population")
-    initial = bodies.get_instance_transform(0, False).translation
+    bodies, cabins = traffic_components(network)
+    check(bodies is not None and cabins is not None, "show switch makes the GPU traffic components on the network")
+    check(bodies.is_visible() and cabins.is_visible(), "show switch shows the cars")
+    STATE["bodies"], STATE["cabins"] = bodies, cabins
     network.reset_traffic()
-    check(initial == bodies.get_instance_transform(0, False).translation, "reset with same seed reproduces positions")
-    STATE["initial"] = initial
+    check(steps(network) == 0, "reset starts the traffic afresh")
     set_property(network, "traffic_in_editor", True)
     STATE["started"] = time.monotonic()
 
 
 def tick(delta):
     try:
-        network, bodies = STATE["network"], STATE["bodies"]
-        if STATE["phase"] == 3:
+        network, bodies, cabins = STATE["network"], STATE["bodies"], STATE["cabins"]
+        if STATE["phase"] == 4:
             capture_view()
             return
         elapsed = time.monotonic() - STATE["started"]
         if elapsed < 3:
             return
         if STATE["phase"] == 0:
-            check(STATE["initial"] != bodies.get_instance_transform(0, False).translation, "cars advance in editor viewport ticks")
-            STATE["paused"] = bodies.get_instance_transform(0, False).translation
+            count = network.get_editor_property("num_traffic_vehicles")
+            check(0 < count <= 32, "show switch creates a bounded car population ({} cars)".format(count))
+            check(steps(network) > 0, "cars advance in editor viewport ticks")
+            STATE["paused"] = steps(network)
             STATE["road_triangles"] = network.get_editor_property("num_triangles")
             network.set_editor_property("show_traffic", False)
-            check(not bodies.is_visible(), "show switch hides cars immediately")
+            check(not bodies.is_visible() and not cabins.is_visible(), "show switch hides cars immediately")
             STATE["phase"] = 1
         elif STATE["phase"] == 1:
-            check(STATE["paused"] == bodies.get_instance_transform(0, False).translation, "hidden traffic remains paused")
+            check(STATE["paused"] == steps(network), "hidden traffic remains paused")
             check(STATE["road_triangles"] == network.get_editor_property("num_triangles"), "traffic toggle preserves road geometry")
             network.set_editor_property("show_traffic", True)
             STATE["phase"] = 2
-        else:
-            check(STATE["paused"] != bodies.get_instance_transform(0, False).translation, "show switch resumes traffic")
+        elif STATE["phase"] == 2:
+            check(STATE["paused"] < steps(network), "show switch resumes traffic")
             set_property(network, "build_bridge_piers", False)
             network.rebuild()
-            check(network.get_editor_property("bridge_piers").get_instance_count() == 0, "bridge switch clears old instances")
+            check(network.get_content().get_editor_property("bridge_piers").get_instance_count() == 0, "bridge switch clears old instances")
             set_property(network, "build_bridge_piers", True)
             set_property(network, "build_markings", True)
             network.rebuild()
             check(not network.get_editor_property("last_error"), "rebuild with markings succeeds")
-            check(network.get_editor_property("num_traffic_vehicles") > 0, "traffic recovers after road rebuild")
             set_property(network, "trace_bridge_ground", True)
             network.rebuild()
             piers = network.get_content().get_editor_property("bridge_piers")
@@ -137,12 +158,17 @@ def tick(delta):
                 check(abs(piers.get_instance_transform(index, False).translation.z + 35) < 0.5, "footing samples the visible static ground")
             triangle_count = network.get_editor_property("num_triangles")
             network.set_editor_property("traffic_vehicle_mesh", unreal.load_asset("/Engine/BasicShapes/Cube"))
-            check(network.get_editor_property("traffic_cabins").get_instance_count() == 0, "custom vehicle mesh replaces the default cabin proxy")
+            check(bodies.is_visible() and not cabins.is_visible(), "custom vehicle mesh replaces the default cabin proxy")
             network.set_editor_property("traffic_vehicle_mesh", None)
-            check(network.get_editor_property("traffic_cabins").get_instance_count() == bodies.get_instance_count(), "clearing custom mesh restores default vehicle proxy")
+            check(bodies.is_visible() and cabins.is_visible(), "clearing custom mesh restores default vehicle proxy")
             check(network.get_editor_property("num_triangles") == triangle_count, "vehicle mesh changes preserve road geometry")
+            # The cars' count comes back from the GPU a frame or so after the rebuilds and the resets: looked at a few seconds on.
+            STATE["phase"] = 3
+        else:
+            check(network.get_editor_property("num_traffic_vehicles") > 0, "traffic recovers after road rebuild")
             REPORT["stats"] = {key: network.get_editor_property(key) for key in (
-                "num_roads", "num_traffic_lanes", "num_traffic_vehicles", "num_bridge_piers", "skipped_bridge_piers", "unsupported_traffic_roundabouts")}
+                "num_roads", "num_traffic_lanes", "num_traffic_vehicles", "traffic_steps", "traffic_game_thread_ms",
+                "num_bridge_piers", "skipped_bridge_piers", "unsupported_traffic_roundabouts")}
             set_property(network, "traffic_in_editor", False)
             world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
             capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(-9000, -26000, 17000))
@@ -154,7 +180,7 @@ def tick(delta):
             component.set_editor_property("capture_every_frame", False)
             component.set_editor_property("capture_on_movement", False)
             component.set_editor_property("always_persist_rendering_state", True)
-            STATE.update(phase=3, capture=capture, component=component, rt=rt, view=0, frames=0)
+            STATE.update(phase=4, capture=capture, component=component, rt=rt, view=0, frames=0)
             REPORT["shots"] = []
             begin_view()
             return

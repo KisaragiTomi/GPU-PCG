@@ -26,24 +26,11 @@ public:
 	virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override;
 	virtual void GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials = false) const override;
 
-	/** Explicitly reads the currently rendered GPU mesh back to CPU memory. Blocks the game
-	 *  thread (FlushRenderingCommands + GPU stalls) and is intended for asset saving only;
-	 *  normal rendering stays GPU-only. Works for any FCSGpuMeshSceneProxy leaf (soup or
-	 *  indexed): vertex streams are sized to the GPU vertex count and indices to the index
-	 *  count, both read from the proxy's MeshCounters buffer. */
-	bool ReadbackMeshSync(FCSGpuMeshCPUData& OutMeshData) const;
-
 protected:
 	/** Render material reported to GetUsedMaterials and used by the scene proxy.
 	 *  Leaves back this with their own UPROPERTY to avoid changing serialized data. Null falls
 	 *  back to the default surface material in the proxy. */
 	virtual UMaterialInterface* GetRenderMaterial() const { return nullptr; }
-
-	/** ReadbackMeshSync 会把当前代理无检查地 static_cast 成 FCSGpuMeshSceneProxy。
-	 *  只创建本基座代理的叶子保持默认 true 即可；任何可能创建其他代理、或可能没有代理的叶子
-	 *  必须覆写，否则那次 cast 是 UB。现存的覆写者是 UCSMeshRenderComponent（按网格对象有没有
-	 *  分配来答）。曾经的例子 UCSDisplayComponent 已不再派生自本基座。 */
-	virtual bool IsGpuMeshProxyActive() const { return true; }
 
 	// Local-space bounds used by CalcBounds; leaves update this when their geometry changes.
 	FBox LocalBounds = FBox(ForceInit);

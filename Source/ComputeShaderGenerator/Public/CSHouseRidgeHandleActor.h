@@ -10,7 +10,7 @@ class UStaticMeshComponent;
 /**
  * 调**脊长**的抓手（2026-10-02）：屋脊两端各一只躺平的箭头，顺着脊拖它，脊就伸缩。
  *
- * 对位物是 TG 的 `system_roof::ui_edit_roof_ridge_length`（证据 `Docs/TinyGlade/RE_RoofRidgeGable.md`）：
+ * 对位物是 TG 的 `system_roof::ui_edit_roof_ridge_length`（证据 `Docs/TinyGlade/index.md`）：
  * 玩家抓脊端沿脊向拖，新脊长过 `inverse_ridge_01_param` 折回 `ridge_length_01` 并钳在 [0, 1]。
  * 拖到与房子一样长（参数恰好钳成 1）⇒ `Roof::is_gable`：四坡变双坡，两端的墙升成三角形山墙；
  * 往回拖又是四坡。这里一个字都不重写那套换算 —— 只把位移喂给 `ACSHouseActor::PushRidgeLength`。

@@ -30,11 +30,11 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogCSGpuInstancedMesh, Log, All);
 
-// 经典剔除路的可见缓冲形态（InstanceCullingOptimization.md §5）。建常驻缓冲时读一次、写进 FCSGpuInstancedGpuLayout，
+// 经典剔除路的可见缓冲形态（CSGpuInstancedMeshComponent.h）。建常驻缓冲时读一次、写进 FCSGpuInstancedGpuLayout，
 // 代理照布局走；改它的那一刻所有已注册的组件就地换布局（HandleVisibleSourceIndexCVarChanged），所以也能在运行中做 A/B。
 //
 // 默认 1（2026-10-02 起）：交错 A/B 16 个场景 × 5 个机位 × 3 对，常驻显存 −35% ～ −95%，帧时间持平或略好，
-// 画面逐像素相同（Docs/InstanceCulling/VisibleSourceIndex_20261002.md）。0 留着当对照，不是给产品用的回退。
+// 画面逐像素相同（CSGpuInstancedMeshComponent.h）。0 留着当对照，不是给产品用的回退。
 static TAutoConsoleVariable<int32> CVarCSGpuInstancedVisibleSourceIndex(
 	TEXT("r.CSGpuInstanced.VisibleSourceIndex"),
 	1,
@@ -604,7 +604,7 @@ void UCSGpuInstancedMeshComponent::ClearInstances()
 }
 
 // -----------------------------------------------------------------------------
-// Instances — 成批改（InstanceCullingOptimization.md §6.1）
+// Instances — 成批改（CSGpuInstancedMeshComponent.h）
 // -----------------------------------------------------------------------------
 
 void UCSGpuInstancedMeshComponent::BeginInstanceUpdate()
@@ -660,7 +660,7 @@ void UCSGpuInstancedMeshComponent::EnsureInstancePacking() const
 }
 
 // -----------------------------------------------------------------------------
-// Instances — 稳定句柄（FCSGpuInstanceHandle；InstanceCullingOptimization.md §3.1 / §4.2）
+// Instances — 稳定句柄（FCSGpuInstanceHandle；CSGpuInstancedMeshComponent.h / §4.2）
 // -----------------------------------------------------------------------------
 
 FCSGpuInstanceHandle UCSGpuInstancedMeshComponent::GetInstanceHandle(int32 InstanceIndex) const
@@ -824,6 +824,23 @@ void UCSGpuInstancedMeshComponent::SetInstanceSourceFromPoints(const FCSGpuInsta
 
 void UCSGpuInstancedMeshComponent::SetInstanceSourceGPU(const FCSGpuInstanceSourceGPU& InSource)
 {
+	// The same buffers at the same capacity, only the bounds moved (a city facade write landing with a new box, CityEditGpu A10): the
+	// layout, the uploaded base mesh and the proxy all stay. The bounds go to the scene with the transform; on the Nanite path the
+	// stand-in takes them and rewrites its GPU-Scene slots, so that the handover still counts as a change notice.
+	const FCSGpuInstanceSourceGPU& Held = GpuInstanceSource;
+	const bool bBoundsOnly = Held.IsValid() && !GpuPointSource.IsValid() && IsRegistered() && !bGpuMeshDirty
+		&& Held.PackedInstances == InSource.PackedInstances && Held.Counter == InSource.Counter && Held.CustomData == InSource.CustomData
+		&& Held.CustomDataFloats == InSource.CustomDataFloats && Held.Capacity == InSource.Capacity && Held.bNotifiesChanges == InSource.bNotifiesChanges && (IsNaniteRenderPath() || GpuLayout.IsValid());
+	if (bBoundsOnly)
+	{
+		GpuInstanceSource.LocalBounds = InSource.LocalBounds;
+		LocalBounds = InSource.LocalBounds;
+		if (IsNaniteRenderPath()) UpdateNaniteComponent();
+		UpdateBounds();
+		MarkRenderTransformDirty();
+		return;
+	}
+
 	GpuPointSource.Reset();
 	GpuInstanceSource = InSource;
 	RebuildInstanceData();
@@ -1073,7 +1090,8 @@ void UCSGpuInstancedMeshComponent::SetInstanceMaterial(UMaterialInterface* InMat
 
 	// 常驻网格的材质表是回读存盘取槽的地方，跟着换（只广播，不碰任何几何）。
 	if (InstancedGpuMesh) InstancedGpuMesh->SetMaterial(0, GetSectionMaterial(0));
-	// Nanite 路：替身每帧从本体拉覆盖材质，这里推一次免得晚一帧。
+	// Nanite path: the stand-in takes the override at once (an idle one does not tick, CityEditGpu C6; the MarkRenderStateDirty below
+	// still gives it one tick to sync).
 	if (NaniteComponent) NaniteComponent->SyncFromOwner(*this);
 	// 经典路：代理构造时把每段的材质抄走了，光写属性看不出变化。
 	MarkRenderStateDirty();
@@ -1549,7 +1567,7 @@ void UCSGpuInstancedMeshComponent::RebuildInstancePacking()
 	const FVector3f Size = FVector3f(TotalBounds.GetSize()).ComponentMax(FVector3f(UE_KINDA_SMALL_NUMBER));
 
 	// 基数排序（稳定：同码的按数组下标）。以前是对下标数组做比较排序、每次比较间接读一次码表，是单次增删里
-	// 最大的一块：10 万个实例一次增删 13.5 ms → 7.3 ms（2026-10-02 实测，Docs/InstanceCulling/Step3_20261002.md）。
+	// 最大的一块：10 万个实例一次增删 13.5 ms → 7.3 ms（2026-10-02 实测，CSGpuInstancedMeshComponent.h）。
 	struct FMortonEntry
 	{
 		uint32 Code;
@@ -1919,6 +1937,9 @@ void UCSGpuInstancedMeshComponent::OnRegister()
 	// 无条件重建的代价是 RebuildGpuMesh 尾部那次**无条件的** EditMeshSync：一次阻塞刷新，
 	// 每次重注册都付，而编辑器改任一属性都会走一遍卸载/重注册。
 	if (bGpuMeshDirty || !GpuLayout.IsValid()) RebuildGpuMesh();
+	// Settings may have changed while unregistered (a construction-script rerun, an edit) and the rebuild above does not always run:
+	// the stand-in syncs at its next tick (it no longer pulls every frame, CityEditGpu C6).
+	if (NaniteComponent) NaniteComponent->RequestOwnerSync();
 }
 
 void UCSGpuInstancedMeshComponent::OnUnregister()
@@ -1927,6 +1948,20 @@ void UCSGpuInstancedMeshComponent::OnUnregister()
 	// 原样挂回去，源和设置都还在替身身上。
 	if (NaniteComponent && NaniteComponent->IsRegistered()) NaniteComponent->UnregisterComponent();
 	Super::OnUnregister();
+}
+
+void UCSGpuInstancedMeshComponent::OnVisibilityChanged()
+{
+	Super::OnVisibilityChanged();
+	// Nanite path: the stand-in follows at once (an idle one does not tick, CityEditGpu C6). SyncFromOwner changes only what differs,
+	// and a change remakes the stand-in's proxy.
+	if (NaniteComponent) NaniteComponent->SyncFromOwner(*this);
+}
+
+void UCSGpuInstancedMeshComponent::OnHiddenInGameChanged()
+{
+	Super::OnHiddenInGameChanged();
+	if (NaniteComponent) NaniteComponent->SyncFromOwner(*this);
 }
 
 void UCSGpuInstancedMeshComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
@@ -1984,6 +2019,8 @@ void UCSGpuInstancedMeshComponent::PostEditChangeProperty(FPropertyChangedEvent&
 	}
 
 	Super::PostEditChangeProperty(PropertyChangedEvent);
+	// Any edited setting the stand-in copies (material, band, WPO distance, shadow ...): it syncs at its next tick (CityEditGpu C6).
+	if (NaniteComponent) NaniteComponent->RequestOwnerSync();
 }
 
 void UCSGpuInstancedMeshComponent::PostEditUndo()
@@ -1993,6 +2030,8 @@ void UCSGpuInstancedMeshComponent::PostEditUndo()
 	// 这里只把缓存标脏（下一次查询或增删时按真值表重建），不重打 packed 行：那要一次阻塞刷新，
 	// 而撤销任何一个 actor 属性都会走到它的每一个组件的这个钩子上。
 	bInstanceIdentityCacheDirty = true;
+	// The undo may have put back settings the stand-in copies: one tick to sync (CityEditGpu C6), not a rebuild.
+	if (NaniteComponent) NaniteComponent->RequestOwnerSync();
 }
 
 void UCSGpuInstancedMeshComponent::BindBaseMeshRebuildEvent()

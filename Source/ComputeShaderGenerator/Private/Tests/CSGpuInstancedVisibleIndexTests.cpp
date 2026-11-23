@@ -30,7 +30,7 @@
 #include "TextureResource.h"
 #include "UObject/Package.h"
 
-// 「可见源行号」布局（InstanceCullingOptimization.md §5，`r.CSGpuInstanced.VisibleSourceIndex`）的画面判据。
+// 「可见源行号」布局（CSGpuInstancedMeshComponent.h，`r.CSGpuInstanced.VisibleSourceIndex`）的画面判据。
 //
 // 这一步换的是"绘制从哪儿读实例属性"：旧布局读剔除 pass 抄出来的副本，新布局经 4 字节的源行号直接读源实例行。
 // 写错了不报错，只是画面错 —— 实例画在别人的位置上、LOD 区段错位读到另一级的行号、custom data 张冠李戴 ——

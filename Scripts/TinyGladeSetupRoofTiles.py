@@ -4,7 +4,7 @@ Does not switch levels. Save the current map after visual validation.
 The source roof_tile / lod1 / backface / roof_spire assets remain available.
 
 Layout values are TG's own (2026-09-29, system_roof::utils::assemble_rectangular_roof, see
-Docs/TinyGlade/Roof_TerraceAndRidge.md): ~45 cm rows and columns, tile length = row spacing / 0.7,
+Docs/TinyGlade/index.md): ~45 cm rows and columns, tile length = row spacing / 0.7,
 a 10 cm slab (13 = slab + the 3 cm baked lift). The TG-scale tile is longer than wide, so the axis
 swap must stay off. RoofTileLengthJitter (TG's 0.8..1.2 length) is left at its C++ default.
 Writing the CDO propagates to placed houses and dirties the open map.
@@ -81,10 +81,9 @@ def main():
             a.set_editor_property('RoofTileMesh',source)
             a.rebuild_house()
     for a in [unreal.get_default_object(bp.generated_class())]+actors:
+        # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。
         for name,value in [('RoofTileMesh',mesh),('RoofMaterial',mat),('bRoofTilesEnabled',True),
-            ('bRoofTileSwapAxes',False),('RoofTileThickness',13.0),('RoofTileRowPitch',45.0),('RoofTileColumnPitch',45.0),
-            ('RoofTileRowOverlap',1.43),('RoofTileColumnOverlap',1.10),('RoofTileScaleJitter',0.0),
-            ('RoofFinialMesh',None),('RoofFinialMaterial',None)]:
+            ('bRoofTileSwapAxes',False),('RoofFinialMesh',None),('RoofFinialMaterial',None)]:
             a.set_editor_property(name,value)
     unreal.EditorAssetLibrary.save_loaded_asset(bp,False)
     for a in actors:

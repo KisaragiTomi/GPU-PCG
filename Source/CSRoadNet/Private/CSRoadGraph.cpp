@@ -561,11 +561,11 @@ int32 FGraph::PositionNode(float3 Position, int32 PrefabIndex)
 
 int32 FGraph::SavedNode(FAssets& Assets, const TArray<FSavedNode>& SavedNodes, int32 Index)
 {
-	if (SavedNodeEntities[Index] != 0) return SavedNodeEntities[Index];
+	if (const int32* Known = SavedNodeEntities.Find(Index)) return *Known;
 	const FSavedNode& Source = SavedNodes[Index];
 	const int32 PrefabIndex = Prefab(Assets, Source.Prefab);
 	const int32 Id = NewEntity();
-	SavedNodeEntities[Index] = Id;
+	SavedNodeEntities.Add(Index, Id);
 	Nodes.Add(Id);
 	Mask[Id] |= Component_Node;
 	NodeData[Id].m_Position = Source.Position;
@@ -610,7 +610,7 @@ bool FGraph::Build(FAssets& Assets, const TArray<FRoadSpec>& Specs, const TArray
 	PrefabRoad.AddDefaulted();
 	PrefabPlaceable.AddDefaulted();
 	Compositions.Add(nullptr);
-	SavedNodeEntities.Init(0, SavedNodes.Num());
+	SavedNodeEntities.Reserve(int32(FMath::Min(int64(Specs.Num()) * 2, int64(SavedNodes.Num()))));
 
 	struct FPending
 	{

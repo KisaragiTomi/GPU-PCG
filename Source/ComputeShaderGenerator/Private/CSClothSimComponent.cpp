@@ -1,5 +1,6 @@
 #include "CSClothSimComponent.h"
 
+#include "CSClothCurveSet.h"
 #include "CSClothSimRender.h"
 #include "CSGpuMemoryBudget.h"
 #include "CSGpuMeshTypes.h"
@@ -10,8 +11,13 @@
 #include "Async/ParallelFor.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Misc/FileHelper.h"
 #include "RenderingThread.h"
 #include "UObject/UnrealType.h"   // FPropertyChangedEvent
+
+static_assert(uint32(ECSClothReturnTowEnd::SwirlUpstream) == CS_CLOTH_TOW_SWIRL_UPSTREAM
+	&& uint32(ECSClothReturnTowEnd::OuterEnd) == CS_CLOTH_TOW_OUTER && uint32(ECSClothReturnTowEnd::Cut) == CS_CLOTH_TOW_CUT,
+	"ECSClothReturnTowEnd must match CS_CLOTH_TOW_* in CSClothLayout.ush");
 
 namespace
 {
@@ -53,15 +59,27 @@ bool CSCloth_IsSetupProperty(FName Name)
 	return false;
 }
 
-/** 三次插值、两侧斜率相同（单位：值 / 秒）的关键帧 —— Houdini 的 bezier() 通道，忽略它的切线权重。 */
-void CSCloth_AddCurveKey(FRichCurve& Curve, float Time, float Value, float Slope)
+/** 等间隔的采样点（第 i 个在 i × Step 秒）连成折线。 */
+template <int32 N>
+void CSCloth_AddLinearKeys(FRichCurve& Curve, const float (&Values)[N], float Step)
 {
-	const FKeyHandle Key = Curve.AddKey(Time, Value);
-	Curve.SetKeyInterpMode(Key, RCIM_Cubic);
-	Curve.SetKeyTangentMode(Key, RCTM_User, false);
-	FRichCurveKey& Data = Curve.GetKey(Key);
-	Data.ArriveTangent = Slope;
-	Data.LeaveTangent = Slope;
+	for (int32 Index = 0; Index < N; ++Index)
+	{
+		const FKeyHandle Key = Curve.AddKey(Step * float(Index), Values[Index]);
+		Curve.SetKeyInterpMode(Key, RCIM_Linear);
+	}
+}
+
+/** Start 之前 0、End 之后 1，中间是 smoothstep（开头慢、中段快、到点轻轻停住），折线采样 16 段。 */
+void CSCloth_AddSmoothStepKeys(FRichCurve& Curve, float Start, float End)
+{
+	constexpr int32 Segments = 16;
+	for (int32 Index = 0; Index <= Segments; ++Index)
+	{
+		const float U = float(Index) / float(Segments);
+		const FKeyHandle Key = Curve.AddKey(FMath::Lerp(Start, End, U), U * U * (3.0f - 2.0f * U));
+		Curve.SetKeyInterpMode(Key, RCIM_Linear);
+	}
 }
 }
 
@@ -73,14 +91,23 @@ UCSClothSimComponent::UCSClothSimComponent()
 	PrimaryComponentTick.TickGroup = TG_PostPhysics;
 	bTickInEditor = true;
 
-	// 锚点曲线的默认值 = AnimationFallSplit19.hip 的 sopsolver 通道（25 fps，模拟起点 1004 帧 = 0 秒，斜率 /帧 × 25）。
+	// 锚点曲线的默认值 = AnimationFallSplit19.hip 里 vellumsolver4 的 sopsolver1/attribwrangle2（组 stretch = 绳）那两条 bezier 通道，
+	// 由 Houdini 自己求值（hou.Parm.evalAtFrame）每 2 帧取一点、连成折线（25 fps，模拟起点 1004 帧 = 0 秒）。
+	// 不要再按关键帧的斜率重建成三次曲线：Houdini 的 bezier 还带把手长度（accel），只抄斜率时 restlengthchange 在
+	// 1.32~2.04 s 之间冲到 1.95，绳长按 saturate(High + 1 − 它) 几乎全收到 0，条带被拽回身上又甩出去（2026-11-10 实测）。
 	// 之后两版把场景改成 60 fps 时关键帧按秒保留、被挪到了 2401 帧以后，落在镜头范围外 —— 那两版里这套绳实际是失效的。
-	CSCloth_AddCurveKey(*AnchorStiffnessFade.GetRichCurve(), -0.12f, 1.0f, 0.0f);
-	CSCloth_AddCurveKey(*AnchorStiffnessFade.GetRichCurve(), 0.24f, 1.0f, 0.0f);
-	CSCloth_AddCurveKey(*AnchorStiffnessFade.GetRichCurve(), 1.80f, 0.0f, 0.0f);
-	CSCloth_AddCurveKey(*AnchorReelIn.GetRichCurve(), 0.0f, 0.0f, 0.0f);
-	CSCloth_AddCurveKey(*AnchorReelIn.GetRichCurve(), 1.32f, 0.8566f, 0.3968f * 25.0f);
-	CSCloth_AddCurveKey(*AnchorReelIn.GetRichCurve(), 2.04f, 1.0f, 0.0f);
+	static const float StiffnessFadeKeys[] = {
+		1.0f, 1.0f, 0.9937f, 0.9756f, 0.947f, 0.909f, 0.8629f, 0.8098f, 0.751f, 0.6877f, 0.621f, 0.5522f,
+		0.4826f, 0.4132f, 0.3453f, 0.2802f, 0.2189f, 0.1628f, 0.1131f, 0.0709f, 0.0374f, 0.0139f, 0.0016f, 0.0f };
+	static const float ReelInKeys[] = {
+		0.0f, 0.0073f, 0.0279f, 0.0605f, 0.1033f, 0.1548f, 0.2134f, 0.2774f, 0.3454f, 0.4157f, 0.4868f, 0.557f, 0.6247f, 0.6884f,
+		0.7465f, 0.7973f, 0.8394f, 0.8721f, 0.9003f, 0.9251f, 0.9463f, 0.964f, 0.9782f, 0.9889f, 0.996f, 0.9996f, 1.0f };
+	CSCloth_AddLinearKeys(*AnchorStiffnessFade.GetRichCurve(), StiffnessFadeKeys, 2.0f / 25.0f);
+	CSCloth_AddLinearKeys(*AnchorReelIn.GetRichCurve(), ReelInKeys, 2.0f / 25.0f);
+
+	// 收回段（这边加的，Houdini 那条通道里没有）：1.6 → 3.4 s 平滑地从 0 走到 1，条带一起往身上收、越收拉力越大，
+	// 整个人重新拼回来 —— 用户要的「拉力逐渐增强，让布料回到人物身上」（2026-11-10，时间按 Houdini 视频里圆罩停留的长短定）。
+	CSCloth_AddSmoothStepKeys(*AnchorReturn.GetRichCurve(), 1.6f, 3.4f);
 }
 
 void UCSClothSimComponent::SetVertexBinding(const FCSClothVertexBinding& InBinding)
@@ -235,6 +262,7 @@ bool UCSClothSimComponent::SetupFromMeshSync()
 	SetupStats.NumParticles = Data.NumParticles;
 	SetupStats.NumStretch = Data.NumStretch;
 	SetupStats.NumBend = Data.NumBend;
+	SetupStats.NumGlue = Data.NumGlue;
 	SetupStats.NumTether = Data.NumTether;
 	SetupStats.NumPinned = Data.NumPinned;
 	SetupStats.NumAnchored = Data.NumAnchored;
@@ -243,17 +271,30 @@ bool UCSClothSimComponent::SetupFromMeshSync()
 	PinGroupReach = Data.PinGroupReach;
 	UnanchoredRestBounds = Data.UnanchoredRestBounds;
 	RestPositionsCopy = Data.RestPositions;
+	TriangleParticlesCopy = Data.TriangleParticles;
+	GlueRecordsCopy.Reset(Data.NumGlue);
+	for (int32 K = Data.GlueColorBegin; K < Data.GlueColorEnd; ++K)
+	{
+		const FIntPoint Range = Data.ColorRanges[K];
+		for (int32 C = Range.X; C < Range.X + Range.Y; ++C)
+		{
+			const FUintVector4& Record = Data.Constraints[C];
+			GlueRecordsCopy.Add(FUintVector4(Record.X, Record.Y, Record.Z, uint32(K)));
+		}
+	}
 	RestBoundsSim = Data.RestBounds;
 	PrevColliderShapes.Reset();
 	SimulatedTime = 0.0;
 
 	bAnchored = Data.HasAnchors();
+	VortexSense = Data.VortexSense;
 	ParticleAnchorSources = Data.AnchorSources;
 	ParticleAnchorWeights = Data.AnchorWeights;
 	bExternalAnchors = false;
 	bReleased = false;
 	bReleaseRequested = false;
 	ReleaseTime = 0.0;
+	EffectSinceRelease = 0.0;
 
 	FCSClothGpuStateRef NewState = MakeShared<FCSClothGpuState, ESPMode::ThreadSafe>();
 	FCSMeshResidentRef ResidentRef = TargetMesh->GetResident();
@@ -296,9 +337,9 @@ bool UCSClothSimComponent::SetupFromMeshSync()
 		}
 	}
 
-	UE_LOG(LogCSCloth, Log, TEXT("[CSCloth] %s: %d particles (%d pinned, %d anchored), %d stretch / %d bend / %d tether constraints, %.3f kg, %.2f MiB."),
+	UE_LOG(LogCSCloth, Log, TEXT("[CSCloth] %s: %d particles (%d pinned, %d anchored), %d stretch / %d bend / %d glue / %d tether constraints, %.3f kg, %.2f MiB."),
 		*GetPathName(), SetupStats.NumParticles, SetupStats.NumPinned, SetupStats.NumAnchored, SetupStats.NumStretch, SetupStats.NumBend,
-		SetupStats.NumTether, SetupStats.TotalMassKg, double(RequiredBytes) / (1024.0 * 1024.0));
+		SetupStats.NumGlue, SetupStats.NumTether, SetupStats.TotalMassKg, double(RequiredBytes) / (1024.0 * 1024.0));
 	return true;
 }
 
@@ -327,6 +368,7 @@ bool UCSClothSimComponent::ResetToRestPose()
 		bReleased = false;
 		bReleaseRequested = false;
 		ReleaseTime = 0.0;
+		EffectSinceRelease = 0.0;
 	}
 
 	FCSClothGpuStateRef State = GpuState;
@@ -470,6 +512,8 @@ bool UCSClothSimComponent::StepSimulation(float DeltaTime)
 	FCSClothFrameParams Params;
 	Params.Substeps = FMath::Clamp(Substeps, 1, 32);
 	Params.Iterations = FMath::Clamp(Iterations, 1, 8);
+	Params.bJacobi = Solver == ECSClothConstraintSolver::Jacobi;
+	Params.JacobiRelaxation = FMath::Clamp(JacobiRelaxation, 0.1f, 2.0f);
 	Params.SubstepDt = FrameDt / float(Params.Substeps);
 	Params.DampingFactor = FMath::Exp(-FMath::Max(Damping, 0.0f) * Params.SubstepDt);
 	Params.MaxSpeed = FMath::Max(MaxSpeed, 1.0f);
@@ -548,18 +592,80 @@ bool UCSClothSimComponent::StepSimulation(float DeltaTime)
 		}
 		Params.ReleaseKick = ReleaseVelocityScale;
 
+		// 曲线资产（CurveSet）：引用时下面按时间走的曲线、三种力的速度、效果时钟、胶与开口的时刻都从它取，横轴是帧（At 换算）；
+		// 否则用组件自己的（横轴是秒）。
+		const UCSClothCurveSet* Curves = CurveSet;
+		const auto At = [Curves](float Seconds) { return Curves ? Curves->ToFrame(Seconds) : Seconds; };
+
+		// 效果时钟（EffectSpeed，同 Houdini Retime 的 By Speed）：放开后的曲线与时刻都按效果时间取 —— EffectSpeed 对实际时间的
+		// 积分（梯形）；场速度再乘这一刻的走速。模拟的步长不动。没有键时效果时间就是实际时间，与原来逐位相同。
+		const float RealSince = float(SimulatedTime - ReleaseTime);
+		const FRichCurve* PaceCurve = Curves ? Curves->Pace.GetRichCurveConst() : EffectSpeed.GetRichCurveConst();
+		const bool bEffectClock = PaceCurve->GetNumKeys() > 0;
+		float FieldPace = 1.0f;
+		if (bEffectClock && bReleased)
+		{
+			FieldPace = FMath::Max(PaceCurve->Eval(At(RealSince), 1.0f), 0.0f);
+			if (Params.ReleaseState == CS_CLOTH_RELEASE_KICK)
+			{
+				EffectSinceRelease = 0.0;
+			}
+			else
+			{
+				const float PrevPace = FMath::Max(PaceCurve->Eval(At(RealSince - FrameDt), 1.0f), 0.0f);
+				EffectSinceRelease += double(FrameDt) * 0.5 * double(PrevPace + FieldPace);
+			}
+		}
 		// Houdini sopsolver 的两行：stiffness = lerp(1000, 0, stiffnesschange)，restlength = lerp(0, noise, clamp(high + 1 − restlengthchange))。
-		const float Since = float(SimulatedTime - ReleaseTime);
-		const float Fade = FMath::Clamp(AnchorStiffnessFade.GetRichCurveConst()->Eval(Since, 1.0f), 0.0f, 1.0f);
-		const float Stiffness = FMath::Max(AnchorMaxStiffness, 0.0f) * (1.0f - Fade);
-		Params.bAnchorConstraints = bReleased && Stiffness > UE_KINDA_SMALL_NUMBER;
-		Params.AnchorCompliance = Params.bAnchorConstraints ? 1.0f / Stiffness : 0.0f;
-		Params.AnchorLengthMin = float(FMath::Max(FMath::Min(AnchorRestLengthRange.X, AnchorRestLengthRange.Y), 0.0));
-		Params.AnchorLengthMax = float(FMath::Max(FMath::Max(AnchorRestLengthRange.X, AnchorRestLengthRange.Y), 0.0));
+		// 资产里存的是刚度比例（1 − stiffnesschange），没有键时一直是 1；组件的 AnchorStiffnessFade 没有键时绳没有刚度。
+		const float Since = (bEffectClock && bReleased) ? float(EffectSinceRelease) : RealSince;
+		const FRichCurve* StiffnessCurve = Curves ? Curves->RopeStiffness.GetRichCurveConst() : AnchorStiffnessFade.GetRichCurveConst();
+		const float Fade = Curves
+			? (StiffnessCurve->GetNumKeys() > 0 ? 1.0f - FMath::Clamp(StiffnessCurve->Eval(At(Since), 1.0f), 0.0f, 1.0f) : 0.0f)
+			: FMath::Clamp(StiffnessCurve->Eval(Since, 1.0f), 0.0f, 1.0f);
+		// 收回段（AnchorReturn）：这里只交全局进度；每一块在 shader 里按自己的快慢倍数走（AnchorReturnSpeedVariation），
+		// 绳长、布的胀缩、旋流都 × (1 − 这一块的进度)，刚度从基础值往 AnchorReturnStiffness 走、再乘这一块的倍数
+		// （AnchorStrengthVariation）—— 越收拉力越大，有的条带更硬、先收回。场的阻力不动，条带贴回身上时不会弹。
+		const FRichCurve* ReturnCurve = Curves ? Curves->Rope.GetRichCurveConst(1) : AnchorReturn.GetRichCurveConst();
+		const float Return = FMath::Clamp(ReturnCurve->Eval(At(Since), 0.0f), 0.0f, 1.0f);
+		Params.AnchorStiffness = FMath::Max(AnchorMaxStiffness, 0.0f) * (1.0f - Fade);
+		Params.AnchorReturnStiffness = FMath::Max(AnchorReturnStiffness, 0.0f);
+		Params.AnchorReturn = Return;
+		Params.AnchorStrengthSpread = FMath::Max(AnchorStrengthVariation, 1.0f);
+		Params.AnchorReturnSpeedSpread = FMath::Max(AnchorReturnSpeedVariation, 1.0f);
+		Params.AnchorReturnEase = uint32(ReturnEase);
+		Params.ReturnTowDelay = FMath::Clamp(ReturnTowDelay, 0.0f, 0.95f);
+		Params.ReturnTowEnd = uint32(ReturnTowEnd);
+		Params.TimeSinceRelease = bReleased ? FMath::Max(Since, 0.0f) : 0.0f;
+		const FVector2D GlueBreak = Curves
+			? FVector2D(Curves->ToSeconds(float(Curves->GlueBreakFrames.X)), Curves->ToSeconds(float(Curves->GlueBreakFrames.Y)))
+			: GlueBreakTimeRange;
+		Params.GlueBreakMin = float(FMath::Min(GlueBreak.X, GlueBreak.Y));
+		Params.GlueBreakMax = float(FMath::Max(GlueBreak.X, GlueBreak.Y));
+		Params.GlueRingOpenTime = FMath::Max(Curves ? Curves->ToSeconds(Curves->RingOpenFrame) : GlueRingOpenTime, 0.0f);
+		Params.RingOpenStretchKeep = FMath::Clamp(RingOpenStretchKeep, 0.0f, 1.0f);
+		Params.bAnchorConstraints = bReleased && (Params.AnchorStiffness > UE_KINDA_SMALL_NUMBER
+			|| (Return > 0.0f && Params.AnchorReturnStiffness > UE_KINDA_SMALL_NUMBER));
+		// 绳长的节奏（AnchorLengthRamp）：没有键时一放开就是全长。
+		const FRichCurve* LengthRamp = Curves ? Curves->Rope.GetRichCurveConst(0) : AnchorLengthRamp.GetRichCurveConst();
+		const float LengthScale = LengthRamp->GetNumKeys() > 0 ? FMath::Clamp(LengthRamp->Eval(At(Since), 1.0f), 0.0f, 1.0f) : 1.0f;
+		Params.AnchorLengthMin = float(FMath::Max(FMath::Min(AnchorRestLengthRange.X, AnchorRestLengthRange.Y), 0.0)) * LengthScale;
+		Params.AnchorLengthMax = float(FMath::Max(FMath::Max(AnchorRestLengthRange.X, AnchorRestLengthRange.Y), 0.0)) * LengthScale;
 		Params.AnchorReelIn = AnchorReelIn.GetRichCurveConst()->Eval(Since, 0.0f);
-		Params.FieldSwirlSpeed = SwirlSpeed;
-		Params.FieldOutwardSpeed = OutwardSpeed;
+		Params.FieldSwirlSpeed = SwirlSpeed * FieldPace;
+		// 往外那一份场（OutwardSpeed × OutwardRamp）：没有键时强度一直是 1；放开前不加。
+		const FRichCurve* OutwardCurve = Curves ? Curves->Forces.GetRichCurveConst(1) : OutwardRamp.GetRichCurveConst();
+		const float OutwardWeight = OutwardCurve->GetNumKeys() > 0 ? FMath::Clamp(OutwardCurve->Eval(At(Since), 0.0f), 0.0f, 1.0f) : 1.0f;
+		const float OutwardMax = Curves ? float(Curves->ForceSpeed.Y) : OutwardSpeed;
+		Params.FieldOutwardSpeed = bReleased ? FMath::Max(OutwardMax, 0.0f) * OutwardWeight * FieldPace : 0.0f;
 		Params.FieldBlend = (bReleased && FieldDrag > 0.0f) ? 1.0f - FMath::Exp(-FieldDrag * Params.SubstepDt) : 0.0f;
+		// Houdini attribwrangle3：布自己的边长按同一条 restlengthchange 胀缩（倍数在 shader 里逐约束算）。
+		const float ScaleMin = float(FMath::Max(FMath::Min(ClothRestScaleRange.X, ClothRestScaleRange.Y), 0.01));
+		const float ScaleMax = float(FMath::Max(FMath::Max(ClothRestScaleRange.X, ClothRestScaleRange.Y), 0.01));
+		Params.bClothRestScale = bReleased && (ScaleMin != 1.0f || ScaleMax != 1.0f);
+		Params.ClothRestScaleMin = ScaleMin;
+		Params.ClothRestScaleMax = ScaleMax;
+		Params.ClothRestScaleBlend = ClothRestScaleRampTime > 0.0f ? FMath::Clamp(Since / ClothRestScaleRampTime, 0.0f, 1.0f) : 1.0f;
 
 		// 宿主交了源位置：按每粒子的源与权重收成锚点（double 变换到 sim 空间，大世界坐标下不丢精度）。
 		// 5 万粒子单线程 ~0.6 ms（2026-10-28 实测）：分块并行，每块自己的包围盒最后取并集（与顺序无关，结果不变）。
@@ -606,9 +712,37 @@ bool UCSClothSimComponent::StepSimulation(float DeltaTime)
 			FBox AnchorBounds(ForceInit);
 			for (const FBox& Bounds : ChunkBounds) AnchorBounds += Bounds;
 			if (AnchorBounds.IsValid) LastAnchorWorldBounds = AnchorBounds;
+			if (bDebugCaptureAnchors) DebugAnchorTargets = Params.AnchorTargets;
 			bPendingAnchors = false;
 		}
 		Params.bExternalAnchors = bExternalAnchors;
+
+		// 收回段的旋涡绕竖轴转：轴过锚点包围盒的中心（动画角色），没有外部锚点时过宿主原点。
+		const FVector VortexCenter = (bExternalAnchors && LastAnchorWorldBounds.IsValid) ? LastAnchorWorldBounds.GetCenter() : Now[0].GetLocation();
+		Params.VortexCenter = FVector3f(VortexCenter - SimOrigin);
+		Params.VortexSense = VortexSense;
+		// 旋涡（bReturnVortexRealTime 时按实际时间、不乘效果时钟的走速）。
+		const bool bVortexRealTime = Curves ? Curves->bVortexRealTime : bReturnVortexRealTime;
+		const float VortexMax = Curves ? float(Curves->ForceSpeed.X) : ReturnVortexSpeed;
+		Params.ReturnVortexSpeed = FMath::Max(VortexMax, 0.0f) * (bVortexRealTime ? 1.0f : FieldPace);
+		// 旋涡的全局强度（ReturnVortexRamp）：没有键时 < 0，shader 按每一块的收回进度渐入。
+		const FRichCurve* VortexRamp = Curves ? Curves->Forces.GetRichCurveConst(0) : ReturnVortexRamp.GetRichCurveConst();
+		Params.ReturnVortexWeight = (bReleased && VortexRamp->GetNumKeys() > 0)
+			? FMath::Clamp(VortexRamp->Eval(At(bVortexRealTime ? RealSince : Since), 0.0f), 0.0f, 1.0f) : -1.0f;
+		// 下沉场（SinkSpeed × SinkRamp）：没有键时强度一直是 1；放开前不加。
+		const FRichCurve* SinkCurve = Curves ? Curves->Forces.GetRichCurveConst(2) : SinkRamp.GetRichCurveConst();
+		const float SinkWeight = SinkCurve->GetNumKeys() > 0
+			? FMath::Clamp(SinkCurve->Eval(At(Since), 0.0f), 0.0f, 1.0f) : 1.0f;
+		const float SinkMax = Curves ? float(Curves->ForceSpeed.Z) : SinkSpeed;
+		Params.SinkSpeed = bReleased ? FMath::Max(SinkMax, 0.0f) * SinkWeight * FieldPace : 0.0f;
+		// 近约束段（AnchorNearLength；资产里是 m）：没有键时不加；放开前不加。
+		const FRichCurve* NearLengthCurve = Curves ? Curves->Rope.GetRichCurveConst(2) : AnchorNearLength.GetRichCurveConst();
+		const float NearLengthUnit = Curves ? 100.0f : 1.0f;
+		Params.AnchorNearLength = (bReleased && NearLengthCurve->GetNumKeys() > 0)
+			? FMath::Max(NearLengthCurve->Eval(At(Since), 0.0f) * NearLengthUnit, 0.0f) : 0.0f;
+		Params.AnchorNearPush = FMath::Clamp(AnchorNearPush, 0.0f, 1.0f);
+		Params.AnchorNearCeiling = FMath::Max(AnchorNearCeiling, 0.0f);
+		Params.NearSwirlSpeed = FMath::Max(NearSwirlSpeed, 0.0f) * FieldPace;
 	}
 
 	FCSClothGpuStateRef State = GpuState;
@@ -650,6 +784,7 @@ void UCSClothSimComponent::ReleaseSimulation()
 	PinGroupRestBounds.Reset();
 	PinGroupReach.Reset();
 	RestPositionsCopy.Reset();
+	TriangleParticlesCopy.Reset();
 	PrevColliderShapes.Reset();
 	ParticleAnchorSources.Reset();
 	ParticleAnchorWeights.Reset();
@@ -669,6 +804,113 @@ bool UCSClothSimComponent::ReadbackParticlesSync(TArray<FVector4f>& OutWorldPosi
 		P = FVector4f(float(World.X), float(World.Y), float(World.Z), P.W);
 	}
 	return true;
+}
+
+bool UCSClothSimComponent::DebugWriteParticlesToFile(const FString& FilePath) const
+{
+	TArray<FVector4f> Particles;
+	if (!ReadbackParticlesSync(Particles)) return false;
+	TArray<float> Packed;
+	Packed.SetNumUninitialized(Particles.Num() * 3);
+	for (int32 Index = 0; Index < Particles.Num(); ++Index)
+	{
+		Packed[Index * 3 + 0] = Particles[Index].X;
+		Packed[Index * 3 + 1] = Particles[Index].Y;
+		Packed[Index * 3 + 2] = Particles[Index].Z;
+	}
+	const TArrayView64<const uint8> Bytes(reinterpret_cast<const uint8*>(Packed.GetData()), int64(Packed.Num()) * int64(sizeof(float)));
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+}
+
+bool UCSClothSimComponent::DebugWriteAnchorsToFile(const FString& FilePath)
+{
+	bDebugCaptureAnchors = true;
+	if (DebugAnchorTargets.Num() != RestPositionsCopy.Num() || DebugAnchorTargets.IsEmpty()) return false;
+	TArray<float> Packed;
+	Packed.SetNumUninitialized(DebugAnchorTargets.Num() * 3);
+	for (int32 Index = 0; Index < DebugAnchorTargets.Num(); ++Index)
+	{
+		const FVector World = FVector(DebugAnchorTargets[Index].X, DebugAnchorTargets[Index].Y, DebugAnchorTargets[Index].Z) + SimOrigin;
+		Packed[Index * 3 + 0] = float(World.X);
+		Packed[Index * 3 + 1] = float(World.Y);
+		Packed[Index * 3 + 2] = float(World.Z);
+	}
+	const TArrayView64<const uint8> Bytes(reinterpret_cast<const uint8*>(Packed.GetData()), int64(Packed.Num()) * int64(sizeof(float)));
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+}
+
+bool UCSClothSimComponent::DebugWriteParticleParamsToFile(const FString& FilePath) const
+{
+	TArray<FVector4f> AnchorParams;
+	TArray<FVector4f> FieldDirs;
+	if (!GpuState.IsValid() || !CSClothRender::ReadbackAnchorDataSync(GpuState, AnchorParams, FieldDirs)) return false;
+	TArray<FVector4f> Packed;
+	Packed.SetNumUninitialized(AnchorParams.Num() * 2);
+	for (int32 Index = 0; Index < AnchorParams.Num(); ++Index)
+	{
+		Packed[Index * 2 + 0] = AnchorParams[Index];
+		Packed[Index * 2 + 1] = FieldDirs[Index];
+	}
+	const TArrayView64<const uint8> Bytes(reinterpret_cast<const uint8*>(Packed.GetData()), int64(Packed.Num()) * int64(sizeof(FVector4f)));
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+}
+
+namespace
+{
+const FRuntimeFloatCurve* CSClothSimComponent_FindCurve(const UCSClothSimComponent* Component, FName CurveName)
+{
+	const FStructProperty* Property = CastField<FStructProperty>(UCSClothSimComponent::StaticClass()->FindPropertyByName(CurveName));
+	if (!Property || Property->Struct != FRuntimeFloatCurve::StaticStruct()) return nullptr;
+	return Property->ContainerPtrToValuePtr<FRuntimeFloatCurve>(Component);
+}
+}
+
+bool UCSClothSimComponent::DebugSetCurveKeys(FName CurveName, const TArray<FVector2D>& Keys)
+{
+	FRuntimeFloatCurve* Curve = const_cast<FRuntimeFloatCurve*>(CSClothSimComponent_FindCurve(this, CurveName));
+	if (!Curve) return false;
+	FRichCurve* Rich = Curve->GetRichCurve();
+	Rich->Reset();
+	for (const FVector2D& Key : Keys)
+	{
+		Rich->SetKeyInterpMode(Rich->AddKey(float(Key.X), float(Key.Y)), RCIM_Linear);
+	}
+	return true;
+}
+
+TArray<FVector2D> UCSClothSimComponent::DebugGetCurveKeys(FName CurveName) const
+{
+	TArray<FVector2D> Keys;
+	if (const FRuntimeFloatCurve* Curve = CSClothSimComponent_FindCurve(this, CurveName))
+	{
+		for (auto It = Curve->GetRichCurveConst()->GetKeyIterator(); It; ++It)
+		{
+			Keys.Add(FVector2D(It->Time, It->Value));
+		}
+	}
+	return Keys;
+}
+
+bool UCSClothSimComponent::DebugWriteGlueToFile(const FString& FilePath) const
+{
+	const TArrayView64<const uint8> Bytes(reinterpret_cast<const uint8*>(GlueRecordsCopy.GetData()),
+		int64(GlueRecordsCopy.Num()) * int64(sizeof(FUintVector4)));
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
+}
+
+float UCSClothSimComponent::GetEffectTimeSinceRelease() const
+{
+	if (!bReleased) return 0.0f;
+	const FRichCurve* Pace = CurveSet ? CurveSet->Pace.GetRichCurveConst() : EffectSpeed.GetRichCurveConst();
+	return Pace->GetNumKeys() > 0 ? float(EffectSinceRelease) : float(SimulatedTime - ReleaseTime);
+}
+
+bool UCSClothSimComponent::DebugWriteTrianglesToFile(const FString& FilePath) const
+{
+	if (TriangleParticlesCopy.Num() == 0) return false;
+	const TArrayView64<const uint8> Bytes(reinterpret_cast<const uint8*>(TriangleParticlesCopy.GetData()),
+		int64(TriangleParticlesCopy.Num()) * int64(sizeof(uint32)));
+	return FFileHelper::SaveArrayToFile(Bytes, *FilePath);
 }
 
 void UCSClothSimComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)

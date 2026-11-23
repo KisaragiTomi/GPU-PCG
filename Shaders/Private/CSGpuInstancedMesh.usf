@@ -50,7 +50,7 @@ RWBuffer<float4> RWVisTransforms;  // 3 per visible slot
 RWBuffer<float4> RWVisOrigins;     // 1 per visible slot
 RWBuffer<float4> RWVisLightmap;    // 1 per visible slot (always 0 — no baked lighting here)
 RWBuffer<float>  RWVisCustomData;  // CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS 个 / 可见槽
-// 「可见源行号」输出（CS_INSTANCE_CULL_OUTPUT_INDEX，InstanceCullingOptimization.md §5）：每个可见槽只写 4 字节的源行号，
+// 「可见源行号」输出（CS_INSTANCE_CULL_OUTPUT_INDEX，CSGpuInstancedMeshComponent.h）：每个可见槽只写 4 字节的源行号，
 // 上面四条可见属性缓冲整个不存在 —— 顶点着色器经这个行号直接读源实例行（CSGpuInstancedIndexedVertexFactory.ush）。
 RWBuffer<uint>   RWVisSourceIndices; // 1 per visible slot
 RWBuffer<uint>   RWLodCounters;    // 1 per LOD, compaction cursor

@@ -1,0 +1,800 @@
+// Air blocks on the GPU (CityEditGpu C2; CSCityAirLotsGpu.h has the rules, the layouts and the numbers).
+//
+// AIR_PASS (set by the C++) picks the entry, each with its own parameters:
+//  0 AirAnchorWriteCS: the anchors that came or went written into their slots.
+//  1 AirGridCountCS, 2 AirGridScanCS, 3 AirGridFillCS: boxes binned into a hashed grid (the plots and polygons in the way, the blocks that came
+//    through, or a run's own road stretches).
+//  4 AirCandidatesCS: a thread group an anchor: its line, then each of its slots on each side drawn and tried against the roads and the plots.
+//  5 AirResolveCS: a thread a block that came through: dropped where it meets one that goes before it, else listed for its tile with its terms
+//    summed into the tile's fingerprints.
+// Sums and counts only where threads meet, so that the order the atomics list things in never shows (the blocks are told apart by their ids).
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef AIR_PASS
+#define AIR_PASS 0
+#endif
+
+#define LOTS_FIELD_READS (AIR_PASS == 5)
+#include "CSCityLotsCommon.ush"
+
+// As CSCityAirLotsGpu.cpp; what it reads of the plots as CSCityLots.usf writes them.
+#define AIR_ANCHOR_STRIDE 5u
+#define AIR_BLOCK_STRIDE 6u
+#define AIR_OUT_HEAD 8u
+#define AIR_OUT_WORDS 28u
+#define AIR_SEGMENT_STRIDE 3u
+#define AIR_PIECE_STRIDE 7u
+#define AIR_POLYGON_STRIDE 5u
+#define AIR_MAX_VERTS 8u
+#define AIR_GRID_SIDE 256u
+#define AIR_GRID_BUCKETS 65536u
+#define AIR_MAX_POINTS 4096u
+#define AIR_MAX_SPAN 64
+#define AIR_MAX_VISITS 4096u
+#define AIR_KIND_LINE 1u
+#define AIR_ANCHOR_VALID 0x10000u
+#define AIR_SOURCE_OBSTACLES 0u
+#define AIR_SOURCE_BLOCKS 1u
+#define AIR_SOURCE_SEGMENTS 2u
+// The counters: blocks that came through (some past the capacity), those past it. Each grid's items past its capacity are counted apart
+// (AirGridStats: the obstacles', the blocks', a run's stretches').
+#define AIR_COUNT_BLOCKS 0u
+#define AIR_COUNT_BLOCKS_OVER 1u
+
+uint AirBucket(int2 Cell, uint Side)
+{
+	const int Mask = int(Side) - 1;
+	return uint(Cell.x & Mask) + uint(Cell.y & Mask) * Side;
+}
+
+float AirCross(float2 A, float2 B)
+{
+	return A.x * B.y - A.y * B.x;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 0: the anchors that came or went.
+// ---------------------------------------------------------------------------------------------------------------------
+#if AIR_PASS == 0
+
+StructuredBuffer<uint4> AirWrites;             // AIR_ANCHOR_STRIDE + 1 a write: (slot, 0, 0, 0), then the slot's rows
+RWStructuredBuffer<uint4> AirAnchorsRW;
+uint AirNumWrites;
+
+[numthreads(64, 1, 1)]
+void AirAnchorWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint W = DispatchThreadId.x;
+	if (W >= AirNumWrites) return;
+	const uint Row = W * (AIR_ANCHOR_STRIDE + 1u);
+	const uint Slot = AirWrites[Row].x;
+	for (uint R = 0u; R < AIR_ANCHOR_STRIDE; R++) AirAnchorsRW[Slot * AIR_ANCHOR_STRIDE + R] = AirWrites[Row + 1u + R];
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1-3: a grid of boxes.
+// ---------------------------------------------------------------------------------------------------------------------
+#if AIR_PASS == 1 || AIR_PASS == 3
+
+uint AirItemSource;
+uint AirNumItems;                              // the obstacles: the plots' pieces then the polygons; the blocks: the capacity; the stretches: slots
+uint AirNumPieceItems;
+StructuredBuffer<uint4> AirPieces;             // the plots' current set: AIR_PIECE_STRIDE a piece, three a plot
+StructuredBuffer<uint4> AirPolygons;           // AIR_POLYGON_STRIDE a polygon: (corners, 0, 0, 0), then eight corners
+StructuredBuffer<uint4> AirBlocksIn;           // AIR_BLOCK_STRIDE a block
+StructuredBuffer<uint4> AirSegments;           // AIR_SEGMENT_STRIDE a stretch: four corners, then (extra, flags, group)
+StructuredBuffer<uint> AirCountersIn;
+float AirInvCell;
+
+bool AirItemBox(uint Item, out float2 Min, out float2 Max)
+{
+	Min = float2(0.0, 0.0);
+	Max = float2(0.0, 0.0);
+	if (AirItemSource == AIR_SOURCE_BLOCKS)
+	{
+		if (Item >= min(AirCountersIn[AIR_COUNT_BLOCKS], AirNumItems)) return false;
+		const uint4 R4 = AirBlocksIn[Item * AIR_BLOCK_STRIDE + 4u];
+		const uint4 R5 = AirBlocksIn[Item * AIR_BLOCK_STRIDE + 5u];
+		Min = min(min(asfloat(R4.xy), asfloat(R4.zw)), min(asfloat(R5.xy), asfloat(R5.zw)));
+		Max = max(max(asfloat(R4.xy), asfloat(R4.zw)), max(asfloat(R5.xy), asfloat(R5.zw)));
+		return true;
+	}
+	if (AirItemSource == AIR_SOURCE_SEGMENTS)
+	{
+		const uint4 R0 = AirSegments[Item * AIR_SEGMENT_STRIDE];
+		const uint4 R1 = AirSegments[Item * AIR_SEGMENT_STRIDE + 1u];
+		const uint4 Head = AirSegments[Item * AIR_SEGMENT_STRIDE + 2u];
+		if ((Head.y & 1u) == 0u) return false;
+		Min = min(min(asfloat(R0.xy), asfloat(R0.zw)), min(asfloat(R1.xy), asfloat(R1.zw)));
+		Max = max(max(asfloat(R0.xy), asfloat(R0.zw)), max(asfloat(R1.xy), asfloat(R1.zw)));
+		return true;
+	}
+	if (Item < AirNumPieceItems)
+	{
+		const uint Row = Item * AIR_PIECE_STRIDE;
+		const uint Count = AirPieces[Row + 6u].z;
+		if (Count < 3u) return false;
+		const uint4 R0 = AirPieces[Row];
+		const uint4 R1 = AirPieces[Row + 1u];
+		Min = min(min(asfloat(R0.xy), asfloat(R0.zw)), asfloat(R1.xy));
+		Max = max(max(asfloat(R0.xy), asfloat(R0.zw)), asfloat(R1.xy));
+		if (Count > 3u)
+		{
+			Min = min(Min, asfloat(R1.zw));
+			Max = max(Max, asfloat(R1.zw));
+		}
+		return true;
+	}
+	const uint P = (Item - AirNumPieceItems) * AIR_POLYGON_STRIDE;
+	const uint Count = min(AirPolygons[P].x, AIR_MAX_VERTS);
+	if (Count < 3u) return false;
+	Min = float2(1.0e30, 1.0e30);
+	Max = float2(-1.0e30, -1.0e30);
+	for (uint V = 0u; V < Count; V++)
+	{
+		const uint4 Row = AirPolygons[P + 1u + V / 2u];
+		const float2 Q = (V & 1u) == 0u ? asfloat(Row.xy) : asfloat(Row.zw);
+		Min = min(Min, Q);
+		Max = max(Max, Q);
+	}
+	return true;
+}
+
+// The cells a box takes, AIR_MAX_SPAN each way at most (2 km of 32 m cells).
+void AirCellsOf(float2 Min, float2 Max, out int2 First, out int2 Last)
+{
+	First = int2(floor(Min * AirInvCell));
+	Last = min(int2(floor(Max * AirInvCell)), First + int2(AIR_MAX_SPAN - 1, AIR_MAX_SPAN - 1));
+}
+
+#endif
+
+#if AIR_PASS == 1
+
+RWStructuredBuffer<uint> AirGridCounts;
+
+[numthreads(64, 1, 1)]
+void AirGridCountCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Item = DispatchThreadId.x;
+	if (Item >= AirNumItems) return;
+	float2 Min, Max;
+	if (!AirItemBox(Item, Min, Max)) return;
+	int2 First, Last;
+	AirCellsOf(Min, Max, First, Last);
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++) InterlockedAdd(AirGridCounts[AirBucket(int2(X, Y), AIR_GRID_SIDE)], 1u);
+	}
+}
+
+#endif
+
+#if AIR_PASS == 2
+
+StructuredBuffer<uint> AirGridCountsIn;
+RWStructuredBuffer<uint> AirGridOffsetsRW;     // AIR_GRID_BUCKETS + 1: where each bucket's items start, then the end of the last
+
+groupshared uint GsPartial[1024];
+
+// One group: each thread sums 64 buckets, the group scans the sums, each thread writes its buckets' offsets.
+[numthreads(1024, 1, 1)]
+void AirGridScanCS(uint Thread : SV_GroupIndex)
+{
+	const uint Per = AIR_GRID_BUCKETS / 1024u;
+	uint Sum = 0u;
+	for (uint I = 0u; I < Per; I++) Sum += AirGridCountsIn[Thread * Per + I];
+	GsPartial[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < 1024u; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? GsPartial[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsPartial[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint Run = GsPartial[Thread] - Sum;
+	for (uint J = 0u; J < Per; J++)
+	{
+		AirGridOffsetsRW[Thread * Per + J] = Run;
+		Run += AirGridCountsIn[Thread * Per + J];
+	}
+	if (Thread == 1023u) AirGridOffsetsRW[AIR_GRID_BUCKETS] = Run;
+}
+
+#endif
+
+#if AIR_PASS == 3
+
+StructuredBuffer<uint> AirGridOffsets;
+RWStructuredBuffer<uint> AirGridCursor;
+RWStructuredBuffer<uint> AirGridItemsRW;
+uint AirGridCapacity;
+RWStructuredBuffer<uint> AirGridStats;
+uint AirOverIndex;
+
+[numthreads(64, 1, 1)]
+void AirGridFillCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Item = DispatchThreadId.x;
+	if (Item >= AirNumItems) return;
+	float2 Min, Max;
+	if (!AirItemBox(Item, Min, Max)) return;
+	int2 First, Last;
+	AirCellsOf(Min, Max, First, Last);
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = AirBucket(int2(X, Y), AIR_GRID_SIDE);
+			uint Index;
+			InterlockedAdd(AirGridCursor[Bucket], 1u, Index);
+			const uint At = AirGridOffsets[Bucket] + Index;
+			if (At < AirGridCapacity) AirGridItemsRW[At] = Item;
+			else InterlockedAdd(AirGridStats[AirOverIndex], 1u);
+		}
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shared by 4 and 5: polygons meeting.
+// ---------------------------------------------------------------------------------------------------------------------
+#if AIR_PASS == 4 || AIR_PASS == 5
+
+// Whether two convex polygons overlap (CSCity::Overlap's rule: touching, within 1e-3 cm, is not overlapping).
+bool AirOverlap(float2 A[AIR_MAX_VERTS], uint NA, float2 B[AIR_MAX_VERTS], uint NB)
+{
+	[loop] for (uint Side = 0u; Side < 2u; Side++)
+	{
+		const uint N = Side == 0u ? NA : NB;
+		[loop] for (uint I = 0u; I < N; I++)
+		{
+			const float2 P = Side == 0u ? A[I] : B[I];
+			const float2 Q = Side == 0u ? A[I + 1u == N ? 0u : I + 1u] : B[I + 1u == N ? 0u : I + 1u];
+			const float2 Edge = Q - P;
+			if (dot(Edge, Edge) < 1e-12) continue;
+			const float2 Axis = normalize(float2(-Edge.y, Edge.x));
+			float2 RA = float2(1.0e30, -1.0e30);
+			float2 RB = float2(1.0e30, -1.0e30);
+			for (uint J = 0u; J < NA; J++)
+			{
+				const float D = dot(A[J], Axis);
+				RA = float2(min(RA.x, D), max(RA.y, D));
+			}
+			for (uint K = 0u; K < NB; K++)
+			{
+				const float D = dot(B[K], Axis);
+				RB = float2(min(RB.x, D), max(RB.y, D));
+			}
+			if (RA.y <= RB.x + 1e-3 || RB.y <= RA.x + 1e-3) return false;
+		}
+	}
+	return true;
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4: an anchor's slots.
+// ---------------------------------------------------------------------------------------------------------------------
+#if AIR_PASS == 4
+
+StructuredBuffer<uint4> AirAnchors;            // AIR_ANCHOR_STRIDE a slot (CSCityAirLotsGpu.cpp's AirAnchorRows)
+StructuredBuffer<uint4> AirAnchorList;         // an anchor a group: its slot, where its points go, how many at most, how many blocks at most
+StructuredBuffer<float4> AirLinePoints;        // a run's lines, as its anchors of AIR_KIND_LINE name them
+RWStructuredBuffer<float4> AirPointsRW;        // each listed anchor's points: xyz, its length along to there
+uint AirNumAnchors;
+uint AirGroupsX;
+StructuredBuffer<uint4> AirSegments;           // the roads' stretches (CSCityLotsGpu.cpp's PutRoad), the grid they are binned in
+StructuredBuffer<uint> AirBandOffsets;
+StructuredBuffer<uint> AirBandItems;
+uint AirBandSide;
+float AirBandInvCell;
+StructuredBuffer<uint4> AirPieces;             // what is in the way, binned (1-3)
+StructuredBuffer<uint4> AirPolygons;
+uint AirNumPieceItems;
+StructuredBuffer<uint> AirObstacleOffsets;
+StructuredBuffer<uint> AirObstacleItems;
+float AirInvCell;
+float4 AirSizes;                               // Frontage, Gap, Chance, CentreGap
+float4 AirSizes2;                              // Embed, JunctionMargin, Bay, Storey
+int4 AirCounts;                                // least and most bays along, least and most bays deep
+int4 AirCounts2;                               // least and most storeys, least and most first storey
+uint AirSeed;
+float4 AirTileFrame;                           // as LotsTileFrame: the tile frame at the origin, and along x
+float4 AirTileFrame2;                          // along y, 1 / the tile's side
+RWStructuredBuffer<uint4> AirBlocksRW;
+RWStructuredBuffer<uint> AirCounters;
+uint AirCapacity;
+
+groupshared float GsLength;
+
+uint AirDraw(uint2 Id, uint K)
+{
+	return LotsHash(LotsHash(Id.x ^ AirSeed) ^ (Id.y + K * 0x9E3779B9u));
+}
+
+// 0..1 (24 bits).
+float AirUnit(uint2 Id, uint K)
+{
+	return float(AirDraw(Id, K) >> 8u) * (1.0 / 16777216.0);
+}
+
+// Lo..Hi, both included.
+int AirRange(uint2 Id, uint K, int Lo, int Hi)
+{
+	if (Hi <= Lo) return Lo;
+	return min(Lo + int(AirUnit(Id, K) * float(Hi - Lo + 1)), Hi);
+}
+
+// The first of an anchor's points at or past S along it (the second at least, the last at most), and S's point between it and the one
+// before.
+float3 AirPointAt(uint Off, uint Count, float S)
+{
+	uint Lo = 1u;
+	uint Hi = Count - 1u;
+	[loop] for (uint Step = 0u; Step < 16u && Lo < Hi; Step++)
+	{
+		const uint Mid = (Lo + Hi) >> 1u;
+		if (AirPointsRW[Off + Mid].w < S) Lo = Mid + 1u;
+		else Hi = Mid;
+	}
+	const float4 A = AirPointsRW[Off + Lo - 1u];
+	const float4 B = AirPointsRW[Off + Lo];
+	const float Span = B.w - A.w;
+	return lerp(A.xyz, B.xyz, Span > 1e-6 ? saturate((S - A.w) / Span) : 0.0);
+}
+
+// The road's highest between S0 and S1 along it.
+float AirHighest(uint Off, uint Count, float S0, float S1)
+{
+	float Top = max(AirPointAt(Off, Count, S0).z, AirPointAt(Off, Count, S1).z);
+	uint Lo = 0u;
+	uint Hi = Count;
+	[loop] for (uint Step = 0u; Step < 16u && Lo < Hi; Step++)
+	{
+		const uint Mid = (Lo + Hi) >> 1u;
+		if (AirPointsRW[Off + Mid].w <= S0) Lo = Mid + 1u;
+		else Hi = Mid;
+	}
+	[loop] for (uint I = Lo; I < Count; I++)
+	{
+		const float4 P = AirPointsRW[Off + I];
+		if (P.w >= S1) break;
+		Top = max(Top, P.z);
+	}
+	return Top;
+}
+
+float AirPointSegment(float2 P, float2 A, float2 B)
+{
+	const float2 AB = B - A;
+	const float T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1e-8));
+	return length(P - (A + AB * T));
+}
+
+bool AirInside(float2 Q[AIR_MAX_VERTS], float2 P)
+{
+	for (uint I = 0u; I < 4u; I++) if (AirCross(Q[(I + 1u) & 3u] - Q[I], P - Q[I]) < 0.0) return false;
+	return true;
+}
+
+// How far segment AB comes from a counter-clockwise rectangle (0: it meets it).
+float AirRectSegment(float2 Q[AIR_MAX_VERTS], float2 A, float2 B)
+{
+	if (AirInside(Q, A) || AirInside(Q, B)) return 0.0;
+	float Near = 1.0e30;
+	for (uint I = 0u; I < 4u; I++)
+	{
+		const float2 C = Q[I];
+		const float2 E = Q[(I + 1u) & 3u];
+		const float D1 = AirCross(B - A, C - A);
+		const float D2 = AirCross(B - A, E - A);
+		const float D3 = AirCross(E - C, A - C);
+		const float D4 = AirCross(E - C, B - C);
+		if (D1 * D2 <= 0.0 && D3 * D4 <= 0.0) return 0.0;
+		Near = min(Near, min(AirPointSegment(C, A, B), min(AirPointSegment(A, C, E), AirPointSegment(B, C, E))));
+	}
+	return Near;
+}
+
+// Whether a road not of the anchor's own (Mine) comes within its half width and Margin of the block (the junctions and cross streets).
+bool AirNearRoad(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine, float Margin)
+{
+	const float2 QMin = Min - Margin;
+	const float2 QMax = Max + Margin;
+	const int2 CellMin = int2(floor(QMin * AirBandInvCell));
+	const int2 CellMax = min(int2(floor(QMax * AirBandInvCell)), CellMin + int2(7, 7));
+	uint Visits = 0u;
+	[loop] for (int Y = CellMin.y; Y <= CellMax.y; Y++)
+	{
+		[loop] for (int X = CellMin.x; X <= CellMax.x; X++)
+		{
+			const int2 Cell = int2(X, Y);
+			const uint Bucket = AirBucket(Cell, AirBandSide);
+			const uint First = AirBandOffsets[Bucket];
+			const uint Last = AirBandOffsets[Bucket + 1u];
+			[loop] for (uint J = First; J < Last && Visits < AIR_MAX_VISITS; J++)
+			{
+				Visits++;
+				const uint Slot = AirBandItems[J];
+				const uint4 R0 = AirSegments[Slot * AIR_SEGMENT_STRIDE];
+				const uint4 R1 = AirSegments[Slot * AIR_SEGMENT_STRIDE + 1u];
+				const uint4 Head = AirSegments[Slot * AIR_SEGMENT_STRIDE + 2u];
+				if ((Head.y & 1u) == 0u || (Head.z == Mine.x && Head.w == Mine.y)) continue;
+				const float2 P0 = asfloat(R0.xy);
+				const float2 P1 = asfloat(R0.zw);
+				const float2 P2 = asfloat(R1.xy);
+				const float2 P3 = asfloat(R1.zw);
+				const float2 SMin = min(min(P0, P1), min(P2, P3));
+				const float2 SMax = max(max(P0, P1), max(P2, P3));
+				const int2 OMin = int2(floor(SMin * AirBandInvCell));
+				const int2 OMax = int2(floor(SMax * AirBandInvCell));
+				// Another cell's in this bucket, or seen already at the first cell the two share.
+				if (any(Cell < OMin) || any(Cell > OMax) || any(Cell != max(OMin, CellMin))) continue;
+				if (any(SMax < QMin) || any(SMin > QMax)) continue;
+				// The stretch's line and the road's half width: its box is the line grown by the half width and half the setback (Head.x) every way.
+				const float Reach = 0.5 * length(P3 - P0);
+				const float2 Along = normalize(P1 - P0);
+				const float2 A = 0.5 * (P0 + P3) + Along * Reach;
+				const float2 B = 0.5 * (P1 + P2) - Along * Reach;
+				if (AirRectSegment(Q, A, B) < Reach - asfloat(Head.x) + Margin) return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Whether a plot or a polygon in the way overlaps Open (the block's part in front of the building line).
+bool AirHitsObstacle(float2 Open[AIR_MAX_VERTS])
+{
+	const float2 Min = min(min(Open[0], Open[1]), min(Open[2], Open[3]));
+	const float2 Max = max(max(Open[0], Open[1]), max(Open[2], Open[3]));
+	const int2 CellMin = int2(floor(Min * AirInvCell));
+	const int2 CellMax = min(int2(floor(Max * AirInvCell)), CellMin + int2(7, 7));
+	uint Visits = 0u;
+	[loop] for (int Y = CellMin.y; Y <= CellMax.y; Y++)
+	{
+		[loop] for (int X = CellMin.x; X <= CellMax.x; X++)
+		{
+			const int2 Cell = int2(X, Y);
+			const uint Bucket = AirBucket(Cell, AIR_GRID_SIDE);
+			const uint First = AirObstacleOffsets[Bucket];
+			const uint Last = AirObstacleOffsets[Bucket + 1u];
+			[loop] for (uint J = First; J < Last && Visits < AIR_MAX_VISITS; J++)
+			{
+				Visits++;
+				const uint Item = AirObstacleItems[J];
+				float2 P[AIR_MAX_VERTS];
+				for (uint Z = 0u; Z < AIR_MAX_VERTS; Z++) P[Z] = float2(0.0, 0.0);
+				uint Count = 0u;
+				if (Item < AirNumPieceItems)
+				{
+					const uint Row = Item * AIR_PIECE_STRIDE;
+					Count = min(AirPieces[Row + 6u].z, 4u);
+					const uint4 R0 = AirPieces[Row];
+					const uint4 R1 = AirPieces[Row + 1u];
+					P[0] = asfloat(R0.xy);
+					P[1] = asfloat(R0.zw);
+					P[2] = asfloat(R1.xy);
+					P[3] = asfloat(R1.zw);
+				}
+				else
+				{
+					const uint Row = (Item - AirNumPieceItems) * AIR_POLYGON_STRIDE;
+					Count = min(AirPolygons[Row].x, AIR_MAX_VERTS);
+					for (uint V = 0u; V < AIR_MAX_VERTS; V += 2u)
+					{
+						const uint4 Pair = AirPolygons[Row + 1u + V / 2u];
+						P[V] = asfloat(Pair.xy);
+						P[V + 1u] = asfloat(Pair.zw);
+					}
+				}
+				if (Count < 3u) continue;
+				float2 OMin = P[0];
+				float2 OMax = P[0];
+				for (uint V = 1u; V < Count; V++)
+				{
+					OMin = min(OMin, P[V]);
+					OMax = max(OMax, P[V]);
+				}
+				const int2 CMin = int2(floor(OMin * AirInvCell));
+				const int2 CMax = int2(floor(OMax * AirInvCell));
+				if (any(Cell < CMin) || any(Cell > CMax) || any(Cell != max(CMin, CellMin))) continue;
+				if (any(OMax < Min) || any(OMin > Max)) continue;
+				if (AirOverlap(Open, 4u, P, Count)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+// The block's corners, counter-clockwise: Near..Far out from the line, Half either way along it.
+void AirRect(float2 Middle, float2 Along, float2 Outward, float Half, float Near, float Far, out float2 Q[AIR_MAX_VERTS])
+{
+	const float2 C0 = Middle - Along * Half + Outward * Near;
+	const float2 C1 = Middle + Along * Half + Outward * Near;
+	const float2 C2 = Middle + Along * Half + Outward * Far;
+	const float2 C3 = Middle - Along * Half + Outward * Far;
+	const bool bTurn = AirCross(C1 - C0, C2 - C1) >= 0.0;
+	Q[0] = C0;
+	Q[1] = bTurn ? C1 : C3;
+	Q[2] = C2;
+	Q[3] = bTurn ? C3 : C1;
+	for (uint I = 4u; I < AIR_MAX_VERTS; I++) Q[I] = C0;
+}
+
+int2 AirTileOf(float2 P)
+{
+	const float2 Local = AirTileFrame.xy + AirTileFrame.zw * P.x + AirTileFrame2.xy * P.y;
+	return int2(floor(Local.x * AirTileFrame2.z), floor(-Local.y * AirTileFrame2.z));
+}
+
+[numthreads(64, 1, 1)]
+void AirCandidatesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint L = GroupId.y * AirGroupsX + GroupId.x;
+	if (L >= AirNumAnchors) return;
+	const uint4 Listed = AirAnchorList[L];
+	const uint Base = Listed.x * AIR_ANCHOR_STRIDE;
+	const uint Off = Listed.y;
+	const uint4 A0 = AirAnchors[Base];
+	const uint4 A1 = AirAnchors[Base + 1u];
+	const uint4 A2 = AirAnchors[Base + 2u];
+	const uint4 A3 = AirAnchors[Base + 3u];
+	const uint4 A4 = AirAnchors[Base + 4u];
+	const bool bLine = ((A1.z >> 8u) & 0xFFu) == AIR_KIND_LINE;
+	const uint Count = min(min(bLine ? A1.w : A1.w + 1u, Listed.z), AIR_MAX_POINTS);
+	if ((A1.z & AIR_ANCHOR_VALID) == 0u || Count < 2u) return;
+
+	// Its points (a curve's at even steps of its parameter, as CSRoadNetworkActor_Sample has them), then its length along to each.
+	const float3 CA = asfloat(A2.xyz);
+	const float3 CB = float3(asfloat(A2.w), asfloat(A3.xy));
+	const float3 CC = float3(asfloat(A3.zw), asfloat(A4.x));
+	const float3 CD = asfloat(A4.yzw);
+	[loop] for (uint I = Thread; I < Count; I += 64u)
+	{
+		float3 P;
+		if (bLine) P = AirLinePoints[A2.x + I].xyz;
+		else
+		{
+			const float T = float(I) / float(Count - 1u);
+			const float U = 1.0 - T;
+			P = CA * (U * U * U) + CB * (3.0 * U * U * T) + CC * (3.0 * U * T * T) + CD * (T * T * T);
+		}
+		AirPointsRW[Off + I] = float4(P, 0.0);
+	}
+	AllMemoryBarrierWithGroupSync();
+	if (Thread == 0u)
+	{
+		float S = 0.0;
+		float2 Prev = AirPointsRW[Off].xy;
+		[loop] for (uint I = 1u; I < Count; I++)
+		{
+			const float4 Q = AirPointsRW[Off + I];
+			S += distance(Prev, Q.xy);
+			Prev = Q.xy;
+			AirPointsRW[Off + I] = float4(Q.xyz, S);
+		}
+		GsLength = S;
+	}
+	AllMemoryBarrierWithGroupSync();
+
+	const float Frontage = AirSizes.x;
+	const float Gap = AirSizes.y;
+	const float Bay = AirSizes2.z;
+	if (Frontage <= Gap || Bay <= 0.0 || AirSizes.z <= 0.0) return;
+	// From the road's middle: its building line, and the back of a block a little behind it.
+	const float BuildingLine = asfloat(A1.x) + asfloat(A1.y);
+	const float Back = BuildingLine + AirSizes2.x;
+	const int MostDepth = min(AirCounts.w, int(floor((Back - 0.5 * AirSizes.w) / Bay + 1e-4)));
+	if (MostDepth < 1) return;
+	const int MostBays = int(floor((Frontage - Gap) / Bay + 1e-4));
+	const uint Slots = min(uint(max(floor(GsLength / Frontage), 0.0)), Listed.w / 2u);
+	const uint Sides = A1.z & 3u;
+	const uint2 AnchorId = A0.xy;
+	// Its own road's parts are no junction.
+	const uint2 Mine = all(A0.zw == 0u) ? AnchorId : A0.zw;
+	[loop] for (uint C = Thread; C < Slots * 2u; C += 64u)
+	{
+		const uint Slot = C >> 1u;
+		const bool bRight = (C & 1u) == 0u;
+		if ((Sides & (bRight ? 1u : 2u)) == 0u) continue;
+		const uint2 Id = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_AIR), AnchorId.x), AnchorId.y), Slot * 2u + (bRight ? 1u : 0u));
+		if (AirUnit(Id, 0u) >= AirSizes.z) continue;
+		const int Bays = min(AirRange(Id, 1u, AirCounts.x, AirCounts.y), MostBays);
+		if (Bays < 1) continue;
+		const int DepthBays = AirRange(Id, 2u, min(AirCounts.z, MostDepth), MostDepth);
+		const float Width = float(Bays) * Bay;
+		const float Depth = float(DepthBays) * Bay;
+		// Centred in its slot; on a curve the chord between its ends gives its way.
+		const float S0 = float(Slot) * Frontage + 0.5 * (Frontage - Width);
+		const float S1 = S0 + Width;
+		const float2 PA = AirPointAt(Off, Count, S0).xy;
+		const float2 PB = AirPointAt(Off, Count, S1).xy;
+		if (dot(PB - PA, PB - PA) < 1e-6) continue;
+		const float2 Along = normalize(PB - PA);
+		const float2 Middle = AirPointAt(Off, Count, 0.5 * (S0 + S1)).xy;
+		const float2 Outward = float2(-Along.y, Along.x) * (bRight ? 1.0 : -1.0);
+		const float Front = Back - Depth;
+		float2 Q[AIR_MAX_VERTS];
+		AirRect(Middle, Along, Outward, 0.5 * Width, Front, Back, Q);
+		const float2 Min = min(min(Q[0], Q[1]), min(Q[2], Q[3]));
+		const float2 Max = max(max(Q[0], Q[1]), max(Q[2], Q[3]));
+		if (AirNearRoad(Q, Min, Max, Mine, AirSizes2.y)) continue;
+		// Clear of what stands in front of the building line (its embed behind it is meant to go into what stands there).
+		float2 Open[AIR_MAX_VERTS];
+		AirRect(Middle, Along, Outward, 0.5 * Width, Front, max(Front + 1.0, BuildingLine - 10.0), Open);
+		if (AirHitsObstacle(Open)) continue;
+		uint Index;
+		InterlockedAdd(AirCounters[AIR_COUNT_BLOCKS], 1u, Index);
+		if (Index >= AirCapacity)
+		{
+			InterlockedAdd(AirCounters[AIR_COUNT_BLOCKS_OVER], 1u);
+			continue;
+		}
+		const float2 Foot = Middle + Outward * (0.5 * (Front + Back));
+		const float Height = float(AirRange(Id, 3u, AirCounts2.x, AirCounts2.y)) * AirSizes2.w;
+		const int FirstStorey = AirRange(Id, 4u, AirCounts2.z, AirCounts2.w);
+		const uint Row = Index * AIR_BLOCK_STRIDE;
+		AirBlocksRW[Row] = uint4(Id, AnchorId);
+		AirBlocksRW[Row + 1u] = uint4(Slot * 2u + (bRight ? 0u : 1u), uint(FirstStorey), asuint(AirTileOf(Foot)));
+		AirBlocksRW[Row + 2u] = uint4(asuint(Foot), asuint(AirHighest(Off, Count, S0, S1)), asuint(Width));
+		AirBlocksRW[Row + 3u] = uint4(asuint(-Outward), asuint(Depth), asuint(Height));
+		AirBlocksRW[Row + 4u] = uint4(asuint(Q[0]), asuint(Q[1]));
+		AirBlocksRW[Row + 5u] = uint4(asuint(Q[2]), asuint(Q[3]));
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5: the blocks that came through, one against another.
+// ---------------------------------------------------------------------------------------------------------------------
+#if AIR_PASS == 5
+
+StructuredBuffer<uint4> AirBlocks;
+StructuredBuffer<uint> AirCountersIn;
+StructuredBuffer<uint> AirGridStatsIn;
+uint AirCapacity;
+StructuredBuffer<uint> AirBlockOffsets;        // the blocks binned (1-3)
+StructuredBuffer<uint> AirBlockItems;
+float AirInvCell;
+StructuredBuffer<uint4> AirTileTable;          // the candidate tiles: (x, y, candidate + 1, 0), open addressing
+uint AirTileMask;
+uint AirTilesOn;
+RWStructuredBuffer<uint> AirOut;               // AIR_OUT_HEAD words, then AIR_OUT_WORDS a block listed: (candidate, 0, 0, 0), its rows
+uint AirOutCapacity;
+RWStructuredBuffer<uint> AirPrints;            // the scan's fingerprints, summed into (CSCityGpuDirty.h): AirPrintStride words a candidate
+uint AirPrintStride;
+uint AirPrintsOn;
+
+// Whether block J goes before block I: the lower anchor id, then the lower slot, the right side before the left (as the CPU's layout went).
+bool AirBefore(uint4 J0, uint4 J1, uint4 I0, uint4 I1)
+{
+	if (J0.w != I0.w) return J0.w < I0.w;
+	if (J0.z != I0.z) return J0.z < I0.z;
+	return J1.x < I1.x;
+}
+
+void AirLoadRect(uint Block, out float2 Q[AIR_MAX_VERTS])
+{
+	const uint4 R4 = AirBlocks[Block * AIR_BLOCK_STRIDE + 4u];
+	const uint4 R5 = AirBlocks[Block * AIR_BLOCK_STRIDE + 5u];
+	Q[0] = asfloat(R4.xy);
+	Q[1] = asfloat(R4.zw);
+	Q[2] = asfloat(R5.xy);
+	Q[3] = asfloat(R5.zw);
+	for (uint I = 4u; I < AIR_MAX_VERTS; I++) Q[I] = Q[0];
+}
+
+[numthreads(64, 1, 1)]
+void AirResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	const uint Count = min(AirCountersIn[AIR_COUNT_BLOCKS], AirCapacity);
+	if (I == 0u)
+	{
+		AirOut[2] = AirCountersIn[AIR_COUNT_BLOCKS];
+		AirOut[3] = AirCountersIn[AIR_COUNT_BLOCKS_OVER];
+		AirOut[4] = AirGridStatsIn[0];
+		AirOut[5] = AirGridStatsIn[1];
+		AirOut[6] = AirGridStatsIn[2];
+	}
+	if (I >= Count) return;
+	const uint4 I0 = AirBlocks[I * AIR_BLOCK_STRIDE];
+	const uint4 I1 = AirBlocks[I * AIR_BLOCK_STRIDE + 1u];
+	float2 Q[AIR_MAX_VERTS];
+	AirLoadRect(I, Q);
+	const float2 Min = min(min(Q[0], Q[1]), min(Q[2], Q[3]));
+	const float2 Max = max(max(Q[0], Q[1]), max(Q[2], Q[3]));
+	const int2 CellMin = int2(floor(Min * AirInvCell));
+	const int2 CellMax = min(int2(floor(Max * AirInvCell)), CellMin + int2(7, 7));
+	uint Visits = 0u;
+	[loop] for (int Y = CellMin.y; Y <= CellMax.y; Y++)
+	{
+		[loop] for (int X = CellMin.x; X <= CellMax.x; X++)
+		{
+			const int2 Cell = int2(X, Y);
+			const uint Bucket = AirBucket(Cell, AIR_GRID_SIDE);
+			const uint First = AirBlockOffsets[Bucket];
+			const uint Last = AirBlockOffsets[Bucket + 1u];
+			[loop] for (uint K = First; K < Last && Visits < AIR_MAX_VISITS; K++)
+			{
+				Visits++;
+				const uint J = AirBlockItems[K];
+				if (J == I || J >= Count) continue;
+				const uint4 J0 = AirBlocks[J * AIR_BLOCK_STRIDE];
+				const uint4 J1 = AirBlocks[J * AIR_BLOCK_STRIDE + 1u];
+				if (!AirBefore(J0, J1, I0, I1)) continue;
+				float2 P[AIR_MAX_VERTS];
+				AirLoadRect(J, P);
+				const float2 PMin = min(min(P[0], P[1]), min(P[2], P[3]));
+				const float2 PMax = max(max(P[0], P[1]), max(P[2], P[3]));
+				const int2 OMin = int2(floor(PMin * AirInvCell));
+				const int2 OMax = int2(floor(PMax * AirInvCell));
+				if (any(Cell < OMin) || any(Cell > OMax) || any(Cell != max(OMin, CellMin))) continue;
+				if (any(PMax < Min) || any(PMin > Max)) continue;
+				// One that goes before it meets it: it goes (whether that one stays or not, so that the answer never hangs on one further off).
+				if (AirOverlap(Q, 4u, P, 4u)) return;
+			}
+		}
+	}
+	// Its tile's candidate (a tile not asked about: not listed).
+	uint Candidate = 0u;
+	if (AirTilesOn != 0u)
+	{
+		const int2 Tile = asint(I1.zw);
+		uint Probe = (uint(Tile.x) * 73856093u ^ uint(Tile.y) * 19349663u) & AirTileMask;
+		bool bFound = false;
+		[loop] for (uint Step = 0u; Step <= AirTileMask; Step++)
+		{
+			const uint4 Entry = AirTileTable[Probe];
+			if (Entry.z == 0u) break;
+			if (asint(Entry.x) == Tile.x && asint(Entry.y) == Tile.y)
+			{
+				Candidate = Entry.z - 1u;
+				bFound = true;
+				break;
+			}
+			Probe = (Probe + 1u) & AirTileMask;
+		}
+		if (!bFound) return;
+	}
+	uint Index;
+	InterlockedAdd(AirOut[0], 1u, Index);
+	if (Index >= AirOutCapacity)
+	{
+		InterlockedAdd(AirOut[1], 1u);
+		return;
+	}
+	const uint Word = AIR_OUT_HEAD + Index * AIR_OUT_WORDS;
+	AirOut[Word] = Candidate;
+	AirOut[Word + 1u] = 0u;
+	AirOut[Word + 2u] = 0u;
+	AirOut[Word + 3u] = 0u;
+	uint2 H = LotsStart(LOTS_SALT_AIR);
+	for (uint R = 0u; R < AIR_BLOCK_STRIDE; R++)
+	{
+		const uint4 Row = AirBlocks[I * AIR_BLOCK_STRIDE + R];
+		AirOut[Word + 4u + R * 4u] = Row.x;
+		AirOut[Word + 5u + R * 4u] = Row.y;
+		AirOut[Word + 6u + R * 4u] = Row.z;
+		AirOut[Word + 7u + R * 4u] = Row.w;
+		H = LotsMix4(H, Row);
+	}
+	if (AirPrintsOn == 0u) return;
+	// Into its tile's lots lane; the field's cells over it (its style's vote) into the field's lane.
+	const uint2 Field = LotsFieldTerms(Min, Max);
+	InterlockedAdd(AirPrints[Candidate * AirPrintStride], H.x);
+	InterlockedAdd(AirPrints[Candidate * AirPrintStride + 1u], H.y);
+	InterlockedAdd(AirPrints[Candidate * AirPrintStride + 2u], Field.x);
+	InterlockedAdd(AirPrints[Candidate * AirPrintStride + 3u], Field.y);
+}
+
+#endif

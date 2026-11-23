@@ -8,7 +8,7 @@
 与已有文档的分工：
 
 - [代码冗余与空指针检查审查](Review_CodeRedundancy.md) 管死代码 / 重复代码（2026-08 旧审计的 `csg-*`、`gse-*` 等遗留编号已于 2026-11-05 并入其第八节）。本文只在和结构有关时引用其编号，不重复列条目。
-- [Tiny Glade 结构审查](TinyGlade/Review_Structure.md) 管 TG 编排层内部（actor 生命周期、基类上提）。本文只管 TG 在模块里的位置。
+- [Tiny Glade 结构审查](TinyGlade/index.md) 管 TG 编排层内部（actor 生命周期、基类上提）。本文只管 TG 在模块里的位置。
 
 本文条目编号：`repo-*` 仓库与同步、`plug-*` 插件描述文件、`src-*` 源码与模块、`shd-*` 着色器、`doc-*` 文档、`scr-*` 脚本、`cnt-*` Content。
 
@@ -101,7 +101,7 @@ L0  基础             18 文件  ≈4.5k 行  CSHelper（ComputeShaderGenerateH
 | `src-1c` | L0 → L3 | `ComputeShaderBasicFunction.cpp` → MeshFill / Cliff / RangeGenerator 三个头 | `GenerateMapCliff` 等生成器级 BP 函数 | 移到 Scatter 的函数库；`GenerateMapCliff` 被 `UEW_CliffGenerate` 引用，要配 `FunctionRedirects` |
 | `src-1d` | L1 → L2/L3 | `CSMeshOps.h/.cpp` → `ComputeShaderMeshGenerator.h`、`ComputeShaderMeshBoolean.h`、`CSBoxSceneCollection.h` | `MakeGeneratorBoxSceneOptions`、`ApplyMeshBoolean`、`ApplyMeshArrangement` | 场景抽取入口移到 L2、布尔入口移到 L3；按字节搜索 Content 未发现这三个函数的引用 |
 | `src-1e` | L1 → L4 | `CSMeshOps.cpp` → `CSGroundShaperField.h` | `DisplaceGroundShapers` 的参数布局 | 它不是 UFUNCTION，直接移到 TinyGlade 侧（如 `UCSGroundOps`），BP 无感 |
-| `src-1f` | L3 → L4 | `GeometryEditorActor.cpp` → `CSGroundShaperSteps.h` | `CSShaperSteps::ReserveCount`（容量台阶） | 这是 GPU 缓冲容量策略，下沉到 L1（如 `CSMeshPool.h`） |
+| `src-1f` | L3 → L4 | `GeometryEditorActor.cpp` → `CSGroundShaperSteps.h` | `CSShaperSteps::ReserveCount`（容量台阶） | ✅ 2026-11-18 已修：容量台阶下沉为 `UCSMesh::ReserveCount` / `CapacityStep`（`CSMesh.h`，CityEditGpu A9），`GeometryEditorActor.cpp` 不再包含 `CSGroundShaperSteps.h` |
 | `src-1g` | L3 → L4 | `CSVineScatter.cpp` → `CSGroundActor.h` | `TActorIterator<ACSGroundActor>` 读 CPU 镜像高度 | 在 L2 定义地面高度查询接口，`ACSGroundActor` 实现，藤蔓只认接口 |
 
 切断后，「L4 拿掉 TinyGlade 整层仍能编译」「L1 不认识任何 actor 类型」两条都成立，这是将来拆模块的前提。
@@ -175,7 +175,7 @@ Source/ComputeShaderGenerator/
 │  ├─ ComputeShaderGenerator.h  # 模块接口，留在根
 │  ├─ Core/                     # L0  CSHelper、BasicFunction、General、DebugParams、SparseTileDispatchHelper、
 │  │                            #     CSGpuMemoryBudget、CSGpuDebugDraw、CSBoundsVisual、GDFSampleService、PCGPluginDebug
-│  ├─ GpuMesh/                  # L1  CSMesh、CSMeshOps、CSMeshBuild、CSMeshPool、CSMeshRenderComponent、CSMeshVisibilityCull、
+│  ├─ GpuMesh/                  # L1  CSMesh、CSMeshOps、CSMeshBuild、CSMeshRenderComponent、CSMeshVisibilityCull、
 │  │                            #     CSGpuMesh*、CSGpuTriangleUtilities、CSStaticMesh*、StaticMeshRenderDataPointSampler
 │  ├─ Instanced/                # L1  CSGpuInstancedMeshComponent、CSGpuInstancedNaniteComponent
 │  ├─ Generator/                # L2  ComputeShaderMeshGenerator、MeshGeneratorBrushCache、ComputeShaderSceneCapture、
@@ -271,7 +271,7 @@ Docs/
 └─ TinyGlade/                   # 专题目录，沿用其 index.md 的命名规则
 ```
 
-- 根目录沿用 `TinyGlade/` 已定的 `前缀_主题.md` 规则（英文 PascalCase、不带日期），只是前缀换成上面四个。例：`FrameQuotaScheduler_Plan.md` → `Plan_FrameQuotaScheduler.md`，`cs-scene-dirty-3d-design.md` → `Design_SceneDirty3D.md`（旧的 `project-cleanup-plan.md` 已于 2026-11-05 并入 `Review_CodeRedundancy.md` 第八节并删除）。
+- 根目录沿用 `TinyGlade/` 已定的 `前缀_主题.md` 规则（英文 PascalCase、不带日期），只是前缀换成上面四个。例：`GpuRigidSettle_Plan.md` → `Plan_GpuRigidSettle.md`，`cs-scene-dirty-3d-design.md` → `Design_SceneDirty3D.md`（旧的 `project-cleanup-plan.md` 已于 2026-11-05 并入 `Review_CodeRedundancy.md` 第八节并删除）。
 - 进 `History/`：`ComputeShaderMeshGeneratorVoxelTriangleCache.md` 及其流程图（子系统 2026-08-12 删过一次、被快照提交带回，2026-11-05 再次删除；原 `…TriangleCachePitfalls.md` 已并入它）、`VineCpuCostBench.cpp`（CPU 版藤蔓基准）。`GpuTriangleUnified_Plan.md` 已于 2026-11-05 并入 `gpu-triangle-buffer-unification.md`「设计沿革」，不再单列。
 - 移出 Docs：`TinyGlade/lextab.py`、`yacctab.py` 删除并加进 `.gitignore`（pycparser 会自动重建）；`build_tree.py`、`measure_cards.py` 与 `.hip` 一起进 `SourceArt/Houdini/`；`TinyGlade/out/` 只保留文档真正引用的渲染图，其余加进 `.gitignore`。
 - `motion-matching-plugin-porting-guide.md` 讲的不是本插件，在 `index.md` 里标「非本插件」，或移出 Docs。
@@ -413,7 +413,7 @@ Scripts/
 | --- | --- | --- |
 | — | 组装根 | `ComputeShaderGenerator` |
 | L0 | Core | `ComputeShaderGenerateHelper`、`ComputeShaderBasicFunction`、`ComputeShaderGeneral`、`ComputeShaderDebugParams`、`SparseTileDispatchHelper`、`CSBoundsVisual`、`CSFixedScreenBillboardComponent`、`GDFSampleService`、`CSGpuMemoryBudget`、`CSGpuSurfaceBudget`、`CSGpuDebugDraw`、`PCGPluginDebug` |
-| L1 | GpuMesh | `CSMesh`、`CSMeshOps`、`CSMeshBuild`、`CSMeshPool`、`CSMeshRenderComponent`、`CSMeshRenderSceneProxy`、`CSMeshVisibilityCull`、`CSGpuMeshComponent`、`CSGpuMeshSceneProxy`、`CSGpuMeshTypes`、`CSGpuTriangleUtilities`、`CSStaticMeshAssetSink`、`CSStaticMeshBuildLibrary`、`StaticMeshRenderDataPointSampler`、`CSPointArrowMesh` |
+| L1 | GpuMesh | `CSMesh`、`CSMeshOps`、`CSMeshBuild`、`CSMeshRenderComponent`、`CSMeshRenderSceneProxy`、`CSMeshVisibilityCull`、`CSGpuMeshComponent`、`CSGpuMeshSceneProxy`、`CSGpuMeshTypes`、`CSGpuTriangleUtilities`、`CSStaticMeshAssetSink`、`CSStaticMeshBuildLibrary`、`StaticMeshRenderDataPointSampler`、`CSPointArrowMesh` |
 | L1 | Instanced | `CSGpuInstanced*` |
 | L2 | Generator | `ComputeShaderMeshGenerator`、`MeshGeneratorInternal`、`MeshGeneratorLandscapeCapture`、`MeshGeneratorBrushCache`、`ComputeShaderSceneCapture`、`CSNaniteHeightCapture`、`CSSurfaceVoxelPasses`、`CSDepthBrushSampleService`、`CSNaniteCut`、`CSBoxSceneCollection`、`CSBoxSceneCollectionImpl` |
 | L3 | Scatter | `ComputeShaderMeshFill`、`ComputeShaderCliffGenerate`、`CSRangeGeneratorActor` |

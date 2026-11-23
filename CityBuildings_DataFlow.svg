@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 1006" width="1180" height="1006" font-family="Microsoft YaHei, PingFang SC, sans-serif">
+<style>
+:root{--bg:#fafaf7;--fg:#1f2328;--mut:#5b6470;--line:#8a93a0;--cpu:#e8f0fb;--cpuS:#3b6fb6;--gpu:#e6f4ea;--gpuS:#2f8a4c;--rt:#fbf0e2;--rtS:#b87420;--dat:#ffffff;--datS:#c4cad3}
+@media (prefers-color-scheme:dark){:root{--bg:#17191c;--fg:#e6e8eb;--mut:#9aa3ad;--line:#6b7480;--cpu:#1d2a3d;--cpuS:#6c9be0;--gpu:#1b3123;--gpuS:#5cc07c;--rt:#3a2c18;--rtS:#e0a050;--dat:#22252a;--datS:#454b54}}
+.t{fill:var(--fg);font-size:15px;font-weight:700}.s{fill:var(--mut);font-size:12px}.d{fill:var(--fg);font-size:13px}
+.h{fill:var(--fg);font-size:22px;font-weight:700}.ar{stroke:var(--line);stroke-width:1.6;fill:none}
+</style>
+<rect width="1180" height="1006" fill="var(--bg)"/>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--line)"/></marker></defs>
+<text class="h" x="40" y="44">楼数据：哪一步逻辑改了哪些数据</text>
+<text class="s" x="40" y="70">左：逻辑（自上而下依次触发）　右：这一步写入 / 改变的数据</text>
+<rect x="720" y="56" width="16" height="16" rx="3" fill="var(--cpu)" stroke="var(--cpuS)"/><text class="s" x="742" y="69">游戏线程</text>
+<rect x="870" y="56" width="16" height="16" rx="3" fill="var(--gpu)" stroke="var(--gpuS)"/><text class="s" x="892" y="69">GPU（计算）</text>
+<rect x="1020" y="56" width="16" height="16" rx="3" fill="var(--rt)" stroke="var(--rtS)"/><text class="s" x="1042" y="69">渲染线程 / GPU 上传</text>
+<rect x="40" y="110" width="340" height="94" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="153.0">编辑事件</text><text class="s" x="56" y="173.0">拖路 / 改台地 / 画属性场 / 改设置 → 路网构建</text>
+<rect x="470" y="110" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="138">• BuildingInputs（路线、保留地、ByTile）</text>
+<text class="d" x="486" y="162">• OnGpu.Plots：PutRoad / RemoveRoad / SetReserved / SetPaths</text>
+<text class="d" x="486" y="186">• DeriveTiles、OnGpu.WriteSeed / KitBanks / AirSettings</text>
+<path class="ar" d="M380 157.0 H466" marker-end="url(#a)"/>
+<rect x="40" y="226" width="340" height="94" rx="8" fill="var(--gpu)" stroke="var(--gpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="269.0">GPU 地块推导</text><text class="s" x="56" y="289.0">LotsDeriveCS + G3 判脏表（异步读回）</text>
+<rect x="470" y="226" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="254">• GPU 底稿地块碎片（按 tile 切开）</text>
+<text class="d" x="486" y="278">• 脏 tile 列表 + 新指纹</text>
+<text class="d" x="486" y="302">• 读回 Join（Pieces、Dirty 两半）</text>
+<path class="ar" d="M380 273.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 204 V223" marker-end="url(#a)"/>
+<rect x="40" y="342" width="340" height="94" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="385.0">LandLots</text><text class="s" x="56" y="405.0">游戏线程，读回两半到齐时</text>
+<rect x="470" y="342" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="370">• OnGpu.Current / ByTile（地块归哪个 tile）</text>
+<text class="d" x="486" y="394">• OnGpu.Pending += 脏 tile（有悬空体量时 += 所有看过的 tile）</text>
+<text class="d" x="486" y="418">• bBaseLanded、LotState->bValid</text>
+<path class="ar" d="M380 389.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 320 V339" marker-end="url(#a)"/>
+<rect x="40" y="458" width="340" height="118" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="513.0">WritePendingBuildingTiles</text><text class="s" x="56" y="533.0">近到远取 ≤16 tile；显存不够停下</text>
+<rect x="470" y="458" width="670" height="118" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="486">• Batch；OnGpu.Pending −= 本批</text>
+<text class="d" x="486" y="510">• State.TileLots（每 tile 地块表）</text>
+<text class="d" x="486" y="534">• Air / AirByTile（CPU LayoutAirLots）</text>
+<text class="d" x="486" y="558">• BuildingTiles 增删（空 tile DestroyBuildings）</text>
+<path class="ar" d="M380 517.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 436 V455" marker-end="url(#a)"/>
+<rect x="40" y="598" width="340" height="94" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="641.0">WriteFacade × 每个 bank</text><text class="s" x="56" y="661.0">B6 要合并成一遍</text>
+<rect x="470" y="598" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="626">• FFacadeJob.BuildingsF / BuildingsU（取整、打包）</text>
+<text class="d" x="486" y="650">• NumThreads（线程前缀）、Bounds（包围盒）</text>
+<text class="d" x="486" y="674">• Gpu->Latest（Serial +1，旧写入作废）、Gpu->Banks</text>
+<path class="ar" d="M380 645.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 576 V595" marker-end="url(#a)"/>
+<rect x="40" y="714" width="340" height="94" rx="8" fill="var(--rt)" stroke="var(--rtS)" stroke-width="1.5"/>
+<text class="t" x="56" y="757.0">CSCityFacade_RunCount</text><text class="s" x="56" y="777.0">渲染线程，下一帧渲染前</text>
+<rect x="470" y="714" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="742">• RDG 楼表 buffer（每 bank 上传一份）</text>
+<text class="d" x="486" y="766">• Counts → 计数读回</text>
+<text class="d" x="486" y="790">• 体量 / 风格投票 → 实例 buffer</text>
+<path class="ar" d="M380 761.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 692 V711" marker-end="url(#a)"/>
+<rect x="40" y="830" width="340" height="94" rx="8" fill="var(--cpu)" stroke="var(--cpuS)" stroke-width="1.5"/>
+<text class="t" x="56" y="873.0">FFacadeJob::Land</text><text class="s" x="56" y="893.0">每帧 Look 到写完；Serial 过期则丢弃</text>
+<rect x="470" y="830" width="670" height="94" rx="8" fill="var(--dat)" stroke="var(--datS)"/>
+<text class="d" x="486" y="858">• UCSGpuInstancedMeshComponent：PackedInstances、Counter、LocalBounds</text>
+<text class="d" x="486" y="882">• 多余 bank 的组件销毁</text>
+<text class="d" x="486" y="906">• Tile.Hash / Buildings / AirBlocks、NumAirBlocks 统计</text>
+<path class="ar" d="M380 877.0 H466" marker-end="url(#a)"/>
+<path class="ar" d="M210.0 808 V827" marker-end="url(#a)"/>
+<text class="s" x="40" y="982">Pending 还有剩：RequestUpdate，下一轮回到 WritePendingBuildingTiles。tile 中途被重写：Serial 过期，旧写入在 Land 时丢弃。</text>
+</svg>

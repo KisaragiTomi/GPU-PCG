@@ -5,7 +5,7 @@
 
 /**
  * 披挂岩壳（计划 D9「侧面碎石：Tiny Glade 式披挂岩壳」的链 B）—— **稀疏程序化**版本（2026-09-30，
- * 设计与证据：`Docs/TinyGlade/RockShell_Sparse.md`）。
+ * 设计与证据：`Docs/TinyGlade/index.md`）。
  *
  * **裁决一（2026-09-30 用户改：用程序化方案，M = 16）**：前半句不变 —— 碎裂图案是 2D 的，三维形态
  * 100% 运行时披挂；后半句「静态资产 / 用 TG 原件」换掉：一张不能平铺的原件盖不住大世界。图案现在是
@@ -23,7 +23,7 @@ namespace CSRockShell
 {
 /** TG 原件的胞腔间距（tile 13650 cm / √609 胞腔）。`PatternScale = CellSize / 本值`。 */
 constexpr float TGNativeCellSpacingCm = 553.13f;
-/** TG 原件底圈相对盖边界的外移（`RockShell_Pattern.md` §3 实测 19.5 cm）。按 PatternScale 缩。 */
+/** TG 原件底圈相对盖边界的外移（`Docs/TinyGlade/index.md` §3 实测 19.5 cm）。按 PatternScale 缩。 */
 constexpr float TGLipCm = 19.5f;
 /** 边界点数 M 的范围（usf 的 `ROCKSHELL_MAX_M` 同值）。胞腔实测最多 11 个角点 ⇒ 下限 12。 */
 constexpr int32 MinBoundaryPoints = 12;
@@ -34,7 +34,7 @@ constexpr int32 NeighbourRadius = 3;
 constexpr float RingFraction = 0.5f;
 
 /**
- * 岩壳网格的**顶点色通道字典 v2**（假倒角三通道的机制与消费端见 `Docs/TinyGlade/RockShell_EdgeBevel.md`）。
+ * 岩壳网格的**顶点色通道字典 v2**（假倒角三通道的机制与消费端见 `Docs/TinyGlade/index.md`）。
  *
  * | 通道 | 含义 |
  * | --- | --- |
@@ -181,7 +181,7 @@ struct FJobs
 /**
  * 激活：列出**可能**长石头的胞腔（排好序，j 优先）。
  *
- * 判据（推导见 `RockShell_Sparse.md`「二、激活」）：合成高度场的坡只存在于各座的裙边环带
+ * 判据（推导见 `Docs/TinyGlade/index.md`「二、激活」）：合成高度场的坡只存在于各座的裙边环带
  * `0 < Sd < Falloff`（中心隆起过阈时是整盘）⇒ 胞腔外接圆与某座的环带相交就激活。SDF 是 Lipschitz 的，
  * 只需在种子处求一次 `Sd`：`Sd − λ·r_c − m ≤ Falloff` 且 `Sd + λ·r_c + m ≥ 下界`。
  *   λ = 1（解析圆盘）/ √2（mask，种子在 SDF 网格内）/ 1 + √2（mask，网格外）。

@@ -34,7 +34,7 @@
 "PS 一张贴图都不采、纯顶点色 + 解析法线"同路）。TG 的 clutter 把颜色全烘在**顶点流**里，花从前
 走 `M_TG_VertexColor`；2026-09-14 起两种花都换成同一个母材质的实例（`UseVertexColor` 开着，颜色仍取
 顶点色），为的是和草吃同一个风场：`MI_TG_LowpolyFlower`（2026-09-29 起关了 `UseVertexColor`，淡黄改由
-`GrassColor` 给，见 `Docs/TinyGlade/Ground_Cover.md`「白花的颜色」；本脚本不碰材质参数）、
+`GrassColor` 给，见 `Docs/TinyGlade/index.md`「白花的颜色」；本脚本不碰材质参数）、
 `MI_TG_Lavender`（走旧的 sqrt 路径，紫色与 `M_TG_VertexColor` 一致）。
 
 投影：花投、草不投（`bCastShadow`，2026-09-06 / 09-12 两次裁决）。脚本新建的物种结构体默认是 true，

@@ -94,22 +94,17 @@ inline void ResampleUniform(const TArray<FVector>& InPoints, int32 SegmentCount,
 //
 // 可陈述的保证是**一段把尺寸涨大不到 25% 的拖动，一次交接都不付**；越过时也只付一次，
 // 随后又有一整段余量。代价只是剔除保守一点、显存多留一点，全量重建时会重新收紧。
+//
+// The capacity half of this rule (ReserveCount, CapacityStep) moved down to the mesh layer on 2026-11-18 as
+// UCSMesh::ReserveCount and UCSMesh::CapacityStep (CSMesh.h; CityEditGpu A9), where CSMeshWrite takes it too.
 
 inline constexpr double BoundsHeadroom = 1.25;   // 25% 余量：够吃下任何一段帧级拖动
 inline constexpr double BoundsQuantum = 200.0;   // cm，包围盒台阶
-inline constexpr int32 CapacityStep = 4096;      // 顶点/索引/实例容量的台阶
 
-/** 留余量 + 向上对齐到台阶。只用于**保守**量（包围盒、容量），不能用在几何尺寸上。 */
+/** 留余量 + 向上对齐到台阶。只用于**保守**量（包围盒），不能用在几何尺寸上；容量用 UCSMesh::ReserveCount。 */
 inline double QuantizeUp(double Value)
 {
 	return FMath::CeilToDouble(FMath::Max(Value, 0.0) * BoundsHeadroom / BoundsQuantum) * BoundsQuantum;
-}
-
-/** 同一条纪律的容量版。`UCSMesh::EnsureCapacitySync` 只涨不缩，但"涨"本身就是一次阻塞刷新。 */
-inline int32 ReserveCount(int32 Exact)
-{
-	const int64 Want = int64(FMath::Max(Exact, 1)) * 3 / 2;
-	return int32(FMath::Max<int64>(CapacityStep, FMath::DivideAndRoundUp<int64>(Want, CapacityStep) * CapacityStep));
 }
 
 /** 一个 palette 条目对应的 GPU 实例源（直接喂 UCSGpuInstancedMeshComponent）。 */

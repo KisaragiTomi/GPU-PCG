@@ -21,13 +21,15 @@ bool UCSCityPlacementProfile::ValidateData(FString& Error) const
 		for (const FVector& P : Region.Positions)
 		{
 			if (P.ContainsNaN()) return Fail(TEXT("Region has non-finite vertices."));
-			if (FMath::Abs(FVector::DotProduct(P - Region.Positions[0], Region.OutwardNormal)) > 0.1) return Fail(TEXT("Region is not planar within 0.1 cm."));
+			if (!Region.bCurved && FMath::Abs(FVector::DotProduct(P - Region.Positions[0], Region.OutwardNormal)) > 0.1) return Fail(TEXT("Region is not planar within 0.1 cm."));
 		}
 		for (const FIntVector& T : Region.Triangles)
 		{
 			if (!Region.Positions.IsValidIndex(T.X) || !Region.Positions.IsValidIndex(T.Y) || !Region.Positions.IsValidIndex(T.Z)) return Fail(TEXT("Region triangle index out of range."));
 			const FVector N = FVector::CrossProduct(Region.Positions[T.Y] - Region.Positions[T.X], Region.Positions[T.Z] - Region.Positions[T.X]);
-			if (N.SizeSquared() < 1.e-8 || FVector::DotProduct(N.GetSafeNormal(), Region.OutwardNormal) < 0.999) return Fail(TEXT("Degenerate triangle or inconsistent region winding."));
+			const FVector Unit = N.GetSafeNormal();
+			const bool bWound = Region.bCurved ? FVector::DotProduct(Unit, Region.OutwardNormal) > 0.0 && FMath::Abs(FVector::DotProduct(Unit, Region.PreferredUp)) < 0.99 : FVector::DotProduct(Unit, Region.OutwardNormal) >= 0.999;
+			if (N.SizeSquared() < 1.e-8 || !bWound) return Fail(TEXT("Degenerate triangle or inconsistent region winding."));
 		}
 	}
 	return true;

@@ -1,5 +1,84 @@
 #pragma once
 
+// -----------------------------------------------------------------------------
+// 设计约束（原 Docs/gpu-triangle-buffer-unification.md，2026-11-12 并入此处后删除）：
+//  1. 常驻流、单个 RDG 图里的瞬态 buffer、actor 持有的 pooled buffer 生命周期不同，不能为统一接口强行互换所有权。
+//  2. 索引数与顶点数分开；已知计数、容量上界、GPU 实际计数分别处理（DrawIndexedIndirect 的首个 uint 是索引数）。
+//  3. 回读后恢复各流的访问态，尤其是 Index 与顶点流。
+//  4. 异步化要重新处理资源生命周期，不能照搬靠游戏线程阻塞才安全的 proxy 裸指针捕获。
+//  5. parity 测试保留独立参考来源，别让生成端和对照端共用同一套可能错的解码数学。
+//  常驻网格按世界空间呈现；存盘要显式传 BakeSpace。同步回读和存盘是阻塞的离线路径，不进拖动或每帧生成链。
+// -----------------------------------------------------------------------------
+// Room to grow, sections with the edit, one-flush readbacks (CityEditGpu A9, M3, M5; 2026-11-18):
+//  - UCSMesh::ReserveCount is the one capacity step for a GPU buffer rewritten while something is dragged: the exact count
+//    and half as much again, in whole steps of UCSMesh::CapacityStep (4096). It was CSShaperSteps::ReserveCount (house body
+//    slots, vine tubes, instance palettes) and is now the mesh layer's, for CSMeshWrite too. Ask for it only when the exact
+//    count no longer fits; asked every time, the step moves once the count passes two thirds of the room.
+//  - CSMeshWrite::WriteMeshAsync makes a component's first mesh to measure, and a mesh that takes the place of one without
+//    the room with ReserveCount's room: a road tile that grows every frame of a drag is made anew once, then written in
+//    place, so its proxy, BLAS and Lumen card set are not made again every frame (see CSMeshWrite.h). The extra room draws
+//    nothing: the draw args, the counters and the readbacks all go by what the edit wrote.
+//  - An edit can publish its section table with itself (FCSMeshEditContext::SetSections): applied before OnMeshChanged
+//    fires, so a component whose mesh is written in place sees the new table, never the empty one between the edit
+//    dropping it and a later UCSMesh::SetSections. That gap made it rebuild its proxy twice per edit in place.
+//  - The blocking readbacks (CSMeshReadback) wait for the render thread once each: the copies, the wait for the GPU and
+//    the reads are one render command behind one counted flush. ReadbackResidentSync (counts, then the streams sized by
+//    them) went from 4 flushes to 1; ReadUintBufferSync from 2 to 1, and ReadCountersSync, now a call of it (2026-10-24
+//    review G3-05), from 2 to 1. GetCountsSync pays 1, a ShrinkCapacitySync that reads the counts first 2. Counted by the
+//    test GpuMeshObject.ReadbackOneFlush; the time saved was not measured.
+//  - UCSMeshPool is gone (it had no production user); so is review item G3-41 about it.
+//  - Shadows through an edit (M1, second tier): an edit that rewrites the counts and draw args also makes every index past
+//    its new index count degenerate (ClearIndexTailCS, Shaders/Private/CSMeshIndexTail.usf, last pass of every such edit),
+//    and the draw counts read back before it are no longer withdrawn when it starts: the virtual shadow maps keep drawing
+//    them (FCSMeshResident::GetShadowDrawArgs) until the edit's own land. Past the new end they reach only degenerate
+//    triangles. What must not act on replaced counts (BLAS, Lumen capture batches, lighting refresh) still sees none while
+//    they are on the way (GetDrawArgs). Cost: one dispatch over the index capacity per such edit.
+// -----------------------------------------------------------------------------
+// Colour-only edits, mirrors nobody reads, one readback path (CityEditGpu M1 rest, M3 rest, M4, M6; 2026-11-21):
+//  - An operator whose passes write vertex attributes and no geometry says so (FCSMeshEditContext::DeclareAttributeWrites;
+//    SetVertexColors and AddPaintSpherePasses do). The edit is then attribute-only if no pass wrote a geometry stream
+//    (Position, Index, IndirectArgs, MeshCounters: RDG marks a buffer produced as each writing pass is added) and it neither
+//    rewrote the args nor published bounds, counts or sections. An edit that declares nothing is a geometry edit, as every
+//    edit was before. A direct QueueBufferUpload is not a write as far as RDG can tell: an operator uploading geometry
+//    publishes its counts or bounds (every upload in the module does), or must not share an edit with a declared one.
+//  - An attribute-only edit moves GetAttributeSerial, not GetContentSerial. The BLAS follows the publish and content serials
+//    only, so it is not rebuilt (hit shaders read the attributes live). UCSMeshRenderComponent sends no transform update for
+//    it, so no virtual shadow map page is invalidated, and only recaptures the Lumen cards (their capture batches stand: the
+//    counts did not move). Unless a batch material is masked or moves or offsets what it draws (WPO, displacement, pixel depth
+//    offset): it may shape its shadow from the colours, and the edit invalidates the shadow pages as a geometry edit does.
+//    Counted by GpuMeshObject.AttributeOnlyEdit.
+//  - The draw-args mirror is copied back only for a mesh something reads it for (UCSMesh::AddDrawArgsMirrorReader): a mesh a
+//    UCSMeshRenderComponent binds, or one made inside such a component (its Outer: CSMeshWrite's, written before it is bound).
+//    Instance leaves and boolean, Nanite-cut and HLOD intermediates no longer copy their args back after every edit. While
+//    nobody reads it, an edit that rewrites the args still marks the counts behind and abandons a copy on its way; a reader
+//    arriving asks for the copy then, in a graph of its own, without a flush. The ray tracing pump compares the publish and
+//    content serials before it gathers the args (FCSGpuMeshSceneProxy). Counted by GpuMeshObject.DrawArgsMirrorReaders and
+//    GpuMeshObject.RayTracingPumpSkipsUnchanged.
+//  - CSMeshReadback::ReadGraphSync is the one-flush readback the module's consumers share: ReadUintBufferSync and
+//    ReadCountersSync pay 1 flush; UCSMeshOps::ComputeWorldBoundsSync 2 (was 3: it no longer reduces inside an edit, the second
+//    flush is the edit that publishes the bounds); FStaticMeshRenderDataPointSampler::SamplePointsSync 1 (was 2).
+//    ReadbackResidentSync (1) keeps its two graphs, counts then streams, over the same copy and wait helpers. Counted by
+//    GpuMeshObject.ReadbackOneFlush and GpuMeshObject.ConsumerReadbacksOneFlush.
+//  - The scene proxy only borrows a resident set now; its self-hosted buffer mode had no user left (CSGpuMeshSceneProxy.h).
+// -----------------------------------------------------------------------------
+// Game-thread work inside a flush (wave 6 fix, 2026-11-21):
+//  - A flush runs game-thread tasks while it waits. An async edit's landing (EditMeshAsync's game-thread hop: the staged
+//    publish, Generation, OnMeshChanged, OnComplete) could therefore run while the render thread was still running the
+//    synchronous command that flush fences, and that command rewrites resident bookkeeping the landing and its listeners read:
+//    Streams, Sections, the capacities, AllocationGeneration. Ground.ResizeKeepsPaintedContent caught it intermittently: a
+//    paint stroke's landing, pumped by EnsureCapacitySync's flush, iterated Streams in IsAllocated (through the bound
+//    component's change handler) while CSMesh_ReallocateResident rebuilt them. The race predates wave 6.
+//  - The rule: the render thread writes a resident set's game-thread-read state only inside a synchronous operation's command
+//    (behind its counted flush) or before an AllocateAndEditAsync lands, and no game-thread code of this layer runs while such
+//    a command may be running. A landing that starts inside a counted flush (CSMesh_CountedFlush, UCSMesh::
+//    CountedBlockingFlush) is held and run as soon as a counted flush returns, when every render command before it, the
+//    synchronous one included, has run. It still lands within the call that flushed, in order, so flush counts and
+//    OnComplete's order do not change. Game-thread tasks of other systems that a flush pumps must not touch a UCSMesh.
+//    Counted by GpuMeshObject.AsyncLandingOutsideFlush.
+// -----------------------------------------------------------------------------
+
+#include <atomic>
+
 #include "CoreMinimal.h"
 #include "CSGpuMeshTypes.h"
 #include "RenderGraphResources.h"
@@ -7,6 +86,7 @@
 #include "CSMesh.generated.h"
 
 class FRDGBuilder;
+class FRHICommandListImmediate;
 class FRHIGPUBufferReadback;
 class UMaterialInterface;
 
@@ -149,25 +229,55 @@ struct COMPUTESHADERGENERATOR_API FCSMeshResident
 	// a VSM outright (ShadowDepthRendering.cpp:2145). Supplying a CPU-side count is the only
 	// way through, which is what these are for.
 
-	/** DrawIndexedIndirect arg set ArgSetIndex as last read back from the GPU. False when no
-	 *  readback has landed for that set yet, and OutArgs is left alone. Safe to call from the
-	 *  mesh-element gather, which runs on task threads rather than on the render thread. */
+	/** DrawIndexedIndirect arg set ArgSetIndex as last read back from the GPU, while it is still the
+	 *  mesh's. False when no readback has landed for that set yet, and while an edit that rewrote the
+	 *  args has its own on the way back; OutArgs is left alone. For what must not act on counts an
+	 *  edit has replaced: the BLAS, the Lumen capture batches, the lighting refresh. Safe to call from
+	 *  the mesh-element gather, which runs on task threads rather than on the render thread. */
 	bool GetDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const;
 
-	/** Advances by one every time a landed readback replaces the published arg sets; 0 until the
-	 *  first one lands. A consumer that derives something expensive from the counts (the scene
-	 *  proxy's ray tracing BLAS) compares this with the value it last consumed instead of diffing
-	 *  the args: a landed readback also means the buffers behind the counts have been rewritten,
-	 *  so equal counts are not a reason to skip. A read that publishes nothing does not advance
-	 *  it. Same lock and thread rules as GetDrawArgs. */
+	/** The last arg set read back, kept up while an edit's own counts are on the way: what a virtual
+	 *  shadow map draws with (CityEditGpu M1, second tier, 2026-11-18). Safe because an edit that
+	 *  rewrites the args first makes every index past its new index count degenerate (CSMesh.cpp,
+	 *  CSMesh_FinalizeGraph): counts left over from the geometry before it reach the new triangles, or
+	 *  triangles that cover nothing. A mesh that grew casts the shadow of its first old-count indices
+	 *  until its counts land, a frame or two later; before this, an edit withdrew the counts and a mesh
+	 *  written every frame of a drag cast no virtual shadow for the whole drag. False before the first
+	 *  readback has landed and after a reallocation or release. Same threading as GetDrawArgs. */
+	bool GetShadowDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const;
+
+	/** Advances when a readback publishes new arg sets; 0 until the first publication. Edits that
+	 *  leave the args alone retain both the mirror and this serial. Geometry consumers must also
+	 *  compare GetContentSerial(): unchanged counts do not imply unchanged vertices or indices. */
 	uint32 GetDrawArgsPublishSerial() const;
 
+	/** Every executed owned edit except an attribute-only one (CityEditGpu M1, see the file header): what the BLAS and the
+	 *  shadow depth are built from may have changed, draw args or not. Thread-safe to read. */
+	uint32 GetContentSerial() const;
+	/** Every executed attribute-only edit: colours (or other vertex attributes) changed, the geometry did not. Thread-safe. */
+	uint32 GetAttributeSerial() const;
+	void MarkContentChanged(bool bAttributesOnly = false); // render thread, after the edit's graph executes
+
 	/** Adds a copy of the whole IndirectArgs buffer to GraphBuilder and registers this set with
-	 *  the end-of-frame pump that publishes the result. Every owned-graph edit calls this for
-	 *  you (CSMesh_FinalizeGraph); a request made while one is already in flight is dropped
-	 *  rather than queued, so a mesh edited every frame costs one readback in flight, not a
-	 *  growing pile. Render thread, and only from inside a graph that has the args registered. */
-	void RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBufferRef IndirectArgsBuffer);
+	 *  the end-of-frame pump. Unchanged args keep the published counts or the copy already in
+	 *  flight; an allocation with neither still requests its initial copy. Changed args supersede an
+	 *  in-flight copy and mark the published counts as behind (GetDrawArgs answers false) while they
+	 *  stay up for the shadows (GetShadowDrawArgs). Render thread, inside an owned edit graph.
+	 *  While nobody reads the mirror (IsDrawArgsMirrorWanted) it copies nothing: changed args still mark the counts behind
+	 *  and abandon a copy on its way, which would land counts this edit replaces (CityEditGpu M4). */
+	void RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBufferRef IndirectArgsBuffer, bool bArgsChanged = true);
+
+	/** Whether anything reads the mirror. Written by UCSMesh from the game thread (AddDrawArgsMirrorReader), read on the
+	 *  render thread by every edit's RequestDrawArgsReadback, hence atomic. Off by default. */
+	void SetDrawArgsMirrorWanted(bool bWanted) { bDrawArgsMirrorWanted.store(bWanted, std::memory_order_relaxed); }
+	bool IsDrawArgsMirrorWanted() const { return bDrawArgsMirrorWanted.load(std::memory_order_relaxed); }
+
+	/** A reader arrived: asks for the copy the edits since the last one skipped, in a graph of its own, unless the published
+	 *  counts are current or a copy is already on its way. Render thread, no flush; UCSMesh enqueues it. */
+	void RequestDrawArgsReadbackNow(FRHICommandListImmediate& RHICmdList);
+
+	/** Copies of the args this set has asked the GPU for, a superseding one included. Thread-safe; for tests. */
+	uint32 GetDrawArgsCopyCount() const;
 
 	/** Publishes a completed readback, or does nothing if it has not landed. Returns true when
 	 *  nothing is in flight any more (published or abandoned) and the pump may forget this set.
@@ -175,8 +285,8 @@ struct COMPUTESHADERGENERATOR_API FCSMeshResident
 	bool TryPublishDrawArgs();
 
 	/** Forgets the published counts and abandons any readback in flight. Called wherever the arg
-	 *  sets stop meaning what they meant (reallocation), because a count left over from the
-	 *  previous geometry would put stale triangles in the shadow map. Render thread. */
+	 *  sets stop meaning what they meant (reallocation, release), because there the index buffer
+	 *  itself changed and a count left over would index whatever the new buffers hold. Render thread. */
 	void DiscardDrawArgs();
 
 	/** Registers the standard triangle streams: the seven the render base uses, plus a
@@ -184,6 +294,12 @@ struct COMPUTESHADERGENERATOR_API FCSMeshResident
 	 *  set. Records InNumIndirectDraws as the mesh's draw count. Replaces any previous
 	 *  declaration. Does not allocate; call AllocateBuffers() after setting the capacities. */
 	void AddStandardTriangleStreams(uint32 InNumIndirectDraws = 1);
+
+	/** The standard set's descriptors, the two forced extras included (material ids: every CSMeshOps operator needs them;
+	 *  colour readback: a mesh that is saved wants its colours). The one place they are stated: a layout rebuilt from a copy
+	 *  of these options would drift from it, and a drifted standard stream is refused as a duplicate of the real one, which
+	 *  refuses the whole layout (2026-10-24 review G3-27). */
+	static void BuildStandardStreamDescs(TArray<FCSGpuStreamDesc>& OutDescs, uint32 InNumIndirectDraws = 1, uint32 NumTexCoordSets = 1);
 
 	/** Allocates a pooled buffer for every registered stream from the current capacities.
 	 *  Render thread only. Existing buffers are dropped without copying — UCSMesh's capacity
@@ -233,6 +349,15 @@ private:
 	mutable FCriticalSection PublishedDrawArgsLock;
 	TArray<FCSGpuDrawArgs> PublishedDrawArgs;
 	uint32 DrawArgsPublishSerial = 0;   // under PublishedDrawArgsLock; see GetDrawArgsPublishSerial
+	uint32 ContentSerial = 0;          // same lock; independent of asynchronous count publication
+	uint32 AttributeSerial = 0;        // same lock; see GetAttributeSerial
+	uint32 DrawArgsCopyCount = 0;      // same lock; see GetDrawArgsCopyCount
+	// Same lock: PublishedDrawArgs are the mesh's own (no edit has rewritten the args since they
+	// landed). False while they are kept up only for the shadows (GetShadowDrawArgs).
+	bool bPublishedDrawArgsCurrent = false;
+
+	/** See SetDrawArgsMirrorWanted. */
+	std::atomic<bool> bDrawArgsMirrorWanted{ false };
 };
 
 /**
@@ -377,6 +502,18 @@ struct COMPUTESHADERGENERATOR_API FCSMeshEditContext
 	/** Drops the section table: the arg sets it described are being rewritten (every
 	 *  counter-writing pass). The draw falls back to one whole-mesh batch from arg set 0. */
 	void InvalidateSections();
+	bool HaveDrawArgsChanged() const { return bDrawArgsChanged; }
+
+	/**
+	 * Publishes the section table that the arg sets this edit wrote describe, with the edit: behind the flush of a
+	 * synchronous edit, from the completion hop of an asynchronous one, right before OnMeshChanged fires. A consumer woken
+	 * by the edit finds the new table rather than none. Dropped in the edit and published once it has landed instead
+	 * (UCSMesh::SetSections), a mesh written in place is seen with no table in between, and a bound component rebuilds
+	 * its proxy for that and again for the table (CityEditGpu A9). A later InvalidateSections in the same edit drops it
+	 * again. A table longer than the mesh's arg sets is refused with a warning (none is published); refused for a borrowed
+	 * graph too.
+	 */
+	void SetSections(const TArray<FCSMeshSection>& InSections);
 
 	/** Record counts the operator knows exactly. Leave alone when only the GPU knows. */
 	void SetKnownCounts(int32 VertexCount, int32 IndexCount);
@@ -384,12 +521,27 @@ struct COMPUTESHADERGENERATOR_API FCSMeshEditContext
 	/** Marks the counts unknown; the next GetTriangleCountSync() will read the GPU. */
 	void InvalidateKnownCounts();
 
+	/**
+	 * Declares that the passes this operator adds write vertex attributes only (colours; tangents, UVs, aux streams), never
+	 * positions, indices, counts or args (CityEditGpu M1). Call it when the passes are added. What the declaration buys is set
+	 * out in the file header: an edit that is attribute-only moves the attribute serial instead of the content serial, so the
+	 * BLAS stays and the shadow pages are not invalidated. It is checked rather than trusted: IsAttributeOnly also wants no
+	 * geometry stream written by any pass in the edit and no args, bounds, counts or sections published by it.
+	 */
+	void DeclareAttributeWrites() { bDeclaredAttributeWrites = true; }
+
+	/** Whether the edit so far is attribute-only (see DeclareAttributeWrites). Render thread, before the framework's own
+	 *  passes are added; CSMesh_FinalizeGraph asks it once the operator has run. */
+	bool IsAttributeOnly() const;
+
 	/** What an OwnedGraphAsync edit has staged so far. UCSMesh::EditMeshAsync copies it out of the
 	 *  context once the graph has executed and applies it from the game-thread completion hop. */
 	struct FStagedPublish
 	{
 		TOptional<FBox> WorldBounds;
 		bool bInvalidateSections = false;
+		// SetSections: applied after the drop.
+		TOptional<TArray<FCSMeshSection>> Sections;
 		bool bSetKnownCounts = false;
 		int32 KnownVertexCount = INDEX_NONE;
 		int32 KnownIndexCount = INDEX_NONE;
@@ -408,6 +560,10 @@ private:
 	TArray<FShaderResourceViewRHIRef> KeepAliveViews;
 	EKind Kind = EKind::OwnedGraph;
 	FStagedPublish Staged;
+	bool bDrawArgsChanged = false;
+	// See DeclareAttributeWrites. Bounds, counts or a section table published: geometry, whatever was declared.
+	bool bDeclaredAttributeWrites = false;
+	bool bPublishedGeometry = false;
 };
 
 /**
@@ -446,8 +602,6 @@ struct COMPUTESHADERGENERATOR_API FCSMeshRenderThreadEdit
 	FCSMeshRenderThreadEdit(const FCSMeshRenderThreadEdit&) = delete;
 	FCSMeshRenderThreadEdit& operator=(const FCSMeshRenderThreadEdit&) = delete;
 
-	FCSMeshEditContext& Get() { return Context; }
-	FCSMeshEditContext& operator*() { return Context; }
 	FCSMeshEditContext* operator->() { return &Context; }
 
 private:
@@ -461,23 +615,48 @@ using FCSMeshResidentRef = TSharedPtr<FCSMeshResident, ESPMode::ThreadSafe>;
  *
  * The counter read and the descriptor-driven stream loop used to act on a live
  * FCSGpuMeshSceneProxy, which meant a mesh that was not currently being rendered could not
- * be read back or saved at all. Both now act on a plain FCSMeshResident; the proxy path
- * forwards a view of its own streams, so UCSGpuMeshComponent::ReadbackMeshSync behaves
- * exactly as before while UCSMesh gets the same capability with no component involved.
+ * be read back or saved at all. Both now act on a plain FCSMeshResident, and the only entry
+ * point is UCSMesh::ReadbackMeshSync: a render component has no readback of its own — read
+ * the mesh it draws.
+ *
+ * Each of these blocks the game thread once (one counted flush): the copies, the wait for the GPU
+ * and the reads are a single render command, which the flush behind it fences. Render commands run
+ * in order, so nothing is gained by waiting for the copy to be recorded before asking for the read.
  */
 namespace CSMeshReadback
 {
-	/** Reads the two-uint MeshCounters stream. Game thread; blocks on the GPU. */
+	/** One buffer ReadGraphSync copies back: its first Bytes, into Dest (the caller's memory, at least Bytes long). */
+	struct FGraphRead
+	{
+		FRDGBufferRef Buffer = nullptr;
+		uint32 Bytes = 0;
+		void* Dest = nullptr;
+	};
+
+	/**
+	 * The blocking readback the module's consumers share (CityEditGpu M3, review G3-05): Record runs on the render thread,
+	 * adds whatever passes produce what is to be read to the graph it is handed, and names those buffers in OutReads; the
+	 * graph executes with a copy of each, the GPU is waited for once, and every copy lands in its Dest. One render command
+	 * behind one counted flush. A resident stream (or any external buffer) Record registers has to be put back in the state
+	 * its owner expects (CSGpuMeshStreams::SetStreamAccessFinal, which acts at the end of the graph, so where Record calls it
+	 * does not matter). True when Record named at least one buffer and every copy landed whole; false may leave a Dest with
+	 * part of a copy. Game thread; blocks. Record is a view and may capture the caller's stack: the flush fences it.
+	 */
+	COMPUTESHADERGENERATOR_API bool ReadGraphSync(const TCHAR* Name, TFunctionRef<void(FRDGBuilder& GraphBuilder, TArray<FGraphRead>& OutReads)> Record);
+
+	/** Reads the two-uint MeshCounters stream (through ReadUintBufferSync). Game thread; blocks on
+	 *  the GPU, one flush. */
 	COMPUTESHADERGENERATOR_API bool ReadCountersSync(
 		const FCSMeshResident& Resident, uint32& OutVertexCount, uint32& OutIndexCount);
 
-	/** Reads every readback stream into a CPU snapshot. Game thread; blocks on the GPU.
+	/** Reads every readback stream into a CPU snapshot, as far as the counters say: the counts and
+	 *  the streams sized by them in one render command. Game thread; blocks on the GPU, one flush.
 	 *  Does not fill OutMeshData.Materials — the resident set carries ids, not materials. */
 	COMPUTESHADERGENERATOR_API bool ReadbackResidentSync(
 		const FCSMeshResident& Resident, FCSGpuMeshCPUData& OutMeshData);
 
 	/**
-	 * **诊断 / 验收专用**：回读任意 uint32 buffer 的前 NumUints 个元素。游戏线程；**阻塞**。
+	 * **诊断 / 验收专用**：回读任意 uint32 buffer 的前 NumUints 个元素。游戏线程；**阻塞**（one flush）。
 	 *
 	 * 为什么要有这么一条"什么 buffer 都能读"的通路：本项目栽过三次"CPU 侧断言全绿、画面是错的"，
 	 * 其中最难看见的一类是**陈旧的 GPU 计数器** —— CPU 记录说 0，而 GPU 上那个被剔除 pass /
@@ -488,6 +667,8 @@ namespace CSMeshReadback
 	 * FinalAccessRole 决定读完把 buffer 放回哪个访问状态：回读要 CopySrc，而这些 buffer 平时
 	 * 分别停在 SRVMask（实例计数器，`AuxVertex`）或 IndirectArgs 上 —— **不放回去，下一帧的
 	 * 剔除 pass / 间接绘制会在错误的状态上撞见它们**（既有的石阶回读就是这么写的）。
+	 *
+	 * A call of ReadGraphSync (one flush).
 	 */
 	COMPUTESHADERGENERATOR_API bool ReadUintBufferSync(
 		const TRefCountPtr<FRDGPooledBuffer>& Buffer, uint32 NumUints,
@@ -536,10 +717,10 @@ public:
 	// -------------------------------------------------------------------------
 	// Memory policy
 	//
-	// The pool already refuses to cache more VRAM than the device can spare, but every direct
-	// AllocateSync / EnsureCapacitySync went around that gate entirely. These settings drive
-	// the same pre-flight for the object itself, in the shape AComputeShaderMeshGenerator
-	// established for the box-scene pipelines.
+	// Every allocation (AllocateSync, EnsureCapacitySync, AllocateAndEditAsync) is checked against
+	// what the device can spare before it is made. These settings drive that pre-flight for the
+	// object itself, in the shape AComputeShaderMeshGenerator established for the box-scene
+	// pipelines.
 	// -------------------------------------------------------------------------
 
 	/** Pre-flights every allocation against the device's free VRAM. Off allocates blind, which
@@ -561,7 +742,25 @@ public:
 	float ShrinkSlackRatio = 0.5f;
 
 	//~ UObject interface
+	virtual void PostInitProperties() override;
 	virtual void BeginDestroy() override;
+
+	// -------------------------------------------------------------------------
+	// Readers of the draw-args mirror (CityEditGpu M4)
+	//
+	// The mirror (FCSMeshResident::GetDrawArgs / GetShadowDrawArgs and the publish serial) is read for the virtual shadow
+	// maps, the BLAS, the Lumen capture batches and the lighting refresh, all of them by a UCSMeshRenderComponent drawing the
+	// mesh. Nothing else reads it: the instanced leaf's proxy builds neither BLAS nor capture batches, and a mesh no
+	// component draws (a boolean's or a Nanite cut's intermediate, an HLOD build's) has no reader at all. So a mesh's edits
+	// copy their args back only while it has a reader: the component that binds it (it adds itself on binding, removes itself
+	// on letting go), or the component it was made in (its Outer), which made it to be drawn there and writes it before it
+	// binds it. Turning the mirror on over an allocation asks for the copy then, behind whatever is queued, without a flush.
+	// Game thread.
+	// -------------------------------------------------------------------------
+
+	void AddDrawArgsMirrorReader();
+	void RemoveDrawArgsMirrorReader();
+	bool IsDrawArgsMirrorRead() const { return DrawArgsMirrorReaders > 0 || bDrawnByOuter; }
 
 	// -------------------------------------------------------------------------
 	// Object-level state
@@ -700,6 +899,11 @@ public:
 	UFUNCTION(BlueprintPure, Category = "CS GpuMesh|Diagnostics")
 	static int64 GetBlockingFlushCount();
 
+	/** Whether the game thread is inside a counted flush now, and how many async-edit landings have been held for one to
+	 *  return ("Game-thread work inside a flush" in the file header). Game thread; for tests. */
+	static bool IsInsideCountedFlush();
+	static int64 GetHeldLandingCount();
+
 	/**
 	 * FlushRenderingCommands + one tick of the counter above. **This is the only flush entry point
 	 * outside this class that the discipline can see.**
@@ -758,6 +962,31 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "CS GpuMesh")
 	bool ShrinkCapacitySync(int32 InVertexCapacity, int32 InIndexCapacity, bool bAllowCounterReadback = true);
+
+	/** What ReserveCount rounds capacities up to: vertices, indices or instances. */
+	static constexpr int32 CapacityStep = 4096;
+
+	/**
+	 * Capacity with room to grow, for a GPU buffer rewritten while something is dragged: Exact and
+	 * half as much again, rounded up to whole CapacitySteps (one at least). A count that moves with
+	 * the drag (a road tile's vertices as the road gets longer, a house body's as its footprint grows,
+	 * a vine tube's points) then grows by half before the buffer has to be made again, and making it
+	 * again is what costs: EnsureCapacitySync flushes and copies, CSMeshWrite makes a new mesh, and with
+	 * it a new proxy, BLAS and Lumen card set. The room draws nothing; what is drawn is what the edit
+	 * counted.
+	 *
+	 * Ask for it only when the exact count no longer fits the capacity there is. Asked every time,
+	 * the step follows the count and moves as soon as the count passes two thirds of the room, so half
+	 * of the room is never used (the vine tube regression of 2026-09-14).
+	 *
+	 * The mesh layer's since 2026-11-18 (CityEditGpu A9; it was CSShaperSteps::ReserveCount): the house
+	 * body slots, the vine tubes, the instance palettes and CSMeshWrite all take this one step.
+	 */
+	static int32 ReserveCount(int32 Exact)
+	{
+		const int64 Want = int64(FMath::Max(Exact, 1)) * 3 / 2;
+		return int32(FMath::Max<int64>(CapacityStep, FMath::DivideAndRoundUp<int64>(Want, CapacityStep) * CapacityStep));
+	}
 
 	// -------------------------------------------------------------------------
 	// Stream layout and draw batches
@@ -900,9 +1129,19 @@ private:
 	 *  allocates the streams at the capacities already set (AllocateAndEditAsync). */
 	void EnqueueAsyncEdit(bool bAllocate, TFunction<void(FCSMeshEditContext&)> EditFunc, TFunction<void(bool)> OnComplete);
 
+	/** The resident set, made if there is none (after a deferred release), with the mirror switch as the readers have it. */
+	FCSMeshResident& EnsureResident();
+
+	/** Hands IsDrawArgsMirrorRead() to the resident set; turned on, asks for the copy the unread edits skipped. */
+	void ApplyDrawArgsMirror();
+
 	FCSMeshResidentRef Resident;
 
 	/** Set by an accepted EditMeshAsync, cleared by its completion callback. Guards against a
 	 *  second async edit writing the same resident streams while the first is still queued. */
 	bool bAsyncEditInFlight = false;
+
+	/** See AddDrawArgsMirrorReader. bDrawnByOuter: made inside a UCSMeshRenderComponent (PostInitProperties). */
+	int32 DrawArgsMirrorReaders = 0;
+	bool bDrawnByOuter = false;
 };

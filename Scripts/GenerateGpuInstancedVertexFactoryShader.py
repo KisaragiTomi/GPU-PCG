@@ -4,7 +4,7 @@
     python GenerateGpuInstancedVertexFactoryShader.py [--engine <引擎根目录>] [--check]
 
 那个文件是引擎 `/Engine/Private/LocalVertexFactory.ush` 的一份**打过补丁的副本**，给
-`FCSGpuInstancedIndexedVertexFactory` 用（InstanceCullingOptimization.md §5）：剔除 pass 只往可见槽里写 4 字节的
+`FCSGpuInstancedIndexedVertexFactory` 用（CSGpuInstancedMeshComponent.h）：剔除 pass 只往可见槽里写 4 字节的
 源行号，顶点着色器经这个行号直接读源实例行（`CSInstanceRows`），不再读一份逐帧抄出来的可见属性缓冲。
 
 为什么非得抄一份、不能 `#include` 引擎那份再改几个宏：引擎的取数写死成
@@ -34,7 +34,7 @@ BANNER = """// =================================================================
 //
 // 引擎 /Engine/Private/LocalVertexFactory.ush 的打补丁副本，FCSGpuInstancedIndexedVertexFactory 用。
 // 改动只有标着 [PCGPlugins] 的几处：实例属性经剔除 pass 压出来的**可见源行号**直接从源实例行里取
-// （InstanceCullingOptimization.md §5），其余逐字与引擎相同。
+// （CSGpuInstancedMeshComponent.h），其余逐字与引擎相同。
 //
 // SourceEngineVersion: {version}
 // SourceSHA1: {sha1}

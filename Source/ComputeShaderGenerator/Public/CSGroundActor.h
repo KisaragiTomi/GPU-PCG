@@ -499,7 +499,7 @@ struct COMPUTESHADERGENERATOR_API FCSGroundBuildingBushes
 
 /**
  * gpumesh 地面：一块规则网格 UCSMesh + CPU 权威镜像（FCSGroundMirror），不用 Landscape。
- * Plan_House.md 的 D1/D2。网格底座（渲染组件 / UCSMesh / 快照上传）在基类
+ * Docs/TinyGlade/index.md 的 D1/D2。网格底座（渲染组件 / UCSMesh / 快照上传）在基类
  * ACSTinyGlade；地面是权威数据源，不消费世界变化，因此不 override ReevaluateSite()。
  *
  * 交互入口沿用点笔刷的启动模式：StartVertexColorPaint()（CallInEditor 按钮）广播静态
@@ -959,7 +959,7 @@ public:
 	 *
 	 * 实际绘制的是它的一个**动态子实例**（`RockShellMaterialInstance`），只多带一个标量
 	 * `RockShellPatternScale` = 本 actor 的图案缩放，供假倒角材质把 TG 原生的图案口径换算到
-	 * 世界（`Docs/TinyGlade/RockShell_EdgeBevel.md`）。网格的 `Materials[0]` 仍是本资产 ——
+	 * 世界（`Docs/TinyGlade/index.md`）。网格的 `Materials[0]` 仍是本资产 ——
 	 * `SaveToStaticMesh` 带走的是它，瞬态实例进不了资产。演示关卡填的是 `MI_rocky_terrain`
 	 * （母材质 `M_TG_Texture`，倒角子图挂在它的静态开关 `RockShellBevel` 后面）。
 	 */
@@ -971,7 +971,7 @@ public:
 	//
 	// 图案 = 相对地面原点的抖动网格 Voronoi，任意 XY 都能求值：没有覆盖上限、不平铺也不重复，
 	// 地面多大都一样。只有「可能长石头」的胞腔（塑形物裙边环带）才分配槽位，开销 ∝ 石头面积。
-	// 设计与离线证据：`Docs/TinyGlade/RockShell_Sparse.md`、`Scripts/PrototypeRockShellSparse.py`。
+	// 设计与离线证据：`Docs/TinyGlade/index.md`、`Scripts/PrototypeRockShellSparse.py`。
 	// 改这一组任何一项，胞腔多边形都会变 ⇒ 槽位池整体重建（阻塞一次）。
 	// -------------------------------------------------------------------------
 
@@ -1239,7 +1239,7 @@ public:
 	 * （见 `RockShellBaseLift`）与高频起伏 + 磕碰，不是厚度没缩；平面四项要缩，是因为它们得跟多边形尺寸配套。
 	 *
 	 * TG `displace:577` 的 `mix(-0.3, 0.1*mix(0,3,rand(cell)), cell_bby)`，而 `cell_bby`
-	 * **实测就是 `bIsTopRim`**（顶圈恒 1 / 底圈恒 0，零例外）—— `Ground_Shaper.md` 读作
+	 * **实测就是 `bIsTopRim`**（顶圈恒 1 / 底圈恒 0，零例外）—— `Docs/TinyGlade/index.md` 读作
 	 * 「本胞腔沿法线凹还是凸」已被推翻。所以它不是"有的胞腔沉、有的凸"，而是给整张壳一个
 	 * 沿法线的厚度，再由逐胞腔的随机浮高让相邻的盖互相错开。
 	 *
@@ -1687,7 +1687,7 @@ public:
 	 * 排队，所以排在同一条尾巴上就够了。本类内部已经在每条会改变高度或道路的路径末尾调过它。
 	 *
 	 * 交互期零阻塞：容量在这里按**配置上限**（`CSGroundDecor::MaxRecordsBound` 再过一遍
-	 * `CSShaperSteps::ReserveCount`）一次付清，包围盒量化只涨不缩，之后画笔刷 / 拖塑形物
+	 * `UCSMesh::ReserveCount`）一次付清，包围盒量化只涨不缩，之后画笔刷 / 拖塑形物
 	 * 走的永远是"哈希没变，直接返回"这条零成本分支。
 	 */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "CS Ground|Skirt Decor")
@@ -1951,9 +1951,10 @@ public:
 	virtual void PostRegisterAllComponents() override;
 	/** 旧岩壳属性的迁移（`RockShellPatternScale` → `RockShellCellSize`），见那个私有属性的注释。 */
 	virtual void PostLoad() override;
-	/** 地被近处窗口跟相机（没有开两档的物种时什么都不做）。 */
-	virtual void Tick(float DeltaSeconds) override;
-	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
+	/** 地被近处窗口跟相机（没有开两档的物种时什么都不做）；地面一直 tick。 */
+	virtual bool TickWork(float DeltaSeconds) override;
+	/** 地面的网格不冻结成 Nanite：岩壳、地被、台阶、塑形物都在 GPU 上读它。 */
+	virtual void GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const override {}
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditMove(bool bFinished) override;

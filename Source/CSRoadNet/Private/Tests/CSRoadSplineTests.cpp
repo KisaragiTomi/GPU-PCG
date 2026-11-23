@@ -2,6 +2,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
+#include "CSGpuInstancedMeshComponent.h"
 #include "CSMeshRenderComponent.h"
 #include "CSRoadGpuGeometry.h"
 #include "CSRoadNetworkActor.h"
@@ -226,7 +227,7 @@ int32 CSRoadSplineTests_Mismatches(const FCSRoadSplineTests_Network& A, const FC
 }
 
 // The diff takes the last network to this one: the last one less what went is this one less what came,
-// edge for edge in order, and node for node as sets.
+// edge for edge and node for node as multisets; persistent snapshots need not share array order.
 bool CSRoadSplineTests_DiffHolds(const FCSRoadSplineTests_Network& Last, const FCSRoadSplineTests_Network& Now, const FSplineNetworkDiff& Diff)
 {
 	auto Valid = [](const TArray<int32>& Indices, int32 Count)
@@ -247,6 +248,7 @@ bool CSRoadSplineTests_DiffHolds(const FCSRoadSplineTests_Network& Last, const F
 			}
 			Out.Add(CSRoadSplineTests_RoadText(Network.Nodes, Network.Roads[R]));
 		}
+		Out.Sort();
 		return Out;
 	};
 	if (Rest(Last, Diff.RemovedRoads) != Rest(Now, Diff.AddedRoads)) return false;
@@ -388,6 +390,98 @@ bool FCSRoadSplinesBasicsTest::RunTest(const FString& Parameters)
 		Bad.Prefab = TEXT("No Such Road");
 		FString Error;
 		TestFalse(TEXT("unknown prefab fails"), BuildSplineNetwork(Lib.Assets, { Bad }, JunctionsOnly, nullptr, N.Nodes, N.Roads, N.Stats, Error));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSplinesLanePortsTest, "PCGPlugins.CSRoadNet.Splines.LanePorts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSplinesLanePortsTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!TestTrue(TEXT("road assets loaded: ") + Lib.Error, Lib.bLoaded)) return false;
+	FSplineRoad Wide = CSRoadSplineTests_Road({ FVector3d(-80, 0, 0), FVector3d(0, 0, 0) });
+	Wide.Prefab = TEXT("Highway Oneway - 2 lanes");
+	Wide.Id = 1;
+	FSplineRoad Narrow = CSRoadSplineTests_Road({ FVector3d(0, 0, 0), FVector3d(80, 0, 0) });
+	Narrow.Prefab = TEXT("Highway Oneway - 1 lane");
+	Narrow.Id = 2;
+	const TArray<FSplineLanePort> WidePorts = BuildSplineLanePorts(Lib.Assets, Wide);
+	const TArray<FSplineLanePort> NarrowPorts = BuildSplineLanePorts(Lib.Assets, Narrow);
+	if (!TestEqual(TEXT("two-lane road: two ports at each end"), WidePorts.Num(), 4) || !TestEqual(TEXT("one-lane road: one port at each end"), NarrowPorts.Num(), 2)) return false;
+	TestTrue(TEXT("one-way start takes outgoing traffic"), NarrowPorts[0].bOutgoing && !NarrowPorts[0].bIncoming);
+	TestTrue(TEXT("one-way end takes incoming traffic"), NarrowPorts[1].bIncoming && !NarrowPorts[1].bOutgoing);
+	FSplineRoad Closed = Wide;
+	Closed.bClosed = true;
+	TestTrue(TEXT("closed road has no end ports"), BuildSplineLanePorts(Lib.Assets, Closed).IsEmpty());
+	FSplineNetworkSettings Settings = CSRoadSplineTests_JunctionsOnly();
+	TArray<FSplineRoad> Branches = { Wide };
+	for (const FSplineLanePort& Port : WidePorts)
+	{
+		if (Port.Point != 1) continue;
+		FSplineRoad Branch = Narrow;
+		const FVector3d Offset = Port.Position - NarrowPorts[0].Position;
+		for (FVector3d& Point : Branch.Points) Point += Offset;
+		Branch.Id = Branches.Num() + 1;
+		Branches.Add(Branch);
+		TestTrue(TEXT("lane alignment leaves centreline anchors beyond centre snap range"), Offset.Length() > Settings.SnapDistance);
+		FCSRoadSplineTests_Network N;
+		if (CSRoadSplineTests_Build(*this, TEXT("one lane joins either lane"), { Wide, Branch }, Settings, N))
+		{
+			TestEqual(TEXT("lane join: two edges"), N.Roads.Num(), 2);
+			TestEqual(TEXT("lane join: shared node"), N.Nodes.Num(), 3);
+			TestEqual(TEXT("lane join: wider road owns the junction centre"), N.Degree(N.NodeAt(Wide.Points.Last())), 2);
+			for (const FRoadSpec& Road : N.Roads)
+			{
+				const FSplineRoad& Source = Road.Prefab == Wide.Prefab ? Wide : Branch;
+				TestTrue(TEXT("lane join: authored start preserved"), FVector3d(Road.Curve.a.x, Road.Curve.a.y, Road.Curve.a.z).Equals(Source.Points[0], 1e-5));
+				TestTrue(TEXT("lane join: authored end preserved"), FVector3d(Road.Curve.d.x, Road.Curve.d.y, Road.Curve.d.z).Equals(Source.Points[1], 1e-5));
+			}
+			FCSRoadSplineTests_Network Reversed;
+			if (CSRoadSplineTests_Build(*this, TEXT("reverse input order"), { Branch, Wide }, Settings, Reversed)) TestEqual(TEXT("lane joins are deterministic"), CSRoadSplineTests_Differences(N, Reversed), 0);
+		}
+	}
+	FCSRoadSplineTests_Network N;
+	if (CSRoadSplineTests_Build(*this, TEXT("both lane ports occupied"), Branches, Settings, N))
+	{
+		TestEqual(TEXT("two branches: three edges"), N.Roads.Num(), 3);
+		TestEqual(TEXT("two branches: one junction"), N.Nodes.Num(), 4);
+		TestEqual(TEXT("two branches: junction degree"), N.Degree(N.NodeAt(Wide.Points.Last())), 3);
+	}
+	for (int32 Case = 0; Case < 4; Case++)
+	{
+		FSplineRoad A = Wide;
+		FSplineRoad B = Branches[1];
+		if (Case == 0) for (FVector3d& Point : B.Points) Point.X += 1.5;
+		if (Case == 1) for (FVector3d& Point : B.Points) Point.Y += 10.0;
+		if (Case == 2)
+		{
+			B = CSRoadSplineTests_Road({ B.Points[1], B.Points[0] });
+			B.Prefab = Narrow.Prefab;
+		}
+		if (Case == 3) A.bAdjust = B.bAdjust = false;
+		if (CSRoadSplineTests_Build(*this, FString::Printf(TEXT("unmatched port %d"), Case), { A, B }, Settings, N)) TestEqual(TEXT("out of range / height / wrong direction / fixed snapshot stays separate"), N.Nodes.Num(), 4);
+	}
+	// A local edit must discover lane partners outside the centreline snap range and match a full rebuild.
+	TArray<FSplineRoad> Drawn = { Wide, Branches[1] };
+	for (int32 I = 0; I < 32; I++)
+	{
+		FSplineRoad Remote = Narrow;
+		Remote.Id = I + 100;
+		for (FVector3d& Point : Remote.Points) Point.Z += (I + 1) * 100.0;
+		Drawn.Add(Remote);
+	}
+	FSplineNetworkCache Cache;
+	for (const double Shift : { 0.0, 0.25, 1.5, 0.0 })
+	{
+		Drawn[1] = Branches[1];
+		for (FVector3d& Point : Drawn[1].Points) Point.X += Shift;
+		FCSRoadSplineTests_Network Cached;
+		FCSRoadSplineTests_Network Whole;
+		FString Error;
+		if (!TestTrue(TEXT("cached lane join: ") + Error, BuildSplineNetwork(Lib.Assets, Drawn, Settings, nullptr, Cached.Nodes, Cached.Roads, Cached.Stats, Error, &Cache))) return false;
+		if (CSRoadSplineTests_Build(*this, TEXT("whole lane join"), Drawn, Settings, Whole)) TestEqual(TEXT("edit / disconnect / reconnect matches full build"), CSRoadSplineTests_Differences(Cached, Whole), 0);
 	}
 	return true;
 }
@@ -926,6 +1020,11 @@ bool FCSRoadSplinesIncrementalTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("town, splines shuffled: nothing converted, nothing in the diff"), !Run.Last.Stats.bWhole && Run.Last.Stats.Changed == 0 && Run.Cache.Diff.bValid
 				&& Run.Cache.Diff.AddedRoads.Num() + Run.Cache.Diff.RemovedRoads.Num() + Run.Cache.Diff.AddedNodes.Num() + Run.Cache.Diff.RemovedNodes.Num() == 0);
 		}
+		Town[0].bPlots = !Town[0].bPlots;
+		Step(Run, TEXT("plot eligibility only"), Town, Settings, false);
+		TestTrue(TEXT("plot-only change reaches consumers"), Run.Cache.Diff.bSplineChangesValid && Run.Cache.Diff.ChangedSplines.Contains(0));
+		Step(Run, TEXT("unchanged after plot edit"), Town, Settings, false);
+		TestTrue(TEXT("source delta consumed once"), Run.Cache.Diff.bSplineChangesValid && Run.Cache.Diff.ChangedSplines.Num() == 0);
 		for (int32 E = 0; E < 60; E++)
 		{
 			const FString Case = Edit(Town, Random, NextId, 30.0, Prefabs);
@@ -970,6 +1069,201 @@ bool FCSRoadSplinesIncrementalTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Source notifications and the persistent spatial index must agree with a fresh conversion after
+// edits, identity changes, array relocation and movement across index cells.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSplinesInputDeltaTest, "PCGPlugins.CSRoadNet.Splines.InputDelta",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSplinesInputDeltaTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddError(Lib.Error);
+		return false;
+	}
+	TArray<FSplineRoad> Splines;
+	for (int32 I = 0; I < 128; I++)
+	{
+		const double X = double(I - 64) * 512.0;
+		FSplineRoad& Road = Splines.Add_GetRef(CSRoadSplineTests_Road({ FVector3d(X - 40.0, 0.0, 0.0), FVector3d(X, 0.0, 0.0), FVector3d(X + 40.0, 0.0, 0.0) }, false));
+		Road.Id = uint64(I) + 1;
+	}
+	FSplineNetworkCache Cache;
+	FSplineInputDelta Delta;
+	FSplineNetworkSettings Settings;
+	FCSRoadSplineTests_Network Last;
+	bool bLast = false;
+	auto Step = [&](const TCHAR* Case)
+	{
+		FCSRoadSplineTests_Network Mine, Whole;
+		FString Error;
+		if (!BuildSplineNetwork(Lib.Assets, Splines, Settings, nullptr, Mine.Nodes, Mine.Roads, Mine.Stats, Error, &Cache, false, &Delta))
+		{
+			AddError(FString(Case) + TEXT(": ") + Error);
+			return false;
+		}
+		Delta.Reset();
+		if (!BuildSplineNetwork(Lib.Assets, Splines, Settings, nullptr, Whole.Nodes, Whole.Roads, Whole.Stats, Error))
+		{
+			AddError(FString(Case) + TEXT(": whole conversion: ") + Error);
+			return false;
+		}
+		TestEqual(FString(Case) + TEXT(": matches whole conversion"), CSRoadSplineTests_Mismatches(Mine, Whole), 0);
+		if (bLast && Cache.Diff.bValid) TestTrue(FString(Case) + TEXT(": output diff holds"), CSRoadSplineTests_DiffHolds(Last, Mine, Cache.Diff));
+		AddInfo(FString::Printf(TEXT("%s: compared %d, spatial candidates %d, converted %d of %d (%s)"), Case, Mine.Stats.ComparedSplines, Mine.Stats.QueriedSplines,
+			Mine.Stats.Converted, Splines.Num(), Mine.Stats.bInputDelta ? TEXT("notified") : TEXT("reconciled")));
+		Last = MoveTemp(Mine);
+		bLast = true;
+		return true;
+	};
+	auto Notify = [&](int32 Index) { Delta.Update(Splines[Index].Id, Index); };
+	if (!Step(TEXT("seed"))) return false;
+	Splines[64].Points[1].Z += 5.0;
+	Notify(64);
+	if (!Step(TEXT("one middle point"))) return false;
+	TestTrue(TEXT("edit consumes notices"), Last.Stats.bInputDelta);
+	TestEqual(TEXT("only notified spline compared"), Last.Stats.ComparedSplines, 1);
+	TestTrue(TEXT("spatial query excludes distant splines"), Last.Stats.QueriedSplines < 16);
+	Splines[64].Points[1].Z -= 5.0;
+	Notify(64);
+	if (!Step(TEXT("restore point"))) return false;
+	Splines[64].bPlots = false;
+	Notify(64);
+	if (!Step(TEXT("plot flag only"))) return false;
+	TestTrue(TEXT("plot changes reach building consumer"), Cache.Diff.ChangedSplines.Contains(64));
+	const uint64 Renamed = Splines[64].Id;
+	Delta.Remove(Renamed);
+	Splines[64].Id = 10001;
+	Notify(64);
+	if (!Step(TEXT("rename"))) return false;
+	TestTrue(TEXT("old identity removed"), Cache.Diff.RemovedSplines.Contains(Renamed));
+	FSplineRoad Added = Splines[64];
+	Added.Id = 10002;
+	for (FVector3d& Point : Added.Points) Point.Z += 300.0;
+	Notify(Splines.Add(Added));
+	if (!Step(TEXT("append derived driveway"))) return false;
+	Delta.Remove(Splines[20].Id);
+	Splines.RemoveAtSwap(20);
+	Notify(20);
+	if (!Step(TEXT("remove and relocate last input"))) return false;
+	TestEqual(TEXT("only relocated driveway compared"), Last.Stats.ComparedSplines, 1);
+	if (!Step(TEXT("unchanged"))) return false;
+	TestEqual(TEXT("unchanged reads no spline inputs"), Last.Stats.ComparedSplines, 0);
+	TestEqual(TEXT("unchanged performs no neighborhood query"), Last.Stats.QueriedSplines, 0);
+	Splines[64].Points[1].Z += 10.0;
+	Notify(64);
+	Splines[64].Points[1].Z += 10.0;
+	Notify(64);
+	Delta.Remove(Splines[30].Id);
+	Splines.RemoveAtSwap(30);
+	Notify(30);
+	if (!Step(TEXT("coalesced notices and relocation"))) return false;
+	for (FVector3d& Point : Splines[64].Points) Point.Z += 20000.0;
+	Notify(64);
+	if (!Step(TEXT("move across many index cells"))) return false;
+	Splines[64].Points[2].X += 600000.0;
+	Notify(64);
+	if (!Step(TEXT("oversized spline uses overflow index"))) return false;
+	Splines[64].Points[2].X -= 600000.0;
+	Notify(64);
+	if (!Step(TEXT("overflow spline returns to grid"))) return false;
+	Splines.Swap(0, 64);
+	Notify(0);
+	Notify(64);
+	if (!Step(TEXT("reorder without geometry changes"))) return false;
+	TestEqual(TEXT("relocation changes no geometry"), Last.Stats.Changed, 0);
+	Splines[0].Points[1].Z += 1.0;
+	Notify(0);
+	if (!Step(TEXT("edit after relocation"))) return false;
+	Added.Id = 10003;
+	for (FVector3d& Point : Added.Points) Point.Z += 1000.0;
+	Splines.Add(Added);
+	if (!Step(TEXT("incomplete notice count falls back"))) return false;
+	TestFalse(TEXT("invalid delta reconciles inputs"), Last.Stats.bInputDelta);
+	Settings.SnapDistance += 0.5;
+	if (!Step(TEXT("settings change"))) return false;
+	TestTrue(TEXT("settings invalidate conversion"), Last.Stats.bWhole);
+	return true;
+}
+
+// Source notifications bound gathering to the edit, regardless of distant roads and generated output.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSplinesDirtyGatherTest, "PCGPlugins.CSRoadNet.Splines.DirtyGather",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSplinesDirtyGatherTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("editor world"), World)) return false;
+	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
+	Network->bBuildOnLoad = false;
+	TArray<ACSRoadSplineActor*> Actors;
+	for (int32 I = 0; I < 128; I++)
+	{
+		ACSRoadSplineActor* Road = Actors.Add_GetRef(World->SpawnActor<ACSRoadSplineActor>());
+		Road->AttachToActor(Network, FAttachmentTransformRules::KeepRelativeTransform);
+		Road->SetActorLocation(FVector(I * 100000.0, 0.0, 0.0));
+	}
+	// An output-owned spline must never be mistaken for an input, even during discovery.
+	ACSRoadNetworkContent* Output = World->SpawnActor<ACSRoadNetworkContent>();
+	Output->AttachToActor(Network, FAttachmentTransformRules::KeepRelativeTransform);
+	UCSRoadSplineComponent* OutputSpline = NewObject<UCSRoadSplineComponent>(Output);
+	OutputSpline->SetupAttachment(Output->GetRootComponent());
+	OutputSpline->RegisterComponent();
+	TestEqual(TEXT("initial discovery excludes output"), Network->GatherSplinesForTest().Num(), Actors.Num());
+	TestEqual(TEXT("initial sources read once"), Network->SplineGatherCountsForTest(), FIntVector(128, 128, 1));
+	const FSplineRoad* Storage = Network->GatherSplinesForTest().GetData();
+	TestEqual(TEXT("no notice reads no components"), Network->SplineGatherCountsForTest(), FIntVector::ZeroValue);
+	const FVector3d* DistantPoints = Network->GatherSplinesForTest().Last().Points.GetData();
+	UCSRoadSplineComponent* Edited = Actors[0]->Spline;
+	const FVector End = Edited->GetLocationAtSplinePoint(1, ESplineCoordinateSpace::Local);
+	for (int32 I = 0; I < 5; I++) Edited->SetLocationAtSplinePoint(1, End + FVector(0.0, (I + 1) * 30000.0, 0.0), ESplineCoordinateSpace::Local);
+	const TArray<FSplineRoad>& Moved = Network->GatherSplinesForTest();
+	TestEqual(TEXT("repeated notices coalesce, crossing tiles reads one source"), Network->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	TestTrue(TEXT("gather reuses source array"), Storage == Moved.GetData());
+	TestTrue(TEXT("distant point arrays are not copied"), DistantPoints == Moved.Last().Points.GetData());
+	const FSplineRoad* Changed = Moved.FindByPredicate([&](const FSplineRoad& Road) { return Road.Name == Actors[0]->GetActorNameOrLabel(); });
+	TestTrue(TEXT("new endpoint collected in network coordinates"), Changed && FMath::IsNearlyEqual(Changed->Points[1].Z, -1500.0));
+	Edited->SetLocationAtSplinePoint(1, End, ESplineCoordinateSpace::Local, false);
+	Edited->PostEditUndo();
+	Network->GatherSplinesForTest();
+	TestEqual(TEXT("undo refreshes just its source"), Network->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	Actors[1]->AddActorWorldOffset(FVector(0.0, 60000.0, 0.0));
+	Network->GatherSplinesForTest();
+	TestEqual(TEXT("actor transform notifies without editor PostEditMove"), Network->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	Edited->UnregisterComponent();
+	TestEqual(TEXT("unregistered source removed"), Network->GatherSplinesForTest().Num(), 127);
+	TestEqual(TEXT("removal discovers no other sources"), Network->SplineGatherCountsForTest().Z, 0);
+	Edited->RegisterComponent();
+	TestEqual(TEXT("register restores source"), Network->GatherSplinesForTest().Num(), 128);
+	TestEqual(TEXT("register reads only restored source"), Network->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	ACSRoadNetworkActor* Other = World->SpawnActor<ACSRoadNetworkActor>();
+	Other->bBuildOnLoad = false;
+	Other->GatherSplinesForTest();
+	Network->GatherSplinesForTest();
+	Actors[0]->AttachToActor(Other, FAttachmentTransformRules::KeepWorldTransform);
+	TestEqual(TEXT("reparent removes old source"), Network->GatherSplinesForTest().Num(), 127);
+	TestEqual(TEXT("reparent discovers no old inputs"), Network->SplineGatherCountsForTest().Z, 0);
+	TestEqual(TEXT("reparent adds source to new network"), Other->GatherSplinesForTest().Num(), 1);
+	TestEqual(TEXT("reparent reads one new source"), Other->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	Actors[0]->Destroy();
+	TestEqual(TEXT("destroy clears old footprint's source"), Other->GatherSplinesForTest().Num(), 0);
+	ACSRoadSplineActor* Added = World->SpawnActor<ACSRoadSplineActor>();
+	Added->AttachToActor(Other, FAttachmentTransformRules::KeepWorldTransform);
+	TestEqual(TEXT("new source needs no discovery"), Other->GatherSplinesForTest().Num(), 1);
+	TestEqual(TEXT("new source only"), Other->SplineGatherCountsForTest(), FIntVector(1, 1, 0));
+	Edited = Added->Spline;
+	Edited->ClearSplinePoints();
+	TestEqual(TEXT("empty spline removed"), Other->GatherSplinesForTest().Num(), 0);
+	Edited->SetSplinePoints({ FVector::ZeroVector, FVector(4000.0, 0.0, 0.0) }, ESplineCoordinateSpace::Local);
+	TestEqual(TEXT("points restored without discovery"), Other->GatherSplinesForTest().Num(), 1);
+	Other->RequestRebuild();
+	Other->GatherSplinesForTest();
+	TestEqual(TEXT("explicit request rediscovers inputs"), Other->SplineGatherCountsForTest().Z, 1);
+	Output->Destroy();
+	return true;
+}
+
 // The actor in a level, placed off the origin and turned: two spline roads under it become roads
 // where the splines are, and follow it when it moves or a spline changes. The meshes are
 // world-space, so their components stay at identity wherever the actor is.
@@ -1006,9 +1300,10 @@ bool FCSRoadSplinesActorTest::RunTest(const FString& Parameters)
 		TestEqual(Case + TEXT(": error"), Network->LastError, FString());
 		TestEqual(Case + TEXT(": splines"), Network->NumSplines, 2);
 		TestEqual(Case + TEXT(": roads"), Network->NumRoads, 4);
-		TestTrue(Case + TEXT(": markings"), Network->NumMarkingInstances > 0 && Network->GetContent()->MarkingDecals.Num() > 0);
+		// CityEditGpu B3: the decal pool's components, on the network itself.
+		TestTrue(Case + TEXT(": markings"), Network->NumMarkingInstances > 0 && Network->DecalComponents().Num() > 0);
 		TestTrue(Case + TEXT(": road mesh at identity"), Network->GetContent()->RoadMesh->GetComponentTransform().Equals(FTransform::Identity));
-		for (const UInstancedStaticMeshComponent* Decals : Network->GetContent()->MarkingDecals) TestTrue(Case + TEXT(": decals at identity"), Decals && Decals->GetComponentTransform().Equals(FTransform::Identity));
+		for (const UCSGpuInstancedMeshComponent* Decals : Network->DecalComponents()) TestTrue(Case + TEXT(": decals at identity"), Decals && Decals->GetComponentTransform().Equals(FTransform::Identity));
 		const FBox Bounds = Network->GetContent()->RoadMesh->Bounds.GetBox();
 		for (const FVector& End : Ends) TestTrue(Case + TEXT(": bounds hold the road ends"), Bounds.IsInside(Network->GetActorTransform().TransformPosition(End)));
 		TestTrue(Case + TEXT(": bounds centred on the crossing"), FVector::Dist2D(Bounds.GetCenter(), Network->GetActorLocation()) < 500.0);
@@ -1020,6 +1315,192 @@ bool FCSRoadSplinesActorTest::RunTest(const FString& Parameters)
 	CSRoadTest::TickBuild(Network);
 	TestEqual(TEXT("edited: error"), Network->LastError, FString());
 	TestTrue(TEXT("edited: bounds hold the moved end"), Network->GetContent()->RoadMesh->Bounds.GetBox().IsInside(Network->GetActorTransform().TransformPosition(Moved)));
+	return true;
+}
+
+// Stable output must survive geometry changing content-sort order, while old readers retain their
+// snapshot. Structural edits and retained buffers exercise the fallback and pool catch-up paths.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSplinesStableSlotsTest, "PCGPlugins.CSRoadNet.Splines.StableSlots",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSplinesStableSlotsTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddError(Lib.Error);
+		return false;
+	}
+	TArray<FSplineRoad> Splines;
+	for (int32 I = 0; I < 128; I++)
+	{
+		const double X = double(I - 64) * 512.0;
+		FSplineRoad& Road = Splines.Add_GetRef(CSRoadSplineTests_Road({ FVector3d(X - 40.0, 0.0, 0.0), FVector3d(X, 0.0, 0.0), FVector3d(X + 40.0, 0.0, 0.0) }, false));
+		Road.Id = uint64(I) + 1;
+	}
+	FSplineNetworkCache Cache;
+	FSplineInputDelta Delta;
+	FSplineNetworkSettings Settings;
+	FSplineNetworkStats Stats;
+	TSharedPtr<FSavedNetwork> Current;
+	FCSRoadSplineTests_Network Last;
+	bool bLast = false;
+	auto Step = [&](const TCHAR* Case, bool bExpectPatch)
+	{
+		FString Error;
+		if (!Cache.BuildSnapshot(Lib.Assets, Splines, Settings, nullptr, Current, Stats, Error, true, &Delta))
+		{
+			AddError(FString(Case) + TEXT(": ") + Error);
+			return false;
+		}
+		Delta.Reset();
+		TestEqual(FString(Case) + TEXT(": full conversion verifies"), Stats.Mismatches, 0);
+		if (bExpectPatch) TestTrue(FString(Case) + TEXT(": preserves slots"), Stats.bPatchedSlots);
+		FCSRoadSplineTests_Network Now;
+		Now.Nodes = Current->Nodes;
+		Now.Roads = Current->Roads;
+		if (bLast && Cache.Diff.bValid) TestTrue(FString(Case) + TEXT(": diff reconstructs snapshot"), CSRoadSplineTests_DiffHolds(Last, Now, Cache.Diff));
+		if (bLast && bExpectPatch)
+		{
+			TestEqual(FString(Case) + TEXT(": node count"), Now.Nodes.Num(), Last.Nodes.Num());
+			TestEqual(FString(Case) + TEXT(": road count"), Now.Roads.Num(), Last.Roads.Num());
+			for (int32 R = 0; R < Now.Roads.Num(); R++)
+			{
+				TestEqual(FString(Case) + TEXT(": source keeps road slot"), Now.Roads[R].Spline, Last.Roads[R].Spline);
+				TestEqual(FString(Case) + TEXT(": start keeps node slot"), Now.Roads[R].SourceStart, Last.Roads[R].SourceStart);
+				TestEqual(FString(Case) + TEXT(": end keeps node slot"), Now.Roads[R].SourceEnd, Last.Roads[R].SourceEnd);
+			}
+		}
+		Last = MoveTemp(Now);
+		bLast = true;
+		AddInfo(FString::Printf(TEXT("%s: %s slots, %d roads / %d nodes written, %d copied"), Case, Stats.bPatchedSlots ? TEXT("patched") : TEXT("assembled"), Stats.WrittenRoads, Stats.WrittenNodes, Stats.CopiedSnapshotRecords));
+		return true;
+	};
+	if (!Step(TEXT("seed"), false)) return false;
+	const TSharedPtr<FSavedNetwork> Held = Current;
+	const FCSRoadSplineTests_Network HeldValues = Last;
+	for (int32 I = 0; I < 8; I++)
+	{
+		// Moving the middle point past the next spline changes global content order, but no connectivity.
+		Splines[64].Points[1] = FVector3d(I % 2 ? 0.0 : 700.0, 0.0, double(I + 1) * 2.0);
+		Delta.Update(Splines[64].Id, 64);
+		if (!Step(TEXT("drag across content order"), true)) return false;
+		TestEqual(TEXT("only changed edges written"), Stats.WrittenRoads, 2);
+		TestEqual(TEXT("only moved node written"), Stats.WrittenNodes, 1);
+		if (I >= 2) TestEqual(TEXT("spare catches up only previous delta"), Stats.CopiedSnapshotRecords, 3);
+	}
+	FCSRoadSplineTests_Network HeldNow;
+	HeldNow.Nodes = Held->Nodes;
+	HeldNow.Roads = Held->Roads;
+	TestEqual(TEXT("retained snapshot never mutated"), CSRoadSplineTests_Mismatches(HeldValues, HeldNow), 0);
+	if (!Step(TEXT("no change"), true)) return false;
+	TestEqual(TEXT("no change writes no roads"), Stats.WrittenRoads, 0);
+	TestEqual(TEXT("no change writes no nodes"), Stats.WrittenNodes, 0);
+	TestEqual(TEXT("no change queries no cached edges"), Stats.QueriedEdges, 0);
+	FSplineRoad Added = Splines[64];
+	Added.Id = 90001;
+	for (FVector3d& P : Added.Points) P.Z += 100.0;
+	Delta.Update(Added.Id, Splines.Add(Added));
+	if (!Step(TEXT("add source"), false)) return false;
+	TestFalse(TEXT("structural addition assembles"), Stats.bPatchedSlots);
+	Splines[64].Points[1].Z += 3.0;
+	Delta.Update(Splines[64].Id, 64);
+	if (!Step(TEXT("drag after structural addition"), true)) return false;
+	Delta.Remove(Splines.Last().Id);
+	Splines.Pop();
+	if (!Step(TEXT("remove source"), false)) return false;
+	Splines[64].Points[1].Z += 3.0;
+	Delta.Update(Splines[64].Id, 64);
+	if (!Step(TEXT("drag after structural removal"), true)) return false;
+	// A full fallback must compare the old records by content, even though their slots are unsorted.
+	Settings.SnapDistance += 0.1;
+	if (!Step(TEXT("settings full fallback"), false)) return false;
+	Splines[64].Points[1].Z += 1.0;
+	Delta.Update(Splines[64].Id, 64);
+	if (!Step(TEXT("drag after full fallback"), true)) return false;
+	FSplineRoad Branch = CSRoadSplineTests_Road({ Splines[64].Points.Last(), FVector3d(200.0, 0.0, 200.0) }, false);
+	Branch.Id = 90002;
+	const int32 BranchIndex = Splines.Add(Branch);
+	Delta.Update(Branch.Id, BranchIndex);
+	if (!Step(TEXT("branch attached at end"), false)) return false;
+	const int32 BeforeReconnect = Current->Nodes.Num();
+	Splines[BranchIndex].Points[0] = Splines[64].Points[0];
+	Delta.Update(Branch.Id, BranchIndex);
+	if (!Step(TEXT("same counts different connection"), false)) return false;
+	TestEqual(TEXT("reconnect keeps total node count"), Current->Nodes.Num(), BeforeReconnect);
+	TestFalse(TEXT("different connectivity cannot reuse topology by counts"), Stats.bPatchedSlots);
+
+	// A real network exercises boundary sharing, clipped alleys, and more than one local conversion round.
+	FSavedNetwork Imported;
+	FString ImportError;
+	if (!Imported.Load(CSRoadTest::PalmslandNetwork(), &Lib.Assets, false, ImportError))
+	{
+		AddError(ImportError);
+		return false;
+	}
+	Cache.Reset();
+	Current.Reset();
+	Splines.Reset();
+	Delta.Reset();
+	bLast = false;
+	ChainNetwork(Imported.Nodes, Imported.Roads, Splines);
+	for (int32 I = 0; I < Splines.Num(); I++) Splines[I].Id = uint64(I) + 1;
+	if (!Step(TEXT("Palmsland seed"), false)) return false;
+	FRandomStream Random(53);
+	int32 Patched = 0;
+	for (int32 I = 0; I < 20; I++)
+	{
+		const int32 S = Random.RandRange(0, Splines.Num() - 1);
+		const int32 P = Random.RandRange(0, Splines[S].Points.Num() - 1);
+		Splines[S].Points[P] += FVector3d(Random.FRandRange(-6.0, 6.0), 0.0, Random.FRandRange(-6.0, 6.0));
+		Delta.Update(Splines[S].Id, S);
+		if (!Step(TEXT("Palmsland random drag"), false)) return false;
+		if (Stats.bPatchedSlots) Patched++;
+	}
+	TestTrue(TEXT("real network uses stable slots"), Patched > 0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSplinesLocalQueriesTest, "PCGPlugins.CSRoadNet.Splines.LocalQueries",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSplinesLocalQueriesTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!TestTrue(TEXT("prefab library loaded"), Lib.bLoaded)) return false;
+	int32 SmallQueryCount = 0;
+	for (const int32 Count : { 128, 1024 })
+	{
+		TArray<FSplineRoad> Splines;
+		for (int32 I = 0; I < Count; I++)
+		{
+			const double X = double(I - Count / 2) * 512.0;
+			FSplineRoad& Road = Splines.Add_GetRef(CSRoadSplineTests_Road({ FVector3d(X - 40.0, 0.0, 0.0), FVector3d(X, 0.0, 0.0), FVector3d(X + 40.0, 0.0, 0.0) }, false));
+			Road.Id = uint64(I) + 1;
+		}
+		FSplineNetworkCache Cache;
+		FSplineInputDelta Delta;
+		FSplineNetworkStats Stats;
+		FSplineNetworkSettings Settings;
+		TSharedPtr<FSavedNetwork> Network;
+		FString Error;
+		if (!TestTrue(TEXT("seed network"), Cache.BuildSnapshot(Lib.Assets, Splines, Settings, nullptr, Network, Stats, Error, true, &Delta))) return false;
+		for (int32 Move = 0; Move < 6; Move++)
+		{
+			FSplineRoad& Road = Splines[Count / 2];
+			Road.Points[1].Z = double(Move + 1);
+			Delta.Update(Road.Id, Count / 2);
+			if (!TestTrue(TEXT("local move"), Cache.BuildSnapshot(Lib.Assets, Splines, Settings, nullptr, Network, Stats, Error, true, &Delta))) return false;
+			Delta.Reset();
+			TestEqual(TEXT("local move equals full conversion"), Stats.Mismatches, 0);
+			TestTrue(TEXT("local move preserves slots"), Stats.bPatchedSlots);
+			TestTrue(TEXT("only nearby edge candidates examined"), Stats.QueriedEdges > 0 && Stats.QueriedEdges < 16);
+			TestEqual(TEXT("isolated source has no boundary edges"), Stats.BoundaryEdges, 0);
+			if (Count == 128) SmallQueryCount = Stats.QueriedEdges;
+			else TestEqual(TEXT("eight times more distant roads does not enlarge the query"), Stats.QueriedEdges, SmallQueryCount);
+		}
+		AddInfo(FString::Printf(TEXT("%d total roads: %d edge candidates for a one-point edit"), Network->Roads.Num(), Stats.QueriedEdges));
+	}
 	return true;
 }
 

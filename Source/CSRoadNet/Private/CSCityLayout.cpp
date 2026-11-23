@@ -342,8 +342,7 @@ TArray<FAlley> LayoutAlleys(const FPolygon& Region, const TArray<FPolygon>& Rese
 		const double Turn = FMath::DegreesToRadians((CSCityLayout_Unit(Seed ^ CSCityLayout_Mix(Block.Path * 4 + 2)) * 2.0 - 1.0) * Settings.TurnJitter);
 		const FVector2D Direction = Across * FMath::Cos(Turn) + Axis * FMath::Sin(Turn);
 		// The jittered middle first, then further out, until a split clears the plots and leaves
-		// both halves wide enough.
-		bool bSplit = false;
+		// both halves wide enough; with none, the block stays whole.
 		for (const double Place : { 0.5 + Shift, 0.5 - Shift, 0.4, 0.6, 0.3, 0.7 })
 		{
 			// A point on the long axis at Place, through the middle of the block's width.
@@ -365,10 +364,8 @@ TArray<FAlley> LayoutAlleys(const FPolygon& Region, const TArray<FPolygon>& Rese
 			Out.Add({ A, B });
 			Stack.Add({ Right, Block.Path * 2 + 1, Block.Depth + 1 });
 			Stack.Add({ Left, Block.Path * 2, Block.Depth + 1 });
-			bSplit = true;
 			break;
 		}
-		(void)bSplit;
 	}
 	return Out;
 }
@@ -881,6 +878,7 @@ TArray<FLot> LayoutLots(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine
 				Lot.FrontHeightEnd = HeightAlong(At + Side * Candidate.S0);
 				Lot.FrontRoom = SetbackOf(Anchor);
 				Lot.Height = FMath::Lerp(Settings.MinHeight, Settings.MaxHeight, CSCityLayout_Unit(Lot.Id ^ Seed ^ 2));
+				if (Lot.Width < Settings.MinSize || Lot.Depth < Settings.MinSize) continue;
 				if (!Place(Lot)) continue;
 				Candidate.Box = CSCityLayout_Box(Lot.Corners);
 				Candidate.Priority = CSCityLayout_Mix(Lot.Id ^ Seed ^ 5);

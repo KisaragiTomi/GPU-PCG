@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 1160" role="img" aria-labelledby="title desc">
   <title id="title">GpuClothSim Pass Flow</title>
-  <desc id="desc">UCSClothSimComponent per-frame flow: game-thread input collection, one render-thread FRDGBuilder graph with the XPBD substep loop (graph-coloured Gauss-Seidel) reading FCSClothGpuState, normals, and the FCSMeshRenderThreadEdit write-back boundary into UCSMesh resident streams.</desc>
+  <desc id="desc">UCSClothSimComponent per-frame flow: game-thread input collection, one render-thread FRDGBuilder graph with the XPBD substep loop (graph-coloured Gauss-Seidel by default, Jacobi with atomic accumulation as an option) reading FCSClothGpuState, normals, and the FCSMeshRenderThreadEdit write-back boundary into UCSMesh resident streams.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
       <path d="M0,0 L10,4 L0,8 Z" fill="#334155"/>
@@ -106,16 +106,16 @@
   <text class="tiny" x="96" y="438">x += v·dt；钉住粒子 = 钉组变换 × rest（插值）</text>
   <path class="arrowGpu" d="M230 446 V466"/>
   <rect class="loopBox" x="80" y="466" width="470" height="164" rx="8"/>
-  <text class="label" x="96" y="484" fill="#15803d">约束迭代 ×1：按颜色的 Gauss-Seidel</text>
+  <text class="label" x="96" y="484" fill="#15803d">约束迭代 ×Iterations（默认 1）：按颜色的 Gauss-Seidel（默认）</text>
   <rect class="gpu" x="96" y="496" width="210" height="52" rx="8"/>
   <text class="nodeTitle" x="110" y="516">SolveColor × 13</text>
   <text class="tiny" x="110" y="536">拉伸 + 弯曲，一种颜色一次派发</text>
   <rect class="gpu" x="330" y="496" width="204" height="52" rx="8"/>
   <text class="nodeTitle" x="344" y="516">SolveColor × 1</text>
-  <text class="tiny" x="344" y="536">tether（单边），排在最后</text>
+  <text class="tiny" x="344" y="536">tether（单边）；有胶时胶在最后</text>
   <rect class="noteBox" x="96" y="568" width="438" height="52" rx="8"/>
-  <text class="tiny" x="110" y="588">setup 时上色：同色约束不共享可动粒子 → 直接改写两端位置</text>
-  <text class="tiny" x="110" y="606">没有原子、没有 Jacobi 平均；λ 每个 substep 从零起算</text>
+  <text class="tiny" x="110" y="588">上色：同色约束不共享可动粒子 → 直接改写两端，无原子；λ 每 substep 从零起算</text>
+  <text class="tiny" x="110" y="606">Jacobi：SolveJacobi + ApplyJacobi 原子累加取平均；胶不进平均，之后逐色解</text>
   <path class="arrowGpu" d="M306 522 H330"/>
   <path class="arrowGpu" d="M230 630 V654"/>
   <rect class="gpu" x="80" y="654" width="300" height="58" rx="8"/>
@@ -126,19 +126,20 @@
   <text class="tiny" x="96" y="732">循环 substep 次后进入法线与写回</text>
 
   <!-- FCSClothGpuState -->
-  <rect class="state" x="690" y="352" width="250" height="250" rx="10"/>
+  <rect class="state" x="690" y="352" width="250" height="269" rx="10"/>
   <text class="nodeTitle" x="706" y="376">FCSClothGpuState</text>
   <text class="tiny" x="706" y="394">组件自持 TRefCountPtr&lt;FRDGPooledBuffer&gt;</text>
   <text class="tiny mono" x="706" y="416">Positions(w=InvMass) / Prev ×N</text>
   <text class="tiny mono" x="706" y="435">RestPositions / PinGroups ×N</text>
   <text class="tiny mono" x="706" y="454">ParticleNormals / RestNormals ×N</text>
   <text class="tiny mono" x="706" y="473">NormalAccum（定点）×3N</text>
-  <text class="tiny mono" x="706" y="492">Constraints（按颜色）+ λ ×C</text>
+  <text class="tiny mono" x="706" y="492">Constraints（按颜色）+ λ + RestCapture ×C</text>
   <text class="tiny mono" x="706" y="511">CornerToParticle / RestTangents ×V</text>
   <text class="tiny mono" x="706" y="530">PinTransforms / Colliders（每帧）</text>
-  <line x1="706" y1="544" x2="924" y2="544" stroke="#d97706" stroke-width="0.8"/>
-  <text class="tiny" x="706" y="562">过 CSGpuMemoryBudget 预检</text>
-  <text class="tiny" x="706" y="578">跨图访问态交给 RDG 默认收尾</text>
+  <text class="tiny mono" x="706" y="549">DeltaAccum（Jacobi，定点）×4N</text>
+  <line x1="706" y1="563" x2="924" y2="563" stroke="#d97706" stroke-width="0.8"/>
+  <text class="tiny" x="706" y="581">过 CSGpuMemoryBudget 预检</text>
+  <text class="tiny" x="706" y="597">跨图访问态交给 RDG 默认收尾</text>
   <path class="arrow" d="M576 460 H690"/>
   <text class="label" x="633" y="452" text-anchor="middle">RW 粒子 / λ</text>
   <path class="arrow" d="M690 520 H576"/>
@@ -203,5 +204,5 @@
   <text class="body" x="930" y="1058">回读 → 焊接 / 约束 / 上色 → 上传</text>
   <text class="tiny" x="930" y="1076">运行循环零回读、零阻塞</text>
 
-  <text class="tiny" x="640" y="1136" text-anchor="middle">对应 GpuClothSim_Plan.md 的 D2 组件与 tick / D3 求解循环；按 2026-10-26 的代码</text>
+  <text class="tiny" x="640" y="1136" text-anchor="middle">对应 GpuClothSim_Plan.md 的 D2 组件与 tick / D3 求解循环；按 2026-11-10 的代码</text>
 </svg>

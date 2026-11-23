@@ -1172,13 +1172,9 @@ bool UCSMeshOps::EnsureTexCoordSets(UCSMesh* Target, int32 NumTexCoordSets)
 
 		// 已声明的非标准流必须原样带过去。重新声明布局是**整套重建**，漏掉谁谁就没了，
 		// 而调用方根本不知道那些流是哪个消费者加的（症状是那边报"额外流不在常驻集里"）。
+		// The standard set from where SetStreamLayoutSync takes it, not a copy of its options (review G3-27).
 		TArray<FCSGpuStreamDesc> Standard;
-		CSGpuMeshStreams::FStandardStreamOptions Options;
-		Options.NumIndirectDraws = Layout.NumIndirectDraws;
-		Options.bMaterialIds = true;
-		Options.bReadbackColors = true;
-		Options.NumTexCoordSets = uint32(Want);
-		CSGpuMeshStreams::BuildStandardTriangleStreamDescs(Standard, Options);
+		FCSMeshResident::BuildStandardStreamDescs(Standard, Layout.NumIndirectDraws, uint32(Want));
 
 		for (const FCSMeshResident::FStream& Stream : Resident->Streams)
 		{
@@ -1421,6 +1417,8 @@ UCSMesh* UCSMeshOps::SetVertexColors(UCSMesh* Target, FLinearColor Color)
 		Params->ConstantColor = PackedColor;
 		Params->ThreadCount = VertexCapacity;
 
+		// Colours only: no BLAS rebuild, no shadow-page invalidation for this edit (CSMesh.h, CityEditGpu M1).
+		Context.DeclareAttributeWrites();
 		TShaderMapRef<FCSMeshOpsSetColorsCS> Shader(CSMeshOps_ShaderMap());
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.SetVertexColors"), Shader, Params,
 			FComputeShaderUtils::GetGroupCountWrapped(int32(VertexCapacity), CSMeshOps_GroupSize));
@@ -1501,6 +1499,9 @@ void UCSMeshOps::AddPaintSpherePasses(FCSMeshEditContext& Context, const FCSMesh
 	Params->BrushGridVertsY = bRegional ? uint32(Dab.VertsY) : 0u;
 	Params->ThreadCount = ThreadCount;
 
+	// Colours only (positions are read): an edit of nothing but dabs is attribute-only (CSMesh.h, CityEditGpu M1). Composed
+	// with an operator that writes geometry, the edit is not, whatever this says: the check sees that pass write.
+	Context.DeclareAttributeWrites();
 	TShaderMapRef<FCSMeshOpsPaintColorsCS> Shader(CSMeshOps_ShaderMap());
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.PaintVertexColorsSphere"), Shader, Params,
 		FComputeShaderUtils::GetGroupCountWrapped(int32(ThreadCount), CSMeshOps_GroupSize));
@@ -1727,82 +1728,69 @@ UCSMesh* UCSMeshOps::ComputeWorldBoundsSync(UCSMesh* Target)
 	constexpr uint32 BoundsUints = 6;
 	constexpr uint32 BoundsBytes = BoundsUints * sizeof(uint32);
 
-	FRHIGPUBufferReadback* Readback = new FRHIGPUBufferReadback(TEXT("CSMeshOps.BoundsReadback"));
-	bool bEnqueued = false;
-
-	// Through EditMeshSync even though nothing resident is written: it is the only path that
-	// registers the streams into the graph and puts their access states back afterwards, and a
-	// read-only pass that leaves the position stream in RDG's epilogue state breaks the draw just
-	// as thoroughly as a writing one would.
-	Target->EditMeshSync([Readback, BoundsUints, BoundsBytes, &bEnqueued](FCSMeshEditContext& Context)
+	// The two streams the reduction reads. No allocation, or no position stream to reduce, is not a
+	// failure worth a warning: the caller gets the bounds it already had.
+	const FCSMeshResident* Resident = Target->GetResidentPtr();
+	const bool bAllocated = Resident && Resident->IsAllocated();
+	const FCSMeshResident::FStream* Positions = bAllocated ? Resident->FindStream(ECSGpuStreamRole::Position) : nullptr;
+	const FCSMeshResident::FStream* Counters = bAllocated ? Resident->FindStream(ECSGpuStreamRole::MeshCounters) : nullptr;
+	if (!Positions || !Counters)
 	{
-		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
-		if (!Context.Positions() || !Context.Counters()) return;
-
-		const int32 VertexCapacity = int32(FMath::Max(Context.Resident.VertexCapacity, 3u));
-
-		FRDGBufferRef Bounds = GraphBuilder.CreateBuffer(
-			FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), BoundsUints), TEXT("CSMeshOps.MeshBounds"));
-		FRDGBufferUAVRef BoundsUAV = CSMeshOps_UAV(GraphBuilder, Bounds, PF_R32_UINT);
-
-		{
-			FCSMeshOpsClearBoundsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSMeshOpsClearBoundsCS::FParameters>();
-			Params->RW_MeshBounds = BoundsUAV;
-
-			TShaderMapRef<FCSMeshOpsClearBoundsCS> Shader(CSMeshOps_ShaderMap());
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.ClearBounds"), Shader, Params,
-				FIntVector(1, 1, 1));
-		}
-		{
-			FCSMeshOpsReduceBoundsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSMeshOpsReduceBoundsCS::FParameters>();
-			Params->InMeshCounters = CSMeshOps_SRV(GraphBuilder, Context.Counters(), PF_R32_UINT);
-			Params->BoundsSrcPositions = CSMeshOps_SRV(GraphBuilder, Context.Positions(), PF_R32_FLOAT);
-			Params->RW_MeshBounds = BoundsUAV;
-			Params->VertexCapacity = Context.Resident.VertexCapacity;
-			Params->ThreadCount = uint32(VertexCapacity);
-
-			TShaderMapRef<FCSMeshOpsReduceBoundsCS> Shader(CSMeshOps_ShaderMap());
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.ReduceBounds"), Shader, Params,
-				FComputeShaderUtils::GetGroupCountWrapped(VertexCapacity, CSMeshOps_GroupSize));
-		}
-
-		// The buffer is graph-local, so it needs no final access state — it does not outlive the
-		// graph. The copy below is the only thing that does.
-		AddEnqueueCopyPass(GraphBuilder, Readback, Bounds, BoundsBytes);
-		bEnqueued = true;
-	});
-
-	uint32 Encoded[BoundsUints] = {};
-	bool bRead = false;
-	ENQUEUE_RENDER_COMMAND(CSMeshOpsConsumeBounds)(
-		[Readback, &Encoded, &bRead, bEnqueued, BoundsBytes](FRHICommandListImmediate& RHICmdList)
-		{
-			// EditMeshSync's flush only waits for the render thread; the copy itself is still in
-			// flight on the GPU, so this is where the stall the operator's name warns about is.
-			if (bEnqueued)
-			{
-				if (!Readback->IsReady()) RHICmdList.SubmitAndBlockUntilGPUIdle();
-				if (Readback->IsReady() && Readback->GetGPUSizeBytes() >= BoundsBytes)
-				{
-					if (const uint32* Raw = static_cast<const uint32*>(Readback->Lock(BoundsBytes)))
-					{
-						FMemory::Memcpy(Encoded, Raw, BoundsBytes);
-						Readback->Unlock();
-						bRead = true;
-					}
-				}
-			}
-			delete Readback;
-		});
-	UCSMesh::CountedBlockingFlush();
-
-	if (!bEnqueued)
-	{
-		// The mesh has no allocation, or no position stream to reduce. Not a failure worth a
-		// warning — the caller gets the bounds it already had.
 		UE_LOG(LogCSMeshOps, Log, TEXT("[CSMeshOps] ComputeWorldBoundsSync: nothing to reduce."));
 		return Target;
 	}
+	const TRefCountPtr<FRDGPooledBuffer> PositionsPooled = Positions->Pooled;
+	const TRefCountPtr<FRDGPooledBuffer> CountersPooled = Counters->Pooled;
+	const uint32 ResidentVertexCapacity = Resident->VertexCapacity;
+
+	// Read-only, so a readback rather than an edit (it was an EditMeshSync until 2026-11-21, which cost
+	// a flush and a content change of its own for nothing: CityEditGpu M3). The streams it reads are
+	// registered here and put back in their roles' states, as every readback in CSMeshReadback does —
+	// a read-only pass that leaves the position stream in RDG's epilogue state breaks the draw just as
+	// thoroughly as a writing one would. One flush: the passes, the copy, the wait for the GPU.
+	uint32 Encoded[BoundsUints] = {};
+	const bool bRead = CSMeshReadback::ReadGraphSync(TEXT("CSMeshOps.ReduceBounds"),
+		[&PositionsPooled, &CountersPooled, ResidentVertexCapacity, BoundsUints, BoundsBytes, &Encoded](FRDGBuilder& GraphBuilder, TArray<CSMeshReadback::FGraphRead>& OutReads)
+		{
+			FRDGBufferRef PositionsRDG = GraphBuilder.RegisterExternalBuffer(PositionsPooled);
+			FRDGBufferRef CountersRDG = GraphBuilder.RegisterExternalBuffer(CountersPooled);
+			const int32 VertexCapacity = int32(FMath::Max(ResidentVertexCapacity, 3u));
+
+			FRDGBufferRef Bounds = GraphBuilder.CreateBuffer(
+				FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), BoundsUints), TEXT("CSMeshOps.MeshBounds"));
+			FRDGBufferUAVRef BoundsUAV = CSMeshOps_UAV(GraphBuilder, Bounds, PF_R32_UINT);
+
+			{
+				FCSMeshOpsClearBoundsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSMeshOpsClearBoundsCS::FParameters>();
+				Params->RW_MeshBounds = BoundsUAV;
+
+				TShaderMapRef<FCSMeshOpsClearBoundsCS> Shader(CSMeshOps_ShaderMap());
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.ClearBounds"), Shader, Params,
+					FIntVector(1, 1, 1));
+			}
+			{
+				FCSMeshOpsReduceBoundsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSMeshOpsReduceBoundsCS::FParameters>();
+				Params->InMeshCounters = CSMeshOps_SRV(GraphBuilder, CountersRDG, PF_R32_UINT);
+				Params->BoundsSrcPositions = CSMeshOps_SRV(GraphBuilder, PositionsRDG, PF_R32_FLOAT);
+				Params->RW_MeshBounds = BoundsUAV;
+				Params->VertexCapacity = ResidentVertexCapacity;
+				Params->ThreadCount = uint32(VertexCapacity);
+
+				TShaderMapRef<FCSMeshOpsReduceBoundsCS> Shader(CSMeshOps_ShaderMap());
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMeshOps.ReduceBounds"), Shader, Params,
+					FComputeShaderUtils::GetGroupCountWrapped(VertexCapacity, CSMeshOps_GroupSize));
+			}
+			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, PositionsRDG, ECSGpuStreamRole::Position);
+			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, CountersRDG, ECSGpuStreamRole::MeshCounters);
+
+			// The bounds buffer is graph-local, so it needs no final access state — it does not outlive
+			// the graph. The copy is the only thing that does.
+			CSMeshReadback::FGraphRead& Read = OutReads.AddDefaulted_GetRef();
+			Read.Buffer = Bounds;
+			Read.Bytes = BoundsBytes;
+			Read.Dest = Encoded;
+		});
+
 	if (!bRead)
 	{
 		UE_LOG(LogCSMeshOps, Warning, TEXT("[CSMeshOps] ComputeWorldBoundsSync: the bounds readback did not complete."));

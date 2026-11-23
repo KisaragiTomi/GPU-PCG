@@ -96,6 +96,10 @@ public class ComputeShaderGenerator : ModuleRules
 					// Nanite 截面 HLOD 的材质烘焙（CSNaniteCutBake）：引擎 MeshMerge 同一套。
 					"MaterialBaking",
 					"MaterialUtilities",
+					// 冻结成 Nanite 前先看鼠标是否按着（ACSTinyGlade::TickMeshFreeze，同路网 actor）。
+					"Slate",
+					"SlateCore",
+					"InputCore",
 				}
 			);
 		}

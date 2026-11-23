@@ -822,7 +822,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	"PCGPlugins.ComputeShaderGenerator.GpuInstancedMesh.StableIdentity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// 实例身份契约（InstanceCullingOptimization.md §3、§4.2 的验收）：
+// 实例身份契约（CSGpuInstancedMeshComponent.h、§4.2 的验收）：
 //   追加、中间删除、尾部删除、槽复用、Morton 重排、成批增长、复制、整套重置之后，
 //   同一个存活实例保住句柄、句柄 → 下标的映射与逐实例随机数；删掉的句柄访问不到后来占了同一个槽的新实例。
 //
@@ -1063,7 +1063,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	"PCGPlugins.ComputeShaderGenerator.GpuInstancedMesh.BatchUpdate",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// 成批改实例（InstanceCullingOptimization.md §6.1）：BeginInstanceUpdate / EndInstanceUpdate 之间的增、删、改
+// 成批改实例（CSGpuInstancedMeshComponent.h）：BeginInstanceUpdate / EndInstanceUpdate 之间的增、删、改
 // 只动 CPU 侧的实例数组与身份表，最外层 End 时统一重排、打包、上传一次。
 //
 // 守两件事：

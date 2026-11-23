@@ -7,7 +7,7 @@
 演示关卡里一直是 NULL，石阶在画面里是一撮黑块，而单测 53/53、回归 55 条全绿。
 岩壳的 `IsRockShellDrawable()` 因此把"有没有材质"做成了显式判据，这里必须真的填上。
 
-2026-09-30 起图案是**程序化**的（`Docs/TinyGlade/RockShell_Sparse.md`，用户定 M = 16）：运行时不再读
+2026-09-30 起图案是**程序化**的（`Docs/TinyGlade/index.md`，用户定 M = 16）：运行时不再读
 TG 原件 `rocky_terrain_shell`，本脚本原来那一半「图案资产收尾」随之删掉；原件只留作离线对照
 （`Scripts/PrototypeRockShellSparse.py` 直接读 .glb）。
 

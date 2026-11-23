@@ -12,6 +12,24 @@
 // counters are more UAVs than a shader may have (16), so the writing pass runs several times, for up to 5 slots each time
 // (FacadeSlotIds); a module of another slot is left to another run.
 //
+// Attachments (the kit's air conditioners, signs: FFacadeAttachKit), when the kit has any. FacadeAttachCS, a thread per bay as
+// above, walks the modules on its walls that have placement regions (UCSCityPlacementProfile): each wall cell a storey at a time
+// and the outer corner's piece where a wall starts. On each region it tries pieces, as many as its area and the kit's density
+// ask, each drawn by weight among those the region allows and kept as its own preferred height has it. Run as FACADE_PASS_COUNT
+// it counts them per building and per mesh (what the candidates may come to); FacadeAttachScanCS makes the per-building counts
+// into each building's run of candidates. Run as FACADE_PASS_ATTACH it fits each try: the piece's whole footprint on the wall
+// must lie on regions that allow it (across the row's cells on a flat wall, on the piece itself at a corner), and its box must
+// keep out of the building's other wings and of the other buildings; what fits is a candidate. FacadeAttachResolveCS, a thread
+// per candidate, run a few rounds, keeps candidates whose boxes (grown by their clearance) meet no other kept one: a candidate
+// is kept when no undecided one it meets comes before it (by a random priority) and no kept one meets it, and dropped when a
+// kept one does; the last round drops what is still undecided. FacadeAttachWriteCS writes the kept ones' meshes, as the
+// modules' are written, up to 5 meshes a run.
+//
+// Pipes (FCSCityFacadePipes): FacadeCellCS also writes each wall's pipe system from the thread of the wall's first cell, into four
+// slots after the modules' (a straight run, an elbow, a tee, a bracket), each piece placed by a frame of its own (FacadePipeEmit).
+// FacadePipesOf works a wall's system out from the wall and what the write's other buildings hold in front of it (FacadeOthersSpan),
+// so the attachments keep out of it without a buffer between the passes (FacadePipesHit).
+//
 // Frames: a building's +Y is its front (FBlock::Front) and +X its front's along direction, from the middle of its box;
 // side k's frame is the building's turned so that its +Y points out of side k (k = 0 front, 1 right, 2 back, 3 left)
 // and its +X runs along it. Face masks use the same numbering: 1 << k.
@@ -22,24 +40,41 @@
 #define FACADE_PASS_MASS 0
 #define FACADE_PASS_COUNT 1
 #define FACADE_PASS_MODULES 2
+#define FACADE_PASS_ATTACH 3
+#define FACADE_PASS_ATTACH_SCAN 4
+#define FACADE_PASS_ATTACH_RESOLVE 5
+#define FACADE_PASS_ATTACH_WRITE 6
 
-// As CSCity::FacadeSlots, ECSCityCornerStyle's values and ACSCityFieldActor's cells.
-#define FACADE_SLOTS 33
+// As CSCity::FacadeSlots (the pipes' four pieces last), ECSCityCornerStyle's values and ACSCityFieldActor's cells.
+#define FACADE_SLOTS 37
 #define FACADE_STYLES 5
 #define FACADE_FIELD_CELL 400.0
+// As CSCity::FacadeAttachSlots: the meshes the attachments may be drawn with. FacadeCounts has them after the slots, then the
+// tries in all.
+#define FACADE_ATTACH_SLOTS 16
+// A piece's rows in AttachPiecesF: its footprint, depth, heights, and per part (2 at most) its frame and bounds (FFacadeAttachKit).
+#define ATTACH_PIECE_F 11u
+// A candidate's state.
+#define ATTACH_EMPTY 0u
+#define ATTACH_UNDECIDED 1u
+#define ATTACH_KEPT 2u
+#define ATTACH_DROPPED 3u
 
 StructuredBuffer<float4> FacadeBuildingsF;  // 3 per building: (base xyz relative to the origin, ground drop), (front xy, drop per x, drop per y), (width, depth, room in front, door along the front)
-StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, bays x | bays y << 8 | storeys << 16, asked for (shape | stack << 4 | overhang << 8 | locked << 12 | corner style << 13), first thread
+StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, bays x | bays y << 8 | storeys << 16, asked for (shape | stack << 4 | overhang << 8 | locked << 12 | corner style << 13 | air block << 16 | its first storey << 17), first thread
 StructuredBuffer<uint> FacadeFieldTable;    // a page's index + 1 (0: nothing painted there), row by row
 StructuredBuffer<uint> FacadeFieldPages;    // 16 x 16 cells of 1 byte a page, 4 to the uint: 2 bits of overhang (1 never, 2 always), 3 of corner style
+StructuredBuffer<uint> FacadeFieldStyles;   // the same cells' building styles (0: none), laid out as the pages
 int4 FacadeFieldBox;                        // the table: its first page x, y, pages across, down
 uint FacadeFieldOn;
+uint FacadeFieldStylesOn;
+uint FacadeStyleBank;                       // which style kit this write's bank puts together (0: the default kit)
+uint FacadeStyleKits;                       // how many style kits the write has (0: no vote, every building is this bank's)
 float4 FacadeOrigin;                        // world position the bases are relative to
 uint FacadeNumBuildings;
 uint FacadeNumThreads;
 float4 FacadeSlotMin[FACADE_SLOTS];         // the slot's module box once turned: min, .w quarter turns
-float4 FacadeSlotSize[FACADE_SLOTS];        // its size, .w 1 when the slot has a mesh
-float4 FacadeStyleCorner[FACADE_STYLES];    // each corner style's width along the sides, depth into the building
+float4 FacadeSlotSize[FACADE_SLOTS];        // its size, .w 1 when the slot has a mesh, 2 when it is also placed by its origin (FacadeByOrigin)
 float4 FacadeShapeWeights;                  // box, L, U, T
 float4 FacadeChances;                       // courtyard weight, setback, podium, overhang
 float FacadeStorey;
@@ -47,6 +82,8 @@ float FacadeGround;
 float FacadeParapet;
 float FacadePlinthSink;
 float FacadeWindowChance;
+float FacadeSideWindowChance;
+float FacadeBackWindowChance;
 float FacadeGroundWindowChance;
 float FacadeColumnInset;
 float FacadePlatformDepth;
@@ -57,6 +94,9 @@ uint FacadeColumnEvery;
 uint FacadeStairEvery;
 uint FacadeOverhangBays;
 uint FacadeMinSetbackStoreys;
+float4 FacadePipeOdds;                      // the pipes: a wall's odds, a branch along each storey's, to the top's, from the base's
+float4 FacadePipeSizes;                     // the main and thin pipes' diameters, a branch's height over its floor, the brackets' spacing
+uint4 FacadePipeCounts;                     // thin pipes beside the main one at most, a branch's bays at most
 
 #if FACADE_PASS == FACADE_PASS_MASS
 RWStructuredBuffer<uint4> FacadeMassOut;
@@ -65,11 +105,51 @@ StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadeMassCS w
 #endif
 
 #if FACADE_PASS == FACADE_PASS_COUNT
-RWStructuredBuffer<uint> FacadeCounts;      // modules a slot
+RWStructuredBuffer<uint> FacadeCounts;      // modules a slot, then the attachments' meshes' candidates at most, then all tries
 #endif
 
-#if FACADE_PASS == FACADE_PASS_MODULES
-uint4 FacadeSlotIdsLo;                      // this run's slots 0..3
+// The attachments' tables (FFacadeAttachKit).
+#if FACADE_PASS == FACADE_PASS_COUNT || FACADE_PASS == FACADE_PASS_ATTACH || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
+StructuredBuffer<float4> AttachPiecesF;     // ATTACH_PIECE_F a piece: footprint, depth, heights, its parts' frames and bounds
+StructuredBuffer<uint4> AttachPiecesU;      // 1 a piece: category bit, parts | sample columns << 8 | rows << 16, its parts' meshes
+#endif
+#if FACADE_PASS == FACADE_PASS_COUNT || FACADE_PASS == FACADE_PASS_ATTACH
+StructuredBuffer<float4> AttachTris;        // 3 a triangle: its corners, module-local; the first's .w its region's area share up to it
+StructuredBuffer<uint4> AttachRegions;      // 1 a region: first triangle, triangles, categories it allows, 1 when curved
+uint4 AttachSlotRegions[FACADE_SLOTS];      // a slot's regions: the first, how many
+uint AttachNumPieces;
+float AttachDensity;                        // tries per square cm of region that allows a piece
+#endif
+#if FACADE_PASS == FACADE_PASS_COUNT || FACADE_PASS == FACADE_PASS_ATTACH_SCAN
+RWStructuredBuffer<uint> AttachOffsetsRW;   // a building's tries at its index + 1, then where its run of candidates starts
+#endif
+#if FACADE_PASS == FACADE_PASS_ATTACH || FACADE_PASS == FACADE_PASS_ATTACH_RESOLVE
+StructuredBuffer<uint> AttachOffsets;       // where each building's run starts, and after the last where the last ends
+#endif
+#if FACADE_PASS == FACADE_PASS_ATTACH
+RWStructuredBuffer<uint> AttachCursor;      // a building's candidates so far
+RWStructuredBuffer<float4> AttachCandF;     // 3 a candidate (write frame): box centre, its X's x; half sizes, its X's y; anchor, clearance
+RWStructuredBuffer<uint4> AttachCandU;      // 1 a candidate: piece, building, priority, random
+RWStructuredBuffer<uint> AttachState;
+#endif
+#if FACADE_PASS == FACADE_PASS_ATTACH_RESOLVE || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
+StructuredBuffer<float4> AttachCandF;
+StructuredBuffer<uint4> AttachCandU;
+uint AttachTotal;                           // candidates there may be
+#endif
+#if FACADE_PASS == FACADE_PASS_ATTACH_RESOLVE
+StructuredBuffer<uint> AttachCursor;
+StructuredBuffer<uint> AttachStateIn;
+RWStructuredBuffer<uint> AttachStateOut;
+uint AttachFinal;                           // the last round: drop what is still undecided
+float AttachReach;                          // the farthest a candidate's box reaches out of its building's, clearance in
+#endif
+#if FACADE_PASS == FACADE_PASS_ATTACH_WRITE
+StructuredBuffer<uint> AttachState;
+#endif
+
+#if FACADE_PASS == FACADE_PASS_MODULES || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
+uint4 FacadeSlotIdsLo;                      // this run's slots 0..3 (attachment meshes in the write)
 uint FacadeSlotIdsHi;                       // its slot 4
 uint4 FacadeCapacityLo;
 uint FacadeCapacityHi;
@@ -104,6 +184,11 @@ RWBuffer<uint> FacadeCounter4;
 #define FACADE_PLATFORM 15u
 #define FACADE_STAIR 16u
 #define FACADE_STYLE_SLOTS 17u
+// The pipes' pieces, after the four corner styles' (CSCity::FacadePipeSlot, EFacadePipePiece).
+#define FACADE_PIPE 33u
+#define FACADE_PIPE_ELBOW 34u
+#define FACADE_PIPE_TEE 35u
+#define FACADE_PIPE_BRACKET 36u
 
 // A corner style's pieces.
 #define PIECE_CORNER 0u
@@ -143,9 +228,12 @@ static const float FacadeSideCos[4] = { 1.0, 0.0, -1.0, 0.0 };
 static const float FacadeSideSin[4] = { 0.0, -1.0, 0.0, 1.0 };
 
 // This thread's building.
+static uint GBuilding;
 static uint GSeed;
 static uint GAsked;
 static uint GAskedStyle;
+// An air block (GBase is lifted to the kit's storey it starts at).
+static uint GAirborne;
 static int GNX;
 static int GNY;
 static int GS;
@@ -191,6 +279,34 @@ bool FacadeHas(uint Slot)
 	return FacadeSlotSize[Slot].w > 0.5;
 }
 
+// A slot placed by its mesh's origin (a kit's corner pieces, parapet and plinth with UCSCityFacadeKit::bPlacedByOrigin): held by the
+// origin along X and Y, so that it lies on the corner and the outline, and what of the mesh reaches out past it stands out of the walls,
+// a fixed depth of its own.
+bool FacadeByOrigin(uint Slot)
+{
+	return FacadeSlotSize[Slot].w > 1.5;
+}
+
+// Where in a slot's module (its frame once turned) it is held when placed: Anchor's fraction of its box, or the origin along X and Y
+// for one placed by it. The module goes where Point - Scale * this is.
+float3 FacadeHeldAt(uint Slot, float3 Anchor)
+{
+	const float3 Held = FacadeSlotMin[Slot].xyz + Anchor * max(FacadeSlotSize[Slot].xyz, 1e-3);
+	return FacadeByOrigin(Slot) ? float3(0.0, 0.0, Held.z) : Held;
+}
+
+// How far a slot's module reaches from where it is held at the start of a wall, its outside on the outline: .x along the wall and .y
+// into the building (its box's size, or for one placed by its origin what of it lies inside past the origin; what a corner piece is
+// stretched to the bays it takes by, and a corner's width and depth), .z out of the wall past the outline and .w back past the corner,
+// out of the wall turning off there (0 for one fitted by its box).
+float4 FacadeSlotReach(uint Slot)
+{
+	const float3 Min = FacadeSlotMin[Slot].xyz;
+	const float3 Size = max(FacadeSlotSize[Slot].xyz, 1e-3);
+	if (!FacadeByOrigin(Slot)) return float4(Size.xy, 0.0, 0.0);
+	return float4(max(Min.x + Size.x, 1e-3), max(-Min.y, 1e-3), max(Min.y + Size.y, 0.0), max(-Min.x, 0.0));
+}
+
 // A slot of a corner style; 0 is the kit's own.
 uint FacadeCornerSlot(uint Style, uint Piece)
 {
@@ -198,15 +314,64 @@ uint FacadeCornerSlot(uint Style, uint Piece)
 	return FACADE_STYLE_SLOTS + (Style - 1u) * 4u + Piece;
 }
 
-// The bottom of storey S above the building's base, and its height.
-float FacadeStoreyBase(int S)
+// The kit's own storeys: the ground storey FacadeGround high, the rest FacadeStorey.
+float FacadeKitStoreyBase(int S)
 {
 	return S <= 0 ? 0.0 : FacadeGround + float(S - 1) * FacadeStorey;
 }
 
+// The bottom of storey S above the building's base, and its height. An air block has no ground storey: its base is already lifted
+// to a storey of the kit, and its own storeys are all FacadeStorey.
+float FacadeStoreyBase(int S)
+{
+	if (GAirborne != 0u) return float(max(S, 0)) * FacadeStorey;
+	return FacadeKitStoreyBase(S);
+}
+
+// Another building of the write as an upright box in the write's frame (centre, half sizes along its X, Y and up, its X), whichever
+// kit's bank draws it: from a metre under its base to the top of its parapet; an air block's from its soffits to its parapet.
+void FacadeOtherBox(uint B, out float3 C, out float3 H, out float2 X)
+{
+	const float4 F0 = FacadeBuildingsF[B * 3u];
+	const float4 F1 = FacadeBuildingsF[B * 3u + 1u];
+	const float4 F2 = FacadeBuildingsF[B * 3u + 2u];
+	const uint4 U = FacadeBuildingsU[B];
+	const int Storeys = int(U.y >> 16);
+	const bool bAir = ((U.z >> 16) & 1u) != 0u;
+	const float Lift = bAir ? FacadeKitStoreyBase(int((U.z >> 17) & 7u)) : 0.0;
+	const float Top = F0.z + Lift + (bAir ? float(Storeys) * FacadeStorey : FacadeKitStoreyBase(Storeys)) + FacadeParapet;
+	const float Bottom = F0.z + (bAir ? Lift - 20.0 : -100.0);
+	C = float3(F0.xy, 0.5 * (Bottom + Top));
+	H = float3(0.5 * F2.x, 0.5 * F2.y, 0.5 * (Top - Bottom));
+	X = float2(F1.y, -F1.x);
+}
+
+// Whether two upright boxes, seen from above, come closer than M: their centres, half sizes along their own X and Y, and their
+// X directions (unit). Separating axes: each box's X and Y.
+bool AttachOverlap2D(float2 C1, float2 H1, float2 X1, float2 C2, float2 H2, float2 X2, float M)
+{
+	const float2 Y1 = float2(-X1.y, X1.x);
+	const float2 Y2 = float2(-X2.y, X2.x);
+	const float2 D = C2 - C1;
+	const float2 Axes[4] = { X1, Y1, X2, Y2 };
+	for (uint K = 0u; K < 4u; K++)
+	{
+		const float2 A = Axes[K];
+		const float Reach = H1.x * abs(dot(X1, A)) + H1.y * abs(dot(Y1, A)) + H2.x * abs(dot(X2, A)) + H2.y * abs(dot(Y2, A));
+		if (abs(dot(D, A)) >= Reach + M) return false;
+	}
+	return true;
+}
+
+// The same with their heights: centres, half sizes along X, Y and up.
+bool AttachOverlap(float3 C1, float3 H1, float2 X1, float3 C2, float3 H2, float2 X2, float M)
+{
+	return abs(C2.z - C1.z) < H1.z + H2.z + M && AttachOverlap2D(C1.xy, H1.xy, X1, C2.xy, H2.xy, X2, M);
+}
+
 float FacadeStoreyHeight(int S)
 {
-	return S <= 0 ? FacadeGround : FacadeStorey;
+	return S <= 0 && GAirborne == 0u ? FacadeGround : FacadeStorey;
 }
 
 void FacadeLoadBuilding(uint Building)
@@ -215,13 +380,17 @@ void FacadeLoadBuilding(uint Building)
 	const float4 F1 = FacadeBuildingsF[Building * 3u + 1u];
 	const float4 F2 = FacadeBuildingsF[Building * 3u + 2u];
 	const uint4 U = FacadeBuildingsU[Building];
+	GBuilding = Building;
 	GSeed = U.x;
 	GNX = int(U.y & 255u);
 	GNY = int((U.y >> 8) & 255u);
 	GS = int(U.y >> 16);
 	GAsked = U.z;
 	GAskedStyle = (U.z >> 13) & 7u;
+	GAirborne = (U.z >> 16) & 1u;
 	GBase = F0.xyz;
+	// An air block's box stands on the road; it starts that many of the kit's storeys up, so that its floors meet the buildings'.
+	if (GAirborne != 0u) GBase.z += FacadeKitStoreyBase(int((U.z >> 17) & 7u));
 	GGroundPlane = float3(F0.w, F1.z, F1.w);
 	GFront = F1.xy;
 	GWidth = F2.x;
@@ -238,8 +407,8 @@ void FacadeLoadBuilding(uint Building)
 // The field: one world-space byte a 4 m cell.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The cell under a point of the building's frame.
-uint FacadeFieldAt(float X, float Y)
+// Where the cell under a point of the building's frame lies in the pages, plus 1 (0: no page there).
+uint FacadeFieldByte(float X, float Y)
 {
 	if (FacadeFieldOn == 0u) return 0u;
 	const float2 AxisX = float2(GFront.y, -GFront.x);
@@ -251,8 +420,24 @@ uint FacadeFieldAt(float X, float Y)
 	if (PageX < 0 || PageY < 0 || PageX >= FacadeFieldBox.z || PageY >= FacadeFieldBox.w) return 0u;
 	const uint Entry = FacadeFieldTable[uint(PageY * FacadeFieldBox.z + PageX)];
 	if (Entry == 0u) return 0u;
-	const uint Index = (Entry - 1u) * 256u + uint((CellY & 15) * 16 + (CellX & 15));
-	return (FacadeFieldPages[Index >> 2] >> ((Index & 3u) * 8u)) & 255u;
+	return (Entry - 1u) * 256u + uint((CellY & 15) * 16 + (CellX & 15)) + 1u;
+}
+
+// The cell under a point of the building's frame.
+uint FacadeFieldAt(float X, float Y)
+{
+	const uint Byte = FacadeFieldByte(X, Y);
+	if (Byte == 0u) return 0u;
+	return (FacadeFieldPages[(Byte - 1u) >> 2] >> (((Byte - 1u) & 3u) * 8u)) & 255u;
+}
+
+// Its building style (0: none).
+uint FacadeStyleAt(float X, float Y)
+{
+	if (FacadeFieldStylesOn == 0u) return 0u;
+	const uint Byte = FacadeFieldByte(X, Y);
+	if (Byte == 0u) return 0u;
+	return (FacadeFieldStyles[(Byte - 1u) >> 2] >> (((Byte - 1u) & 3u) * 8u)) & 255u;
 }
 
 // The corner style at a grid vertex: the one asked for, else the one the field has on at least half of the four cells round it,
@@ -285,14 +470,17 @@ uint FacadeVertexStyle(int VX, int VY)
 	return Style;
 }
 
+// A corner style's width along the sides and depth into the building: its corner piece's (FacadeSlotReach), 0 without one.
 float FacadeStyleWidth(uint Style)
 {
-	return FacadeHas(FacadeCornerSlot(Style, PIECE_CORNER)) ? FacadeStyleCorner[Style].x : 0.0;
+	const uint Slot = FacadeCornerSlot(Style, PIECE_CORNER);
+	return FacadeHas(Slot) ? FacadeSlotReach(Slot).x : 0.0;
 }
 
 float FacadeStyleDepth(uint Style)
 {
-	return FacadeStyleCorner[Style].y;
+	const uint Slot = FacadeCornerSlot(Style, PIECE_CORNER);
+	return FacadeHas(Slot) ? FacadeSlotReach(Slot).y : 0.0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -347,6 +535,27 @@ void FacadeAddTier(int First, int End, uint Rect)
 	GTiers++;
 }
 
+// A point on side Side of the building's box, Along from its middle, in the building's frame.
+float2 FacadeSidePoint(int Side, float Along)
+{
+	if (Side == 1) return float2(0.5 * GWidth, -Along);
+	if (Side == 2) return float2(-Along, -0.5 * GDepth);
+	if (Side == 3) return float2(-0.5 * GWidth, Along);
+	return float2(Along, 0.5 * GDepth);
+}
+
+// How many samples a side's cells are read at, every 4 m along it, and where sample K of them lies.
+int FacadeSideSamples(int Side)
+{
+	return clamp(int(ceil(((Side & 1) == 0 ? GWidth : GDepth) / FACADE_FIELD_CELL)) + 1, 2, 16);
+}
+
+float2 FacadeSideSample(int Side, int K, int Samples)
+{
+	const float Length = (Side & 1) == 0 ? GWidth : GDepth;
+	return FacadeSidePoint(Side, -0.5 * Length + Length * (float(K) + 0.5) / float(Samples));
+}
+
 // Which faces the field wants out (Force) and which it will not have out (Forbid): a face's cells every 4 m along it, averaged
 // (never -1, always +1), and half of it either way decides.
 void FacadeFaceVotes(out uint Force, out uint Forbid)
@@ -356,36 +565,51 @@ void FacadeFaceVotes(out uint Force, out uint Forbid)
 	if (FacadeFieldOn == 0u) return;
 	for (int Side = 0; Side < 4; Side++)
 	{
-		const float Length = (Side & 1) == 0 ? GWidth : GDepth;
-		const int Samples = clamp(int(ceil(Length / FACADE_FIELD_CELL)) + 1, 2, 16);
+		const int Samples = FacadeSideSamples(Side);
 		float Sum = 0.0;
 		for (int K = 0; K < Samples; K++)
 		{
-			const float Along = -0.5 * Length + Length * (float(K) + 0.5) / float(Samples);
-			float X = Along;
-			float Y = 0.5 * GDepth;
-			if (Side == 1)
-			{
-				X = 0.5 * GWidth;
-				Y = -Along;
-			}
-			else if (Side == 2)
-			{
-				X = -Along;
-				Y = -0.5 * GDepth;
-			}
-			else if (Side == 3)
-			{
-				X = -0.5 * GWidth;
-				Y = Along;
-			}
-			const uint Value = FacadeFieldAt(X, Y) & 3u;
+			const float2 P = FacadeSideSample(Side, K, Samples);
+			const uint Value = FacadeFieldAt(P.x, P.y) & 3u;
 			Sum += Value == 2u ? 1.0 : Value == 1u ? -1.0 : 0.0;
 		}
 		const float Mean = Sum / float(Samples);
 		if (Mean >= 0.5) Force |= 1u << uint(Side);
 		else if (Mean <= -0.5) Forbid |= 1u << uint(Side);
 	}
+}
+
+// The building style its walls vote for: their cells every 4 m all round, as FacadeFaceVotes reads them. Every sample votes, an
+// unset cell and a style past FacadeStyleKits for 0 (the default kit); the most wins and a tie goes to the lower number, so a
+// building only touching a painted patch stays the default. At most 64 samples, so a byte a style holds the count.
+uint FacadeStyleVote()
+{
+	if (FacadeStyleKits == 0u || FacadeFieldStylesOn == 0u) return 0u;
+	const uint Kits = min(FacadeStyleKits, 15u);
+	uint Votes[4] = { 0u, 0u, 0u, 0u };
+	for (int Side = 0; Side < 4; Side++)
+	{
+		const int Samples = FacadeSideSamples(Side);
+		for (int K = 0; K < Samples; K++)
+		{
+			const float2 P = FacadeSideSample(Side, K, Samples);
+			uint Style = FacadeStyleAt(P.x, P.y);
+			if (Style > Kits) Style = 0u;
+			Votes[Style >> 2] += 1u << ((Style & 3u) * 8u);
+		}
+	}
+	uint Best = 0u;
+	uint Most = Votes[0] & 255u;
+	for (uint Style = 1u; Style <= Kits; Style++)
+	{
+		const uint Count = (Votes[Style >> 2] >> ((Style & 3u) * 8u)) & 255u;
+		if (Count > Most)
+		{
+			Most = Count;
+			Best = Style;
+		}
+	}
+	return Best;
 }
 
 [numthreads(64, 1, 1)]
@@ -402,6 +626,18 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	GTiers = 0;
 	GOverhangDepth = 0;
 	GFaces = 0u;
+
+	// With style kits a building is this bank's only if its walls vote for this bank's style; another bank's has no tiers here, and
+	// every pass after this one leaves it be.
+	const uint Style = FacadeStyleVote();
+	if (FacadeStyleKits > 0u && Style != FacadeStyleBank)
+	{
+		FacadeMassOut[Building * 4u] = uint4(uint(NX) | (uint(NY) << 7), uint(S), 0u, 0u);
+		FacadeMassOut[Building * 4u + 1u] = uint4(0u, 0u, Style, 0u);
+		FacadeMassOut[Building * 4u + 2u] = uint4(0u, 0u, 0u, 0u);
+		FacadeMassOut[Building * 4u + 3u] = uint4(0u, 0u, 0u, 0u);
+		return;
+	}
 
 	// The footprint: the one asked for or drawn, a box where the grid has no room for it.
 	uint Shape = GAsked & 15u;
@@ -592,7 +828,7 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	const uint Out = Building * 4u;
 	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
-	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, 0u, 0u);
+	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, 0u);
 	FacadeMassOut[Out + 2u] = uint4(GClip[0], GRange[0], GClip[1], GRange[1]);
 	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], 0u, 0u);
 }
@@ -608,7 +844,6 @@ void FacadeLoadMass(uint Building)
 	const uint4 Row3 = FacadeMass[In + 3u];
 	GTiers = int((Row0.x >> 20) & 3u);
 	GFrontRow = int((Row0.x >> 22) & 127u);
-	GFaces = Row0.z & 15u;
 	GOverhangDepth = int(Row0.z >> 4);
 	GDoorI = int(Row0.w) - 1;
 	GCut0 = Row1.x;
@@ -624,6 +859,147 @@ void FacadeLoadMass(uint Building)
 int FacadeTierFirst(int Tier) { return int(GRange[Tier] & 0xFFFFu); }
 int FacadeTierEnd(int Tier) { return int(GRange[Tier] >> 16); }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The placeable surfaces' cover (user ruling 11-13: where buildings overlap, the overlapped part is no placeable surface, and
+// keeping out of it belongs to everything that depends on placeable surfaces): what the other buildings of the write hold, by their
+// own massing, which whatever goes on a wall keeps out of: the attachments' boxes, the pipes' runs, the links to come. A building
+// this bank has no massing of (another style kit's: no tiers in this bank's FacadeMass) holds its whole box (FacadeOtherBox).
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Another building of the write, from its inputs and this bank's mass rows: its tiers (0: none here), the cells cut away, each tier's
+// rectangle of the grid and storeys; its grid, the middle of its base, its lowest floor (an air block's lifted), its front and size.
+struct FFacadeOther
+{
+	int Tiers;
+	uint Cut0;
+	uint Cut1;
+	uint Clip[3];
+	uint Range[3];
+	int NX;
+	int NY;
+	int Storeys;
+	bool bAir;
+	float2 Base;
+	float Floor;
+	float2 Front;
+	float Width;
+	float Depth;
+};
+
+FFacadeOther FacadeOtherOf(uint B)
+{
+	FFacadeOther O;
+	const float4 F0 = FacadeBuildingsF[B * 3u];
+	const float4 F1 = FacadeBuildingsF[B * 3u + 1u];
+	const float4 F2 = FacadeBuildingsF[B * 3u + 2u];
+	const uint4 U = FacadeBuildingsU[B];
+	const uint4 R0 = FacadeMass[B * 4u];
+	const uint4 R1 = FacadeMass[B * 4u + 1u];
+	const uint4 R2 = FacadeMass[B * 4u + 2u];
+	const uint4 R3 = FacadeMass[B * 4u + 3u];
+	O.Tiers = int((R0.x >> 20) & 3u);
+	O.Cut0 = R1.x;
+	O.Cut1 = R1.y;
+	O.Clip[0] = R2.x;
+	O.Range[0] = R2.y;
+	O.Clip[1] = R2.z;
+	O.Range[1] = R2.w;
+	O.Clip[2] = R3.x;
+	O.Range[2] = R3.y;
+	O.NX = int(U.y & 255u);
+	O.NY = int((U.y >> 8) & 255u);
+	O.Storeys = int(U.y >> 16);
+	O.bAir = ((U.z >> 16) & 1u) != 0u;
+	O.Base = F0.xy;
+	O.Floor = F0.z + (O.bAir ? FacadeKitStoreyBase(int((U.z >> 17) & 7u)) : 0.0);
+	O.Front = F1.xy;
+	O.Width = F2.x;
+	O.Depth = F2.y;
+	return O;
+}
+
+// The bottom of another building's storey S over its lowest floor: the kit's storeys, or an air block's of one height.
+float FacadeOtherStoreyBase(FFacadeOther O, int S)
+{
+	return O.bAir ? float(max(S, 0)) * FacadeStorey : FacadeKitStoreyBase(S);
+}
+
+// The heights (write frame) another building holds over a level point (write frame): from under its base (an air block's soffits)
+// or from the floor of the lowest tier holding the cell there, up to the top of the highest one's parapet. x > y where it holds none.
+float2 FacadeOtherSpanAt(FFacadeOther O, float2 P)
+{
+	const float2 None = float2(1e9, -1e9);
+	const float2 D = P - O.Base;
+	const float X = dot(D, float2(O.Front.y, -O.Front.x)) + 0.5 * O.Width;
+	const float Y = dot(D, O.Front) + 0.5 * O.Depth;
+	if (X < 0.0 || Y < 0.0 || X >= O.Width || Y >= O.Depth) return None;
+	const float Under = O.Floor + (O.bAir ? -20.0 : -100.0);
+	if (O.Tiers == 0) return float2(Under, O.Floor + (O.bAir ? float(O.Storeys) * FacadeStorey : FacadeKitStoreyBase(O.Storeys)) + FacadeParapet);
+	const int I = clamp(int(floor(X * float(O.NX) / O.Width)), 0, O.NX - 1);
+	const int J = clamp(int(floor(Y * float(O.NY) / O.Depth)), 0, O.NY - 1);
+	if (FacadeInRect(O.Cut0, I, J) || FacadeInRect(O.Cut1, I, J)) return None;
+	float2 Span = None;
+	for (int T = 0; T < O.Tiers; T++)
+	{
+		if (!FacadeInRect(O.Clip[T], I, J)) continue;
+		Span.x = min(Span.x, T == 0 ? Under : O.Floor + FacadeOtherStoreyBase(O, int(O.Range[T] & 0xFFFFu)));
+		Span.y = max(Span.y, O.Floor + FacadeOtherStoreyBase(O, int(O.Range[T] >> 16)) + FacadeParapet);
+	}
+	return Span;
+}
+
+// Whether an upright box of the write (centre, half sizes along its X, Y and up, its X) meets what another building holds: past
+// the boxes' own test, its corners (a centimetre in) and middle against the other's massing.
+bool FacadeOthersHoldBox(float3 C, float3 H, float2 X)
+{
+	const float2 Y = float2(-X.y, X.x);
+	const float3 In = max(H - 1.0, 0.0);
+	[loop] for (uint B = 0u; B < FacadeNumBuildings; B++)
+	{
+		if (B == GBuilding) continue;
+		float3 BC;
+		float3 BH;
+		float2 BX;
+		FacadeOtherBox(B, BC, BH, BX);
+		if (!AttachOverlap(C, H, X, BC, BH, BX, 0.0)) continue;
+		const FFacadeOther O = FacadeOtherOf(B);
+		if (O.Tiers == 0) return true;
+		for (uint K = 0u; K < 9u; K++)
+		{
+			const float3 S = K == 8u ? float3(0.0, 0.0, 0.0) : float3((K & 1u) != 0u ? 1.0 : -1.0, (K & 2u) != 0u ? 1.0 : -1.0, (K & 4u) != 0u ? 1.0 : -1.0);
+			const float3 P = C + float3(X * (S.x * In.x) + Y * (S.y * In.y), S.z * In.z);
+			const float2 Span = FacadeOtherSpanAt(O, P.xy);
+			if (P.z >= Span.x && P.z <= Span.y) return true;
+		}
+	}
+	return false;
+}
+
+// The heights (write frame) the other buildings hold over a level rectangle of the write (centre, half sizes along its X and Y, its
+// X), at its corners and middle, taken together: x > y where none holds any.
+float2 FacadeOthersSpan(float2 C, float2 H, float2 X)
+{
+	const float2 Y = float2(-X.y, X.x);
+	float2 Span = float2(1e9, -1e9);
+	[loop] for (uint B = 0u; B < FacadeNumBuildings; B++)
+	{
+		if (B == GBuilding) continue;
+		float3 BC;
+		float3 BH;
+		float2 BX;
+		FacadeOtherBox(B, BC, BH, BX);
+		if (!AttachOverlap2D(C, H, X, BC.xy, BH.xy, BX, 0.0)) continue;
+		const FFacadeOther O = FacadeOtherOf(B);
+		for (uint K = 0u; K < 5u; K++)
+		{
+			const float2 S = K == 4u ? float2(0.0, 0.0) : float2((K & 1u) != 0u ? 1.0 : -1.0, (K & 2u) != 0u ? 1.0 : -1.0);
+			const float2 At = FacadeOtherSpanAt(O, C + X * (S.x * max(H.x - 1.0, 0.0)) + Y * (S.y * max(H.y - 1.0, 0.0)));
+			Span = float2(min(Span.x, At.x), max(Span.y, At.y));
+		}
+	}
+	return Span;
+}
+
 // How far the ground lies under the base at a point of the building's frame.
 float FacadeDropAt(float X, float Y)
 {
@@ -636,8 +1012,6 @@ float FacadeDropOnSide(int Side, float Along, float Out)
 	return FacadeDropAt(FacadeSideCos[Side] * Along - FacadeSideSin[Side] * Out, FacadeSideSin[Side] * Along + FacadeSideCos[Side] * Out);
 }
 
-#if FACADE_PASS == FACADE_PASS_MODULES
-
 // A module-local vector turned by the slot's quarter turns, counter-clockwise from above.
 float3 FacadeTurn(float3 V, uint Turns)
 {
@@ -646,6 +1020,25 @@ float3 FacadeTurn(float3 V, uint Turns)
 	if (Turns == 3u) return float3(V.y, -V.x, V.z);
 	return V;
 }
+
+// A side frame's level vector in the building's frame, and back.
+float2 FacadeSideToBuilding(int Side, float2 V)
+{
+	return float2(FacadeSideCos[Side] * V.x - FacadeSideSin[Side] * V.y, FacadeSideSin[Side] * V.x + FacadeSideCos[Side] * V.y);
+}
+
+float2 FacadeBuildingToSide(int Side, float2 V)
+{
+	return float2(FacadeSideCos[Side] * V.x + FacadeSideSin[Side] * V.y, -FacadeSideSin[Side] * V.x + FacadeSideCos[Side] * V.y);
+}
+
+// The building's frame in the write's (the components', world axes): a point, or with bPoint false a vector.
+float3 FacadeBuildingToWrite(float3 V, bool bPoint)
+{
+	return float3(float2(GFront.y, -GFront.x) * V.x + GFront * V.y, V.z) + (bPoint ? GBase : float3(0.0, 0.0, 0.0));
+}
+
+#if FACADE_PASS == FACADE_PASS_MODULES || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
 
 #define FACADE_APPEND(N, Capacity) \
 	{ \
@@ -673,15 +1066,15 @@ void FacadeAppend(uint Local, float4 Row0, float4 Row1, float4 Row2, float4 Row3
 
 #endif
 
-// The slot's module stretched by Scale (side frame) with its anchor (Anchor's fraction of its box) on Point (side frame), the
-// side frame turned into the building's, the building's placed at its base with its +Y along its front. Key tells this module
-// from the slot's others on the building, for its random.
+// The slot's module stretched by Scale (side frame), held (FacadeHeldAt: Anchor's fraction of its box, or its origin) on Point (side
+// frame), the side frame turned into the building's, the building's placed at its base with its +Y along its front. Key tells this
+// module from the slot's others on the building, for its random.
 void FacadeEmit(uint Slot, float3 Point, float3 Scale, float3 Anchor, int Side, uint Key)
 {
 	if (!FacadeHas(Slot)) return;
 #if FACADE_PASS == FACADE_PASS_COUNT
 	InterlockedAdd(FacadeCounts[Slot], 1u);
-#else
+#elif FACADE_PASS == FACADE_PASS_MODULES
 	uint Local = 5u;
 	if (Slot == FacadeSlotIdsLo.x) Local = 0u;
 	else if (Slot == FacadeSlotIdsLo.y) Local = 1u;
@@ -694,7 +1087,7 @@ void FacadeEmit(uint Slot, float3 Point, float3 Scale, float3 Anchor, int Side, 
 	const float3 Min = FacadeSlotMin[Slot].xyz;
 	const float3 Size = max(FacadeSlotSize[Slot].xyz, 1e-3);
 	const uint Turns = uint(FacadeSlotMin[Slot].w + 0.5);
-	const float3 Translation = Point - Scale * (Min + Anchor * Size);
+	const float3 Translation = Point - Scale * FacadeHeldAt(Slot, Anchor);
 	// Side frame to the building's, then the building's (+X = (Front.y, -Front.x), +Y = Front) to the component's.
 	const float2 BuildingX = float2(GFront.y, -GFront.x);
 	const float2 BuildingY = GFront;
@@ -737,6 +1130,15 @@ int2 FacadeEndVertex(int Side, int I, int J)
 	if (Side == 1) return int2(I + 1, J);
 	if (Side == 2) return int2(I, J);
 	return int2(I, J + 1);
+}
+
+// The cell whose edge along a side's walk starts at a vertex (the one whose edge ends there is a step back along the walk).
+int2 FacadeCellStartingAt(int Side, int2 V)
+{
+	if (Side == 0) return int2(V.x, V.y - 1);
+	if (Side == 1) return int2(V.x - 1, V.y - 1);
+	if (Side == 2) return int2(V.x - 1, V.y);
+	return V;
 }
 
 // A grid vertex's Along and Out in a side's frame.
@@ -888,6 +1290,20 @@ float FacadeSpanBack(int Tier, int I, int J, int Side, float Corner)
 	return FacadeCornerSpan(Corner, FacadeCellAlong(Before), Row.Count, FacadeCornerKind(Tier, Start.x, Start.y) == CORNER_OUTER);
 }
 
+// How far an outer corner's piece at W's start reaches along W's side: the bays it takes, else its width.
+float FacadeCornerAlong(FFacadeWall W)
+{
+	return W.SpanStart > 0.0 ? W.SpanStart : W.CornerStart;
+}
+
+// How far it reaches back along the side before, from its corner cell (I, J): the bays it takes that way (SpanBack: 0 for none),
+// else its depth.
+float FacadeCornerBack(int Tier, int I, int J, int Side, FFacadeWall W, out float SpanBack)
+{
+	SpanBack = FacadeSpanBack(Tier, I, J, Side, W.CornerStart);
+	return SpanBack > 0.0 ? SpanBack : FacadeStyleDepth(W.StartStyle);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // What stands on a cell.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -913,6 +1329,14 @@ void FacadeEmitPlinth(int Side, float Along, float Out, float Length, uint Key)
 	FacadeEmit(FACADE_PLINTH, float3(Along, Out, 0.0), float3(Length / Size.x, 1.0, (Drop + FacadePlinthSink) / Size.z), float3(0.0, 1.0, 1.0), Side, Key);
 }
 
+// How a corner's piece at a wall's start is stretched along the wall and into the building: to the bays it takes, if it takes any,
+// by what of it lies inside where it is held (FacadeSlotReach), what stands out past that going along.
+float2 FacadeCornerScale(uint Slot, float SpanA, float SpanBack)
+{
+	const float2 Inside = FacadeSlotReach(Slot).xy;
+	return float2(SpanA > 0.0 ? SpanA / Inside.x : 1.0, SpanBack > 0.0 ? SpanBack / Inside.y : 1.0);
+}
+
 // The corner column at a wall's start: an outer or inner piece a storey at a time, one more on top if it stops at this tier's
 // roof (none where the tier above covers it, over an overhang's base), and on the ground tier a piece under it.
 void FacadeCornerColumn(int Tier, FFacadeWall W, int Side, uint Key)
@@ -925,15 +1349,14 @@ void FacadeCornerColumn(int Tier, FFacadeWall W, int Side, uint Key)
 	const float SpanA = bOuter ? W.SpanStart : 0.0;
 	if (FacadeHas(Slot))
 	{
-		// An outer piece inside both walls (its box's start on the corner, its outside on the outline), stretched to the bays it
-		// takes if it takes any; an inner one in the open square outside them.
+		// An outer piece inside both walls (its box's start on the corner, its outside on the outline, or its origin on the corner:
+		// FacadeHeldAt), stretched to the bays it takes if it takes any; an inner one in the open square outside them.
 		const float3 Anchor = bOuter ? float3(0.0, 1.0, 0.0) : float3(0.0, 0.0, 0.0);
 		const float3 Size = max(FacadeSlotSize[Slot].xyz, 1e-3);
-		const float ScaleX = SpanA > 0.0 ? SpanA / Size.x : 1.0;
-		const float ScaleY = SpanBack > 0.0 ? SpanBack / Size.y : 1.0;
+		const float2 Scale = FacadeCornerScale(Slot, SpanA, SpanBack);
 		for (int Storey = FacadeTierFirst(Tier); Storey < FacadeTierEnd(Tier); Storey++)
 		{
-			FacadeEmit(Slot, float3(W.Along, W.Out, FacadeStoreyBase(Storey)), float3(ScaleX, ScaleY, FacadeStoreyHeight(Storey) / Size.z), Anchor, Side, Key + uint(Storey) * 0x3Bu);
+			FacadeEmit(Slot, float3(W.Along, W.Out, FacadeStoreyBase(Storey)), float3(Scale, FacadeStoreyHeight(Storey) / Size.z), Anchor, Side, Key + uint(Storey) * 0x3Bu);
 		}
 		const int OutI = W.FirstI + FacadeOutX[Side];
 		const int OutJ = W.FirstJ + FacadeOutY[Side];
@@ -946,13 +1369,11 @@ void FacadeCornerColumn(int Tier, FFacadeWall W, int Side, uint Key)
 			uint Top = Slot;
 			if (bOuter && FacadeHas(FacadeCornerSlot(W.StartStyle, PIECE_PARAPET))) Top = FacadeCornerSlot(W.StartStyle, PIECE_PARAPET);
 			const float3 TopSize = max(FacadeSlotSize[Top].xyz, 1e-3);
-			const float TopX = SpanA > 0.0 ? SpanA / TopSize.x : 1.0;
-			const float TopY = SpanBack > 0.0 ? SpanBack / TopSize.y : 1.0;
-			FacadeEmit(Top, float3(W.Along, W.Out, FacadeStoreyBase(FacadeTierEnd(Tier))), float3(TopX, TopY, FacadeParapet / TopSize.z), Anchor, Side, Key + 0x7777u);
+			FacadeEmit(Top, float3(W.Along, W.Out, FacadeStoreyBase(FacadeTierEnd(Tier))), float3(FacadeCornerScale(Top, SpanA, SpanBack), FacadeParapet / TopSize.z), Anchor, Side, Key + 0x7777u);
 		}
 	}
-	// Under the base.
-	if (Tier == 0 && FacadeHas(FACADE_PLINTH))
+	// Under the base (an air block has nothing under it).
+	if (Tier == 0 && GAirborne == 0u && FacadeHas(FACADE_PLINTH))
 	{
 		uint Under = FACADE_CORNER_INNER;
 		if (bOuter) Under = FacadeHas(FacadeCornerSlot(W.StartStyle, PIECE_PLINTH)) ? FacadeCornerSlot(W.StartStyle, PIECE_PLINTH) : FacadeCornerSlot(W.StartStyle, PIECE_CORNER);
@@ -960,10 +1381,75 @@ void FacadeCornerColumn(int Tier, FFacadeWall W, int Side, uint Key)
 		{
 			const float3 Size = max(FacadeSlotSize[Under].xyz, 1e-3);
 			const float Drop = max(FacadeDropOnSide(Side, W.Along, W.Out), 0.0);
-			const float3 Scale = float3(SpanA > 0.0 ? SpanA / Size.x : 1.0, SpanBack > 0.0 ? SpanBack / Size.y : 1.0, (Drop + FacadePlinthSink) / Size.z);
+			const float3 Scale = float3(FacadeCornerScale(Under, SpanA, SpanBack), (Drop + FacadePlinthSink) / Size.z);
 			FacadeEmit(Under, Point, Scale, bOuter ? float3(0.0, 1.0, 1.0) : float3(0.0, 0.0, 1.0), Side, Key + 0x8888u);
 		}
 	}
+}
+
+// What a wall cell's column is: windows (1) or walls all the way up, columns drawn a group at a time; on the ground storey a shop
+// front (2) or a shutter; and whether the door is here (4).
+uint FacadeColumnTraits(int Tier, int I, int J, FFacadeWall W, int Side)
+{
+	const int Column = (Side & 1) == 0 ? I : J;
+	uint Traits = 0u;
+	// The wall's variant of the kit: the front's odds, the sides', the back's.
+	const float Chance = Side == 0 ? FacadeWindowChance : Side == 2 ? FacadeBackWindowChance : FacadeSideWindowChance;
+	if (FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) / max(FacadeColumnGroup, 1u) + 0x51u)) < Chance) Traits |= 1u;
+	if (FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) + 0x6Fu)) < FacadeGroundWindowChance) Traits |= 2u;
+	if (Tier == 0 && Side == 0 && J == GFrontRow && GDoorI >= 0 && I == clamp(GDoorI, W.FirstI + W.TakenStart, W.FirstI + W.Count - 1 - W.TakenEnd)) Traits |= 4u;
+	return Traits;
+}
+
+// The slot of a wall cell's module on a storey, from its column's traits.
+uint FacadeWallSlot(uint Traits, int Storey)
+{
+	// An air block's lowest storey is an upper storey like the rest.
+	const bool bGround = Storey == 0 && GAirborne == 0u;
+	if (bGround && (Traits & 4u) != 0u && FacadeHas(FACADE_DOOR)) return FACADE_DOOR;
+	if (bGround && (FacadeHas(FACADE_GROUND_WALL) || FacadeHas(FACADE_GROUND_WINDOW))) return ((Traits & 2u) != 0u && FacadeHas(FACADE_GROUND_WINDOW)) || !FacadeHas(FACADE_GROUND_WALL) ? FACADE_GROUND_WINDOW : FACADE_GROUND_WALL;
+	return ((Traits & 1u) != 0u && FacadeHas(FACADE_WINDOW)) || !FacadeHas(FACADE_WALL) ? FACADE_WINDOW : FACADE_WALL;
+}
+
+// Where a tier's parapet stops because the tier above starts beside it on the same wall (a setback's or a tower's side flush with the
+// tier below), the upper tier has an outer corner at that vertex V whose piece stands on this tier's roof edge. One standing out of
+// this wall (placed by its origin, UCSCityFacadeKit::bPlacedByOrigin) would hang in the air past the parapet's end, so the parapet
+// goes on under it: as far as the piece reaches back over the parapet's line, along this side when the tier above lies after V (its
+// wall along this side starts there: the piece's width, or the bays it takes), or by the piece's depth when it lies before V (the
+// wall turning off this side starts there). A flush piece needs none: the parapet would only fight its face.
+float FacadeUpperCornerReach(int Tier, int Side, int2 V, bool bAfter)
+{
+	if (FacadeCornerKind(Tier + 1, V.x, V.y) != CORNER_OUTER) return 0.0;
+	const int Upper = bAfter ? Side : (Side + 1) & 3;
+	const int2 Cell = FacadeCellStartingAt(Upper, V);
+	if (!FacadeEdge(Tier + 1, Cell.x, Cell.y, Upper)) return 0.0;
+	const FFacadeWall W = FacadeWallOf(Tier + 1, Cell.x, Cell.y, Upper);
+	const uint Slot = FacadeCornerSlot(W.StartStyle, PIECE_CORNER);
+	if (W.StartKind != CORNER_OUTER || !FacadeHas(Slot)) return 0.0;
+	// Out of this wall: past its origin along +Y for the wall along this side, along -X for the wall turning off it.
+	const float4 Reach = FacadeSlotReach(Slot);
+	if ((bAfter ? Reach.z : Reach.w) <= 0.0) return 0.0;
+	if (bAfter) return FacadeCornerAlong(W);
+	float SpanBack;
+	return FacadeCornerBack(Tier + 1, W.FirstI, W.FirstJ, Upper, W, SpanBack);
+}
+
+// Where the parapet over a wall's cell (Along, Length: FacadeCellSpan) runs along the side: on under the corner piece of the tier above
+// where it starts beside the cell, before or after it (FacadeUpperCornerReach). A loop, so that the wall walk is drawn into the shader once.
+float2 FacadeParapetSpan(int Tier, int I, int J, int Side, float Along, float Length)
+{
+	float2 Span = float2(Along, Along + Length);
+	[loop] for (int End = 0; End < 2; End++)
+	{
+		const int Step = End * 2 - 1;
+		const int NI = I + FacadeWalkX[Side] * Step;
+		const int NJ = J + FacadeWalkY[Side] * Step;
+		if (!FacadeAt(Tier + 1, NI, NJ) || !FacadeEdge(Tier, NI, NJ, Side)) continue;
+		const float Reach = FacadeUpperCornerReach(Tier, Side, End == 0 ? FacadeStartVertex(Side, I, J) : FacadeEndVertex(Side, I, J), End == 1);
+		if (End == 0) Span.x -= Reach;
+		else Span.y += Reach;
+	}
+	return Span;
 }
 
 // A wall's cell a storey at a time, then the plinth under it and the parapet over it.
@@ -973,27 +1459,20 @@ void FacadeWallCell(int Tier, int I, int J, FFacadeWall W, int Side, uint Key)
 	float Along;
 	float Length;
 	FacadeCellSpan(W, Along, Length);
-	const int Column = (Side & 1) == 0 ? I : J;
-	// A column is windows or walls all the way up; columns are drawn a group at a time.
-	const bool bWindow = FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) / max(FacadeColumnGroup, 1u) + 0x51u)) < FacadeWindowChance;
-	const bool bShop = FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) + 0x6Fu)) < FacadeGroundWindowChance;
-	bool bDoor = false;
-	if (Tier == 0 && Side == 0 && J == GFrontRow && GDoorI >= 0) bDoor = I == clamp(GDoorI, W.FirstI + W.TakenStart, W.FirstI + W.Count - 1 - W.TakenEnd);
+	const uint Traits = FacadeColumnTraits(Tier, I, J, W, Side);
 	for (int Storey = FacadeTierFirst(Tier); Storey < FacadeTierEnd(Tier); Storey++)
 	{
-		uint Slot;
-		if (Storey == 0 && bDoor && FacadeHas(FACADE_DOOR)) Slot = FACADE_DOOR;
-		else if (Storey == 0 && (FacadeHas(FACADE_GROUND_WALL) || FacadeHas(FACADE_GROUND_WINDOW))) Slot = (bShop && FacadeHas(FACADE_GROUND_WINDOW)) || !FacadeHas(FACADE_GROUND_WALL) ? FACADE_GROUND_WINDOW : FACADE_GROUND_WALL;
-		else Slot = (bWindow && FacadeHas(FACADE_WINDOW)) || !FacadeHas(FACADE_WALL) ? FACADE_WINDOW : FACADE_WALL;
+		const uint Slot = FacadeWallSlot(Traits, Storey);
 		if (!FacadeHas(Slot)) continue;
 		const float3 Size = max(FacadeSlotSize[Slot].xyz, 1e-3);
 		FacadeEmit(Slot, float3(Along, W.Out, FacadeStoreyBase(Storey)), float3(Length / Size.x, 1.0, FacadeStoreyHeight(Storey) / Size.z), float3(0.0, 1.0, 0.0), Side, Key + uint(Storey) * 0x3Bu);
 	}
-	if (Tier == 0 && FacadeHas(FACADE_PLINTH)) FacadeEmitPlinth(Side, Along, W.Out, Length, Key + 0x1111u);
+	if (Tier == 0 && GAirborne == 0u && FacadeHas(FACADE_PLINTH)) FacadeEmitPlinth(Side, Along, W.Out, Length, Key + 0x1111u);
 	if (FacadeHas(FACADE_PARAPET) && !FacadeAt(Tier + 1, I, J))
 	{
+		const float2 Span = FacadeParapetSpan(Tier, I, J, Side, Along, Length);
 		const float3 Size = max(FacadeSlotSize[FACADE_PARAPET].xyz, 1e-3);
-		FacadeEmit(FACADE_PARAPET, float3(Along, W.Out, FacadeStoreyBase(FacadeTierEnd(Tier))), float3(Length / Size.x, 1.0, 1.0), float3(0.0, 1.0, 0.0), Side, Key + 0x2222u);
+		FacadeEmit(FACADE_PARAPET, float3(Span.x, W.Out, FacadeStoreyBase(FacadeTierEnd(Tier))), float3((Span.y - Span.x) / Size.x, 1.0, 1.0), float3(0.0, 1.0, 0.0), Side, Key + 0x2222u);
 	}
 }
 
@@ -1010,11 +1489,12 @@ void FacadeEmitStrip(uint Slot, float X0, float X1, float Y0, float Y1, int Heig
 	FacadeEmitTile(Slot, min(X0, X1), min(Y0, Y1), abs(X1 - X0), abs(Y1 - Y0), Height, Key);
 }
 
-// Tiles lie on a tier's cells open to the sky (Under false) or standing out past the tier below (Under true).
+// Tiles lie on a tier's cells open to the sky (Under false) or standing out past the tier below (Under true); an air block's
+// bottom tier is open below all over.
 bool FacadeTileMask(int Tier, int I, int J, bool bUnder)
 {
 	if (!FacadeAt(Tier, I, J)) return false;
-	return bUnder ? (Tier > 0 && !FacadeAt(Tier - 1, I, J)) : !FacadeAt(Tier + 1, I, J);
+	return bUnder ? (Tier > 0 ? !FacadeAt(Tier - 1, I, J) : GAirborne != 0u) : !FacadeAt(Tier + 1, I, J);
 }
 
 // The bays an outer corner's roof piece lies on, along X and Y from its cell: 0 when it has no such piece.
@@ -1028,9 +1508,8 @@ int2 FacadeCornerSquare(int Tier, int I, int J, int Side, out float ReachA, out 
 	Style = W.StartStyle;
 	if (W.StartKind != CORNER_OUTER || W.CornerStart <= 0.0 || !FacadeHas(FacadeCornerSlot(Style, PIECE_ROOF))) return int2(0, 0);
 	SpanA = W.SpanStart;
-	SpanB = FacadeSpanBack(Tier, I, J, Side, W.CornerStart);
-	ReachA = SpanA > 0.0 ? SpanA : W.CornerStart;
-	ReachB = SpanB > 0.0 ? SpanB : FacadeStyleDepth(Style);
+	ReachA = FacadeCornerAlong(W);
+	ReachB = FacadeCornerBack(Tier, I, J, Side, W, SpanB);
 	const bool bEven = (Side & 1) == 0;
 	const float ReachX = bEven ? ReachA : ReachB;
 	const float ReachY = bEven ? ReachB : ReachA;
@@ -1068,6 +1547,45 @@ bool FacadeInCornerSquare(int Tier, int I, int J, bool bUnder)
 		}
 	}
 	return false;
+}
+
+// Whether a cell of tier Cells lies in the square of an outer corner of tier Corners (the tier above or below it) that stands on a
+// cell of Cells and is not a corner of Cells too. A round or cut-off corner's piece leaves the rest of its square open: over the roof
+// of the tier below (a tower's corner on its podium, a setback's front corners) and under the floor of the tier above (a base's
+// corner under an overhang). Cells' roof or soffit tile has to close it, else the hollow tier shows through. A corner both tiers
+// have goes straight on up, and one without a roof piece is square. Where a corner piece of Cells' own lies on the cell (a large
+// round podium corner a setback's corner stands in), the cell is left to it: a tile there would sink into it and stick out past
+// its curve.
+bool FacadeInCornerSquareOf(int Corners, int Cells, int I, int J)
+{
+	if (FacadeMaxCorner <= 0.0 || Corners >= GTiers) return false;
+	const int MaxA = clamp(int(ceil(FacadeMaxCorner / GCX)) + 1, 1, GNX);
+	const int MaxB = clamp(int(ceil(FacadeMaxCorner / GCY)) + 1, 1, GNY);
+	bool bIn = false;
+	for (int Side = 0; Side < 4 && !bIn; Side++)
+	{
+		const int SX = Side == 0 || Side == 3 ? 1 : -1;
+		const int SY = Side == 2 || Side == 3 ? 1 : -1;
+		for (int B = 0; B < MaxB && !bIn; B++)
+		{
+			for (int A = 0; A < MaxA && !bIn; A++)
+			{
+				const int CI = I - SX * A;
+				const int CJ = J - SY * B;
+				if (!FacadeEdge(Corners, CI, CJ, Side) || !FacadeAt(Cells, CI, CJ)) continue;
+				const int2 V = FacadeStartVertex(Side, CI, CJ);
+				if (FacadeCornerKind(Corners, V.x, V.y) != CORNER_OUTER || FacadeCornerKind(Cells, V.x, V.y) == CORNER_OUTER) continue;
+				float ReachA;
+				float ReachB;
+				float SpanA;
+				float SpanB;
+				uint Style;
+				const int2 Bays = FacadeCornerSquare(Corners, CI, CJ, Side, ReachA, ReachB, SpanA, SpanB, Style);
+				bIn = A < Bays.x && B < Bays.y;
+			}
+		}
+	}
+	return bIn && !FacadeInCornerSquare(Cells, I, J, Corners < Cells);
 }
 
 // Roof or soffit over a cell: its corner's piece if this is a corner's cell, with what that piece leaves of its bays, and a tile
@@ -1140,15 +1658,6 @@ void FacadeColumnRow(int Tier, int I, int J, int Side, out int K, out int Count)
 	Count = K + 1 + Ahead;
 }
 
-// The cells on either side of a vertex along a side's walk: the one whose edge starts there, the one whose edge ends there.
-int2 FacadeCellStartingAt(int Side, int2 V)
-{
-	if (Side == 0) return int2(V.x, V.y - 1);
-	if (Side == 1) return int2(V.x - 1, V.y - 1);
-	if (Side == 2) return int2(V.x - 1, V.y);
-	return V;
-}
-
 // Whether a side's rows of edges put a column at a vertex: at every ColumnEvery'th vertex from a row's start, and at its end.
 bool FacadeSideHasColumn(int Tier, int Side, int2 V)
 {
@@ -1217,7 +1726,7 @@ int FacadeDoorColumn()
 // corner; its floor stops at the edge cells, whose tops and faces it would fight. Each front-row bay does its own column of it.
 void FacadePlatformColumn(int I)
 {
-	if (!FacadeHas(FACADE_PLATFORM) || !FacadeHas(FACADE_PLINTH) || GRoom <= 0.0) return;
+	if (GAirborne != 0u || !FacadeHas(FACADE_PLATFORM) || !FacadeHas(FACADE_PLINTH) || GRoom <= 0.0) return;
 	const float BaseFront = GY0 + float(GFrontRow + 1) * GCY;
 	const float Outline = -GY0;
 	const float Edge = -GX0;
@@ -1260,12 +1769,367 @@ void FacadePlatformColumn(int I)
 	}
 }
 
-[numthreads(64, 1, 1)]
-void FacadeCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+// ---------------------------------------------------------------------------------------------------------------------
+// Pipes up the walls (FCSCityFacadePipes): one system a wall at most, worked out from the wall (and what the other buildings hold in
+// front of it) wherever it is needed: the cell passes write it from the thread of the wall's first cell, the attachments keep out of it.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#define PIPE_GAP 8.0        // between pipes side by side
+#define PIPE_MARGIN 10.0    // a pipe's side from the joint it stands beside
+#define PIPE_OFF 0.8        // a pipe's centre off the wall, in its diameters: where the bracket's plate is
+
+bool FacadeHasPipes()
 {
-	const uint Thread = DispatchThreadId.x;
-	if (Thread >= FacadeNumThreads || FacadeNumBuildings == 0u) return;
-	// The building: the last whose first thread is at or before this one.
+	return FacadePipeOdds.x > 0.0 && FacadeHas(FACADE_PIPE) && FacadeHas(FACADE_PIPE_ELBOW) && FacadeHas(FACADE_PIPE_TEE) && FacadeHas(FACADE_PIPE_BRACKET);
+}
+
+// Where along its side a wall's joint before its cell K is (K = Count: the last cell's end), the corners' trims taken off its ends,
+// and at an inner corner past the piece standing in front of the wall there, so that no pipe runs inside it: the one at the wall's
+// start reaches along it as far as its box's X, the one at its end (the next wall's start) as far as its box's Y.
+float FacadeJointAlong(FFacadeWall W, int K)
+{
+	float At = W.Along + float(K) * W.Cell;
+	if (K == 0 && W.bTrimStart) At += W.CornerStart;
+	if (K == W.Count && W.bTrimEnd) At -= W.CornerEnd;
+	if (FacadeHas(FACADE_CORNER_INNER))
+	{
+		const float3 Inner = FacadeSlotSize[FACADE_CORNER_INNER].xyz;
+		if (K == 0 && W.StartKind == CORNER_INNER) At += Inner.x;
+		if (K == W.Count && W.EndKind == CORNER_INNER) At -= Inner.y;
+	}
+	return At;
+}
+
+uint FacadeWallColumnTraits(int Tier, FFacadeWall W, int Side, int K)
+{
+	return FacadeColumnTraits(Tier, W.FirstI + FacadeWalkX[Side] * K, W.FirstJ + FacadeWalkY[Side] * K, W, Side);
+}
+
+// Whether a wall's cell K is a column with no windows (all of them, when the kit has no window), and whether its ground storey is a
+// shop front or the door.
+bool FacadeColumnSolid(int Tier, FFacadeWall W, int Side, int K)
+{
+	return (FacadeWallColumnTraits(Tier, W, Side, K) & 1u) == 0u || !FacadeHas(FACADE_WINDOW);
+}
+
+bool FacadeGroundBusy(int Tier, FFacadeWall W, int Side, int K)
+{
+	const uint Slot = FacadeWallSlot(FacadeWallColumnTraits(Tier, W, Side, K), 0);
+	return Slot == FACADE_DOOR || Slot == FACADE_GROUND_WINDOW;
+}
+
+// A wall's pipes.
+struct FFacadePipes
+{
+	bool bOn;
+	int Count;          // pipes side by side, the main one first
+	float S;            // the main pipe's centre along the side
+	float Dir;          // +1 or -1 along the side: where the thin ones stand from the main one
+	float Z0;           // the upright runs' bottom and top, above the building's base
+	float Z1;
+	int Start;          // the storeys the main pipe passes, and the tier's end (its roof's storey)
+	int Last;
+	int End;
+	bool bFromBase;     // up from the tier's base, no elbow at the bottom
+	bool bOverTop;      // on over the parapet and down onto the roof
+	bool bBranches;     // a branch along each storey it passes
+	float BranchDir;    // +1 or -1 along the side
+	float BranchEnd;    // where along the side a branch ends
+	uint Random;
+};
+
+float FacadePipeDiameter(int K)
+{
+	return K == 0 ? FacadePipeSizes.x : FacadePipeSizes.y;
+}
+
+// Pipe K's centre along the side.
+float FacadePipeAlong(FFacadePipes P, int K)
+{
+	if (K == 0) return P.S;
+	return P.S + P.Dir * (0.5 * FacadePipeSizes.x + PIPE_GAP + 0.5 * FacadePipeSizes.y + float(K - 1) * (FacadePipeSizes.y + PIPE_GAP));
+}
+
+// The height of the branch along storey S of a system with branches, or -1 where it has none: not on a ground storey (shop fronts,
+// doors), and only where the main pipe runs on above and below it.
+float FacadePipeBranchZ(FFacadePipes P, int Tier, int S)
+{
+	if (S == 0 && Tier == 0 && GAirborne == 0u) return -1.0;
+	const float Z = FacadeStoreyBase(S) + FacadePipeSizes.z;
+	return Z >= P.Z0 + FacadePipeSizes.x + 20.0 && Z <= P.Z1 - FacadePipeSizes.x - 20.0 ? Z : -1.0;
+}
+
+// The wall's system, if it has one: drawn from the building's seed and the wall's first cell, so every pass draws the same.
+FFacadePipes FacadePipesOf(int Tier, FFacadeWall W, int Side)
+{
+	FFacadePipes P;
+	P.bOn = false;
+	P.Count = 0;
+	P.S = 0.0;
+	P.Dir = 1.0;
+	P.Z0 = 0.0;
+	P.Z1 = 0.0;
+	P.Start = 0;
+	P.Last = 0;
+	P.End = 0;
+	P.bFromBase = false;
+	P.bOverTop = false;
+	P.bBranches = false;
+	P.BranchDir = 1.0;
+	P.BranchEnd = 0.0;
+	P.Random = 0u;
+	if (!FacadeHasPipes() || W.bNoRoom) return P;
+	// The kept cells (the corners' pieces take the others) and the tier's storeys.
+	const int Lo = W.TakenStart;
+	const int Hi = W.Count - W.TakenEnd;
+	const int First = FacadeTierFirst(Tier);
+	const int End = FacadeTierEnd(Tier);
+	if (Hi <= Lo || End <= First) return P;
+	const uint Key = FacadeHash(GSeed ^ (uint(Tier) * 0x9E3779B1u + uint(Side) * 0x85EBCA77u + uint(W.FirstI) * 0xC2B2AE3Du + uint(W.FirstJ) * 0x27D4EB2Fu + 0x50495045u));
+	if (FacadeUnit(Key) >= FacadePipeOdds.x) return P;
+
+	// The joint: one with columns without windows on both sides if there is one, else on one side, else any; among equals by chance.
+	int Best = -1;
+	float Seen = 0.0;
+	int Pick = Lo;
+	bool bLeft = false;
+	bool bRight = false;
+	[loop] for (int K = Lo; K <= Hi; K++)
+	{
+		const bool L = K > Lo && FacadeColumnSolid(Tier, W, Side, K - 1);
+		const bool R = K < Hi && FacadeColumnSolid(Tier, W, Side, K);
+		const int Score = int(L) + int(R);
+		if (Score < Best) continue;
+		if (Score > Best)
+		{
+			Best = Score;
+			Seen = 0.0;
+		}
+		Seen += 1.0;
+		if (FacadeUnit(FacadeHash(Key + uint(K) * 0x9E37u)) * Seen < 1.0)
+		{
+			Pick = K;
+			bLeft = L;
+			bRight = R;
+		}
+	}
+
+	// One to three pipes on the solid side of it, the main one nearest; astride it between two solid columns; on a wall all windows,
+	// along the cell after it (before it at the wall's end).
+	const float Main = FacadePipeSizes.x;
+	const float U = FacadeUnit(FacadeHash(Key + 0x11u));
+	P.Count = min(1 + (U > 0.55 ? 1 : 0) + (U > 0.85 ? 1 : 0), 1 + int(FacadePipeCounts.x));
+	const float Width = Main + float(P.Count - 1) * (FacadePipeSizes.y + PIPE_GAP);
+	const float At = FacadeJointAlong(W, Pick);
+	if (bLeft && bRight)
+	{
+		P.Dir = FacadeUnit(FacadeHash(Key + 0x12u)) < 0.5 ? 1.0 : -1.0;
+		P.S = At - P.Dir * 0.5 * (Width - Main);
+	}
+	else
+	{
+		P.Dir = bLeft || (!bRight && Pick == Hi) ? -1.0 : 1.0;
+		P.S = At + P.Dir * (PIPE_MARGIN + 0.5 * Main);
+	}
+
+	// From the base, unless a shop front or the door beside the joint is in the way; else out of the wall at a storey, more often a
+	// low one (Night City's risers sit low). On to the top, or one to three storeys.
+	const bool bGround = Tier == 0 && GAirborne == 0u;
+	const bool bBusy = bGround && ((Pick > Lo && FacadeGroundBusy(Tier, W, Side, Pick - 1)) || (Pick < Hi && FacadeGroundBusy(Tier, W, Side, Pick)));
+	P.bFromBase = GAirborne == 0u && !bBusy && FacadeUnit(FacadeHash(Key + 0x13u)) < FacadePipeOdds.w;
+	int Start = First;
+	if (!P.bFromBase)
+	{
+		const float V = FacadeUnit(FacadeHash(Key + 0x14u));
+		Start = First + min(int(floor(V * V * float(End - First))), End - First - 1);
+		if (bBusy && Start == 0) Start = 1;
+	}
+	if (Start >= End) return P;
+	const bool bFull = FacadeUnit(FacadeHash(Key + 0x15u)) < FacadePipeOdds.z;
+	const int Last = bFull ? End - 1 : min(End - 1, Start + int(floor(FacadeUnit(FacadeHash(Key + 0x16u)) * 3.0)));
+	// The top: over the parapet onto the roof where nothing stands over the wall there and the parapet stands out of it no further
+	// than the pipes' backs (FacadeSlotReach: a cornice standing out), else into the wall under the next floor or the parapet.
+	const int Cell = clamp(P.Dir > 0.0 ? Pick : Pick - 1, Lo, Hi - 1);
+	const bool bCovered = FacadeAt(Tier + 1, W.FirstI + FacadeWalkX[Side] * Cell, W.FirstJ + FacadeWalkY[Side] * Cell);
+	const float Backs = (PIPE_OFF - 0.5) * (P.Count > 1 ? min(Main, FacadePipeSizes.y) : Main);
+	P.bOverTop = bFull && FacadeHas(FACADE_PARAPET) && FacadeParapet > 0.0 && !bCovered && FacadeSlotReach(FACADE_PARAPET).z <= Backs;
+	P.Z0 = P.bFromBase ? FacadeStoreyBase(First) : FacadeStoreyBase(Start) + 30.0 + Main;
+	P.Z1 = P.bOverTop ? FacadeStoreyBase(End) + FacadeParapet + 0.3 * Main : FacadeStoreyBase(Last + 1) - 30.0 - Main;
+
+	// Where other buildings of the write hold the wall's front (a neighbour against a party wall, an air block over the street:
+	// the placeable surfaces' cover, by their own massing), the pipes keep to the longer stretch out of it, above or below; too
+	// little left, none. What they hold over the pipes' footprint, taken together from the lowest bottom to the highest top.
+	const float Last0 = FacadePipeAlong(P, P.Count - 1);
+	const float A0 = min(P.S, Last0) - 0.6 * Main;
+	const float A1 = max(P.S, Last0) + 0.6 * Main;
+	const float Stand = (PIPE_OFF + 0.6) * Main;
+	const float3 C = FacadeBuildingToWrite(float3(FacadeSideToBuilding(Side, float2(0.5 * (A0 + A1), W.Out + 0.5 * Stand)), 0.0), true);
+	const float2 X = FacadeBuildingToWrite(float3(FacadeSideToBuilding(Side, float2(1.0, 0.0)), 0.0), false).xy;
+	const float2 Held = FacadeOthersSpan(C.xy, float2(0.5 * (A1 - A0), 0.5 * Stand), X) - GBase.z;
+	const float Low = Held.x;
+	const float High = Held.y;
+	if (High > Low)
+	{
+		const float Under = Low - 30.0 - 1.6 * Main;
+		const float Over = High + 30.0 + Main;
+		const float Below = min(P.Z1, Under) - P.Z0;
+		const float Above = P.Z1 - max(P.Z0, Over);
+		if (max(Below, Above) < 120.0) return P;
+		if (Above >= Below)
+		{
+			P.bFromBase = P.bFromBase && Over <= P.Z0;
+			P.Z0 = max(P.Z0, Over);
+		}
+		else
+		{
+			P.bOverTop = P.bOverTop && Under >= P.Z1;
+			P.Z1 = min(P.Z1, Under);
+		}
+	}
+	if (P.Z1 - P.Z0 < 120.0) return P;
+	P.Start = Start;
+	P.Last = Last;
+	P.End = End;
+
+	// A branch along each storey: away from the thin pipes, one to BranchBays bays as the room to the wall's kept end allows.
+	P.bBranches = FacadeUnit(FacadeHash(Key + 0x17u)) < FacadePipeOdds.y;
+	if (P.bBranches)
+	{
+		P.BranchDir = -P.Dir;
+		const int Bays = 1 + int(floor(FacadeUnit(FacadeHash(Key + 0x18u)) * float(max(FacadePipeCounts.y, 1u))));
+		const float Room = P.BranchDir > 0.0 ? FacadeJointAlong(W, Hi) - P.S - 30.0 : P.S - FacadeJointAlong(W, Lo) - 30.0;
+		const float Reach = min(float(Bays) * W.Cell, Room);
+		P.bBranches = Reach >= 80.0 + Main;
+		P.BranchEnd = P.S + P.BranchDir * Reach;
+	}
+	P.Random = FacadeHash(Key + 0x19u);
+	P.bOn = true;
+	return P;
+}
+
+// A pipe piece: its mesh's X, Y and Z along AX, AY and AZ (side frame, scaled), its origin on P (side frame), with the random
+// that all of one pipe's pieces share (their colour).
+void FacadePipeEmit(uint Slot, float3 P, float3 AX, float3 AY, float3 AZ, int Side, float Random)
+{
+#if FACADE_PASS == FACADE_PASS_COUNT
+	InterlockedAdd(FacadeCounts[Slot], 1u);
+#elif FACADE_PASS == FACADE_PASS_MODULES
+	uint Local = 5u;
+	if (Slot == FacadeSlotIdsLo.x) Local = 0u;
+	else if (Slot == FacadeSlotIdsLo.y) Local = 1u;
+	else if (Slot == FacadeSlotIdsLo.z) Local = 2u;
+	else if (Slot == FacadeSlotIdsLo.w) Local = 3u;
+	else if (Slot == FacadeSlotIdsHi) Local = 4u;
+	if (Local == 5u) return;
+	// Side frame to the building's, then the building's (+X = (Front.y, -Front.x), +Y = Front) to the component's.
+	const float2 BuildingX = float2(GFront.y, -GFront.x);
+	const float3 Axes[3] = { AX, AY, AZ };
+	float3 Axis[3];
+	for (uint I = 0u; I < 3u; I++)
+	{
+		const float2 B = FacadeSideToBuilding(Side, Axes[I].xy);
+		Axis[I] = float3(BuildingX * B.x + GFront * B.y, Axes[I].z);
+	}
+	const float2 T = FacadeSideToBuilding(Side, P.xy);
+	const float3 Origin = GBase + float3(BuildingX * T.x + GFront * T.y, P.z);
+	// The culling sphere: the piece's box's middle, its half diagonal by the largest stretch.
+	const float3 Size = FacadeSlotSize[Slot].xyz;
+	const float3 Middle = FacadeSlotMin[Slot].xyz + 0.5 * Size;
+	const float3 SideMiddle = P + AX * Middle.x + AY * Middle.y + AZ * Middle.z;
+	const float2 M = FacadeSideToBuilding(Side, SideMiddle.xy);
+	const float3 Centre = GBase + float3(BuildingX * M.x + GFront * M.y, SideMiddle.z);
+	const float Radius = 0.5 * length(Size) * max(length(AX), max(length(AY), length(AZ)));
+	FacadeAppend(Local, float4(Axis[0], 0.0), float4(Axis[1], 0.0), float4(Axis[2], 0.0), float4(Origin, Random), float4(Centre, Radius));
+#endif
+}
+
+// A straight run from A going V (unit) for Length; across it level (along the side for an upright run).
+void FacadePipeStraight(float3 A, float3 V, float Length, float D, int Side, float Random)
+{
+	if (Length <= 1.0) return;
+	const float K = D / 100.0;
+	const float3 X = abs(V.z) > 0.9 ? float3(1.0, 0.0, 0.0) : normalize(cross(float3(0.0, 0.0, 1.0), V));
+	FacadePipeEmit(FACADE_PIPE, A, X * K, cross(V, X) * K, V * (Length / 100.0), Side, Random);
+}
+
+// An elbow from a run going In to one going Out (unit, at right angles), its inlet at A: its outlet is at A + (In + Out) * D.
+void FacadePipeElbow(float3 A, float3 In, float3 Out, float D, int Side, float Random)
+{
+	const float K = D / 100.0;
+	FacadePipeEmit(FACADE_PIPE_ELBOW, A, Out * K, cross(In, Out) * K, In * K, Side, Random);
+}
+
+// A tee on a run going Through, its branch going Out (unit, at right angles), its middle at C.
+void FacadePipeTee(float3 C, float3 Through, float3 Out, float D, int Side, float Random)
+{
+	const float K = D / 100.0;
+	FacadePipeEmit(FACADE_PIPE_TEE, C, Out * K, cross(Through, Out) * K, Through * K, Side, Random);
+}
+
+// Brackets along a run from A going V (upright or level along the side) for Length: the first and last 30 cm in, BracketEvery apart at
+// most between; each round the pipe, its plate on the wall behind it (-Y).
+void FacadePipeBrackets(float3 A, float3 V, float Length, float D, int Side, float Random)
+{
+	if (Length < 60.0) return;
+	const float K = D / 100.0;
+	const float3 Y = float3(0.0, 1.0, 0.0);
+	const int N = min(int(ceil((Length - 60.0) / max(FacadePipeSizes.w, 50.0))) + 1, 128);
+	const float Step = N > 1 ? (Length - 60.0) / float(N - 1) : 0.0;
+	const float First = N > 1 ? 30.0 : 0.5 * Length;
+	[loop] for (int B = 0; B < N; B++) FacadePipeEmit(FACADE_PIPE_BRACKET, A + V * (First + Step * float(B)), cross(Y, V) * K, Y * K, V * K, Side, Random);
+}
+
+// A wall's pipe system, from the thread of its first cell: each pipe's upright run, the elbow out of the wall at its bottom (none
+// from the base), at its top an elbow into the wall or the turn over the parapet down onto the roof; the main pipe's branches, a
+// tee on it, a level run and an elbow into the wall at the end.
+void FacadePipes(int Tier, FFacadeWall W, int Side)
+{
+	const FFacadePipes P = FacadePipesOf(Tier, W, Side);
+	if (!P.bOn) return;
+	const float3 Up = float3(0.0, 0.0, 1.0);
+	const float3 Into = float3(0.0, -1.0, 0.0);
+	[loop] for (int K = 0; K < P.Count; K++)
+	{
+		const float D = FacadePipeDiameter(K);
+		const float S = FacadePipeAlong(P, K);
+		const float Y = W.Out + PIPE_OFF * D;
+		const float Random = FacadeUnit(P.Random + uint(K) * 0x632BE5ABu);
+		FacadePipeStraight(float3(S, Y, P.Z0), Up, P.Z1 - P.Z0, D, Side, Random);
+		FacadePipeBrackets(float3(S, Y, P.Z0), Up, P.Z1 - P.Z0, D, Side, Random);
+		if (!P.bFromBase) FacadePipeElbow(float3(S, Y - D, P.Z0 - D), -Into, Up, D, Side, Random);
+		FacadePipeElbow(float3(S, Y, P.Z1), Up, Into, D, Side, Random);
+		if (P.bOverTop)
+		{
+			// Across the parapet to 10 cm behind it (what of it lies inside the outline), then down onto the roof.
+			const float Behind = W.Out - FacadeSlotReach(FACADE_PARAPET).y - 10.0;
+			FacadePipeStraight(float3(S, Y - D, P.Z1 + D), Into, Y - D - Behind, D, Side, Random);
+			FacadePipeElbow(float3(S, Behind, P.Z1 + D), Into, -Up, D, Side, Random);
+			FacadePipeStraight(float3(S, Behind - D, P.Z1), -Up, P.Z1 - FacadeStoreyBase(P.End), D, Side, Random);
+		}
+	}
+	if (!P.bBranches) return;
+	const float D = FacadePipeSizes.x;
+	const float Y = W.Out + PIPE_OFF * D;
+	const float Random = FacadeUnit(P.Random);
+	const float3 Along = float3(P.BranchDir, 0.0, 0.0);
+	// From the tee's branch end to the elbow's inlet, which turns into the wall at the branch's end.
+	const float From = P.S + P.BranchDir * 0.6 * D;
+	const float To = P.BranchEnd - P.BranchDir * D;
+	const float Length = (To - From) * P.BranchDir;
+	[loop] for (int Storey = P.Start; Storey <= P.Last; Storey++)
+	{
+		const float Z = FacadePipeBranchZ(P, Tier, Storey);
+		if (Z < 0.0) continue;
+		FacadePipeTee(float3(P.S, Y, Z), Up, Along, D, Side, Random);
+		FacadePipeStraight(float3(From, Y, Z), Along, Length, D, Side, Random);
+		FacadePipeBrackets(float3(From, Y, Z), Along, Length, D, Side, Random);
+		FacadePipeElbow(float3(To, Y, Z), Along, Into, D, Side, Random);
+	}
+}
+
+// A bay's thread's building: the last whose first thread is at or before it.
+uint FacadeBuildingOf(uint Thread)
+{
 	uint Lo = 0u;
 	uint Hi = FacadeNumBuildings - 1u;
 	while (Lo < Hi)
@@ -1274,8 +2138,19 @@ void FacadeCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		if (FacadeBuildingsU[Mid].w <= Thread) Lo = Mid;
 		else Hi = Mid - 1u;
 	}
+	return Lo;
+}
+
+[numthreads(64, 1, 1)]
+void FacadeCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Thread = DispatchThreadId.x;
+	if (Thread >= FacadeNumThreads || FacadeNumBuildings == 0u) return;
+	const uint Lo = FacadeBuildingOf(Thread);
 	FacadeLoadBuilding(Lo);
 	FacadeLoadMass(Lo);
+	// Another bank's building: nothing of it here, its platform neither.
+	if (GTiers == 0) return;
 	const uint Local = Thread - FacadeBuildingsU[Lo].w;
 	const int I = int(Local % uint(GNX));
 	const int J = int(Local / uint(GNX));
@@ -1287,14 +2162,505 @@ void FacadeCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		{
 			if (!FacadeEdge(Tier, I, J, Side)) continue;
 			const FFacadeWall W = FacadeWallOf(Tier, I, J, Side);
-			if (W.K == 0) FacadeCornerColumn(Tier, W, Side, Key + 0x20000u);
+			// The wall's own things, once: its starting corner's column and its pipes.
+			if (W.K == 0)
+			{
+				FacadeCornerColumn(Tier, W, Side, Key + 0x20000u);
+				FacadePipes(Tier, W, Side);
+			}
 			FacadeWallCell(Tier, I, J, W, Side, Key + 0x40000u);
 		}
-		if (FacadeHas(FACADE_ROOF) && FacadeTileMask(Tier, I, J, false)) FacadeTiles(Tier, I, J, false, FacadeTierEnd(Tier), FACADE_ROOF, Key);
-		if (FacadeTileMask(Tier, I, J, true) && (FacadeHas(FACADE_SOFFIT) || FacadeHas(FACADE_ROOF))) FacadeTiles(Tier, I, J, true, FacadeTierFirst(Tier), FacadeHas(FACADE_SOFFIT) ? FACADE_SOFFIT : FACADE_ROOF, Key + 0x80000u);
+		const bool bRoof = FacadeHas(FACADE_ROOF);
+		const bool bUnderTile = FacadeHas(FACADE_SOFFIT) || bRoof;
+		const uint UnderSlot = FacadeHas(FACADE_SOFFIT) ? FACADE_SOFFIT : FACADE_ROOF;
+		const bool bOpen = FacadeTileMask(Tier, I, J, false);
+		const bool bPast = FacadeTileMask(Tier, I, J, true);
+		if (bRoof && bOpen) FacadeTiles(Tier, I, J, false, FacadeTierEnd(Tier), FACADE_ROOF, Key);
+		if (bUnderTile && bPast) FacadeTiles(Tier, I, J, true, FacadeTierFirst(Tier), UnderSlot, Key + 0x80000u);
+		// Under the tier above, a roof tile where a round or cut-off corner of it stands on this roof; over the tier below, a soffit tile
+		// where one of it stands under this floor (FacadeInCornerSquareOf). A loop, so that the check is drawn into the shader once.
+		[loop] for (int Other = 0; Other < 2; Other++)
+		{
+			const bool bAbove = Other == 0;
+			if (bAbove ? !bRoof || bOpen : !bUnderTile || bPast || Tier == 0) continue;
+			if (!FacadeInCornerSquareOf(bAbove ? Tier + 1 : Tier - 1, Tier, I, J)) continue;
+			FacadeEmitTile(bAbove ? FACADE_ROOF : UnderSlot, GX0 + float(I) * GCX, GY0 + float(J) * GCY, GCX, GCY, bAbove ? FacadeTierEnd(Tier) : FacadeTierFirst(Tier), Key + (bAbove ? 0xA0000u : 0xE0000u));
+		}
 		FacadeColumns(Tier, I, J, Key + 0xC0000u);
 	}
 	if (J == GNY - 1) FacadePlatformColumn(I);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Attachments.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Whether an upright box in a side's frame (centre, half sizes along its X, its Y and up, its X) meets the wall's pipes, which go on
+// first: their upright runs from the wall out past the main pipe with the elbows and the turn over the parapet, and each branch.
+bool FacadePipesHit(int Tier, FFacadeWall W, int Side, float3 C, float3 H, float2 X)
+{
+	const FFacadePipes P = FacadePipesOf(Tier, W, Side);
+	if (!P.bOn) return false;
+	// The pieces' boxes reach past the pipes' lines: an elbow 0.6 of its diameter to the side, 1.6 along its turn.
+	const float Main = FacadePipeSizes.x;
+	const float Last = FacadePipeAlong(P, P.Count - 1);
+	const float A0 = min(P.S, Last) - 0.6 * Main - 5.0;
+	const float A1 = max(P.S, Last) + 0.6 * Main + 5.0;
+	const float Out = (PIPE_OFF + 0.6) * Main + 5.0;
+	const float Bottom = P.bFromBase ? P.Z0 : P.Z0 - 1.6 * Main - 5.0;
+	const float Top = P.Z1 + 1.6 * Main + 5.0;
+	const float2 Along = float2(1.0, 0.0);
+	if (AttachOverlap(C, H, X, float3(0.5 * (A0 + A1), W.Out + 0.5 * Out, 0.5 * (Bottom + Top)), float3(0.5 * (A1 - A0), 0.5 * Out, 0.5 * (Top - Bottom)), Along, 0.0)) return true;
+	if (!P.bBranches) return false;
+	const float B0 = min(P.S, P.BranchEnd) - 0.6 * Main - 5.0;
+	const float B1 = max(P.S, P.BranchEnd) + 0.6 * Main + 5.0;
+	[loop] for (int Storey = P.Start; Storey <= P.Last; Storey++)
+	{
+		const float Z = FacadePipeBranchZ(P, Tier, Storey);
+		if (Z >= 0.0 && AttachOverlap(C, H, X, float3(0.5 * (B0 + B1), W.Out + 0.5 * Out, Z), float3(0.5 * (B1 - B0), 0.5 * Out, 0.6 * Main + 5.0), Along, 0.0)) return true;
+	}
+	return false;
+}
+
+// The same for a corner piece's try, against the pipes of the wall before too, which ends at this wall's starting corner.
+bool FacadePipesHitCorner(int Tier, FFacadeWall W, int Side, float3 C, float3 H, float2 X)
+{
+	if (FacadePipesHit(Tier, W, Side, C, H, X)) return true;
+	const int Before = (Side + 3) & 3;
+	if (!FacadeEdge(Tier, W.FirstI, W.FirstJ, Before)) return false;
+	const float2 CB = FacadeBuildingToSide(Before, FacadeSideToBuilding(Side, C.xy));
+	const float2 XB = FacadeBuildingToSide(Before, FacadeSideToBuilding(Side, X));
+	return FacadePipesHit(Tier, FacadeWallOf(Tier, W.FirstI, W.FirstJ, Before), Before, float3(CB, C.z), H, XB);
+}
+
+#if FACADE_PASS == FACADE_PASS_COUNT || FACADE_PASS == FACADE_PASS_ATTACH
+
+// A module-local point of a placed module (Translation and Scale as FacadeEmit works them out), in the side frame.
+float3 AttachModulePoint(uint Turns, float3 Translation, float3 Scale, float3 V)
+{
+	return Scale * FacadeTurn(V, Turns) + Translation;
+}
+
+float AttachPieceWeight(uint Piece)
+{
+	return AttachPiecesF[Piece * ATTACH_PIECE_F + 1u].w;
+}
+
+// The weight of the pieces a region allows (its categories' bits).
+float AttachRegionWeight(uint Categories)
+{
+	float Sum = 0.0;
+	for (uint Piece = 0u; Piece < AttachNumPieces; Piece++) if ((AttachPiecesU[Piece].x & Categories) != 0u) Sum += AttachPieceWeight(Piece);
+	return Sum;
+}
+
+// Whether a try of a piece with its anchor at a height above the base is kept: never outside the piece's limits, else with its
+// preferred height's odds (a normal distribution's, 1 at the preferred height; with no spread, 1 at any).
+bool AttachHeightKeeps(uint Piece, float Height, uint Key)
+{
+	const float4 H = AttachPiecesF[Piece * ATTACH_PIECE_F + 2u];   // preferred, spread, lowest, highest (0: none)
+	if (Height < H.z || (H.w > 0.0 && Height > H.w)) return false;
+	if (H.y <= 0.0) return true;
+	const float D = (Height - H.x) / H.y;
+	return FacadeUnit(Key) < exp(-0.5 * D * D);
+}
+
+#if FACADE_PASS == FACADE_PASS_ATTACH
+
+// Whether a point of the side frame lies on a triangle wound out of the building: over its inside (a millimetre's slack at the
+// edges, so that a point on an edge two triangles share lies on one of them) and within 2 cm of its plane, or for a curved
+// region from 1 cm behind it to 6 cm in front (a flat piece on a round wall stands off it towards its edges).
+bool AttachOnTriangle(float3 A, float3 B, float3 C, float3 P, bool bCurved)
+{
+	const float3 N = cross(B - A, C - A);
+	const float Size = length(N);
+	if (Size < 1e-3) return false;
+	const float3 U = N / Size;
+	const float D = dot(P - A, U);
+	if (D > (bCurved ? 6.0 : 2.0) || D < (bCurved ? -1.0 : -2.0)) return false;
+	const float3 Q = P - D * U;
+	return dot(cross(B - A, Q - A), U) >= -0.1 * length(B - A) && dot(cross(C - B, Q - B), U) >= -0.1 * length(C - B) && dot(cross(A - C, Q - C), U) >= -0.1 * length(A - C);
+}
+
+// Whether a point of the side frame lies on a region of a placed module that allows a category (its bit).
+bool AttachOnModule(uint Slot, float3 Translation, float3 Scale, float3 P, uint Bit)
+{
+	const uint4 Range = AttachSlotRegions[Slot];
+	const uint Turns = uint(FacadeSlotMin[Slot].w + 0.5);
+	for (uint R = Range.x; R < Range.x + Range.y; R++)
+	{
+		const uint4 Region = AttachRegions[R];
+		if ((Region.z & Bit) == 0u) continue;
+		for (uint T = Region.x; T < Region.x + Region.y; T++)
+		{
+			const float3 A = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u].xyz);
+			const float3 B = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 1u].xyz);
+			const float3 C = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 2u].xyz);
+			if (AttachOnTriangle(A, B, C, P, (Region.w & 1u) != 0u)) return true;
+		}
+	}
+	return false;
+}
+
+// The module of a wall's row under a point of its side frame (along it, and up): a wall cell's on a storey of the row's tier, or
+// the parapet's over a cell, placed as FacadeWallCell places them. False past the row's kept cells (a corner piece's bays, a
+// pilaster's share of an end cell), under the tier and over its parapet; and over the parapet of a cell beside one under the tier
+// above, which may run on under that tier's corner piece (FacadeParapetSpan): rather than work that out here too (the wall walks it
+// takes would be drawn into this pass), a point there is never taken to lie on a parapet, which only leaves a piece out.
+bool AttachWallModuleAt(int Tier, FFacadeWall W, int Side, float Along, float Z, out uint Slot, out float3 Translation, out float3 Scale)
+{
+	Slot = 0u;
+	Translation = float3(0.0, 0.0, 0.0);
+	Scale = float3(1.0, 1.0, 1.0);
+	const int K = int(floor((Along - W.Along) / W.Cell));
+	if (K < W.TakenStart || K >= W.Count - W.TakenEnd) return false;
+	FFacadeWall Cell = W;
+	Cell.K = K;
+	float CellAlong;
+	float Length;
+	FacadeCellSpan(Cell, CellAlong, Length);
+	if (Along < CellAlong - 0.5 || Along > CellAlong + Length + 0.5) return false;
+	const int I = W.FirstI + FacadeWalkX[Side] * K;
+	const int J = W.FirstJ + FacadeWalkY[Side] * K;
+	const float Top = FacadeStoreyBase(FacadeTierEnd(Tier));
+	if (Z < FacadeStoreyBase(FacadeTierFirst(Tier)) - 0.5) return false;
+	float3 Point;
+	if (Z >= Top)
+	{
+		if (!FacadeHas(FACADE_PARAPET) || FacadeAt(Tier + 1, I, J) || Z > Top + FacadeParapet + 0.5) return false;
+		for (int Step = -1; Step <= 1; Step += 2)
+		{
+			const int NI = I + FacadeWalkX[Side] * Step;
+			const int NJ = J + FacadeWalkY[Side] * Step;
+			if (FacadeAt(Tier + 1, NI, NJ) && FacadeEdge(Tier, NI, NJ, Side)) return false;
+		}
+		Slot = FACADE_PARAPET;
+		Scale = float3(Length / max(FacadeSlotSize[Slot].x, 1e-3), 1.0, 1.0);
+		Point = float3(CellAlong, W.Out, Top);
+	}
+	else
+	{
+		const int Below = GAirborne != 0u ? int(floor(Z / FacadeStorey)) : Z < FacadeGround ? 0 : 1 + int(floor((Z - FacadeGround) / FacadeStorey));
+		const int Storey = clamp(Below, FacadeTierFirst(Tier), FacadeTierEnd(Tier) - 1);
+		Slot = FacadeWallSlot(FacadeColumnTraits(Tier, I, J, W, Side), Storey);
+		if (!FacadeHas(Slot)) return false;
+		const float3 Size = max(FacadeSlotSize[Slot].xyz, 1e-3);
+		Scale = float3(Length / Size.x, 1.0, FacadeStoreyHeight(Storey) / Size.z);
+		Point = float3(CellAlong, W.Out, FacadeStoreyBase(Storey));
+	}
+	Translation = Point - Scale * FacadeHeldAt(Slot, float3(0.0, 1.0, 0.0));
+	return true;
+}
+
+// Whether an upright box in the building's frame (centre, half sizes along its X, Y and up, its X) meets one of the building's own
+// cells, or an inner corner's piece (a square of its larger side round the corner), over the storeys it spans: a piece on a wall
+// near an inner corner must not run into the other wing or the corner's piece.
+bool AttachHitsOwn(float3 C, float3 H, float2 X)
+{
+	const float2 Extent = abs(X) * H.x + abs(float2(-X.y, X.x)) * H.y;
+	const int I0 = max(int(floor((C.x - Extent.x - GX0) / GCX)), 0);
+	const int I1 = min(int(floor((C.x + Extent.x - GX0) / GCX)), GNX - 1);
+	const int J0 = max(int(floor((C.y - Extent.y - GY0) / GCY)), 0);
+	const int J1 = min(int(floor((C.y + Extent.y - GY0) / GCY)), GNY - 1);
+	const float Inner = FacadeHas(FACADE_CORNER_INNER) ? max(FacadeSlotSize[FACADE_CORNER_INNER].x, FacadeSlotSize[FACADE_CORNER_INNER].y) : 0.0;
+	for (int Tier = 0; Tier < GTiers; Tier++)
+	{
+		if (C.z + H.z <= FacadeStoreyBase(FacadeTierFirst(Tier)) || C.z - H.z >= FacadeStoreyBase(FacadeTierEnd(Tier))) continue;
+		for (int J = J0; J <= J1; J++)
+		{
+			for (int I = I0; I <= I1; I++) if (FacadeAt(Tier, I, J) && AttachOverlap2D(C.xy, H.xy, X, float2(GX0 + (float(I) + 0.5) * GCX, GY0 + (float(J) + 0.5) * GCY), float2(0.5 * GCX - 2.0, 0.5 * GCY - 2.0), float2(1.0, 0.0), 0.0)) return true;
+		}
+		if (Inner <= 0.0) continue;
+		for (int VY = J0; VY <= J1 + 1; VY++)
+		{
+			for (int VX = I0; VX <= I1 + 1; VX++) if (FacadeCornerKind(Tier, VX, VY) == CORNER_INNER && AttachOverlap2D(C.xy, H.xy, X, float2(GX0 + float(VX) * GCX, GY0 + float(VY) * GCY), float2(Inner, Inner), float2(1.0, 0.0), 0.0)) return true;
+		}
+	}
+	return false;
+}
+
+// A try of a piece with its anchor at Point on a module whose outside faces Out there (side frame, level). The piece's footprint
+// on the wall (a grid of samples over its box seen from the front) must lie on regions that allow it: on a wall cell those of the
+// row's cells and their parapet under each sample, at a corner the corner piece's own. Its box must keep out of the building's
+// other cells and inner corners and out of what the other buildings hold (the placeable surfaces' cover, FacadeOthersHoldBox). Then it
+// is a candidate, in its building's run.
+void AttachTry(uint Piece, float3 Point, float2 Out, int Side, int Tier, FFacadeWall W, bool bWallCell, uint Slot, float3 Translation, float3 Scale, uint Building, uint Key)
+{
+	// The mount frame: +X into the wall, +Y along it, +Z up.
+	const float2 XF = -Out;
+	const float2 YF = float2(-XF.y, XF.x);
+	const float4 Foot = AttachPiecesF[Piece * ATTACH_PIECE_F];        // along Y from, to; up from, to
+	const float4 Depth = AttachPiecesF[Piece * ATTACH_PIECE_F + 1u];  // along X from, to; clearance; weight
+	const uint4 Info = AttachPiecesU[Piece];
+	const uint Columns = max((Info.y >> 8) & 255u, 1u);
+	const uint Rows = max((Info.y >> 16) & 255u, 1u);
+	for (uint Row = 0u; Row < Rows; Row++)
+	{
+		const float Up = Rows > 1u ? lerp(Foot.z + 1.0, Foot.w - 1.0, float(Row) / float(Rows - 1u)) : 0.5 * (Foot.z + Foot.w);
+		for (uint Column = 0u; Column < Columns; Column++)
+		{
+			const float Across = Columns > 1u ? lerp(Foot.x + 1.0, Foot.y - 1.0, float(Column) / float(Columns - 1u)) : 0.5 * (Foot.x + Foot.y);
+			const float3 Sample = Point + float3(YF * Across, Up);
+			uint At = Slot;
+			float3 AtTranslation = Translation;
+			float3 AtScale = Scale;
+			if (bWallCell && !AttachWallModuleAt(Tier, W, Side, Sample.x, Sample.z, At, AtTranslation, AtScale)) return;
+			if (!AttachOnModule(At, AtTranslation, AtScale, Sample, Info.x)) return;
+		}
+	}
+	// Its box, in the side frame, then the building's.
+	const float3 Centre = Point + float3(XF * (0.5 * (Depth.x + Depth.y)) + YF * (0.5 * (Foot.x + Foot.y)), 0.5 * (Foot.z + Foot.w));
+	const float3 Half = float3(0.5 * (Depth.y - Depth.x), 0.5 * (Foot.y - Foot.x), 0.5 * (Foot.w - Foot.z));
+	const float2 XB = FacadeSideToBuilding(Side, XF);
+	if (bWallCell)
+	{
+		// What stands out of the wall (its anchor's X from 1 cm in front), against the building's own cells and inner corners.
+		const float Back = min(Depth.y, -1.0);
+		const float3 Front = Point + float3(XF * (0.5 * (Depth.x + Back)) + YF * (0.5 * (Foot.x + Foot.y)), 0.5 * (Foot.z + Foot.w));
+		if (AttachHitsOwn(float3(FacadeSideToBuilding(Side, Front.xy), Front.z), float3(0.5 * (Back - Depth.x), Half.yz), XB)) return;
+	}
+	// Nor into the pipes, which went on first: the wall's, and at a corner the wall's before it too.
+	if (bWallCell ? FacadePipesHit(Tier, W, Side, Centre, Half, XF) : FacadePipesHitCorner(Tier, W, Side, Centre, Half, XF)) return;
+	const float3 CentreW = FacadeBuildingToWrite(float3(FacadeSideToBuilding(Side, Centre.xy), Centre.z), true);
+	const float2 XW = FacadeBuildingToWrite(float3(XB, 0.0), false).xy;
+	if (FacadeOthersHoldBox(CentreW, Half, XW)) return;
+	uint Index;
+	InterlockedAdd(AttachCursor[Building], 1u, Index);
+	const uint At = AttachOffsets[Building] + Index;
+	// The count pass drew the same tries; one more let through here by a rounding finds no room.
+	if (At >= AttachOffsets[Building + 1u]) return;
+	AttachCandF[At * 3u] = float4(CentreW, XW.x);
+	AttachCandF[At * 3u + 1u] = float4(Half, XW.y);
+	AttachCandF[At * 3u + 2u] = float4(FacadeBuildingToWrite(float3(FacadeSideToBuilding(Side, Point.xy), Point.z), true), Depth.z);
+	AttachCandU[At] = uint4(Piece, Building, FacadeHash(Key ^ 0x6A09E667u), FacadeHash(Key ^ 0xBB67AE85u));
+	AttachState[At] = ATTACH_UNDECIDED;
+}
+
+#endif
+
+// The tries on one placed module (Point and Scale as FacadeEmit has them, its anchor the box's start and +Y side, or its origin:
+// FacadeHeldAt): on each of its slot's regions that allows any of the pieces, as many as its area times the density times the
+// weights of the pieces it allows (the fraction by chance), each a piece drawn by weight among those at a point drawn by area, kept
+// as the piece's preferred height has it. The count pass counts them per building and per mesh; the attach pass tries them.
+void AttachModule(uint Slot, float3 Point, float3 Scale, int Side, uint Key, int Tier, FFacadeWall W, bool bWallCell, uint Building)
+{
+	const uint4 Range = AttachSlotRegions[Slot];
+	if (Range.y == 0u) return;
+	const uint Turns = uint(FacadeSlotMin[Slot].w + 0.5);
+	const float3 Translation = Point - Scale * FacadeHeldAt(Slot, float3(0.0, 1.0, 0.0));
+	for (uint R = Range.x; R < Range.x + Range.y; R++)
+	{
+		const uint4 Region = AttachRegions[R];
+		const float Weight = AttachRegionWeight(Region.z);
+		if (Weight <= 0.0) continue;
+		float Area = 0.0;
+		for (uint T = Region.x; T < Region.x + Region.y; T++)
+		{
+			const float3 A = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u].xyz);
+			Area += 0.5 * length(cross(AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 1u].xyz) - A, AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 2u].xyz) - A));
+		}
+		// Each piece tried Density x its weight times a square metre, whatever the others are tried.
+		const uint RegionKey = FacadeHash(GSeed ^ FacadeHash(Key * 0x9E3779B1u + R * 0x85EBCA77u + uint(Side) * 0xC2B2AE3Du));
+		const uint Tries = min(uint(Area * AttachDensity * Weight + FacadeUnit(RegionKey)), 64u);
+		for (uint K = 0u; K < Tries; K++)
+		{
+			const uint TryKey = FacadeHash(RegionKey + (K + 1u) * 0x632BE5ABu);
+			// The piece, by weight among those the region allows.
+			float Pick = FacadeUnit(TryKey ^ 0x1u) * Weight;
+			uint Piece = 0u;
+			for (uint Other = 0u; Other < AttachNumPieces; Other++)
+			{
+				if ((AttachPiecesU[Other].x & Region.z) == 0u) continue;
+				Piece = Other;
+				Pick -= AttachPieceWeight(Other);
+				if (Pick < 0.0) break;
+			}
+			// The point: a triangle by its share of the region's area, then anywhere in it alike.
+			const float Share = FacadeUnit(TryKey ^ 0x2u);
+			uint T = Region.x;
+			while (T + 1u < Region.x + Region.y && AttachTris[T * 3u].w < Share) T++;
+			float U = FacadeUnit(TryKey ^ 0x3u);
+			float V = FacadeUnit(TryKey ^ 0x4u);
+			if (U + V > 1.0)
+			{
+				U = 1.0 - U;
+				V = 1.0 - V;
+			}
+			const float3 A = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u].xyz);
+			const float3 B = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 1u].xyz);
+			const float3 C = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 2u].xyz);
+			const float3 N = cross(B - A, C - A);
+			// A wall's face, not a sill's or a soffit's.
+			if (length(N.xy) < 0.995 * length(N)) continue;
+			const float3 P = A + U * (B - A) + V * (C - A);
+			if (!AttachHeightKeeps(Piece, P.z, TryKey ^ 0x5u)) continue;
+#if FACADE_PASS == FACADE_PASS_COUNT
+			const uint4 Info = AttachPiecesU[Piece];
+			InterlockedAdd(AttachOffsetsRW[Building + 1u], 1u);
+			InterlockedAdd(FacadeCounts[FACADE_SLOTS + FACADE_ATTACH_SLOTS], 1u);
+			InterlockedAdd(FacadeCounts[FACADE_SLOTS + Info.z], 1u);
+			if ((Info.y & 255u) > 1u) InterlockedAdd(FacadeCounts[FACADE_SLOTS + Info.w], 1u);
+#else
+			AttachTry(Piece, P, normalize(N.xy), Side, Tier, W, bWallCell, Slot, Translation, Scale, Building, TryKey);
+#endif
+		}
+	}
+}
+
+// A thread per bay, as FacadeCellCS: the modules on its walls that may take attachments, the wall cell's a storey at a time and
+// the outer corner's piece where a wall starts, placed as FacadeWallCell and FacadeCornerColumn place them, each tried.
+[numthreads(64, 1, 1)]
+void FacadeAttachCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Thread = DispatchThreadId.x;
+	if (Thread >= FacadeNumThreads || FacadeNumBuildings == 0u) return;
+	const uint Building = FacadeBuildingOf(Thread);
+	FacadeLoadBuilding(Building);
+	FacadeLoadMass(Building);
+	const uint Local = Thread - FacadeBuildingsU[Building].w;
+	const int I = int(Local % uint(GNX));
+	const int J = int(Local / uint(GNX));
+	for (int Tier = 0; Tier < GTiers; Tier++)
+	{
+		if (!FacadeAt(Tier, I, J)) continue;
+		const uint Key = uint(Tier) * 0x1003Fu + uint(I) * 0x101u + uint(J) * 0x3B1u;
+		for (int Side = 0; Side < 4; Side++)
+		{
+			if (!FacadeEdge(Tier, I, J, Side)) continue;
+			const FFacadeWall W = FacadeWallOf(Tier, I, J, Side);
+			const bool bCell = FacadeWallKeeps(W);
+			const uint Corner = FacadeCornerSlot(W.StartStyle, PIECE_CORNER);
+			const bool bCorner = W.K == 0 && W.StartKind == CORNER_OUTER && FacadeHas(Corner);
+			if (!bCell && !bCorner) continue;
+			float Along;
+			float Length;
+			FacadeCellSpan(W, Along, Length);
+			const uint Traits = FacadeColumnTraits(Tier, I, J, W, Side);
+			const float SpanBack = bCorner ? FacadeSpanBack(Tier, W.FirstI, W.FirstJ, Side, W.CornerStart) : 0.0;
+			const float2 CornerScale = FacadeCornerScale(Corner, W.SpanStart, SpanBack);
+			[loop] for (int Storey = FacadeTierFirst(Tier); Storey < FacadeTierEnd(Tier); Storey++)
+			{
+				[loop] for (uint What = 0u; What < 2u; What++)
+				{
+					const bool bWallCell = What == 0u;
+					if (bWallCell ? !bCell : !bCorner) continue;
+					const uint Slot = bWallCell ? FacadeWallSlot(Traits, Storey) : Corner;
+					if (!FacadeHas(Slot)) continue;
+					const float Up = FacadeStoreyHeight(Storey) / max(FacadeSlotSize[Slot].z, 1e-3);
+					const float3 Scale = bWallCell ? float3(Length / max(FacadeSlotSize[Slot].x, 1e-3), 1.0, Up) : float3(CornerScale, Up);
+					AttachModule(Slot, float3(bWallCell ? Along : W.Along, W.Out, FacadeStoreyBase(Storey)), Scale, Side, Key + (bWallCell ? 0x40000u : 0x20000u) + uint(Storey) * 0x3Bu, Tier, W, bWallCell, Building);
+				}
+			}
+		}
+	}
+}
+
+#endif
+
+#if FACADE_PASS == FACADE_PASS_ATTACH_SCAN
+// Each building's tries (counted at its index + 1) made into where its run of candidates starts, the end of the last after
+// them. One thread: a write has few buildings.
+[numthreads(1, 1, 1)]
+void FacadeAttachScanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Sum = 0u;
+	for (uint B = 0u; B <= FacadeNumBuildings; B++)
+	{
+		Sum += AttachOffsetsRW[B];
+		AttachOffsetsRW[B] = Sum;
+	}
+}
+#endif
+
+#if FACADE_PASS == FACADE_PASS_ATTACH_RESOLVE
+// A thread per candidate, a round: an undecided one is dropped if a kept one meets it, kept if no undecided one it meets comes
+// before it (by priority, then by index), else left for the next round; the last round drops it. Two that meet are never both
+// kept: a round keeps only the first of any two undecided ones that meet, and a later round drops whatever meets a kept one.
+// Only the buildings whose boxes, grown by how far a piece reaches out of them, come near its box are looked through.
+[numthreads(64, 1, 1)]
+void FacadeAttachResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= AttachTotal) return;
+	const uint State = AttachStateIn[I];
+	if (State != ATTACH_UNDECIDED)
+	{
+		AttachStateOut[I] = State;
+		return;
+	}
+	const float4 F0 = AttachCandF[I * 3u];
+	const float4 F1 = AttachCandF[I * 3u + 1u];
+	const float Clearance = AttachCandF[I * 3u + 2u].w;
+	const uint4 U = AttachCandU[I];
+	const float2 X = float2(F0.w, F1.w);
+	const float2 Extent = abs(X) * F1.x + abs(float2(-X.y, X.x)) * F1.y;
+	bool bBlocked = false;
+	for (uint B = 0u; B < FacadeNumBuildings; B++)
+	{
+		if (B != U.y)
+		{
+			const float4 B0 = FacadeBuildingsF[B * 3u];
+			const float4 B1 = FacadeBuildingsF[B * 3u + 1u];
+			const float4 B2 = FacadeBuildingsF[B * 3u + 2u];
+			const float2 Reach = abs(float2(B1.y, -B1.x)) * (0.5 * B2.x) + abs(B1.xy) * (0.5 * B2.y) + AttachReach;
+			if (any(abs(B0.xy - F0.xy) > Reach + Extent)) continue;
+		}
+		const uint First = AttachOffsets[B];
+		const uint End = min(First + AttachCursor[B], AttachOffsets[B + 1u]);
+		for (uint K = First; K < End; K++)
+		{
+			const uint Other = AttachStateIn[K];
+			if (K == I || Other == ATTACH_DROPPED || Other == ATTACH_EMPTY || (Other == ATTACH_UNDECIDED && bBlocked)) continue;
+			const float4 G0 = AttachCandF[K * 3u];
+			const float4 G1 = AttachCandF[K * 3u + 1u];
+			if (!AttachOverlap(F0.xyz, F1.xyz, X, G0.xyz, G1.xyz, float2(G0.w, G1.w), max(Clearance, AttachCandF[K * 3u + 2u].w))) continue;
+			if (Other == ATTACH_KEPT)
+			{
+				AttachStateOut[I] = ATTACH_DROPPED;
+				return;
+			}
+			const uint Priority = AttachCandU[K].z;
+			if (Priority > U.z || (Priority == U.z && K < I)) bBlocked = true;
+		}
+	}
+	AttachStateOut[I] = !bBlocked ? ATTACH_KEPT : AttachFinal != 0u ? ATTACH_DROPPED : ATTACH_UNDECIDED;
+}
+#endif
+
+#if FACADE_PASS == FACADE_PASS_ATTACH_WRITE
+// A thread per candidate: a kept one's parts written, as the modules are, to the meshes this run writes.
+[numthreads(64, 1, 1)]
+void FacadeAttachWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= AttachTotal || AttachState[I] != ATTACH_KEPT) return;
+	const uint4 U = AttachCandU[I];
+	const float2 X = float2(AttachCandF[I * 3u].w, AttachCandF[I * 3u + 1u].w);
+	const float3 Point = AttachCandF[I * 3u + 2u].xyz;
+	// The mount frame: +X into the wall, +Y along it, +Z up.
+	const float3 Frame[3] = { float3(X, 0.0), float3(-X.y, X.x, 0.0), float3(0.0, 0.0, 1.0) };
+	const uint4 Info = AttachPiecesU[U.x];
+	for (uint Part = 0u; Part < (Info.y & 255u); Part++)
+	{
+		const uint Mesh = Part == 0u ? Info.z : Info.w;
+		uint Local = 5u;
+		if (Mesh == FacadeSlotIdsLo.x) Local = 0u;
+		else if (Mesh == FacadeSlotIdsLo.y) Local = 1u;
+		else if (Mesh == FacadeSlotIdsLo.z) Local = 2u;
+		else if (Mesh == FacadeSlotIdsLo.w) Local = 3u;
+		else if (Mesh == FacadeSlotIdsHi) Local = 4u;
+		if (Local == 5u) continue;
+		// The part's frame in the mount's (rows x, y, z, then its translation), and its bounds' centre and radius.
+		const uint Row = U.x * ATTACH_PIECE_F + 3u + Part * 4u;
+		const float4 Q[3] = { AttachPiecesF[Row], AttachPiecesF[Row + 1u], AttachPiecesF[Row + 2u] };
+		const float4 Bounds = AttachPiecesF[Row + 3u];
+		float3 Axis[3];
+		for (uint K = 0u; K < 3u; K++) Axis[K] = Frame[0] * Q[0][K] + Frame[1] * Q[1][K] + Frame[2] * Q[2][K];
+		const float3 Origin = Point + Frame[0] * Q[0].w + Frame[1] * Q[1].w + Frame[2] * Q[2].w;
+		const float3 Centre = Origin + Axis[0] * Bounds.x + Axis[1] * Bounds.y + Axis[2] * Bounds.z;
+		FacadeAppend(Local, float4(Axis[0], 0.0), float4(Axis[1], 0.0), float4(Axis[2], 0.0), float4(Origin, FacadeUnit(U.w + Part)), float4(Centre, Bounds.w));
+	}
+}
+#endif
 
 #endif

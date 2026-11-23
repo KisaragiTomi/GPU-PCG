@@ -41,7 +41,12 @@ public class CSRoadNet : ModuleRules
 		if (Target.Type == TargetType.Editor)
 		{
 			PrivateDependencyModuleNames.Add("UnrealEd");
-			// The tiles' Nanite bakes wait while a mouse button is held (FSlateApplication; the test presses one).
+			PrivateDependencyModuleNames.Add("LevelEditor");
+			PrivateDependencyModuleNames.Add("ComponentVisualizers");
+			PrivateDependencyModuleNames.Add("InteractiveToolsFramework");
+			PrivateDependencyModuleNames.Add("TypedElementRuntime");
+			PrivateDependencyModuleNames.Add("TypedElementFramework");
+			// The test of the tiles' Nanite bakes waiting while a mouse button is held presses one (FSlateApplication).
 			PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore", "InputCore" });
 		}
 	}

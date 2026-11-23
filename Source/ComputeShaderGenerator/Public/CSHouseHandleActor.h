@@ -93,7 +93,7 @@ public:
 	/** 纪律 ②：这一条覆盖 PIE 结束与关卡卸载，`Destroyed` 收不到它们。 */
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 #if WITH_EDITOR
-	/** gizmo 拖动的落点。纪律 ③ 的跳过在这里做，逻辑全在 `HandleDrag`。 */
+	/** gizmo 拖动的落点。纪律 ③ 的降级（spawn 后第一次 `bFinished` 当拖动帧）在这里做，逻辑全在 `HandleDrag`。 */
 	virtual void PostEditMove(bool bFinished) override;
 #endif
 
@@ -173,7 +173,7 @@ private:
 	 * 已经过了"落地"这一关吗 —— **这一位是防自杀的**（纪律 ③，2026-08-31 被演示回归抓住）。
 	 * spawn 之后的第一次 `bFinished=true` 一律**降级成非最终裁决**，真正的松手从第二次起才算。
 	 * ⚠️ 2026-09-06 曾一度改成"整个跳过"，那会让视口拖放永远不解析（拖放之后不再来事件），
-	 * 已改回降级；逐条见纪律 ③ 与 `IsPlacementResolve()`。
+	 * 已改回降级；逐条见纪律 ③ 与 `PostEditMove` 的实现（当时配的 `IsPlacementResolve()` 闸已拆）。
 	 */
 	bool bHasBeenPlaced = false;
 

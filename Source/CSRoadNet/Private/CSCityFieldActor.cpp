@@ -1,28 +1,43 @@
 #include "CSCityFieldActor.h"
 
 #include "Components/BoxComponent.h"
+#include "CoreGlobals.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFacade.h"
+#include "CSCityFieldGpu.h"
+#include "CSCityFieldProps.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityStreetActor.h"
+#include "CSCityTerrace.h"
+#include "CSCityTerraceCut.h"
+#include "CSCityTerraceGpu.h"
+#include "CSCityTerraceTiles.h"
+#include "CSCityTerraceTilesGpu.h"
+#include "CSRoadNet.h"
 #include "CSRoadNetworkActor.h"
 #include "DynamicMeshBuilder.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
 #include "Hash/xxhash.h"
 #include "Materials/Material.h"
+#include "Misc/App.h"
+#include "Misc/ITransaction.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "MaterialDomain.h"
 #include "Materials/MaterialRenderProxy.h"
 #include "PrimitiveSceneProxy.h"
+#include "RenderingThread.h"
 #include "SceneManagement.h"
 #include "SceneView.h"
+#include "UObject/ObjectSaveContext.h"
 
 FCSCityFieldPaintRequest ACSCityFieldActor::OnPaintRequest;
 
 namespace
 {
-constexpr double CSCityField_CellCm = 400.0;
+constexpr double CSCityField_CellCm = ACSCityFieldActor::CellCm;
 constexpr double CSCityField_PageCm = 6400.0;
 constexpr int32 CSCityField_PageCells = 16;
 constexpr int32 CSCityField_PageBytes = CSCityField_PageCells * CSCityField_PageCells;
@@ -47,12 +62,230 @@ int32 CSCityField_Index(int32 CellX, int32 CellY)
 	return (CellY & 15) * CSCityField_PageCells + (CellX & 15);
 }
 
+// Terraces: 0.5 m cells, 128 to a page.
+constexpr int32 CSCityField_TerracePageBytes = CSCity::TerracePageCells * CSCity::TerracePageCells;
+constexpr double CSCityField_TerracePageCm = CSCity::TerracePageCells * CSCity::TerraceCellCm;
+
+int32 CSCityField_TerraceCell(double World)
+{
+	return FMath::FloorToInt32(World / CSCity::TerraceCellCm);
+}
+
+FIntPoint CSCityField_TerracePage(int32 X, int32 Y)
+{
+	return FIntPoint(X >> 7, Y >> 7);
+}
+
+int32 CSCityField_TerraceIndex(int32 X, int32 Y)
+{
+	return (Y & 127) * CSCity::TerracePageCells + (X & 127);
+}
+
+TAutoConsoleVariable<int32> CVarCSCityTerraceSquareCorners(
+	TEXT("CSCity.TerraceSquareCorners"),
+	1,
+	TEXT("1: the terraces' corners sharper than a right angle are cut square (CSCityTerrace.h); 0: left as painted, to compare. Every terrace tile is worked out again when it changes."),
+	ECVF_Default);
+
+// CityEditGpu B4 (wave 5 X): who works the terraces' outlines out (CSCityFieldActor.h). The GPU's by default since 11-22 (wave 6 X6, the
+// main session's decision, which took differences of up to 2 ms in 8-stroke means as noise): CSCityTerraceTilesGpu.h, with the CPU's
+// (CSCityTerraceTiles.h, 0) as the reference and the fallback (a run past its work cap, out of room past its most, or not read back whole is
+// worked out on the CPU). Measured on L_NCCornerTest, the same 12 strokes, two clean runs of each in one session (11-22,
+// Saved/CityEditGpu_Wave6/X6/Tune3; means over the 8 strokes not profiled at each spot), the GPU's with the scenes' look
+// (CSCityTerraceTilesGpu.cpp's FCSCityTerraceTilesGpu_LookExtension), the GPU's without it, the CPU's:
+//  - the outlines land in frame +2 or +3's network tick / in frame +3 after it / in frame +2; the network builds 18-21 ms after the stroke's
+//    end (23 of 24 strokes) / 27-29 / 20-22 at a tile's middle and 32-38 at a corner;
+//  - first / last ground mesh at a tile's middle 75.0 / 102.6 ms / 82.7 / 110.2 / 79.0 / 102.2; at a corner 87.6 / 104.8 / 85.6 / 111.4 /
+//    96.3 / 119.1 (a corner's first mesh: the ground's slow way in 4 of 8 strokes / 3 / 4; 5-7 ms sooner with the look within each way);
+//  - the longest frame from the first dab to the last mesh 25.2 ms (25.0 at the middle) / 27.0 / 35.6 (25.0 at the middle; the CPU works
+//    a corner's outlines out in a 29-36 ms frame);
+//  - the outlines the CPU's: 12 of 12 strokes, 0 of 1681 cells differing, both runs; the graph 7.9-8.7 ms on this RTX 5070 (41-47 before
+//    wave 6 X6; FitSplit 1.8, Square 1.9-2.0, CutFind 1.3-1.5, Cut 0.8).
+// Why the look (the 11-21 rounds, X6/Tune and Tune2): a stroke's end (Slate's input, or the driver's post-tick) comes after
+// UEditorEngine::Tick put its frame's scene on the GPU, so the run, built on the render thread at once (0.2-1.3 ms after the stroke's end),
+// starts when that scene is done (4.5-7 ms) and ends at 12.6-16 ms, past frame +2's network tick (10-12 ms); its ~8 ms put the next frame's
+// scene behind, and the render thread waited 2.5-4 ms in the visibility of the frame after, until the GPU was into that scene, holding back
+// every readback look queued behind it until after frame +3's network tick. The scenes' look comes after that wait. What is left: the graph
+// itself, under ~4-5 ms it would come back with the cells' readback and leave the GPU no frame behind. Before wave 6: 11-20
+// (Saved/CityEditGpu_Wave5/Measure) a ~45 ms GPU stall a stroke and 40-50 ms more to the mesh, off. (The wave 5 integration's hang,
+// City.FieldPolygonFillGpu's fill squared ~10^9 rounds on one thread, is fixed by the shader's work cap, CSCityTerraceTilesGpu.h's
+// WorkCapOf.) The tests of the GPU's outlines turn it on themselves and put it back; those of the CPU's that need it turn it off.
+TAutoConsoleVariable<int32> CVarCSCityTerraceTilesGpu(
+	TEXT("CSCity.TerraceTilesGpu"),
+	1,
+	TEXT("1 (the default): the terraces' outlines are worked out a tile at a time on the GPU (CSCityTerraceTilesGpu.h) and read back without waiting; 0: on the CPU (CSCityTerraceTiles.h), the reference and the fallback. Every terrace tile is worked out again when it changes."),
+	ECVF_Default);
+
+// CityEditGpu wave 7 T7: terraces cut by roads, the largest piece kept (CSCityTerrace.h has the rule, CSCityTerraceCut.h how it is worked out).
+// The default is 0 until the T7 tests have run on hardware (11-22: built, not yet run: the GPU was taken); the tests and the measurements turn it
+// on themselves and put it back.
+TAutoConsoleVariable<int32> CVarCSCityTerraceRoadCut(
+	TEXT("CSCity.TerraceRoadCut"),
+	0,
+	TEXT("1: where a road cuts a terrace into pieces (its surface half a step or more off the terrace's top), the largest piece stays and the rest go to the level round them (CSCityTerrace.h); 0 (the default until the T7 tests have run on hardware): roads cut no terrace, the terraces as painted. Every terrace tile is worked out again when it changes."),
+	ECVF_Default);
+
+// CityEditGpu B4 (wave 5 X): what working the outlines out does (CSCity::FTerraceOutlineRun::Work): nothing, the tiles noted and the ring round
+// them, every tile into the cache kept, every tile into a new cache.
+constexpr uint8 CSCityField_WorkNone = 0;
+constexpr uint8 CSCityField_WorkDirty = 1;
+constexpr uint8 CSCityField_WorkAll = 2;
+constexpr uint8 CSCityField_WorkFresh = 3;
+
+// CityEditGpu B4 (wave 4 W): a cell of each terrace tile (TileCells wide, CSCityTerraceTiles.h) with any cell painted, which is what
+// FTerraceTileCache::RecomputeAll takes of the painted cells.
+TArray<FIntPoint> CSCityField_PaintedTiles(const TMap<FIntPoint, FCSCityTerracePage>& TerracePages, int32 TileCells)
+{
+	TSet<FIntPoint> Tiles;
+	for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages)
+	{
+		const FCSCityTerracePage& Page = Pair.Value;
+		if (Page.Cells.Num() == 0 && Page.Uniform == CSCity::TerraceNone) continue;
+		const FIntPoint First = Pair.Key * CSCity::TerracePageCells;
+		const FIntPoint Last = First + FIntPoint(CSCity::TerracePageCells - 1, CSCity::TerracePageCells - 1);
+		const FIntPoint Low = CSCity::TerraceTileOf(First, TileCells);
+		const FIntPoint High = CSCity::TerraceTileOf(Last, TileCells);
+		for (int32 TileY = Low.Y; TileY <= High.Y; TileY++)
+		{
+			for (int32 TileX = Low.X; TileX <= High.X; TileX++)
+			{
+				const FIntPoint Tile(TileX, TileY);
+				// A page all one level paints every cell of it; else the tile's part of the page, until a painted cell.
+				bool bAny = Page.Cells.Num() == 0;
+				const FIntPoint From = First.ComponentMax(Tile * TileCells);
+				const FIntPoint To = Last.ComponentMin(Tile * TileCells + FIntPoint(TileCells - 1, TileCells - 1));
+				for (int32 Y = From.Y; Y <= To.Y && !bAny; Y++)
+				{
+					for (int32 X = From.X; X <= To.X && !bAny; X++) bAny = Page.Cells[(Y - First.Y) * CSCity::TerracePageCells + (X - First.X)] != CSCity::TerraceNone;
+				}
+				if (bAny) Tiles.Add(Tile);
+			}
+		}
+	}
+	TArray<FIntPoint> Cells;
+	Cells.Reserve(Tiles.Num());
+	for (const FIntPoint& Tile : Tiles) Cells.Add(Tile * TileCells);
+	return Cells;
+}
+
+// CityEditGpu B4 (wave 4 W): the terrace cells as painted, read from any number of threads at once while nothing changes the pages (the terrace
+// tiles worked out in parallel, CSCityTerraceTiles.h): a table of the pages over the box round them, made once (none past it). Pages so far apart
+// that the table would be over 4M entries are read from their own map instead.
+class FCSCityField_TerraceReader
+{
+public:
+	explicit FCSCityField_TerraceReader(const TMap<FIntPoint, FCSCityTerracePage>& InPages)
+		: Pages(InPages)
+	{
+		if (Pages.Num() == 0) return;
+		FIntPoint Min(MAX_int32, MAX_int32);
+		FIntPoint Max(MIN_int32, MIN_int32);
+		for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : Pages)
+		{
+			Min = Min.ComponentMin(Pair.Key);
+			Max = Max.ComponentMax(Pair.Key);
+		}
+		const int64 Count = int64(Max.X - Min.X + 1) * int64(Max.Y - Min.Y + 1);
+		if (Count > 4 * 1024 * 1024) return;
+		First = Min;
+		Size = Max - Min + FIntPoint(1, 1);
+		Table.Init(nullptr, int32(Count));
+		for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : Pages) Table[(Pair.Key.Y - Min.Y) * Size.X + (Pair.Key.X - Min.X)] = &Pair.Value;
+		bTable = true;
+	}
+
+	int16 operator()(int32 X, int32 Y) const
+	{
+		const FIntPoint Key = CSCityField_TerracePage(X, Y);
+		const FCSCityTerracePage* Page = nullptr;
+		if (bTable)
+		{
+			const FIntPoint At = Key - First;
+			if (At.X < 0 || At.Y < 0 || At.X >= Size.X || At.Y >= Size.Y) return CSCity::TerraceNone;
+			Page = Table[At.Y * Size.X + At.X];
+		}
+		else Page = Pages.Find(Key);
+		if (!Page) return CSCity::TerraceNone;
+		return Page->Cells.Num() > 0 ? Page->Cells[CSCityField_TerraceIndex(X, Y)] : Page->Uniform;
+	}
+
+private:
+	const TMap<FIntPoint, FCSCityTerracePage>& Pages;
+	TArray<const FCSCityTerracePage*> Table;
+	FIntPoint First = FIntPoint::ZeroValue;
+	FIntPoint Size = FIntPoint::ZeroValue;
+	bool bTable = false;
+};
+
+// CityEditGpu B4 (wave 4 W): an open stretch's end on its tile's border (where the stretch of the tile beyond that goes on from it takes the way
+// before or after its edge there from it: the ground's GatherGroundTerraces), the levels it parts, whether the stretch starts there, its edge's
+// way there.
+struct FCSCityField_TileEnd
+{
+	FVector2D At = FVector2D::ZeroVector;
+	FVector2D Way = FVector2D::ZeroVector;
+	int16 Left = CSCity::TerraceNone;
+	int16 Right = CSCity::TerraceNone;
+	bool bStart = false;
+
+	bool operator==(const FCSCityField_TileEnd& Other) const { return At == Other.At && Way == Other.Way && Left == Other.Left && Right == Other.Right && bStart == Other.bStart; }
+};
+
+// A tile's stretches' ends on its border (world cm), and the pages of the cells it moved.
+struct FCSCityField_TileBefore
+{
+	TArray<FCSCityField_TileEnd> Ends;
+	TSet<FIntPoint> MovedPages;
+};
+
+void CSCityField_TileEnds(const CSCity::FTerraceTile* Tile, const FBox2D& Box, TArray<FCSCityField_TileEnd>& Out)
+{
+	Out.Reset();
+	if (!Tile) return;
+	auto OnBorder = [&Box](const FVector2D& P) { return P.X == Box.Min.X || P.X == Box.Max.X || P.Y == Box.Min.Y || P.Y == Box.Max.Y; };
+	for (const CSCity::FTerraceChain& Chain : Tile->Chains)
+	{
+		const int32 N = Chain.Points.Num();
+		if (Chain.bClosed || N < 2) continue;
+		if (OnBorder(Chain.Points[0])) Out.Add({ Chain.Points[0], (Chain.Points[1] - Chain.Points[0]).GetSafeNormal(), Chain.Left, Chain.Right, true });
+		if (OnBorder(Chain.Points[N - 1])) Out.Add({ Chain.Points[N - 1], (Chain.Points[N - 1] - Chain.Points[N - 2]).GetSafeNormal(), Chain.Left, Chain.Right, false });
+	}
+}
+
+// A terrace level's colour on the map: warm above 0, cool below, a band a step (the map's preview takes the twelve as its palette).
+FColor CSCityField_TerraceBandColor(bool bAbove, int32 Band)
+{
+	const uint8 Shade = uint8(150 + Band * 18);
+	return bAbove ? FColor(Shade, uint8(110 + Band * 10), 40, 110) : FColor(40, uint8(110 + Band * 10), Shade, 110);
+}
+
+FColor CSCityField_TerraceColor(int16 Level)
+{
+	return CSCityField_TerraceBandColor(Level >= 0, FMath::Abs(int32(Level)) % 6);
+}
+
+// CityEditGpu G4: what the map's preview draws its terraces' edges in (over everything, as the map's lines; Scripts/CS2Road/
+// MakeCityFieldMapMaterial.py makes it), and the width of an edge (cm).
+const TCHAR* const CSCityField_MapMaterial = TEXT("/PCGPlugins/CSRoadNet/Editor/M_CityFieldMap.M_CityFieldMap");
+constexpr float CSCityField_MapEdgeWidth = 15.0f;
+// The preview's box from the map's height, up and down (cm): the terraces' edges lie at their levels' tops.
+constexpr double CSCityField_MapReach = 200000.0;
+
 // What each channel's values look like on the map.
-FColor CSCityField_Color(ECSCityFieldChannel Channel, uint8 Cell, int8 Height)
+FColor CSCityField_Color(ECSCityFieldChannel Channel, uint8 Cell, int8 Height, uint8 Style)
 {
 	const uint8 Alpha = 110;
 	switch (Channel)
 	{
+	case ECSCityFieldChannel::BuildingStyle:
+	{
+		// A hue a style, round the wheel by the golden angle so that neighbouring numbers differ.
+		if (Style == 0) break;
+		FLinearColor Hue = FLinearColor::MakeFromHSV8(uint8((uint32(Style) * 97u) & 255u), 200, 240);
+		FColor Out = Hue.ToFColor(true);
+		Out.A = Alpha;
+		return Out;
+	}
 	case ECSCityFieldChannel::Overhang:
 		if ((Cell & CSCityField_OverhangMask) == uint8(ECSCityOverhangField::Always)) return FColor(255, 150, 30, Alpha);
 		if ((Cell & CSCityField_OverhangMask) == uint8(ECSCityOverhangField::Never)) return FColor(40, 120, 255, Alpha);
@@ -80,19 +313,113 @@ FColor CSCityField_Color(ECSCityFieldChannel Channel, uint8 Cell, int8 Height)
 		if (Height > 0) return FColor(uint8(FMath::Min(120 + int32(Height) * 6, 255)), 90, 40, Alpha);
 		if (Height < 0) return FColor(40, 90, uint8(FMath::Min(120 - int32(Height) * 6, 255)), Alpha);
 		break;
+	// The prop layers' colours are their own (CSCityFieldProps.cpp).
+	case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt:
+	case ECSCityFieldChannel::Terrace:
+		break;
 	}
 	return FColor(0, 0, 0, 0);
 }
 
-// The map: its flat tiles drawn over everything, a mesh a colour.
+// CityEditGpu A2: a piece of the map's tiles made: the box round them, and their order by colour.
+void CSCityField_FinishTiles(ACSCityFieldActor::FMapTileSet& Set)
+{
+	Set.ByColor.Reset(Set.Tiles.Num());
+	for (int32 I = 0; I < Set.Tiles.Num(); I++)
+	{
+		Set.Box += Set.Tiles[I].Box.Min;
+		Set.Box += Set.Tiles[I].Box.Max;
+		Set.ByColor.Add(I);
+	}
+	const TArray<ACSCityFieldActor::FMapTile>& Tiles = Set.Tiles;
+	Set.ByColor.Sort([&Tiles](int32 A, int32 B) { return Tiles[A].Color.DWColor() < Tiles[B].Color.DWColor(); });
+}
+
+// CityEditGpu A2: what of the lines lies off every one of the pages (64 m squares of the terraces), cut where they cross into one. CityEditGpu
+// B4 (wave 4 W): the lines of every set (a terrace tile's each), as one set.
+TSharedRef<ACSCityFieldActor::FMapLineSet> CSCityField_LinesOff(const TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>>& Sets, const TSet<FIntPoint>& Pages)
+{
+	TSharedRef<ACSCityFieldActor::FMapLineSet> Out = MakeShared<ACSCityFieldActor::FMapLineSet>();
+	TArray<ACSCityFieldActor::FMapLine> All;
+	for (const TSharedPtr<const ACSCityFieldActor::FMapLineSet>& Set : Sets) if (Set) All.Append(Set->Lines);
+	TArray<FVector2D, TInlineAllocator<8>> Spans;
+	for (const ACSCityFieldActor::FMapLine& Line : All)
+	{
+		const FVector2D A(Line.A);
+		const FVector2D D = FVector2D(Line.B) - A;
+		FBox2D Box(ForceInit);
+		Box += A;
+		Box += FVector2D(Line.B);
+		const FIntPoint Low(FMath::FloorToInt32(Box.Min.X / CSCityField_TerracePageCm), FMath::FloorToInt32(Box.Min.Y / CSCityField_TerracePageCm));
+		const FIntPoint High(FMath::FloorToInt32(Box.Max.X / CSCityField_TerracePageCm), FMath::FloorToInt32(Box.Max.Y / CSCityField_TerracePageCm));
+		// Where along it it is on each page of the stroke's.
+		Spans.Reset();
+		for (int32 PageY = Low.Y; PageY <= High.Y; PageY++)
+		{
+			for (int32 PageX = Low.X; PageX <= High.X; PageX++)
+			{
+				if (!Pages.Contains(FIntPoint(PageX, PageY))) continue;
+				const FVector2D Min(PageX * CSCityField_TerracePageCm, PageY * CSCityField_TerracePageCm);
+				const FVector2D Max = Min + FVector2D(CSCityField_TerracePageCm);
+				double T0 = 0.0;
+				double T1 = 1.0;
+				bool bOn = true;
+				for (int32 Axis = 0; Axis < 2 && bOn; Axis++)
+				{
+					if (FMath::Abs(D[Axis]) < 1e-9)
+					{
+						bOn = A[Axis] >= Min[Axis] && A[Axis] <= Max[Axis];
+						continue;
+					}
+					const double Ta = (Min[Axis] - A[Axis]) / D[Axis];
+					const double Tb = (Max[Axis] - A[Axis]) / D[Axis];
+					T0 = FMath::Max(T0, FMath::Min(Ta, Tb));
+					T1 = FMath::Min(T1, FMath::Max(Ta, Tb));
+					bOn = T0 <= T1;
+				}
+				if (bOn) Spans.Add(FVector2D(T0, T1));
+			}
+		}
+		auto Emit = [&](double From, double To)
+		{
+			if (To - From <= 1e-6) return;
+			ACSCityFieldActor::FMapLine& Piece = Out->Lines.Add_GetRef(Line);
+			Piece.A = FMath::Lerp(Line.A, Line.B, From);
+			Piece.B = FMath::Lerp(Line.A, Line.B, To);
+			Out->Box += Piece.A;
+			Out->Box += Piece.B;
+		};
+		if (Spans.Num() == 0)
+		{
+			Out->Lines.Add(Line);
+			Out->Box += Line.A;
+			Out->Box += Line.B;
+			continue;
+		}
+		Spans.Sort([](const FVector2D& P, const FVector2D& Q) { return P.X < Q.X; });
+		double T = 0.0;
+		for (const FVector2D& Span : Spans)
+		{
+			if (Span.X > T) Emit(T, Span.X);
+			T = FMath::Max(T, Span.Y);
+		}
+		if (T < 1.0) Emit(T, 1.0);
+	}
+	return Out;
+}
+
+// The map: its flat tiles drawn over everything, a mesh a colour, and its lines. Its pieces are the field's, which never changes one once
+// made (CityEditGpu A2): a dab makes the proxy again from pieces most of which it had already. CityEditGpu G4: and a stroke's preview, from
+// the meshes on the GPU (CSCityFieldGpu.h's CollectMapPreview), drawn as the tiles are.
 class FCSCityFieldMapProxy final : public FPrimitiveSceneProxy
 {
 public:
-	FCSCityFieldMapProxy(const UCSCityFieldMapComponent* Component, TArray<ACSCityFieldActor::FMapTile> InTiles, double InZ)
-		: FPrimitiveSceneProxy(Component), Tiles(MoveTemp(InTiles)), Z(InZ), bAlways(Component->bAlwaysShow)
+	FCSCityFieldMapProxy(const UCSCityFieldMapComponent* Component, TArray<TSharedPtr<const ACSCityFieldActor::FMapTileSet>> InTiles, TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>> InLines, double InZ,
+		TSharedPtr<CSCity::FMapPreviewGpu> InPreview, UMaterialInterface* EdgeMaterial)
+		: FPrimitiveSceneProxy(Component), Tiles(MoveTemp(InTiles)), Lines(MoveTemp(InLines)), Z(InZ), bAlways(Component->bAlwaysShow), Preview(MoveTemp(InPreview)),
+		EdgeProxy(EdgeMaterial ? EdgeMaterial->GetRenderProxy() : nullptr)
 	{
 		bWillEverBeLit = false;
-		Tiles.Sort([](const ACSCityFieldActor::FMapTile& A, const ACSCityFieldActor::FMapTile& B) { return A.Color.DWColor() < B.Color.DWColor(); });
 	}
 
 	virtual SIZE_T GetTypeHash() const override
@@ -102,7 +429,13 @@ public:
 	}
 
 	virtual uint32 GetMemoryFootprint() const override { return sizeof(*this) + GetAllocatedSize(); }
-	uint32 GetAllocatedSize() const { return FPrimitiveSceneProxy::GetAllocatedSize() + uint32(Tiles.GetAllocatedSize()); }
+	uint32 GetAllocatedSize() const
+	{
+		SIZE_T Size = Tiles.GetAllocatedSize() + Lines.GetAllocatedSize();
+		for (const TSharedPtr<const ACSCityFieldActor::FMapTileSet>& Set : Tiles) Size += Set ? Set->Tiles.GetAllocatedSize() : 0;
+		for (const TSharedPtr<const ACSCityFieldActor::FMapLineSet>& Set : Lines) Size += Set ? Set->Lines.GetAllocatedSize() : 0;
+		return FPrimitiveSceneProxy::GetAllocatedSize() + uint32(Size);
+	}
 
 	virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override
 	{
@@ -123,36 +456,64 @@ public:
 		for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ViewIndex++)
 		{
 			if (!(VisibilityMap & (1 << ViewIndex))) continue;
-			for (int32 First = 0; First < Tiles.Num();)
+			// The terraces' straight edges (during a terrace stroke, its preview), over the tiles.
+			FPrimitiveDrawInterface* PDI = Collector.GetPDI(ViewIndex);
+			for (const TSharedPtr<const ACSCityFieldActor::FMapLineSet>& Set : Lines) if (Set) for (const ACSCityFieldActor::FMapLine& Line : Set->Lines) PDI->DrawLine(Line.A, Line.B, Line.Color, SDPG_Foreground, 6.0f);
+			// The tiles of a colour as one mesh, the colours in order.
+			TMap<uint32, int32> ByColor;
+			TArray<FColor> Colors;
+			TArray<TUniquePtr<FDynamicMeshBuilder>> Builders;
+			const FVector3f Tangent(1.0f, 0.0f, 0.0f);
+			const FVector3f Bitangent(0.0f, 1.0f, 0.0f);
+			const FVector3f Normal(0.0f, 0.0f, 1.0f);
+			for (const TSharedPtr<const ACSCityFieldActor::FMapTileSet>& Set : Tiles)
 			{
-				int32 End = First;
-				while (End < Tiles.Num() && Tiles[End].Color == Tiles[First].Color) End++;
-				FDynamicMeshBuilder Builder(Views[ViewIndex]->GetFeatureLevel());
-				for (int32 I = First; I < End; I++)
+				if (!Set) continue;
+				// A piece's tiles a colour at a time (FMapTileSet::ByColor), into that colour's mesh.
+				for (int32 K = 0; K < Set->ByColor.Num();)
 				{
-					const FBox2D& Box = Tiles[I].Box;
-					const int32 V = (I - First) * 4;
-					const FVector3f Tangent(1.0f, 0.0f, 0.0f);
-					const FVector3f Bitangent(0.0f, 1.0f, 0.0f);
-					const FVector3f Normal(0.0f, 0.0f, 1.0f);
-					Builder.AddVertex(FVector3f(FVector(Box.Min.X, Box.Min.Y, Z)), FVector2f(0.0f, 0.0f), Tangent, Bitangent, Normal, Tiles[I].Color);
-					Builder.AddVertex(FVector3f(FVector(Box.Max.X, Box.Min.Y, Z)), FVector2f(1.0f, 0.0f), Tangent, Bitangent, Normal, Tiles[I].Color);
-					Builder.AddVertex(FVector3f(FVector(Box.Max.X, Box.Max.Y, Z)), FVector2f(1.0f, 1.0f), Tangent, Bitangent, Normal, Tiles[I].Color);
-					Builder.AddVertex(FVector3f(FVector(Box.Min.X, Box.Max.Y, Z)), FVector2f(0.0f, 1.0f), Tangent, Bitangent, Normal, Tiles[I].Color);
-					Builder.AddTriangle(V, V + 2, V + 1);
-					Builder.AddTriangle(V, V + 3, V + 2);
+					const FColor Color = Set->Tiles[Set->ByColor[K]].Color;
+					int32* Found = ByColor.Find(Color.DWColor());
+					if (!Found)
+					{
+						Found = &ByColor.Add(Color.DWColor(), Builders.Num());
+						Builders.Add(MakeUnique<FDynamicMeshBuilder>(Views[ViewIndex]->GetFeatureLevel()));
+						Colors.Add(Color);
+					}
+					FDynamicMeshBuilder& Builder = *Builders[*Found];
+					for (; K < Set->ByColor.Num() && Set->Tiles[Set->ByColor[K]].Color == Color; K++)
+					{
+						const FBox2D& Box = Set->Tiles[Set->ByColor[K]].Box;
+						const int32 V = Builder.AddVertex(FVector3f(FVector(Box.Min.X, Box.Min.Y, Z)), FVector2f(0.0f, 0.0f), Tangent, Bitangent, Normal, Color);
+						Builder.AddVertex(FVector3f(FVector(Box.Max.X, Box.Min.Y, Z)), FVector2f(1.0f, 0.0f), Tangent, Bitangent, Normal, Color);
+						Builder.AddVertex(FVector3f(FVector(Box.Max.X, Box.Max.Y, Z)), FVector2f(1.0f, 1.0f), Tangent, Bitangent, Normal, Color);
+						Builder.AddVertex(FVector3f(FVector(Box.Min.X, Box.Max.Y, Z)), FVector2f(0.0f, 1.0f), Tangent, Bitangent, Normal, Color);
+						Builder.AddTriangle(V, V + 2, V + 1);
+						Builder.AddTriangle(V, V + 3, V + 2);
+					}
 				}
-				FColoredMaterialRenderProxy* Colored = &Collector.AllocateOneFrameResource<FColoredMaterialRenderProxy>(GEngine->DebugMeshMaterial->GetRenderProxy(), Tiles[First].Color);
-				Builder.GetMesh(FMatrix::Identity, Colored, SDPG_Foreground, /*bDisableBackfaceCulling*/ true, /*bReceivesDecals*/ false, ViewIndex, Collector);
-				First = End;
 			}
+			TArray<int32> Order;
+			for (int32 I = 0; I < Builders.Num(); I++) Order.Add(I);
+			Order.Sort([&Colors](int32 A, int32 B) { return Colors[A].DWColor() < Colors[B].DWColor(); });
+			for (const int32 I : Order)
+			{
+				FColoredMaterialRenderProxy* Colored = &Collector.AllocateOneFrameResource<FColoredMaterialRenderProxy>(GEngine->DebugMeshMaterial->GetRenderProxy(), Colors[I]);
+				Builders[I]->GetMesh(FMatrix::Identity, Colored, SDPG_Foreground, /*bDisableBackfaceCulling*/ true, /*bReceivesDecals*/ false, ViewIndex, Collector);
+			}
+			// CityEditGpu G4: a stroke's preview: its fills in the tiles' material and colours, its edges over everything, as the lines.
+			const FMaterialRenderProxy* Tile = GEngine->DebugMeshMaterial->GetRenderProxy();
+			if (Preview) CSCity::CollectMapPreview(*Preview, ViewIndex, Collector, Tile, EdgeProxy ? EdgeProxy : Tile);
 		}
 	}
 
 private:
-	TArray<ACSCityFieldActor::FMapTile> Tiles;
+	TArray<TSharedPtr<const ACSCityFieldActor::FMapTileSet>> Tiles;
+	TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>> Lines;
 	double Z;
 	bool bAlways;
+	TSharedPtr<CSCity::FMapPreviewGpu> Preview;
+	const FMaterialRenderProxy* EdgeProxy;
 };
 }
 
@@ -169,19 +530,41 @@ FPrimitiveSceneProxy* UCSCityFieldMapComponent::CreateSceneProxy()
 {
 	const ACSCityFieldActor* Field = Cast<ACSCityFieldActor>(GetOwner());
 	if (!Field) return nullptr;
-	TArray<ACSCityFieldActor::FMapTile> Tiles = Field->BuildMap();
-	if (Tiles.Num() == 0) return nullptr;
-	return new FCSCityFieldMapProxy(this, MoveTemp(Tiles), GetComponentLocation().Z);
+	TArray<TSharedPtr<const ACSCityFieldActor::FMapTileSet>> Tiles;
+	TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>> Lines;
+	Field->MapSets(Tiles, Lines);
+	int32 Count = 0;
+	for (const TSharedPtr<const ACSCityFieldActor::FMapTileSet>& Set : Tiles) Count += Set ? Set->Tiles.Num() : 0;
+	for (const TSharedPtr<const ACSCityFieldActor::FMapLineSet>& Set : Lines) Count += Set ? Set->Lines.Num() : 0;
+	// CityEditGpu G4: a stroke's preview drawn too (a first stroke on a field with nothing painted yet has nothing else).
+	if (Count == 0 && !Field->HasMapPreview()) return nullptr;
+	return new FCSCityFieldMapProxy(this, MoveTemp(Tiles), MoveTemp(Lines), GetComponentLocation().Z, Field->MapPreviewMeshes(), Field->MapPreviewEdgeMaterial());
 }
 
 FBoxSphereBounds UCSCityFieldMapComponent::CalcBounds(const FTransform& LocalToWorld) const
 {
 	const ACSCityFieldActor* Field = Cast<ACSCityFieldActor>(GetOwner());
-	FBox2D Painted(ForceInit);
-	if (Field) for (const ACSCityFieldActor::FMapTile& Tile : Field->BuildMap()) Painted += Tile.Box;
 	const double Z = LocalToWorld.GetLocation().Z;
-	if (!Painted.bIsValid) return FBoxSphereBounds(LocalToWorld.GetLocation(), FVector(100.0), 100.0);
-	return FBoxSphereBounds(FBox(FVector(Painted.Min, Z - 100.0), FVector(Painted.Max, Z + 100.0)));
+	FBox Painted(ForceInit);
+	if (Field)
+	{
+		// The pieces' boxes, which are their tiles' and lines' (CityEditGpu A2: not each tile and line again).
+		TArray<TSharedPtr<const ACSCityFieldActor::FMapTileSet>> Tiles;
+		TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>> Lines;
+		Field->MapSets(Tiles, Lines);
+		for (const TSharedPtr<const ACSCityFieldActor::FMapTileSet>& Set : Tiles)
+		{
+			if (!Set || !Set->Box.bIsValid) continue;
+			Painted += FVector(Set->Box.Min, Z - 100.0);
+			Painted += FVector(Set->Box.Max, Z + 100.0);
+		}
+		for (const TSharedPtr<const ACSCityFieldActor::FMapLineSet>& Set : Lines) if (Set && Set->Box.IsValid) Painted += Set->Box;
+		// CityEditGpu G4: a stroke's preview's pages.
+		const FBox Preview = Field->MapPreviewBounds();
+		if (Preview.IsValid) Painted += Preview;
+	}
+	if (!Painted.IsValid) return FBoxSphereBounds(LocalToWorld.GetLocation(), FVector(100.0), 100.0);
+	return FBoxSphereBounds(Painted.ExpandBy(100.0));
 }
 
 ACSCityFieldActor::ACSCityFieldActor()
@@ -201,69 +584,233 @@ ACSCityFieldActor::ACSCityFieldActor()
 ACSCityFieldActor* ACSCityFieldActor::Find(const UWorld* World)
 {
 	if (!World) return nullptr;
-	for (TActorIterator<ACSCityFieldActor> It(World); It; ++It) if (IsValid(*It)) return *It;
+	for (TActorIterator<ACSCityFieldActor> It(World); It; ++It)
+	{
+		if (!IsValid(*It)) continue;
+		// CityEditGpu G1: caught up with the GPU before anything reads it, on other threads too (FillGroundHeightMap).
+		It->EnsureCpuCopy();
+		return *It;
+	}
 	return nullptr;
+}
+
+bool ACSCityFieldActor::IsReadbackPending(const UWorld* World)
+{
+	if (!World) return false;
+	bool bPending = false;
+	for (TActorIterator<ACSCityFieldActor> It(World); It; ++It)
+	{
+		if (!IsValid(*It)) continue;
+		// What has come back lands now, never waiting: whoever asks (a road network's tick) need not wait for the field's own ticker.
+		// CityEditGpu B4 (wave 5 X): and the GPU's outlines are started if they are wanted, so that the asker waits for them, not in TerraceChains;
+		// once back they land here too (not only by the writes' ticker, which an asker's tick need not run).
+		if (IsInGameThread())
+		{
+			It->LandReadbacks(/*bWait*/ false);
+			It->KickOutlines();
+			It->LandOutlines();
+		}
+		bPending |= It->IsReadbackPending();
+	}
+	return bPending;
+}
+
+bool ACSCityFieldActor::IsReadbackPending() const
+{
+	return bStrokeOn || bStrokeEnding || Readbacks.Num() > 0 || OutlineRunPending();
+}
+
+bool ACSCityFieldActor::TerraceOutlinesOnGpu()
+{
+	// CityEditGpu B4 (wave 5 X): with no renderer (a commandlet, -nullrhi) there is no GPU to work them out on.
+	return CVarCSCityTerraceTilesGpu.GetValueOnAnyThread() != 0 && FApp::CanEverRender();
+}
+
+bool ACSCityFieldActor::TerraceRoadCutOn()
+{
+	return CVarCSCityTerraceRoadCut.GetValueOnAnyThread() != 0;
+}
+
+void ACSCityFieldActor::RoadsChanged(UWorld* World, const FBox2D& Box)
+{
+	if (!World || !Box.bIsValid) return;
+	for (TActorIterator<ACSCityFieldActor> It(World); It; ++It) if (IsValid(*It)) It->RoadsChanged(Box);
+}
+
+void ACSCityFieldActor::RoadsChanged(const FBox2D& Box)
+{
+	if (!Box.bIsValid || !TerraceRoadCutOn() || IsTemplate()) return;
+	// CityEditGpu wave 7 T7: only where the box reaches a page painted (on the CPU, or by a stroke on the GPU): a cut cell lies on one.
+	TArray<FIntPoint> Keys;
+	TerracePages.GetKeys(Keys);
+	if (TerraceGpu) Keys.Append(TerraceGpu->Pool.ViewedPages());
+	bool bReaches = false;
+	for (const FIntPoint& Key : Keys)
+	{
+		const FVector2D Min = FVector2D(Key) * CSCityField_TerracePageCm;
+		bReaches = FBox2D(Min, Min + FVector2D(CSCityField_TerracePageCm)).Intersect(Box);
+		if (bReaches) break;
+	}
+	if (!bReaches) return;
+	// A write of what the cells are read as: no run started before it fits any more, and the outlines are worked out again.
+	TerraceWrites++;
+	TerraceRevision++;
+	bCutStale = true;
+	StartFieldTicker();
+}
+
+TMap<FIntPoint, int16> ACSCityFieldActor::TerraceCutCellsForTest() const
+{
+	TerraceChains();
+	TMap<FIntPoint, int16> Out;
+	for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : CutCells) Out.Append(Pair.Value);
+	return Out;
+}
+
+void ACSCityFieldActor::SettleTerracesForTest() const
+{
+	EnsureCpuCopy();
+	for (int32 Round = 0; Round < 4 && (bCutStale || OutlineRunPending()); Round++)
+	{
+		KickOutlines();
+		if (OutlineRun && OutlineRun->Run && !OutlineRun->bLanded) OutlineRun->Run->Wait();
+		TerraceChains();
+	}
+}
+
+void ACSCityFieldActor::CutQuads(TArray<CSCity::FGroundSurface>& Out) const
+{
+	// CityEditGpu wave 7 T7: every network that writes ground, by its path (a road's quads in the order its ground has them).
+	UWorld* InWorld = GetWorld();
+	if (!InWorld) return;
+	TArray<ACSRoadNetworkActor*> Networks;
+	for (ACSRoadNetworkActor* Network : TActorRange<ACSRoadNetworkActor>(InWorld)) if (IsValid(Network) && !Network->IsActorBeingDestroyed()) Networks.Add(Network);
+	Networks.Sort([](const ACSRoadNetworkActor& A, const ACSRoadNetworkActor& B) { return A.GetPathName() < B.GetPathName(); });
+	for (const ACSRoadNetworkActor* Network : Networks) Network->GroundCutQuads(Out);
+}
+
+void ACSCityFieldActor::CutOnCpu(int32 TileCells, TSet<FIntPoint>& OutChanged, TSet<FIntPoint>& OutPages) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_CutOnCpu);
+	// CityEditGpu wave 7 T7: the CPU's twin over every painted page (CSCityTerraceCut.h), by terrace tile; the tiles that came out different told
+	// (compared here: this is the CPU's path, the reference, as its tiles are compared with those kept).
+	TMap<FIntPoint, TMap<FIntPoint, int16>> Now;
+	if (TerraceRoadCutOn() && TerracePages.Num() > 0)
+	{
+		TArray<CSCity::FGroundSurface> Quads;
+		CutQuads(Quads);
+		if (Quads.Num() > 0)
+		{
+			const FCSCityField_TerraceReader Reader(TerracePages);
+			TArray<FIntPoint> Keys;
+			TerracePages.GetKeys(Keys);
+			const CSCity::FTerraceMoved Moved = CSCity::CutTerracesByRoads([&Reader](int32 X, int32 Y) { return Reader(X, Y); }, Keys, Quads, double(TerraceStep));
+			for (const TPair<FIntPoint, int16>& Pair : Moved) Now.FindOrAdd(CSCity::TerraceTileOf(Pair.Key, TileCells)).Add(Pair.Key, Pair.Value);
+		}
+	}
+	auto Same = [](const TMap<FIntPoint, int16>& A, const TMap<FIntPoint, int16>& B)
+	{
+		if (A.Num() != B.Num()) return false;
+		for (const TPair<FIntPoint, int16>& Pair : A)
+		{
+			const int16* Found = B.Find(Pair.Key);
+			if (!Found || *Found != Pair.Value) return false;
+		}
+		return true;
+	};
+	auto Told = [&OutChanged, &OutPages](const FIntPoint& Tile, const TMap<FIntPoint, int16>& Cells)
+	{
+		OutChanged.Add(Tile);
+		for (const TPair<FIntPoint, int16>& Pair : Cells) OutPages.Add(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y));
+	};
+	for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : CutCells)
+	{
+		const TMap<FIntPoint, int16>* After = Now.Find(Pair.Key);
+		if (!After || !Same(*After, Pair.Value)) Told(Pair.Key, Pair.Value);
+	}
+	for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : Now)
+	{
+		const TMap<FIntPoint, int16>* Before = CutCells.Find(Pair.Key);
+		if (!Before || !Same(*Before, Pair.Value)) Told(Pair.Key, Pair.Value);
+	}
+	CutCells = MoveTemp(Now);
+	// The GPU's table holds the GPU's last: let go, so that its next run compares every tile with no cell moved.
+	if (CutTable) CutTable->Reset();
+}
+
+CSCity::FFieldResident& ACSCityFieldActor::FieldResident() const
+{
+	if (!FieldGpu) FieldGpu = MakeShared<CSCity::FFieldResident>();
+	return *FieldGpu;
+}
+
+CSCity::FPagePool* ACSCityFieldActor::PoolOf(CSCity::EPageKind Kind) const
+{
+	switch (Kind)
+	{
+	case CSCity::EPageKind::Terrace: return &TerraceResident().Pool;
+	case CSCity::EPageKind::Props: return &PropResident().Pool;
+	default: return &FieldResident().Pool;
+	}
+}
+
+bool ACSCityFieldActor::WriteBox(CSCity::EPageKind Kind, const CSCity::FPageDab& Dab)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_WriteBox);
+	// CityEditGpu G4: a stroke of one pass of its own (CSCityFieldGpu.h). A stroke on the pool (a box in the middle of one) ends first: its next
+	// dab starts again from what it and the box wrote.
+	CSCity::FPagePool& Pool = *PoolOf(Kind);
+	if (Pool.IsStroke()) EndGpuStrokes();
+	BeginGpuStroke(Kind);
+	const bool bWrote = Kind == CSCity::EPageKind::Terrace ? TerraceResident().Dab(Dab) : Pool.Dab(Dab);
+	if (bWrote)
+	{
+		if (const TSharedPtr<CSCity::FPageReadback> Readback = Pool.ReadStroke(Kind)) QueueReadback(Readback.ToSharedRef());
+	}
+	const TArray<FIntPoint> Written = Pool.EndStroke();
+	if (Written.Num() > 0)
+	{
+		if (Kind == CSCity::EPageKind::Terrace) TerraceResident().Restroked(Written);
+		else if (Kind == CSCity::EPageKind::Props) PropResident().Republish();
+		else FieldResident().Republish();
+	}
+	if (!bWrote) return false;
+	// The transaction it is in counts it as a change while its cells are on their way; once they are back, the box is done (FinishStroke).
+	StrokeSerial++;
+	if (!bStrokeOn) bStrokeEnding = true;
+	return true;
+}
+
+void ACSCityFieldActor::FieldBox(const FBox2D& Box, int32 Layer, uint8 Mask, uint8 Value)
+{
+	if (!Box.bIsValid) return;
+	Modify();
+	// The cells the box's corners are in and all between, as the CPU's loop had them.
+	CSCity::FPageDab Dab;
+	Dab.Shape = CSCity::FPageDab::EShape::Box;
+	Dab.First = FIntPoint(CSCityField_Cell(Box.Min.X), CSCityField_Cell(Box.Min.Y));
+	Dab.Last = FIntPoint(CSCityField_Cell(Box.Max.X), CSCityField_Cell(Box.Max.Y));
+	Dab.Layer = Layer;
+	Dab.Mask = Mask;
+	Dab.Value = Value;
+	WriteBox(CSCity::EPageKind::Field, Dab);
+	Changed(Box);
 }
 
 void ACSCityFieldActor::Fill(const FBox2D& Box, uint8 Mask, uint8 Value)
 {
-	if (!Box.bIsValid) return;
-	const int32 X0 = CSCityField_Cell(Box.Min.X);
-	const int32 X1 = CSCityField_Cell(Box.Max.X);
-	const int32 Y0 = CSCityField_Cell(Box.Min.Y);
-	const int32 Y1 = CSCityField_Cell(Box.Max.Y);
-	Modify();
-	for (int32 Y = Y0; Y <= Y1; Y++)
-	{
-		for (int32 X = X0; X <= X1; X++)
-		{
-			const FIntPoint Key = CSCityField_Page(X, Y);
-			FCSCityFieldPage* Page = Pages.Find(Key);
-			if (!Page)
-			{
-				// Nothing there, and nothing to write: no page.
-				if (Value == 0) continue;
-				Page = &Pages.Add(Key);
-				Page->Cells.SetNumZeroed(CSCityField_PageBytes);
-			}
-			uint8& Cell = Page->Cells[CSCityField_Index(X, Y)];
-			Cell = (Cell & ~Mask) | (Value & Mask);
-		}
-	}
-	DropEmptyPages();
-	Changed(Box);
+	FieldBox(Box, 0, Mask, Value);
 }
 
 void ACSCityFieldActor::FillHeights(const FBox2D& Box, int8 Value)
 {
-	if (!Box.bIsValid) return;
-	const int32 X0 = CSCityField_Cell(Box.Min.X);
-	const int32 X1 = CSCityField_Cell(Box.Max.X);
-	const int32 Y0 = CSCityField_Cell(Box.Min.Y);
-	const int32 Y1 = CSCityField_Cell(Box.Max.Y);
-	Modify();
-	for (int32 Y = Y0; Y <= Y1; Y++)
-	{
-		for (int32 X = X0; X <= X1; X++)
-		{
-			const FIntPoint Key = CSCityField_Page(X, Y);
-			FCSCityFieldPage* Page = Pages.Find(Key);
-			if (!Page)
-			{
-				if (Value == 0) continue;
-				Page = &Pages.Add(Key);
-				Page->Cells.SetNumZeroed(CSCityField_PageBytes);
-			}
-			if (Page->Heights.Num() == 0)
-			{
-				if (Value == 0) continue;
-				Page->Heights.SetNumZeroed(CSCityField_PageBytes);
-			}
-			Page->Heights[CSCityField_Index(X, Y)] = Value;
-		}
-	}
-	DropEmptyPages();
-	Changed(Box);
+	// The heights and the building styles are layers of their own, a byte a cell (CSCityFieldGpu.h).
+	FieldBox(Box, 2, 0xFF, uint8(Value));
+}
+
+void ACSCityFieldActor::FillStyles(const FBox2D& Box, uint8 Value)
+{
+	FieldBox(Box, 1, 0xFF, Value);
 }
 
 void ACSCityFieldActor::DropEmptyPages()
@@ -278,11 +825,1167 @@ void ACSCityFieldActor::DropEmptyPages()
 			if (bHeights) break;
 		}
 		if (!bHeights) It.Value().Heights.Reset();
-		bool bAny = bHeights;
+		bool bStyles = false;
+		for (const uint8 Style : It.Value().Styles)
+		{
+			bStyles = Style != 0;
+			if (bStyles) break;
+		}
+		if (!bStyles) It.Value().Styles.Reset();
+		bool bAny = bHeights || bStyles;
 		for (int32 Cell = 0; Cell < It.Value().Cells.Num() && !bAny; Cell++) bAny = It.Value().Cells[Cell] != 0;
-		if (!bAny) It.RemoveCurrent();
+		if (bAny) continue;
+		// CityEditGpu G1: its entry on the GPU goes too.
+		FieldResident().Touch(It.Key());
+		It.RemoveCurrent();
 	}
 	NumPages = Pages.Num();
+	CompactTerracePages();
+}
+
+int16 ACSCityFieldActor::TerraceCell(int32 X, int32 Y) const
+{
+	// CityEditGpu G4: a box's or a stroke's cells still on their way count.
+	EnsureCpuCopy();
+	return TerraceCellAsIs(X, Y);
+}
+
+int16 ACSCityFieldActor::TerraceCellAsIs(int32 X, int32 Y) const
+{
+	const FCSCityTerracePage* Page = TerracePages.Find(CSCityField_TerracePage(X, Y));
+	if (!Page) return CSCity::TerraceNone;
+	return Page->Cells.Num() > 0 ? Page->Cells[CSCityField_TerraceIndex(X, Y)] : Page->Uniform;
+}
+
+TFunction<int16(int32, int32)> ACSCityFieldActor::TerraceCellReader() const
+{
+	// CityEditGpu B4 (wave 4 W): the CPU's copy caught up, then only read (FCSCityField_TerraceReader).
+	EnsureCpuCopy();
+	const TSharedRef<FCSCityField_TerraceReader> Reader = MakeShared<FCSCityField_TerraceReader>(TerracePages);
+	return [Reader](int32 X, int32 Y) { return (*Reader)(X, Y); };
+}
+
+int32 ACSCityFieldActor::TerraceTileCells() const
+{
+	// CityEditGpu B4 (wave 4 W): the ground's tile, the smallest of the networks' that write ground; without one, a network's own by default.
+	double TileCm = 0.0;
+	if (UWorld* InWorld = GetWorld())
+	{
+		for (const ACSRoadNetworkActor* Network : TActorRange<ACSRoadNetworkActor>(InWorld))
+		{
+			if (!IsValid(Network) || !Network->bBatchBuildings || !Network->bBuildGround) continue;
+			const double Cm = Network->GroundTileCmInUse();
+			TileCm = TileCm > 0.0 ? FMath::Min(TileCm, Cm) : Cm;
+		}
+	}
+	if (TileCm <= 0.0) TileCm = GetDefault<ACSRoadNetworkActor>()->GroundTileCmInUse();
+	return FMath::Max(FMath::RoundToInt32(TileCm / CSCity::TerraceCellCm), 72);
+}
+
+int32 ACSCityFieldActor::TerraceTileCellsInUse(bool bNow) const
+{
+	if (bNow || TerraceTileCellsSeen <= 0 || TerraceTileCellsFrame != GFrameCounter)
+	{
+		TerraceTileCellsSeen = TerraceTileCells();
+		TerraceTileCellsFrame = GFrameCounter;
+	}
+	return TerraceTileCellsSeen;
+}
+
+void ACSCityFieldActor::TerraceCellsWritten(const FIntPoint& First, const FIntPoint& Last)
+{
+	// CityEditGpu B4 (wave 5 X): every write counted, so that no run started before it is taken for the cells after it.
+	TerraceWrites++;
+	// CityEditGpu B4 (wave 4 W): before the first working out, or with every tile to be worked out anyway, nothing to note. A write over a great
+	// many tiles (a fill from the roads over a city) has every tile worked out again.
+	if (!TerraceTiles || bTerraceTilesAll) return;
+	const int32 Cells = TerraceTiles->GetTileCells();
+	const FIntPoint Low = CSCity::TerraceTileOf(First.ComponentMin(Last), Cells);
+	const FIntPoint High = CSCity::TerraceTileOf(First.ComponentMax(Last), Cells);
+	if (int64(High.X - Low.X + 1) * int64(High.Y - Low.Y + 1) > 4096)
+	{
+		bTerraceTilesAll = true;
+		DirtyTerraceTiles.Reset();
+		return;
+	}
+	for (int32 Y = Low.Y; Y <= High.Y; Y++) for (int32 X = Low.X; X <= High.X; X++) DirtyTerraceTiles.Add(FIntPoint(X, Y));
+}
+
+void ACSCityFieldActor::CompactTerracePages()
+{
+	// A page all one value keeps the value only; a page with no terrace goes. Its cells stay as they were, and so does its copy on the GPU;
+	// on the map it is one tile now, or none (CityEditGpu A2).
+	for (auto It = TerracePages.CreateIterator(); It; ++It)
+	{
+		FCSCityTerracePage& Page = It.Value();
+		if (Page.Cells.Num() > 0)
+		{
+			bool bSame = true;
+			for (int32 Cell = 1; Cell < Page.Cells.Num() && bSame; Cell++) bSame = Page.Cells[Cell] == Page.Cells[0];
+			if (bSame)
+			{
+				Page.Uniform = Page.Cells[0];
+				Page.Cells.Empty();
+				MapTerraceTiles.Remove(It.Key());
+			}
+		}
+		if (Page.Cells.Num() == 0 && Page.Uniform == CSCity::TerraceNone)
+		{
+			MapTerraceTiles.Remove(It.Key());
+			// CityEditGpu G1: its entry on the GPU goes too.
+			TerraceResident().Touch(It.Key());
+			It.RemoveCurrent();
+		}
+	}
+	NumTerracePages = TerracePages.Num();
+}
+
+CSCity::FTerraceResident& ACSCityFieldActor::TerraceResident() const
+{
+	if (!TerraceGpu) TerraceGpu = MakeShared<CSCity::FTerraceResident>();
+	return *TerraceGpu;
+}
+
+void ACSCityFieldActor::TerracePagesReplaced()
+{
+	TerraceResident().TouchAll();
+	// CityEditGpu G1: the 4 m field's pages too (a load, an undo or a clear puts them all back).
+	FieldResident().TouchAll();
+	MapTerraceTiles.Reset();
+	// CityEditGpu B4 (wave 4 W): every terrace tile worked out again. Wave 5 X: a write of every cell, whose outlines the field's next tick has
+	// the GPU work out (the pages written up from the CPU's copy first).
+	bTerraceTilesAll = true;
+	DirtyTerraceTiles.Reset();
+	TerraceWrites++;
+	if (!IsTemplate() && GetWorld()) StartFieldTicker();
+}
+
+TSharedPtr<CSCity::FTerraceFieldGpu> ACSCityFieldActor::GpuTerraces() const
+{
+	CSCity::FTerraceResident& Resident = TerraceResident();
+	// CityEditGpu G1: while a stroke is on, the copy from before it as it was: nothing to catch up with or work out.
+	if (Resident.Pool.IsStroke()) return Resident.Update(TerracePages, SquaredCells);
+	EnsureCpuCopy();
+	if (TerracePages.Num() == 0) return nullptr;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_GpuTerraces);
+	// The cells squaring moves are the outlines': worked out first, marking the pages where they changed.
+	TerraceChains();
+	return Resident.Update(TerracePages, SquaredCells);
+}
+
+int16 ACSCityFieldActor::TerraceLevelOf(float TopCm) const
+{
+	return int16(FMath::Clamp(FMath::RoundToInt32(double(TopCm) / FMath::Max(double(TerraceStep), 1.0)), MIN_int16 + 1, MAX_int16));
+}
+
+void ACSCityFieldActor::TerraceBox(const FBox2D& Box, int16 Level)
+{
+	Modify();
+	// CityEditGpu G4: a pass over the box's pages on the GPU (WriteBox): the cells whose middles lie in the box.
+	CSCity::FPageDab Dab;
+	Dab.Shape = CSCity::FPageDab::EShape::Box;
+	Dab.First = FIntPoint(FMath::CeilToInt32(Box.Min.X / CSCity::TerraceCellCm - 0.5), FMath::CeilToInt32(Box.Min.Y / CSCity::TerraceCellCm - 0.5));
+	Dab.Last = FIntPoint(FMath::FloorToInt32(Box.Max.X / CSCity::TerraceCellCm - 0.5), FMath::FloorToInt32(Box.Max.Y / CSCity::TerraceCellCm - 0.5));
+	Dab.Mask = 0xFFFFu;
+	Dab.Value = uint32(uint16(Level));
+	// CityEditGpu B4 (wave 4 W): its cells' tiles worked out again once they are back.
+	if (Dab.First.X <= Dab.Last.X && Dab.First.Y <= Dab.Last.Y) TerraceCellsWritten(Dab.First, Dab.Last);
+	WriteBox(CSCity::EPageKind::Terrace, Dab);
+}
+
+void ACSCityFieldActor::SetTerraceInBox(FVector2D Min, FVector2D Max, float TopCm)
+{
+	const FBox2D Box(Min.ComponentMin(Max), Min.ComponentMax(Max));
+	TerraceBox(Box, TerraceLevelOf(TopCm));
+	Changed(Box);
+}
+
+void ACSCityFieldActor::SetTerraceInPolygon(const TArray<FVector2D>& Points, float TopCm)
+{
+	if (Points.Num() < 3) return;
+	const FBox2D Box(Points);
+	Modify();
+	// CityEditGpu B4 (wave 4 W): a pass of its own on the GPU (WriteBox, CSCityFieldBrush.usf), no longer the CPU's loop: of the cells round the
+	// polygon, those whose middles are inside it by how many of its sides a ray along +X crosses, in floats in cells from the first of them. Its
+	// cells' tiles are worked out again once they are back.
+	CSCity::FPageDab Dab;
+	Dab.Shape = CSCity::FPageDab::EShape::Polygon;
+	Dab.First = FIntPoint(CSCityField_TerraceCell(Box.Min.X), CSCityField_TerraceCell(Box.Min.Y));
+	Dab.Last = FIntPoint(CSCityField_TerraceCell(Box.Max.X), CSCityField_TerraceCell(Box.Max.Y));
+	for (const FVector2D& Point : Points) Dab.Points.Add(FVector2f(Point / CSCity::TerraceCellCm - FVector2D(Dab.First)));
+	Dab.Mask = 0xFFFFu;
+	Dab.Value = uint32(uint16(TerraceLevelOf(TopCm)));
+	TerraceCellsWritten(Dab.First, Dab.Last);
+	WriteBox(CSCity::EPageKind::Terrace, Dab);
+	Changed(Box);
+}
+
+void ACSCityFieldActor::ClearTerraceInBox(FVector2D Min, FVector2D Max)
+{
+	const FBox2D Box(Min.ComponentMin(Max), Min.ComponentMax(Max));
+	// No terrace on the CPU or the GPU (a box's or a stroke's still on its way counts): nothing to take off.
+	if (TerracePages.Num() == 0 && (!TerraceGpu || (TerraceGpu->Pool.Entries.Num() == 0 && !TerraceGpu->Pool.IsStroke()))) return;
+	TerraceBox(Box, CSCity::TerraceNone);
+	Changed(Box);
+}
+
+bool ACSCityFieldActor::TerraceAt(FVector2D World, float& TopCm) const
+{
+	const int16 Level = SquaredTerraceCell(CSCityField_TerraceCell(World.X), CSCityField_TerraceCell(World.Y));
+	TopCm = Level == CSCity::TerraceNone ? 0.0f : float(TerraceTop(Level));
+	return Level != CSCity::TerraceNone;
+}
+
+void ACSCityFieldActor::TerracePageBoxes(TArray<FBox2D>& Out) const
+{
+	EnsureCpuCopy();
+	Out.Reset(TerracePages.Num());
+	for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages)
+	{
+		const FVector2D Min(Pair.Key.X * CSCityField_TerracePageCm, Pair.Key.Y * CSCityField_TerracePageCm);
+		Out.Add(FBox2D(Min, Min + FVector2D(CSCityField_TerracePageCm)));
+	}
+}
+
+int32 ACSCityFieldActor::FillEmptyTerraceCells(const FIntPoint& First, const FIntPoint& Size, TConstArrayView<int16> Levels)
+{
+	if (Size.X <= 0 || Size.Y <= 0 || Levels.Num() != Size.X * Size.Y) return 0;
+	int32 Given = 0;
+	for (const int16 Level : Levels) Given += Level != CSCity::TerraceNone ? 1 : 0;
+	if (Given == 0) return 0;
+	Modify();
+	// CityEditGpu B4 (wave 4 W): a pass of its own on the GPU (WriteBox, CSCityFieldBrush.usf), no longer the CPU's loop: each cell given a level
+	// takes it where it holds none when the pass runs; what is painted stays. Its cells' tiles are worked out again once they are back.
+	CSCity::FPageDab Dab;
+	Dab.Shape = CSCity::FPageDab::EShape::Fill;
+	Dab.First = First;
+	Dab.Last = First + Size - FIntPoint(1, 1);
+	Dab.Fill = Levels;
+	Dab.Mask = 0xFFFFu;
+	TerraceCellsWritten(Dab.First, Dab.Last);
+	if (!WriteBox(CSCity::EPageKind::Terrace, Dab)) return 0;
+	Changed(FBox2D(FVector2D(First) * CSCity::TerraceCellCm, FVector2D(First + Size) * CSCity::TerraceCellCm));
+	return Given;
+}
+
+bool ACSCityFieldActor::GroundHeightAt(const FVector2D& World, double& OutHeight) const
+{
+	UWorld* InWorld = GetWorld();
+	if (!InWorld) return false;
+	for (ACSRoadNetworkActor* Network : TActorRange<ACSRoadNetworkActor>(InWorld)) if (Network->GroundHeightAt(World, OutHeight)) return true;
+	return false;
+}
+
+bool ACSCityFieldActor::QueryGroundHeight(FVector2D World, float& HeightCm) const
+{
+	double Height = 0.0;
+	const bool bFound = GroundHeightAt(World, Height);
+	HeightCm = float(Height);
+	return bFound;
+}
+
+void ACSCityFieldActor::BeginTerraceStroke(FVector World)
+{
+	// The ground where the stroke starts: the network's (terraces included, so a stroke on a terrace builds on it), else a terrace
+	// already painted there, else the height the brush came down on.
+	double Base = World.Z;
+	float Top = 0.0f;
+	if (!GroundHeightAt(FVector2D(World), Base) && TerraceAt(FVector2D(World), Top)) Base = Top;
+	StrokeTerrace = BrushTerraceLevels == 0 ? CSCity::TerraceNone : int16(FMath::Clamp(FMath::RoundToInt32(Base / FMath::Max(double(TerraceStep), 1.0)) + BrushTerraceLevels, MIN_int16 + 1, MAX_int16));
+	bStrokeTerrace = true;
+}
+
+void ACSCityFieldActor::TerraceOutlineStats(int32& Stretches, int32& Corners) const
+{
+	const TArray<CSCity::FTerraceChain>& Outlines = TerraceChains();
+	Stretches = Outlines.Num();
+	Corners = 0;
+	for (const CSCity::FTerraceChain& Chain : Outlines) Corners += Chain.Points.Num();
+}
+
+const TArray<CSCity::FTerraceChain>& ACSCityFieldActor::TerraceChains() const
+{
+	// CityEditGpu G1: worked out from the CPU's copy, caught up with the GPU first.
+	EnsureCpuCopy();
+	if (!Chains) Chains = MakeShared<TArray<CSCity::FTerraceChain>>();
+	// The terraces' revision they were worked out at, and in the lowest bit whether their sharp corners were cut square. CityEditGpu B4 (wave 4
+	// W): and the tiles' size (at the top of CSCityFieldActor.h), another of which, or the squaring switched, makes the cache anew. Wave 5 X: and
+	// in the next bit whether the GPU works them out, which, switched, makes the cache anew too. CityEditGpu wave 7 T7: and in the next whether
+	// roads cut terraces (CSCity.TerraceRoadCut), the same.
+	const bool bSquare = CVarCSCityTerraceSquareCorners.GetValueOnAnyThread() != 0;
+	const bool bGpu = TerraceOutlinesOnGpu();
+	const bool bCut = TerraceRoadCutOn();
+	const uint32 Wanted = (TerraceRevision << 3) | (bCut ? 4u : 0u) | (bGpu ? 2u : 0u) | (bSquare ? 1u : 0u);
+	const bool bChanged = ChainsRevision != Wanted;
+	const int32 TileCells = TerraceTileCellsInUse(bChanged);
+	const bool bFresh = !TerraceTiles || TerraceTiles->GetTileCells() != TileCells || bTerraceTilesSquare != bSquare || bTerraceTilesGpu != bGpu || bTerraceTilesCut != bCut;
+	if (!bChanged && !bFresh) return *Chains;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_TerraceTiles);
+	CSCity::FTerraceVectorSettings Settings;
+	if (!bSquare) Settings.SharpDegrees = 0.0;
+	// What there is to work out. CityEditGpu B4 (wave 5 X): with the GPU's on, the run for exactly that, landed (waited for if it has not, at the
+	// top of CSCityFieldActor.h); null where none came back whole, or off the game thread, where nothing may wait for the GPU: the CPU's then.
+	// CityEditGpu wave 7 T7: a road's change alone is work too (bCutStale).
+	const uint8 Work = bFresh ? CSCityField_WorkFresh : bTerraceTilesAll ? CSCityField_WorkAll : (DirtyTerraceTiles.Num() > 0 || bCutStale) ? CSCityField_WorkDirty : CSCityField_WorkNone;
+	// CityEditGpu wave 7 T7: a road's change alone (no terrace cell written) is never waited for: the run it starts lands when it is back (the
+	// field's ticker, or a network asking IsReadbackPending, takes it), and what its cut changed is told then (GroundChanged); off the game
+	// thread it is the game thread's. Until then, the outlines as they were.
+	const bool bRoadOnly = Work == CSCityField_WorkDirty && DirtyTerraceTiles.Num() == 0;
+	if (bRoadOnly && !IsInGameThread()) return *Chains;
+	if (bRoadOnly && bGpu && !(OutlineRunFits(Work, TileCells, bSquare) && OutlineRun->bLanded))
+	{
+		KickOutlines();
+		return *Chains;
+	}
+	CSCity::FTerraceTilesGpuResult* Gpu = bGpu && Work != CSCityField_WorkNone && IsInGameThread() ? LandedOutlines(Work, TileCells, bSquare) : nullptr;
+	if (bGpu && Work != CSCityField_WorkNone && !Gpu) UE_LOG(LogCSRoadNet, Warning, TEXT("%s: the terraces' outlines are worked out on the CPU: the GPU's could not be had"), *GetName());
+	// CityEditGpu wave 7 T7: what the run kept of its cut stage (the run is let go below), the tiles whose cut cells came out different and the
+	// pages of their cells, before and after.
+	const TSharedPtr<CSCity::FTerraceCutRunInfo> CutInfo = Gpu && OutlineRun ? OutlineRun->Cut : nullptr;
+	TSet<FIntPoint> CutChanged;
+	TSet<FIntPoint> CutPages;
+	// The cells as painted, for the CPU's: through a table of the pages the tiles' threads only read. CityEditGpu wave 7 T7: the roads' cut over
+	// them (worked out on the CPU first, on the game thread), a page of them at a time where it moved any.
+	TUniquePtr<FCSCityField_TerraceReader> Reader;
+	TMap<FIntPoint, TArray<int16>> CutView;
+	if (!Gpu && Work != CSCityField_WorkNone)
+	{
+		Reader = MakeUnique<FCSCityField_TerraceReader>(TerracePages);
+		if (IsInGameThread()) CutOnCpu(TileCells, CutChanged, CutPages);
+		for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Tile : CutCells)
+		{
+			for (const TPair<FIntPoint, int16>& Pair : Tile.Value)
+			{
+				const FIntPoint Page = CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y);
+				TArray<int16>* Cells = CutView.Find(Page);
+				if (!Cells)
+				{
+					Cells = &CutView.Add(Page);
+					Cells->SetNumUninitialized(CSCityField_TerracePageBytes);
+					for (int32 I = 0; I < CSCityField_TerracePageBytes; I++) (*Cells)[I] = (*Reader)(Page.X * CSCity::TerracePageCells + (I & 127), Page.Y * CSCity::TerracePageCells + (I >> 7));
+				}
+				(*Cells)[CSCityField_TerraceIndex(Pair.Key.X, Pair.Key.Y)] = Pair.Value;
+			}
+		}
+	}
+	auto CellAt = [&Reader, &CutView](int32 X, int32 Y)
+	{
+		if (const TArray<int16>* Cells = CutView.Find(CSCityField_TerracePage(X, Y))) return (*Cells)[CSCityField_TerraceIndex(X, Y)];
+		return (*Reader)(X, Y);
+	};
+	// What each tile to be worked out had before: its stretches' ends on its border, the pages of the cells it moved.
+	TMap<FIntPoint, FCSCityField_TileBefore> Before;
+	auto Keep = [this, &Before](const FIntPoint& Key)
+	{
+		const CSCity::FTerraceTile* Was = TerraceTiles->Find(Key);
+		if (!Was || Before.Contains(Key)) return;
+		FCSCityField_TileBefore& One = Before.Add(Key);
+		CSCityField_TileEnds(Was, CSCity::TerraceTileBox(Key, TerraceTiles->GetTileCells()), One.Ends);
+		for (const TPair<FIntPoint, int16>& Pair : Was->Moved) One.MovedPages.Add(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y));
+	};
+	// The tiles noted and the ring round them (Recompute), every tile (RecomputeAll: a load, an undo, a clear, a write over very many), or a new
+	// cache of every tile; each saying which came out different. CityEditGpu B4 (wave 5 X): the GPU's tiles put in instead (Land), the same tiles.
+	TArray<FIntPoint> Changed;
+	if (bFresh)
+	{
+		TerraceTiles = MakeShared<CSCity::FTerraceTileCache>(TileCells);
+		bTerraceTilesSquare = bSquare;
+		bTerraceTilesGpu = bGpu;
+		bTerraceTilesCut = bCut;
+		if (Gpu) TerraceTiles->Land(Gpu->Tiles, MoveTemp(Gpu->Results), &Changed);
+		else TerraceTiles->RecomputeAll(CellAt, CSCityField_PaintedTiles(TerracePages, TileCells), Settings, &Changed);
+	}
+	else if (bTerraceTilesAll)
+	{
+		for (const FIntPoint& Key : TerraceTiles->Keys()) Keep(Key);
+		if (Gpu) TerraceTiles->Land(Gpu->Tiles, MoveTemp(Gpu->Results), &Changed);
+		else TerraceTiles->RecomputeAll(CellAt, CSCityField_PaintedTiles(TerracePages, TileCells), Settings, &Changed);
+	}
+	else if (DirtyTerraceTiles.Num() > 0 || bCutStale)
+	{
+		// CityEditGpu wave 7 T7: and the tiles the cut changed (the GPU's run worked them out too, its extension; the CPU's below).
+		if (Gpu) for (const FIntPoint& Key : Gpu->Tiles) Keep(Key);
+		TSet<FIntPoint> Noted = DirtyTerraceTiles;
+		if (!Gpu) Noted.Append(CutChanged);
+		for (const FIntPoint& Key : Noted) for (int32 Y = -1; Y <= 1; Y++) for (int32 X = -1; X <= 1; X++) Keep(Key + FIntPoint(X, Y));
+		if (Gpu) TerraceTiles->Land(Gpu->Tiles, MoveTemp(Gpu->Results), &Changed);
+		else TerraceTiles->Recompute(CellAt, Noted.Array(), Settings, &Changed);
+	}
+	DirtyTerraceTiles.Reset();
+	bTerraceTilesAll = false;
+	// CityEditGpu wave 7 T7: the GPU's cut (its run's stage, CSCityTerraceCut.h): the tiles it read back take their cut cells (a run of every
+	// tile, all of them); the tiles it found changed, and those whose neighbourhoods the run worked out, committed to its table; the tiles
+	// compared only for their slot let go. A run with no stage cut nothing (no road cuts, nothing painted on the GPU).
+	if (Gpu)
+	{
+		auto PagesOf = [&CutPages](const TMap<FIntPoint, int16>& Cells) { for (const TPair<FIntPoint, int16>& Pair : Cells) CutPages.Add(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y)); };
+		if (!Gpu->bCut || !Gpu->Cut || !CutInfo || Work != CSCityField_WorkDirty)
+		{
+			for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : CutCells)
+			{
+				PagesOf(Pair.Value);
+				CutChanged.Add(Pair.Key);
+			}
+			CutCells.Reset();
+		}
+		if (Gpu->bCut && Gpu->Cut && CutInfo)
+		{
+			CSCity::FTerraceCutResult& Cut = *Gpu->Cut;
+			for (TPair<FIntPoint, CSCity::FTerraceMoved>& Pair : Cut.Cells)
+			{
+				if (const TMap<FIntPoint, int16>* Was = CutCells.Find(Pair.Key)) PagesOf(*Was);
+				PagesOf(Pair.Value);
+				if (Pair.Value.Num() > 0) CutCells.Add(Pair.Key, MoveTemp(Pair.Value));
+				else CutCells.Remove(Pair.Key);
+			}
+			CutChanged.Append(Cut.Changed);
+			TSet<FIntPoint> Moved;
+			Moved.Append(Cut.Changed);
+			TArray<int32> Commits;
+			for (int32 C = 0; C < CutInfo->Candidates.Num(); C++)
+			{
+				const FIntPoint& Key = CutInfo->Candidates[C].Key;
+				if (CutInfo->bAllNoted || CutInfo->Noted.Contains(Key) || Moved.Contains(Key)) Commits.Add(C);
+			}
+			if (CutTable)
+			{
+				CSCity::CommitTerraceCut(*CutTable, CutInfo->Generation, Cut, CutInfo->Candidates, Commits);
+				for (const FIntPoint& Key : CutInfo->OffPages) CutTable->Release(Key);
+			}
+		}
+	}
+	// The cut is as the cells and the roads are now (a run started after the last road's change, or the CPU's).
+	bCutStale = false;
+	// CityEditGpu B4 (wave 5 X): the run taken (or worked out without it): the next is the next write's.
+	OutlineRun.Reset();
+	*Chains = TerraceTiles->AllChains();
+
+	// The cells squaring moved, the tiles' (a later tile's over an earlier's); on the GPU the pages of those a tile that came out different moves
+	// now or moved before are written again (every one's of a new cache). CityEditGpu wave 7 T7: under them the cells the roads' cut moved
+	// (squaring works from the cells as cut), and the pages of those that changed written again too.
+	TMap<FIntPoint, TMap<FIntPoint, int16>> Squared;
+	for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Tile : CutCells) for (const TPair<FIntPoint, int16>& Pair : Tile.Value) Squared.FindOrAdd(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y)).Add(Pair.Key, Pair.Value);
+	for (const TPair<FIntPoint, int16>& Pair : TerraceTiles->AllMoved()) Squared.FindOrAdd(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y)).Add(Pair.Key, Pair.Value);
+	TSet<FIntPoint> MovedPages = CutPages;
+	if (bFresh)
+	{
+		for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : SquaredCells) MovedPages.Add(Pair.Key);
+		for (const TPair<FIntPoint, TMap<FIntPoint, int16>>& Pair : Squared) MovedPages.Add(Pair.Key);
+	}
+	for (const FIntPoint& Key : Changed)
+	{
+		if (const FCSCityField_TileBefore* Was = Before.Find(Key)) MovedPages.Append(Was->MovedPages);
+		if (const CSCity::FTerraceTile* Now = TerraceTiles->Find(Key)) for (const TPair<FIntPoint, int16>& Pair : Now->Moved) MovedPages.Add(CSCityField_TerracePage(Pair.Key.X, Pair.Key.Y));
+	}
+	for (const FIntPoint& Page : MovedPages) TerraceResident().TouchMoved(Page);
+	SquaredCells = MoveTemp(Squared);
+	// CityEditGpu G3: the outlines' revision (TerraceOutlineRevision); the road networks' fingerprints find what came out different.
+	Vectorizations++;
+	ChainsRevision = Wanted;
+
+	// The log (TerraceTilesChangedSince): a new cache or another step, the floor at this revision; else the tiles that came out different, and
+	// each tile across a crossing of one whose end there is not as it was (the ground's edges there take their ways from it).
+	if (bFresh || bTerraceLogAll)
+	{
+		TerraceTileLog.Reset();
+		TerraceLogFloor = Vectorizations;
+		bTerraceLogAll = false;
+		bMapLinesAll = true;
+	}
+	else
+	{
+		const int32 Cells = TerraceTiles->GetTileCells();
+		TSet<FIntPoint> Logged;
+		Logged.Append(Changed);
+		// CityEditGpu wave 7 T7: and those whose cut cells changed (the ground reads them), their outlines changed or not.
+		Logged.Append(CutChanged);
+		for (const FIntPoint& Key : Changed)
+		{
+			TArray<FCSCityField_TileEnd> After;
+			CSCityField_TileEnds(TerraceTiles->Find(Key), CSCity::TerraceTileBox(Key, Cells), After);
+			const FCSCityField_TileBefore* Was = Before.Find(Key);
+			auto Across = [&Logged, &Key, Cells](const FCSCityField_TileEnd& End)
+			{
+				for (int32 Y = -1; Y <= 1; Y++)
+				{
+					for (int32 X = -1; X <= 1; X++)
+					{
+						const FIntPoint Other = Key + FIntPoint(X, Y);
+						const FBox2D Box = CSCity::TerraceTileBox(Other, Cells);
+						if ((X != 0 || Y != 0) && End.At.X >= Box.Min.X && End.At.X <= Box.Max.X && End.At.Y >= Box.Min.Y && End.At.Y <= Box.Max.Y) Logged.Add(Other);
+					}
+				}
+			};
+			for (const FCSCityField_TileEnd& End : After) if (!Was || !Was->Ends.Contains(End)) Across(End);
+			if (Was) for (const FCSCityField_TileEnd& End : Was->Ends) if (!After.Contains(End)) Across(End);
+		}
+		for (const FIntPoint& Key : Logged) TerraceTileLog.Emplace(Vectorizations, Key);
+		// The last 64 revisions kept.
+		if (Vectorizations > 64 && TerraceLogFloor < Vectorizations - 64)
+		{
+			TerraceLogFloor = Vectorizations - 64;
+			TerraceTileLog.RemoveAll([Floor = TerraceLogFloor](const TPair<uint32, FIntPoint>& Entry) { return Entry.Key <= Floor; });
+		}
+	}
+	// The map's lines of the tiles that came out different made again (MapOutlineLines).
+	MapLinesStale.Append(Changed);
+	// CityEditGpu wave 7 T7: whatever stands where the cut changed is told on the field's next tick (GroundChanged; not from here, which the
+	// networks' own writes call).
+	for (const FIntPoint& Key : CutChanged) CutChangedBox += CSCity::TerraceTileBox(Key, TerraceTiles->GetTileCells());
+	if (CutChangedBox.bIsValid && IsInGameThread()) const_cast<ACSCityFieldActor*>(this)->StartFieldTicker();
+	if (CutChanged.Num() > 0) UE_LOG(LogCSRoadNet, Log, TEXT("%s: the roads' cut changed the cells of %d terrace tiles (%d tiles cut now, %s)"), *GetName(), CutChanged.Num(), CutCells.Num(), Gpu ? TEXT("the GPU's") : TEXT("the CPU's"));
+	return *Chains;
+}
+
+uint8 ACSCityFieldActor::OutlineWork(int32& OutTileCells, bool& bOutSquare) const
+{
+	// CityEditGpu B4 (wave 5 X): what TerraceChains would work out now (its own test), with the tiles' size as looked at this frame.
+	bOutSquare = CVarCSCityTerraceSquareCorners.GetValueOnAnyThread() != 0;
+	OutTileCells = TerraceTileCellsInUse(false);
+	const bool bGpu = TerraceOutlinesOnGpu();
+	if (!TerraceTiles || TerraceTiles->GetTileCells() != OutTileCells || bTerraceTilesSquare != bOutSquare || bTerraceTilesGpu != bGpu || bTerraceTilesCut != TerraceRoadCutOn())
+	{
+		// A new cache: nothing to wait for where nothing is painted and none was kept (it comes out empty at once).
+		const bool bPainted = TerracePages.Num() > 0 || (TerraceGpu && (TerraceGpu->Pool.Entries.Num() > 0 || TerraceGpu->Pool.IsStroke()));
+		return TerraceTiles || bPainted ? CSCityField_WorkFresh : CSCityField_WorkNone;
+	}
+	if (bTerraceTilesAll) return CSCityField_WorkAll;
+	// CityEditGpu wave 7 T7: a road's change alone too (the tiles its cut changes are the run's to find).
+	return DirtyTerraceTiles.Num() > 0 || bCutStale ? CSCityField_WorkDirty : CSCityField_WorkNone;
+}
+
+bool ACSCityFieldActor::OutlineRunFits(uint8 Work, int32 TileCells, bool bSquare) const
+{
+	return OutlineRun && OutlineRun->Writes == TerraceWrites && OutlineRun->Work == Work && OutlineRun->TileCells == TileCells && OutlineRun->bSquare == bSquare
+		&& (Work == CSCityField_WorkFresh || OutlineRun->Cache == TerraceTiles.Get());
+}
+
+void ACSCityFieldActor::StartOutlineRun(uint8 Work, int32 TileCells, bool bSquare) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_StartOutlines);
+	// The last run does not fit: let go of (it lands to nothing), so that nothing below waits for it.
+	OutlineRun.Reset();
+	CSCity::FTerraceResident& Resident = TerraceResident();
+	// What changed on the CPU (a load, an undo, a clear) written up first, the CPU's copy caught up; in the middle of a stroke there is none (its
+	// first dab wrote it up), and its slots are read as its pages'.
+	if (!Resident.Pool.IsStroke() && Resident.HasCpuChanges())
+	{
+		EnsureCpuCopy();
+		Resident.Sync(TerracePages);
+	}
+	// Its tiles, Recompute's and RecomputeAll's: those noted and the ring round them; or every tile over a page as the GPU has it and the ring
+	// round them, with those kept (which come out empty, and go, where nothing is painted any more).
+	TArray<FIntPoint> Tiles;
+	if (Work == CSCityField_WorkDirty) Tiles = CSCity::TerraceTilesGpu::RunTiles(DirtyTerraceTiles.Array());
+	else
+	{
+		TSet<FIntPoint> Round;
+		for (const FIntPoint& Page : Resident.Pool.ViewedPages())
+		{
+			const FIntPoint First = Page * CSCity::TerracePageCells;
+			const FIntPoint Low = CSCity::TerraceTileOf(First, TileCells) - FIntPoint(1, 1);
+			const FIntPoint High = CSCity::TerraceTileOf(First + FIntPoint(CSCity::TerracePageCells - 1, CSCity::TerracePageCells - 1), TileCells) + FIntPoint(1, 1);
+			for (int32 Y = Low.Y; Y <= High.Y; Y++) for (int32 X = Low.X; X <= High.X; X++) Round.Add(FIntPoint(X, Y));
+		}
+		if (Work == CSCityField_WorkAll && TerraceTiles) Round.Append(TerraceTiles->Keys());
+		Tiles = Round.Array();
+	}
+	const TSharedPtr<CSCity::FTerraceOutlineRun> Run = MakeShared<CSCity::FTerraceOutlineRun>();
+	Run->Serial = ++OutlineSerial;
+	Run->Writes = TerraceWrites;
+	Run->Work = Work;
+	Run->TileCells = TileCells;
+	Run->bSquare = bSquare;
+	Run->Cache = Work == CSCityField_WorkFresh ? nullptr : TerraceTiles.Get();
+	// CityEditGpu wave 7 T7: a road's change alone (no tile noted).
+	Run->bRoadOnly = Work == CSCityField_WorkDirty && DirtyTerraceTiles.Num() == 0;
+	OutlineRun = Run;
+	CSCity::FTerraceVectorSettings Settings;
+	if (!bSquare) Settings.SharpDegrees = 0.0;
+	CSCity::FTerraceTilesGpuPages Painted;
+	Painted.Gpu = Resident.PaintedCopy();
+	// Nothing painted on the GPU: every tile comes out empty, now.
+	if (!Painted.Gpu)
+	{
+		Run->Result.Tiles = Tiles;
+		Run->Result.Results.SetNum(Tiles.Num());
+		Run->Result.bOk = true;
+		Run->bLanded = true;
+		return;
+	}
+	const TWeakObjectPtr<ACSCityFieldActor> Weak(const_cast<ACSCityFieldActor*>(this));
+	auto Landed = [Weak, Serial = Run->Serial](CSCity::FTerraceTilesGpuResult&& Result)
+	{
+		if (ACSCityFieldActor* Field = Weak.Get()) Field->OutlinesLanded(Serial, MoveTemp(Result));
+	};
+	// CityEditGpu wave 7 T7: the cut stage at its head (CSCityTerraceCut.h) where roads cut terraces and there is anything to cut or to put back:
+	// every page the GPU has as painted, the roads that cut, each terrace tile over a page and each with a slot in the table compared (row by row),
+	// those the run works out read back. A new cache makes a new table.
+	TSharedPtr<CSCity::FTerraceCutStage> Stage;
+	if (TerraceRoadCutOn())
+	{
+		TArray<CSCity::FGroundSurface> Quads;
+		CutQuads(Quads);
+		if (Quads.Num() > 0 || CutCells.Num() > 0)
+		{
+			if (!CutTable || Work == CSCityField_WorkFresh) CutTable = MakeShared<CSCity::FTerraceCutTable>();
+			CSCity::FTerraceCutStageDesc Desc;
+			Desc.Pages = Resident.Pool.ViewedPages();
+			Desc.Quads = MoveTemp(Quads);
+			Desc.TerraceStep = double(TerraceStep);
+			Desc.TileCells = TileCells;
+			TSet<FIntPoint> Over;
+			for (const FIntPoint& Page : Desc.Pages)
+			{
+				const FIntPoint Low = CSCity::TerraceTileOf(Page * CSCity::TerracePageCells, TileCells);
+				const FIntPoint High = CSCity::TerraceTileOf(Page * CSCity::TerracePageCells + FIntPoint(CSCity::TerracePageCells - 1, CSCity::TerracePageCells - 1), TileCells);
+				for (int32 Y = Low.Y; Y <= High.Y; Y++) for (int32 X = Low.X; X <= High.X; X++) Over.Add(FIntPoint(X, Y));
+			}
+			const TSharedRef<CSCity::FTerraceCutRunInfo> Info = MakeShared<CSCity::FTerraceCutRunInfo>();
+			TArray<FIntPoint> Keys = Over.Array();
+			TArray<FIntPoint> Slotted;
+			CutTable->Keys(Slotted);
+			for (const FIntPoint& Key : Slotted)
+			{
+				if (Over.Contains(Key)) continue;
+				Keys.Add(Key);
+				Info->OffPages.Add(Key);
+			}
+			Keys.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
+			TSet<FIntPoint> Worked;
+			Worked.Append(Tiles);
+			for (const FIntPoint& Key : Keys)
+			{
+				bool bFreshSlot = true;
+				const int32 Slot = CutTable->Acquire(Key, bFreshSlot);
+				Desc.Candidates.Add({ Key, Slot, bFreshSlot, Worked.Contains(Key) });
+			}
+			Desc.Table = CutTable->Gpu;
+			Desc.TableSlots = uint32(CutTable->Capacity());
+			Info->Candidates = Desc.Candidates;
+			Info->bAllNoted = Work != CSCityField_WorkDirty;
+			if (!Info->bAllNoted) Info->Noted = DirtyTerraceTiles;
+			Info->Generation = CutTable->Generation();
+			Run->Cut = Info;
+			Stage = MakeShared<CSCity::FTerraceCutStage>(MoveTemp(Desc));
+		}
+	}
+	if (Stage) Run->Run = CSCity::StartTerraceTilesGpuCut(MoveTemp(Painted), Tiles, TSet<FIntPoint>(Run->Cut->Noted), Run->Cut->bAllNoted, Stage, TileCells, Settings, MoveTemp(Landed));
+	else Run->Run = CSCity::StartTerraceTilesGpuExact(MoveTemp(Painted), Tiles, TileCells, Settings, MoveTemp(Landed));
+	// The field's ticker draws the map again once it is back.
+	const_cast<ACSCityFieldActor*>(this)->StartFieldTicker();
+}
+
+void ACSCityFieldActor::KickOutlines() const
+{
+	if (!IsInGameThread() || bStrokeOn || !TerraceOutlinesOnGpu()) return;
+	int32 TileCells = 0;
+	bool bSquare = true;
+	const uint8 Work = OutlineWork(TileCells, bSquare);
+	if (Work == CSCityField_WorkNone || OutlineRunFits(Work, TileCells, bSquare)) return;
+	StartOutlineRun(Work, TileCells, bSquare);
+}
+
+bool ACSCityFieldActor::OutlinesWaited() const
+{
+	if (!TerraceOutlinesOnGpu()) return false;
+	int32 TileCells = 0;
+	bool bSquare = true;
+	const uint8 Work = OutlineWork(TileCells, bSquare);
+	return Work != CSCityField_WorkNone && !(OutlineRunFits(Work, TileCells, bSquare) && OutlineRun->bLanded);
+}
+
+bool ACSCityFieldActor::OutlineRunPending() const
+{
+	// CityEditGpu wave 7 T7: not a road's change alone: the networks go on with the cells as they were (no read of theirs waits for it), and
+	// are told what its cut changed once it lands (GroundChanged).
+	return OutlineRun && !OutlineRun->bLanded && OutlineRun->Writes == TerraceWrites && !OutlineRun->bRoadOnly;
+}
+
+CSCity::FTerraceTilesGpuResult* ACSCityFieldActor::LandedOutlines(uint8 Work, int32 TileCells, bool bSquare) const
+{
+	if (!OutlineRunFits(Work, TileCells, bSquare)) StartOutlineRun(Work, TileCells, bSquare);
+	if (!OutlineRun) return nullptr;
+	// A reader that cannot wait for it: the GPU idle, then its readback (as EnsureCpuCopy's wait for the pages).
+	if (!OutlineRun->bLanded && OutlineRun->Run)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_WaitOutlines);
+		OutlineRun->Run->Wait();
+	}
+	return OutlineRun && OutlineRun->bLanded && OutlineRun->Result.bOk ? &OutlineRun->Result : nullptr;
+}
+
+void ACSCityFieldActor::OutlinesLanded(uint32 Serial, CSCity::FTerraceTilesGpuResult&& Result)
+{
+	// One started before the last, or one TerraceChains no longer waits for: let go.
+	if (!OutlineRun || OutlineRun->Serial != Serial) return;
+	if (!Result.bOk) UE_LOG(LogCSRoadNet, Warning, TEXT("%s: the terraces' outlines of %d tiles did not come back whole from the GPU (flags %u, %d runs): the CPU works them out"), *GetName(), Result.Tiles.Num(), Result.Flags, Result.Runs);
+	OutlineRun->Result = MoveTemp(Result);
+	OutlineRun->bLanded = true;
+}
+
+void ACSCityFieldActor::StartFieldTicker()
+{
+	if (ReadbackTicker.IsValid() || IsTemplate()) return;
+	ReadbackTicker = FTSTicker::GetCoreTicker().AddTicker(TEXT("CSCityFieldReadbacks"), 0.0f, [Field = TWeakObjectPtr<ACSCityFieldActor>(this)](float)
+	{
+		return Field.IsValid() && Field->PollReadbacks();
+	});
+}
+
+void ACSCityFieldActor::LandOutlines() const
+{
+	if (IsInGameThread() && OutlineRun && !OutlineRun->bLanded && OutlineRun->Run) OutlineRun->Run->Poll();
+}
+
+void ACSCityFieldActor::PollOutlines()
+{
+	// CityEditGpu B4 (wave 5 X): the GPU's outlines started if they are wanted (a box tool's, a load's: several writes in a frame make one run),
+	// landed once back, and the map drawn again then if it drew the lines from before them.
+	KickOutlines();
+	LandOutlines();
+	// CityEditGpu wave 7 T7: the cut a road's change alone calls for, taken once its run is back (nothing else need ask for it: the networks go
+	// on), on the CPU at once without the GPU's; then whatever stands where the cut changed told (GroundChanged).
+	if (bCutStale && !bStrokeOn)
+	{
+		int32 Cells = 0;
+		bool bSquare = true;
+		const uint8 Work = OutlineWork(Cells, bSquare);
+		if (!TerraceOutlinesOnGpu() || (Work != CSCityField_WorkNone && OutlineRunFits(Work, Cells, bSquare) && OutlineRun->bLanded)) TerraceChains();
+	}
+	if (CutChangedBox.bIsValid)
+	{
+		const FBox2D Box = CutChangedBox;
+		CutChangedBox = FBox2D(ForceInit);
+		RedrawMap();
+		UE_LOG(LogCSRoadNet, Log, TEXT("%s: the roads' cut told to what stands over (%.0f, %.0f)-(%.0f, %.0f)"), *GetName(), Box.Min.X, Box.Min.Y, Box.Max.X, Box.Max.Y);
+		GroundChanged(GetWorld(), Box.ExpandBy(CSCityField_CellCm));
+	}
+	if (!bMapLinesWaited || OutlinesWaited()) return;
+	bMapLinesWaited = false;
+	RedrawMap();
+}
+
+bool ACSCityFieldActor::TerraceTilesChangedSince(uint32 Since, TArray<FIntPoint>& OutTiles, int32& OutTileCells) const
+{
+	OutTiles.Reset();
+	OutTileCells = TerraceTiles ? TerraceTiles->GetTileCells() : TerraceTileCellsInUse(false);
+	if (!TerraceTiles || Since < TerraceLogFloor || Since > Vectorizations) return false;
+	TSet<FIntPoint> Tiles;
+	for (const TPair<uint32, FIntPoint>& Entry : TerraceTileLog) if (Entry.Key > Since) Tiles.Add(Entry.Value);
+	OutTiles = Tiles.Array();
+	OutTiles.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
+	return true;
+}
+
+int16 ACSCityFieldActor::SquaredTerraceCell(int32 X, int32 Y) const
+{
+	TerraceChains();
+	const TMap<FIntPoint, int16>* Page = SquaredCells.Find(CSCityField_TerracePage(X, Y));
+	const int16* Found = Page ? Page->Find(FIntPoint(X, Y)) : nullptr;
+	return Found ? *Found : TerraceCellAsIs(X, Y);
+}
+
+void ACSCityFieldActor::TerraceSharpCorners(int32& AsPainted, int32& AsBuilt) const
+{
+	// CityEditGpu B4 (wave 4 W): on the tiles' outlines as the ground has them (stitched across the tiles' crossings, no angle at a contact:
+	// CountSharpTerraceCornersTiled), and as painted from tiles of the same size worked out anew without squaring.
+	AsBuilt = CSCity::CountSharpTerraceCornersTiled(TerraceChains());
+	const int32 TileCells = TerraceTiles ? TerraceTiles->GetTileCells() : TerraceTileCellsInUse(true);
+	const TArray<FIntPoint> Painted = CSCityField_PaintedTiles(TerracePages, TileCells);
+	const FCSCityField_TerraceReader Reader(TerracePages);
+	auto CellAt = [&Reader](int32 X, int32 Y) { return Reader(X, Y); };
+	CSCity::FTerraceVectorSettings Unsquared;
+	Unsquared.SharpDegrees = 0.0;
+	CSCity::FTerraceTileCache AsIs(TileCells);
+	AsIs.RecomputeAll(CellAt, Painted, Unsquared);
+	AsPainted = CSCity::CountSharpTerraceCornersTiled(AsIs.AllChains());
+	// Each one squaring left, and why: worked out once more, telling the log (one tile after another); and the outlines round the first few.
+	if (AsBuilt == 0 || CVarCSCityTerraceSquareCorners.GetValueOnAnyThread() == 0) return;
+	CSCity::FTerraceVectorSettings Told;
+	TArray<FVector2D> Left;
+	Told.OnLeftSharp = [this, &Left](const FVector2D& At, double Degrees, const TCHAR* Why)
+	{
+		UE_LOG(LogCSRoadNet, Display, TEXT("%s: terrace corner left sharp at (%.0f, %.0f), %.1f degrees: %s"), *GetName(), At.X, At.Y, Degrees, Why);
+		Left.AddUnique(At);
+	};
+	CSCity::FTerraceTileCache Telling(TileCells);
+	Telling.RecomputeAll(CellAt, Painted, Told);
+	const TArray<CSCity::FTerraceChain> Outlines = CSCity::StitchTerraceChains(Telling.AllChains());
+	for (int32 I = 0; I < FMath::Min(Left.Num(), 6); I++)
+	{
+		for (int32 C = 0; C < Outlines.Num(); C++)
+		{
+			const CSCity::FTerraceChain& Chain = Outlines[C];
+			if (!Chain.Points.ContainsByPredicate([&](const FVector2D& P) { return FVector2D::Distance(P, Left[I]) < 120.0; })) continue;
+			FString Near;
+			for (const FVector2D& P : Chain.Points) if (FVector2D::Distance(P, Left[I]) < 400.0) Near += FString::Printf(TEXT(" (%.1f, %.1f)"), P.X, P.Y);
+			UE_LOG(LogCSRoadNet, Display, TEXT("%s:   near (%.0f, %.0f): stretch %d, levels %d|%d, %s, %d points, those within 4 m:%s"), *GetName(), Left[I].X, Left[I].Y, C, Chain.Left, Chain.Right,
+				Chain.bClosed ? TEXT("loop") : TEXT("open"), Chain.Points.Num(), *Near);
+		}
+	}
+}
+
+bool ACSCityFieldActor::TerraceWindow(const FBox2D& Box, FIntPoint& OutFirst, FIntPoint& OutSize, TArray<uint32>& OutCells) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_TerraceWindow);
+	// CityEditGpu G4: a box's cells still on their way count.
+	EnsureCpuCopy();
+	if (TerracePages.Num() == 0 || !Box.bIsValid) return false;
+	// The cells as the ground has them: the outlines worked out first, and with them where squaring their corners moved cells.
+	TerraceChains();
+	const FIntPoint First(CSCityField_TerraceCell(Box.Min.X), CSCityField_TerraceCell(Box.Min.Y));
+	const FIntPoint Last(CSCityField_TerraceCell(Box.Max.X), CSCityField_TerraceCell(Box.Max.Y));
+	bool bAny = false;
+	for (int32 Y = CSCityField_TerracePage(0, First.Y).Y; Y <= CSCityField_TerracePage(0, Last.Y).Y && !bAny; Y++) for (int32 X = CSCityField_TerracePage(First.X, 0).X; X <= CSCityField_TerracePage(Last.X, 0).X && !bAny; X++) bAny = TerracePages.Contains(FIntPoint(X, Y));
+	if (!bAny) return false;
+	OutFirst = First;
+	OutSize = Last - First + FIntPoint(1, 1);
+	const int32 Count = OutSize.X * OutSize.Y;
+	OutCells.SetNumZeroed((Count + 1) / 2);
+	bAny = false;
+	for (int32 Y = 0; Y < OutSize.Y; Y++)
+	{
+		for (int32 X = 0; X < OutSize.X; X++)
+		{
+			const int32 I = Y * OutSize.X + X;
+			const int16 Level = TerraceCellAsIs(First.X + X, First.Y + Y);
+			bAny |= Level != CSCity::TerraceNone;
+			OutCells[I >> 1] |= uint32(uint16(Level)) << ((I & 1) * 16);
+		}
+	}
+	for (int32 PageY = CSCityField_TerracePage(0, First.Y).Y; PageY <= CSCityField_TerracePage(0, Last.Y).Y; PageY++)
+	{
+		for (int32 PageX = CSCityField_TerracePage(First.X, 0).X; PageX <= CSCityField_TerracePage(Last.X, 0).X; PageX++)
+		{
+			const TMap<FIntPoint, int16>* Squared = SquaredCells.Find(FIntPoint(PageX, PageY));
+			if (!Squared) continue;
+			for (const TPair<FIntPoint, int16>& Pair : *Squared)
+			{
+				const FIntPoint At = Pair.Key - First;
+				if (At.X < 0 || At.Y < 0 || At.X >= OutSize.X || At.Y >= OutSize.Y) continue;
+				const int32 I = At.Y * OutSize.X + At.X;
+				const uint32 Shift = (I & 1) * 16;
+				OutCells[I >> 1] = (OutCells[I >> 1] & ~(0xFFFFu << Shift)) | (uint32(uint16(Pair.Value)) << Shift);
+				bAny |= Pair.Value != CSCity::TerraceNone;
+			}
+		}
+	}
+	// Pages over it with no terrace in it: the same as none, so that painting further off writes nothing here again.
+	if (bAny) return true;
+	OutCells.Reset();
+	OutFirst = FIntPoint::ZeroValue;
+	OutSize = FIntPoint::ZeroValue;
+	return false;
+}
+
+// A terrace outline's edges as the map draws them: white, 10 cm over the top of its higher side.
+static void CSCityField_ChainLines(const ACSCityFieldActor& Field, const CSCity::FTerraceChain& Chain, TArray<ACSCityFieldActor::FMapLine>& Out)
+{
+	const double Z = Field.TerraceTop(FMath::Max(Chain.Left, Chain.Right)) + 10.0;
+	const int32 Count = Chain.Points.Num();
+	for (int32 I = 0; I + 1 < Count + (Chain.bClosed ? 1 : 0); I++)
+	{
+		ACSCityFieldActor::FMapLine& Line = Out.AddDefaulted_GetRef();
+		Line.A = FVector(Chain.Points[I], Z);
+		Line.B = FVector(Chain.Points[(I + 1) % Count], Z);
+		Line.Color = FColor(255, 255, 255);
+	}
+}
+
+TArray<ACSCityFieldActor::FMapLine> ACSCityFieldActor::BuildMapLines() const
+{
+	TArray<FMapLine> Out;
+	if (BrushChannel != ECSCityFieldChannel::Terrace) return Out;
+	// CityEditGpu B4 (wave 4 W): made afresh from TerraceChains, in its order, which is what the sets the map keeps a terrace tile at a time
+	// (MapOutlineLines) are to come to, line for line.
+	for (const CSCity::FTerraceChain& Chain : TerraceChains()) CSCityField_ChainLines(*this, Chain, Out);
+	return Out;
+}
+
+const TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>>& ACSCityFieldActor::MapOutlineLines() const
+{
+	TerraceChains();
+	if (MapOutlineRevision == Vectorizations) return MapOutline;
+	// CityEditGpu B4 (wave 4 W): a terrace tile's lines made again only when it came out different (TerraceChains notes those), every tile's when
+	// the cache is new or the step another (the lines lie at their levels' tops); then all of them, the tiles row by row.
+	if (bMapLinesAll)
+	{
+		MapOutlineTiles.Reset();
+		MapLinesStale.Reset();
+		if (TerraceTiles) MapLinesStale.Append(TerraceTiles->Keys());
+		bMapLinesAll = false;
+	}
+	for (const FIntPoint& Key : MapLinesStale)
+	{
+		const CSCity::FTerraceTile* Tile = TerraceTiles ? TerraceTiles->Find(Key) : nullptr;
+		if (!Tile || Tile->Chains.Num() == 0)
+		{
+			MapOutlineTiles.Remove(Key);
+			continue;
+		}
+		TSharedRef<FMapLineSet> Set = MakeShared<FMapLineSet>();
+		for (const CSCity::FTerraceChain& Chain : Tile->Chains) CSCityField_ChainLines(*this, Chain, Set->Lines);
+		for (const FMapLine& Line : Set->Lines)
+		{
+			Set->Box += Line.A;
+			Set->Box += Line.B;
+		}
+		MapOutlineTiles.Add(Key, Set);
+	}
+	MapLinesStale.Reset();
+	TArray<FIntPoint> Keys;
+	MapOutlineTiles.GetKeys(Keys);
+	Keys.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
+	MapOutline.Reset(Keys.Num());
+	for (const FIntPoint& Key : Keys) MapOutline.Add(MapOutlineTiles[Key]);
+	MapOutlineRevision = Vectorizations;
+	return MapOutline;
+}
+
+TSharedPtr<const ACSCityFieldActor::FMapTileSet> ACSCityFieldActor::MapTerracePage(const FIntPoint& Key, const FCSCityTerracePage& Page) const
+{
+	if (const TSharedPtr<const FMapTileSet>* Found = MapTerraceTiles.Find(Key)) return *Found;
+	// The terrace cells, each row's run of one level as one tile.
+	TSharedRef<FMapTileSet> Set = MakeShared<FMapTileSet>();
+	const FVector2D Origin(Key.X * CSCityField_TerracePageCm, Key.Y * CSCityField_TerracePageCm);
+	if (Page.Cells.Num() == 0)
+	{
+		FMapTile& Tile = Set->Tiles.AddDefaulted_GetRef();
+		Tile.Box = FBox2D(Origin, Origin + FVector2D(CSCityField_TerracePageCm));
+		Tile.Color = CSCityField_TerraceColor(Page.Uniform);
+	}
+	else
+	{
+		for (int32 Y = 0; Y < CSCity::TerracePageCells; Y++)
+		{
+			for (int32 X = 0; X < CSCity::TerracePageCells;)
+			{
+				const int16 Level = Page.Cells[Y * CSCity::TerracePageCells + X];
+				int32 End = X + 1;
+				while (End < CSCity::TerracePageCells && Page.Cells[Y * CSCity::TerracePageCells + End] == Level) End++;
+				if (Level != CSCity::TerraceNone)
+				{
+					FMapTile& Tile = Set->Tiles.AddDefaulted_GetRef();
+					Tile.Box = FBox2D(Origin + FVector2D(X, Y) * CSCity::TerraceCellCm, Origin + FVector2D(End, Y + 1) * CSCity::TerraceCellCm);
+					Tile.Color = CSCityField_TerraceColor(Level);
+				}
+				X = End;
+			}
+		}
+	}
+	CSCityField_FinishTiles(*Set);
+	MapTerraceTiles.Add(Key, Set);
+	return Set;
+}
+
+void ACSCityFieldActor::MapSets(TArray<TSharedPtr<const FMapTileSet>>& OutTiles, TArray<TSharedPtr<const FMapLineSet>>& OutLines) const
+{
+	OutTiles.Reset();
+	OutLines.Reset();
+	// CityEditGpu G4: the pages a stroke has reached are the preview's (UpdateMapPreview) until what it wrote is back.
+	const TSet<FIntPoint>* Skip = MapPreviewPages[int32(MapKind())].Num() > 0 ? &MapPreviewPages[int32(MapKind())] : nullptr;
+	if (BrushChannel != ECSCityFieldChannel::Terrace)
+	{
+		TSharedRef<FMapTileSet> All = MakeShared<FMapTileSet>();
+		All->Tiles = BuildMap(Skip);
+		CSCityField_FinishTiles(*All);
+		OutTiles.Add(All);
+		return;
+	}
+	for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages) if (!Skip || !Skip->Contains(Pair.Key)) OutTiles.Add(MapTerracePage(Pair.Key, Pair.Value));
+	// A stroke on: the outlines from before it, off its pages, not worked out again.
+	if (bMapStroke)
+	{
+		OutLines.Append(MapStrokeOld);
+		return;
+	}
+	// CityEditGpu B4 (wave 5 X): the GPU's outlines on their way: the lines drawn last, nothing waiting for them here; the field's ticker draws the
+	// map again once they are back (PollOutlines).
+	if (OutlinesWaited())
+	{
+		bMapLinesWaited = true;
+		const_cast<ACSCityFieldActor*>(this)->StartFieldTicker();
+		OutLines.Append(MapOutline);
+		return;
+	}
+	// CityEditGpu B4 (wave 4 W): a set a terrace tile.
+	OutLines.Append(MapOutlineLines());
+}
+
+TArray<ACSCityFieldActor::FMapLine> ACSCityFieldActor::MapLinesForTest() const
+{
+	EnsureCpuCopy();
+	// CityEditGpu B4 (wave 5 X): and the outlines on their way from the GPU, waited for: what the map draws once everything has landed.
+	TerraceChains();
+	TArray<TSharedPtr<const FMapTileSet>> Tiles;
+	TArray<TSharedPtr<const FMapLineSet>> Lines;
+	MapSets(Tiles, Lines);
+	TArray<FMapLine> Out;
+	for (const TSharedPtr<const FMapLineSet>& Set : Lines) if (Set) Out.Append(Set->Lines);
+	return Out;
+}
+
+void ACSCityFieldActor::EndMapStroke()
+{
+	bMapStroke = false;
+	MapStrokeOld.Reset();
+	// CityEditGpu G4: the preview goes, drawn empty before the next frame.
+	bool bAny = false;
+	for (TSet<FIntPoint>& Set : MapPreviewPages)
+	{
+		bAny |= Set.Num() > 0;
+		Set.Reset();
+	}
+	if (bAny || bMapPreviewDrawn) bMapPreviewDirty = true;
+}
+
+CSCity::EPageKind ACSCityFieldActor::MapKind() const
+{
+	switch (BrushChannel)
+	{
+	case ECSCityFieldChannel::Terrace: return CSCity::EPageKind::Terrace;
+	case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt: return CSCity::EPageKind::Props;
+	default: return CSCity::EPageKind::Field;
+	}
+}
+
+bool ACSCityFieldActor::HasMapPreview() const
+{
+	for (const TSet<FIntPoint>& Set : MapPreviewPages) if (Set.Num() > 0) return true;
+	return bMapPreviewDrawn;
+}
+
+FBox ACSCityFieldActor::MapPreviewBounds() const
+{
+	FBox Out(ForceInit);
+	const double Z = (Map ? Map->GetComponentLocation() : GetActorLocation()).Z;
+	for (const FIntPoint& Key : MapPreviewPages[int32(MapKind())])
+	{
+		const FVector2D Min = FVector2D(Key) * CSCity::MapPreviewPageCm;
+		Out += FVector(Min, Z - CSCityField_MapReach);
+		Out += FVector(Min + FVector2D(CSCity::MapPreviewPageCm), Z + CSCityField_MapReach);
+	}
+	return Out;
+}
+
+TArray<FIntPoint> ACSCityFieldActor::MapPreviewPagesForTest() const
+{
+	return MapPreviewPages[int32(MapKind())].Array();
+}
+
+void ACSCityFieldActor::AddMapPreview(CSCity::EPageKind Kind, const TArray<FIntPoint>& Reached)
+{
+	if (Reached.Num() == 0) return;
+	// Made now, so that the map's proxy made again below draws them (UCSCityFieldMapComponent::CreateSceneProxy).
+	if (!MapPreviewGpu) MapPreviewGpu = MakeShared<CSCity::FMapPreviewGpu>();
+	TSet<FIntPoint>& Preview = MapPreviewPages[int32(Kind)];
+	const int32 Before = Preview.Num();
+	Preview.Append(Reached);
+	bMapPreviewDirty = true;
+	if (Preview.Num() > Before)
+	{
+		// The outlines as they were before the stroke, off its pages; the map's own tiles leave them to the preview, and its box takes them in.
+		if (Kind == CSCity::EPageKind::Terrace && bMapStroke)
+		{
+			const TSharedPtr<const FMapLineSet> Off = CSCityField_LinesOff(MapOutline, Preview);
+			MapStrokeOld.Reset();
+			MapStrokeOld.Add(Off);
+		}
+		RedrawMap();
+	}
+	// Drawn before each frame while it changes (UpdateMapPreview).
+	if (!MapPreviewHook.IsValid()) MapPreviewHook = FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.AddUObject(this, &ACSCityFieldActor::MapPreviewBeforeFrame);
+}
+
+void ACSCityFieldActor::MapPreviewBeforeFrame(UWorld* InWorld)
+{
+	if (InWorld == GetWorld()) UpdateMapPreview();
+}
+
+void ACSCityFieldActor::StopMapPreviewHook()
+{
+	if (MapPreviewHook.IsValid()) FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.Remove(MapPreviewHook);
+	MapPreviewHook.Reset();
+}
+
+void ACSCityFieldActor::MapPreviewPalette(CSCity::EPageKind Kind, CSCity::FMapPreviewDraw& Draw) const
+{
+	// Each value the shader looks up (CSCityFieldMap.usf's MapSlot) in the colour this map gives a cell of it: a terrace band's, above 0
+	// then below; a prop layer's tag or tenth; a 4 m byte's in the channel the brush paints. Each colour drawn once; none for a clear one.
+	TArray<FColor> ByValue;
+	if (Kind == CSCity::EPageKind::Terrace)
+	{
+		for (int32 Band = 0; Band < 6; Band++) ByValue.Add(CSCityField_TerraceBandColor(true, Band));
+		for (int32 Band = 0; Band < 6; Band++) ByValue.Add(CSCityField_TerraceBandColor(false, Band));
+	}
+	else if (Kind == CSCity::EPageKind::Props)
+	{
+		TArray<uint32> Colors;
+		PropMapPalette(Colors, Draw.Layer);
+		for (const uint32 Color : Colors) ByValue.Add(FColor(Color));
+	}
+	else
+	{
+		Draw.Layer = BrushChannel == ECSCityFieldChannel::BuildingStyle ? 1 : BrushChannel == ECSCityFieldChannel::Elevation ? 2 : 0;
+		for (int32 Value = 0; Value < 256; Value++) ByValue.Add(CSCityField_Color(BrushChannel, uint8(Value), int8(uint8(Value)), uint8(Value)));
+	}
+	Draw.Palette.Reset();
+	Draw.Slots.Reset(ByValue.Num());
+	for (const FColor& Color : ByValue)
+	{
+		int32 Slot = Color.A > 0 ? Draw.Palette.Find(Color) : INDEX_NONE;
+		if (Color.A > 0 && Slot == INDEX_NONE) Slot = Draw.Palette.Add(Color);
+		Draw.Slots.Add(Slot == INDEX_NONE ? CSCity::MapNoSlot : uint32(Slot));
+	}
+}
+
+void ACSCityFieldActor::UpdateMapPreview()
+{
+	if (!bMapPreviewDirty) return;
+	bMapPreviewDirty = false;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_UpdateMapPreview);
+	bool bAny = false;
+	for (const TSet<FIntPoint>& Set : MapPreviewPages) bAny |= Set.Num() > 0;
+	const CSCity::EPageKind Kind = MapKind();
+	const TSet<FIntPoint>& Preview = MapPreviewPages[int32(Kind)];
+	if (Preview.Num() == 0 && !bMapPreviewDrawn)
+	{
+		// Nothing drawn and nothing to draw: no more frames until a stroke.
+		if (!bAny) StopMapPreviewHook();
+		return;
+	}
+	if (!MapPreviewGpu) MapPreviewGpu = MakeShared<CSCity::FMapPreviewGpu>();
+	const TSharedRef<CSCity::FMapPreviewGpu> Gpu = MapPreviewGpu.ToSharedRef();
+	const CSCity::FPagePool& Pool = *PoolOf(Kind);
+	// Each page's views of the pool as it is now (the stroke's slots where it has them), its neighbours' for the terraces' edges; at the
+	// map's height, in its colours.
+	CSCity::FMapPreviewDraw Draw;
+	Draw.Kind = Kind;
+	Draw.FillZ = float((Map ? Map->GetComponentLocation() : GetActorLocation()).Z);
+	Draw.Step = TerraceStep;
+	Draw.EdgeWidth = CSCityField_MapEdgeWidth;
+	const bool bTerrace = Kind == CSCity::EPageKind::Terrace;
+	for (const FIntPoint& Key : Preview)
+	{
+		CSCity::FMapPreviewPage& Page = Draw.Pages.AddDefaulted_GetRef();
+		Page.Key = Key;
+		Page.Views[0] = Pool.View(Key);
+		if (!bTerrace) continue;
+		Page.Views[1] = Pool.View(Key - FIntPoint(1, 0));
+		Page.Views[2] = Pool.View(Key + FIntPoint(1, 0));
+		Page.Views[3] = Pool.View(Key - FIntPoint(0, 1));
+		Page.Views[4] = Pool.View(Key + FIntPoint(0, 1));
+		Page.bRight = Preview.Contains(Key + FIntPoint(1, 0));
+		Page.bUp = Preview.Contains(Key + FIntPoint(0, 1));
+	}
+	MapPreviewPalette(Kind, Draw);
+	// The meshes grow on the render thread, the draw after it using them: nothing here waits for it (CSCityFieldGpu.h).
+	const uint32 Count = uint32(Draw.Pages.Num());
+	CSCity::GrowMapPreview(Gpu, Count * (bTerrace ? CSCity::MapPreviewTerraceQuads : CSCity::MapPreviewFieldQuads), bTerrace ? Count * CSCity::MapPreviewTerraceQuads : 0u);
+	CSCity::DrawMapPreview(Gpu, Pool, Draw);
+	bMapPreviewDrawn = Count > 0;
+	if (!bAny && !bMapPreviewDrawn) StopMapPreviewHook();
 }
 
 void ACSCityFieldActor::SetOverhangInBox(FVector2D Min, FVector2D Max, ECSCityOverhangField Value)
@@ -305,6 +2008,11 @@ void ACSCityFieldActor::SetElevationInBox(FVector2D Min, FVector2D Max, float Me
 	FillHeights(FBox2D(Min, Max), int8(FMath::Clamp(FMath::RoundToInt32(Metres * 100.0f / CSCityField_HeightStep), -127, 127)));
 }
 
+void ACSCityFieldActor::SetBuildingStyleInBox(FVector2D Min, FVector2D Max, int32 Style)
+{
+	FillStyles(FBox2D(Min, Max), uint8(FMath::Clamp(Style, 0, MaxBuildingStyle)));
+}
+
 void ACSCityFieldActor::StartPaint()
 {
 	OnPaintRequest.Broadcast(this);
@@ -319,113 +2027,404 @@ void ACSCityFieldActor::PaintBox()
 	case ECSCityFieldChannel::CornerStyle: SetCornerStyleInBox(Box.Min, Box.Max, BrushCorner); break;
 	case ECSCityFieldChannel::GapStyle: SetGapStyleInBox(Box.Min, Box.Max, BrushGap); break;
 	case ECSCityFieldChannel::Elevation: SetElevationInBox(Box.Min, Box.Max, BrushElevation); break;
+	case ECSCityFieldChannel::BuildingStyle: SetBuildingStyleInBox(Box.Min, Box.Max, BrushStyle); break;
+	case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt: PaintPropBox(Box); break;
+	case ECSCityFieldChannel::Terrace:
+	{
+		// The box's top is the ground under the brush actor plus the levels.
+		BeginTerraceStroke(GetActorLocation());
+		if (StrokeTerrace == CSCity::TerraceNone) ClearTerraceInBox(Box.Min, Box.Max);
+		else SetTerraceInBox(Box.Min, Box.Max, float(TerraceTop(StrokeTerrace)));
+		bStrokeTerrace = false;
+		break;
+	}
 	}
 }
 
 void ACSCityFieldActor::EraseBox()
 {
 	const FBox2D Box = BrushBox();
+	// CityEditGpu A4: every layer off, then whatever stands there told once, round all they changed; the props on their own path
+	// (PropsChanged), as ever.
+	bHoldChanged = true;
+	HeldBox = FBox2D(ForceInit);
 	Fill(Box, 0xFF, 0);
 	FillHeights(Box, 0);
+	FillStyles(Box, 0);
+	ErasePropBox(Box);
+	ClearTerraceInBox(Box.Min, Box.Max);
+	bHoldChanged = false;
+	if (HeldBox.bIsValid) Changed(HeldBox);
 }
 
 void ACSCityFieldActor::ClearField()
 {
 	Modify();
+	// What is on its way lands first, so that nothing lands over the cleared field.
+	EnsureCpuCopy();
 	const FBox2D Box = PaintedBox();
 	Pages.Reset();
 	NumPages = 0;
+	TerracePages.Reset();
+	NumTerracePages = 0;
+	TerracePagesReplaced();
+	ClearProps();
+	TerraceRevision++;
 	if (Box.bIsValid) Changed(Box);
 	else RedrawMap();
 }
 
-void ACSCityFieldActor::PaintCell(int32 X, int32 Y)
-{
-	const FIntPoint Key = CSCityField_Page(X, Y);
-	const int32 Index = CSCityField_Index(X, Y);
-	uint8 Mask = 0;
-	uint8 Value = 0;
-	int8 Height = 0;
-	switch (BrushChannel)
-	{
-	case ECSCityFieldChannel::Overhang: Mask = CSCityField_OverhangMask; Value = uint8(BrushOverhang); break;
-	case ECSCityFieldChannel::CornerStyle: Mask = CSCityField_CornerMask; Value = uint8(uint8(BrushCorner) << 2); break;
-	case ECSCityFieldChannel::GapStyle: Mask = CSCityField_GapMask; Value = uint8(uint8(BrushGap) << 5); break;
-	case ECSCityFieldChannel::Elevation: Height = int8(FMath::Clamp(FMath::RoundToInt32(BrushElevation * 100.0f / CSCityField_HeightStep), -127, 127)); break;
-	}
-	FCSCityFieldPage* Page = Pages.Find(Key);
-	if (!Page)
-	{
-		if (Value == 0 && Height == 0) return;
-		Page = &Pages.Add(Key);
-		Page->Cells.SetNumZeroed(CSCityField_PageBytes);
-	}
-	if (Mask != 0)
-	{
-		uint8& Cell = Page->Cells[Index];
-		Cell = (Cell & ~Mask) | Value;
-		return;
-	}
-	if (Page->Heights.Num() == 0)
-	{
-		if (Height == 0) return;
-		Page->Heights.SetNumZeroed(CSCityField_PageBytes);
-	}
-	Page->Heights[Index] = Height;
-}
-
 void ACSCityFieldActor::PaintDab(FVector2D World)
 {
-	const double Radius = FMath::Max(double(BrushRadius), 2.0) * 100.0;
+	if (PaintPropDab(World)) return;
+	const double Radius = FMath::Max(double(BrushRadius), 0.5) * 100.0;
 	const FBox2D Box(World - FVector2D(Radius), World + FVector2D(Radius));
-	for (int32 Y = CSCityField_Cell(Box.Min.Y); Y <= CSCityField_Cell(Box.Max.Y); Y++)
+	// CityEditGpu G1, G4: one pass over the pages the dab reaches, on the GPU (CSCityFieldBrush.usf), by the rule the CPU's loop had: a cell
+	// whose middle is within the radius takes the value. The map shows it from the pages (UpdateMapPreview); the CPU's copy follows when the
+	// stroke has ended and what it wrote has come back (LandReadbacks).
+	CSCity::FPageDab Dab;
+	Dab.Centre = World;
+	Dab.Radius = Radius;
+	TArray<FIntPoint> Reached;
+	bool bWrote = false;
+	CSCity::EPageKind Kind = CSCity::EPageKind::Field;
+	if (BrushChannel == ECSCityFieldChannel::Terrace)
 	{
-		for (int32 X = CSCityField_Cell(Box.Min.X); X <= CSCityField_Cell(Box.Max.X); X++)
+		if (!bStrokeTerrace) BeginTerraceStroke(FVector(World, GetActorLocation().Z));
+		BeginGpuStroke(CSCity::EPageKind::Terrace);
+		Dab.Mask = 0xFFFFu;
+		Dab.Value = uint32(uint16(StrokeTerrace));
+		bWrote = TerraceResident().Dab(Dab, &Reached);
+		// CityEditGpu B4 (wave 4 W): the tiles of the cells it may have written, worked out again once they are back.
+		if (bWrote) TerraceCellsWritten(FIntPoint(CSCityField_TerraceCell(Box.Min.X), CSCityField_TerraceCell(Box.Min.Y)), FIntPoint(CSCityField_TerraceCell(Box.Max.X), CSCityField_TerraceCell(Box.Max.Y)));
+		Kind = CSCity::EPageKind::Terrace;
+		// CityEditGpu A2: the map shows the stroke without working the outlines out again; its end does, once. Until it reaches a page, the
+		// outlines as they were before it.
+		if (!bMapStroke)
 		{
-			const FVector2D Middle((X + 0.5) * CSCityField_CellCm, (Y + 0.5) * CSCityField_CellCm);
-			if (FVector2D::DistSquared(Middle, World) <= Radius * Radius) PaintCell(X, Y);
+			bMapStroke = true;
+			MapStrokeOld = MapOutline;
 		}
 	}
+	else
+	{
+		switch (BrushChannel)
+		{
+		case ECSCityFieldChannel::Overhang: Dab.Mask = CSCityField_OverhangMask; Dab.Value = uint8(BrushOverhang); break;
+		case ECSCityFieldChannel::CornerStyle: Dab.Mask = CSCityField_CornerMask; Dab.Value = uint8(uint8(BrushCorner) << 2); break;
+		case ECSCityFieldChannel::GapStyle: Dab.Mask = CSCityField_GapMask; Dab.Value = uint8(uint8(BrushGap) << 5); break;
+		// The heights and the building styles are layers of their own, a byte a cell (CSCityFieldGpu.h).
+		case ECSCityFieldChannel::Elevation: Dab.Layer = 2; Dab.Mask = 0xFFu; Dab.Value = uint8(int8(FMath::Clamp(FMath::RoundToInt32(BrushElevation * 100.0f / CSCityField_HeightStep), -127, 127))); break;
+		case ECSCityFieldChannel::BuildingStyle: Dab.Layer = 1; Dab.Mask = 0xFFu; Dab.Value = uint8(FMath::Clamp(BrushStyle, 0, MaxBuildingStyle)); break;
+		// The terraces above; the prop layers are painted by their own dabs (PaintPropDab).
+		case ECSCityFieldChannel::Terrace: case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt: return;
+		}
+		BeginGpuStroke(CSCity::EPageKind::Field);
+		bWrote = FieldResident().Pool.Dab(Dab, nullptr, &Reached);
+	}
+	bStrokeOn = true;
 	StrokeBox += Box;
-	NumPages = Pages.Num();
+	if (!bWrote) return;
+	bStrokeWrote = true;
 	// Only the map: the buildings wait for the stroke's end.
-	RedrawMap();
+	AddMapPreview(Kind, Reached);
 }
 
 void ACSCityFieldActor::EndPaintStroke()
 {
+	bStrokeTerrace = false;
+	// CityEditGpu G1, G4: what the stroke wrote on the GPU makes the pages (every copy made from now on reads them), and is read back, once; the
+	// CPU's copy follows when it is back, and the stroke is finished then (FinishStroke: the map's preview goes, emptied pages go). The
+	// transaction it ends in counts it as a change before then (StrokeSerial).
+	EndGpuStrokes();
+	if (bStrokeWrote) StrokeSerial++;
+	bStrokeWrote = false;
+	if (bStrokeOn)
+	{
+		bStrokeOn = false;
+		bStrokeEnding = true;
+		if (Readbacks.Num() == 0) FinishStroke();
+	}
+	// CityEditGpu B4 (wave 5 X): the outlines of what it wrote worked out on the GPU now, from its pages there: they come back with its cells
+	// (before anything below is told of it, so that a reader there finds them on their way).
+	KickOutlines();
+	// The prop layers tell the road networks of their box; what reads them there reads the GPU's copy, or the CPU's caught up first.
+	EndPropStroke();
 	if (!StrokeBox.bIsValid) return;
 	const FBox2D Box = StrokeBox;
 	StrokeBox = FBox2D(ForceInit);
-	DropEmptyPages();
 	Changed(Box);
+}
+
+void ACSCityFieldActor::BeginGpuStroke(CSCity::EPageKind Kind)
+{
+	// What changed on the CPU since the last copy goes up first: the stroke builds on the pages as the CPU has them there. Only then does it
+	// wait for what is on its way back (an edit on the CPU landed it already; a load or an undo put back the pages it would land on).
+	switch (Kind)
+	{
+	case CSCity::EPageKind::Terrace:
+	{
+		CSCity::FTerraceResident& Resident = TerraceResident();
+		if (Resident.Pool.IsStroke()) return;
+		if (Resident.HasCpuChanges()) EnsureCpuCopy();
+		Resident.Sync(TerracePages);
+		return;
+	}
+	case CSCity::EPageKind::Props:
+	{
+		CSCity::FPropResident& Resident = PropResident();
+		if (Resident.Pool.IsStroke()) return;
+		if (Resident.HasCpuChanges()) EnsureCpuCopy();
+		Resident.Sync(PropPages);
+		return;
+	}
+	default:
+	{
+		CSCity::FFieldResident& Resident = FieldResident();
+		if (Resident.Pool.IsStroke()) return;
+		if (Resident.HasCpuChanges()) EnsureCpuCopy();
+		Resident.Sync(Pages);
+		return;
+	}
+	}
+}
+
+void ACSCityFieldActor::EndGpuStrokes(bool bReadBack)
+{
+	// Each pool's stroke: what it wrote since it was last read back (by a reader in its middle), read back once, and its slots its pages'.
+	auto End = [this, bReadBack](CSCity::FPagePool& Pool, CSCity::EPageKind Kind)
+	{
+		if (bReadBack && !Pool.IsStrokeRead())
+		{
+			if (const TSharedPtr<CSCity::FPageReadback> Readback = Pool.ReadStroke(Kind)) QueueReadback(Readback.ToSharedRef());
+		}
+		return Pool.EndStroke();
+	};
+	if (TerraceGpu && TerraceGpu->Pool.IsStroke()) TerraceGpu->Restroked(End(TerraceGpu->Pool, CSCity::EPageKind::Terrace));
+	if (FieldGpu && FieldGpu->Pool.IsStroke())
+	{
+		End(FieldGpu->Pool, CSCity::EPageKind::Field);
+		FieldGpu->Republish();
+	}
+	if (PropGpu && PropGpu->Pool.IsStroke())
+	{
+		End(PropGpu->Pool, CSCity::EPageKind::Props);
+		PropGpu->Republish();
+	}
+}
+
+void ACSCityFieldActor::PeekGpuStrokes()
+{
+	// CityEditGpu G4: a reader in the middle of a stroke: what each stroke on has written since it was last read back, read back now.
+	auto Peek = [this](CSCity::FPagePool& Pool, CSCity::EPageKind Kind)
+	{
+		if (!Pool.IsStroke() || Pool.IsStrokeRead()) return;
+		if (const TSharedPtr<CSCity::FPageReadback> Readback = Pool.ReadStroke(Kind)) QueueReadback(Readback.ToSharedRef());
+	};
+	if (TerraceGpu) Peek(TerraceGpu->Pool, CSCity::EPageKind::Terrace);
+	if (FieldGpu) Peek(FieldGpu->Pool, CSCity::EPageKind::Field);
+	if (PropGpu) Peek(PropGpu->Pool, CSCity::EPageKind::Props);
+}
+
+void ACSCityFieldActor::DropGpuStroke()
+{
+	EndGpuStrokes(/*bReadBack*/ false);
+	Readbacks.Reset();
+	// CityEditGpu B4 (wave 5 X): the outlines of the cells undone let go of (they land to nothing).
+	OutlineRun.Reset();
+	bStrokeOn = false;
+	bStrokeEnding = false;
+	bStrokeWrote = false;
+	PropStrokeBox = FBox2D(ForceInit);
+	EndMapStroke();
+}
+
+void ACSCityFieldActor::QueueReadback(const TSharedRef<CSCity::FPageReadback>& Readback)
+{
+	Readbacks.Add(Readback);
+	StartFieldTicker();
+}
+
+bool ACSCityFieldActor::PollReadbacks()
+{
+	LandReadbacks(/*bWait*/ false);
+	// CityEditGpu B4 (wave 5 X): and the GPU's outlines: started when wanted, the map drawn again once they are back; ticking on meanwhile.
+	PollOutlines();
+	// CityEditGpu wave 7 T7: and while a road's cut is still to be worked out, or what it changed to be told.
+	if (Readbacks.Num() > 0 || OutlineRunPending() || bMapLinesWaited || bCutStale || CutChangedBox.bIsValid) return true;
+	ReadbackTicker.Reset();
+	return false;
+}
+
+void ACSCityFieldActor::EnsureCpuCopy() const
+{
+	if (!IsInGameThread() || bLanding) return;
+	// const_cast: what lands is what the GPU already has, after which the field reads as it would had it been read back at once. CityEditGpu
+	// G4: in the middle of a stroke, what it has written so far is read back first (at most once a dab that wrote).
+	ACSCityFieldActor* Self = const_cast<ACSCityFieldActor*>(this);
+	if (bStrokeOn) Self->PeekGpuStrokes();
+	if (Readbacks.Num() > 0)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_EnsureCpuCopy);
+		Self->LandReadbacks(/*bWait*/ true);
+	}
+	// CityEditGpu B4 (wave 5 X): and the outlines the GPU is working out of the cells as they are, the rest of what is on its way back
+	// (IsReadbackPending): waited for in the same wait (the GPU is idle by now), so that a reader after this finds everything landed.
+	if (OutlineRunPending() && OutlineRun->Run) OutlineRun->Run->Wait();
+}
+
+void ACSCityFieldActor::LandReadbacks(bool bWait)
+{
+	if (bLanding || Readbacks.Num() == 0) return;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_LandReadbacks);
+	TGuardValue<bool> Landing(bLanding, true);
+	// The render thread looks at those not back yet, in order, up to the first still on its way; waiting, it lets the GPU go idle first.
+	TArray<TSharedRef<CSCity::FPageReadback>> Waiting;
+	for (const TSharedRef<CSCity::FPageReadback>& One : Readbacks) if (One->State.load(std::memory_order_acquire) == 0) Waiting.Add(One);
+	if (Waiting.Num() > 0)
+	{
+		ENQUEUE_RENDER_COMMAND(CSCityFieldReadbacks)([Waiting, bWait](FRHICommandListImmediate& RHICmdList)
+		{
+			if (bWait) RHICmdList.SubmitAndBlockUntilGPUIdle();
+			for (const TSharedRef<CSCity::FPageReadback>& One : Waiting) if (!One->Look(bWait)) break;
+		});
+		// Without waiting, what it finds lands on a later tick.
+		if (bWait) FlushRenderingCommands();
+	}
+	int32 Landed = 0;
+	while (Landed < Readbacks.Num() && Readbacks[Landed]->State.load(std::memory_order_acquire) != 0) LandReadback(*Readbacks[Landed++]);
+	if (Landed == 0) return;
+	Readbacks.RemoveAt(0, Landed);
+	RedrawMap();
+	// The last of an ended stroke (or box): it is done.
+	if (Readbacks.Num() == 0 && bStrokeEnding && !bStrokeOn) FinishStroke();
+}
+
+void ACSCityFieldActor::LandReadback(const CSCity::FPageReadback& Readback)
+{
+	if (Readback.State.load(std::memory_order_acquire) != 1)
+	{
+		UE_LOG(LogCSRoadNet, Error, TEXT("%s: %d pages a stroke or a box wrote did not come back from the GPU; the CPU's copy of them is behind until they are written again"), *GetName(), Readback.Pages.Num());
+		return;
+	}
+	// Written as they are, not told to the copy on the GPU: they are its.
+	if (Readback.Kind == CSCity::EPageKind::Props)
+	{
+		LandPropReadback(Readback);
+		return;
+	}
+	const bool bTerrace = Readback.Kind == CSCity::EPageKind::Terrace;
+	const int32 Words = Readback.Words;
+	for (int32 I = 0; I < Readback.Pages.Num(); I++)
+	{
+		const FIntPoint Key = Readback.Pages[I];
+		const uint32* From = Readback.Data.GetData() + int64(I) * Readback.Layers * Words;
+		if (bTerrace)
+		{
+			FCSCityTerracePage& Page = TerracePages.FindOrAdd(Key);
+			Page.Cells.SetNumUninitialized(CSCityField_TerracePageBytes);
+			for (int32 W = 0; W < Words; W++)
+			{
+				Page.Cells[2 * W] = int16(uint16(From[W] & 0xFFFFu));
+				Page.Cells[2 * W + 1] = int16(uint16(From[W] >> 16));
+			}
+			MapTerraceTiles.Remove(Key);
+			continue;
+		}
+		// The 4 m field's three layers, four cells to a word: the cells, the building styles, the heights; a page holds the last two only
+		// where it did or they are not all 0.
+		FCSCityFieldPage& Page = Pages.FindOrAdd(Key);
+		auto ByteAt = [From, Words](int32 Layer, int32 Cell) { return uint8((From[Layer * Words + (Cell >> 2)] >> ((Cell & 3) * 8)) & 0xFFu); };
+		auto AnyIn = [From, Words](int32 Layer)
+		{
+			for (int32 W = 0; W < Words; W++) if (From[Layer * Words + W] != 0u) return true;
+			return false;
+		};
+		Page.Cells.SetNumUninitialized(CSCityField_PageBytes);
+		for (int32 Cell = 0; Cell < CSCityField_PageBytes; Cell++) Page.Cells[Cell] = ByteAt(0, Cell);
+		if (Page.Styles.Num() > 0 || AnyIn(1))
+		{
+			Page.Styles.SetNumUninitialized(CSCityField_PageBytes);
+			for (int32 Cell = 0; Cell < CSCityField_PageBytes; Cell++) Page.Styles[Cell] = ByteAt(1, Cell);
+		}
+		if (Page.Heights.Num() > 0 || AnyIn(2))
+		{
+			Page.Heights.SetNumUninitialized(CSCityField_PageBytes);
+			for (int32 Cell = 0; Cell < CSCityField_PageBytes; Cell++) Page.Heights[Cell] = int8(ByteAt(2, Cell));
+		}
+	}
+	if (!bTerrace)
+	{
+		NumPages = Pages.Num();
+		return;
+	}
+	TerraceRevision++;
+	NumTerracePages = TerracePages.Num();
+}
+
+void ACSCityFieldActor::FinishStroke()
+{
+	bStrokeEnding = false;
+	// The map's preview goes: drawn again with the outlines worked out again; the pages and the prop layers it emptied go.
+	EndMapStroke();
+	DropEmptyPages();
+	DropEmptyPropPages();
+	RedrawMap();
+}
+
+void ACSCityFieldActor::StopReadbacks()
+{
+	if (ReadbackTicker.IsValid()) FTSTicker::RemoveTicker(ReadbackTicker);
+	ReadbackTicker.Reset();
+}
+
+uint8 ACSCityFieldActor::FieldByteForTest(int32 CellX, int32 CellY, int32 Layer) const
+{
+	const FCSCityFieldPage* Page = Pages.Find(CSCityField_Page(CellX, CellY));
+	if (!Page) return 0;
+	const int32 Index = CSCityField_Index(CellX, CellY);
+	if (Layer == 0) return Page->Cells.IsValidIndex(Index) ? Page->Cells[Index] : uint8(0);
+	if (Layer == 1) return Page->Styles.IsValidIndex(Index) ? Page->Styles[Index] : uint8(0);
+	return Page->Heights.IsValidIndex(Index) ? uint8(Page->Heights[Index]) : uint8(0);
 }
 
 int32 ACSCityFieldActor::GpuBytes() const
 {
+	EnsureCpuCopy();
 	if (Pages.Num() == 0) return 0;
 	FIntPoint Min(MAX_int32, MAX_int32);
 	FIntPoint Max(MIN_int32, MIN_int32);
-	bool bHeights = false;
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
 	{
 		Min = Min.ComponentMin(Pair.Key);
 		Max = Max.ComponentMax(Pair.Key);
-		bHeights |= Pair.Value.Heights.Num() > 0;
 	}
-	return (Max.X - Min.X + 1) * (Max.Y - Min.Y + 1) * int32(sizeof(uint32)) + Pages.Num() * CSCityField_PageBytes * (bHeights ? 2 : 1);
+	// CityEditGpu G1: the page table, and the pool's slots of its three layers (CSCityFieldGpu.h; the heights go up too, for the brush).
+	const CSCity::FFieldResident& Resident = FieldResident();
+	const int64 Pool = int64(Resident.Pool.Capacity) * Resident.Pool.Config.Layers * CSCityField_PageBytes;
+	return int32(FMath::Min<int64>(int64(Max.X - Min.X + 1) * (Max.Y - Min.Y + 1) * int64(sizeof(uint32)) + Pool, MAX_int32));
 }
 
 int32 ACSCityFieldActor::MapTiles() const
 {
+	EnsureCpuCopy();
 	return BuildMap().Num();
 }
 
-TArray<ACSCityFieldActor::FMapTile> ACSCityFieldActor::BuildMap() const
+TArray<ACSCityFieldActor::FMapTile> ACSCityFieldActor::BuildMap(const TSet<FIntPoint>* Skip) const
 {
 	TArray<FMapTile> Out;
+	if (BuildPropMap(Out, Skip)) return Out;
+	if (BrushChannel == ECSCityFieldChannel::Terrace)
+	{
+		// A page's tiles as they were made, unless its cells changed since (CityEditGpu A2).
+		for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages) if (!Skip || !Skip->Contains(Pair.Key)) Out.Append(MapTerracePage(Pair.Key, Pair.Value)->Tiles);
+		return Out;
+	}
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
 	{
+		// CityEditGpu G4: a page the map's preview draws.
+		if (Skip && Skip->Contains(Pair.Key)) continue;
 		const FCSCityFieldPage& Page = Pair.Value;
 		const FVector2D Origin(Pair.Key.X * CSCityField_PageCm, Pair.Key.Y * CSCityField_PageCm);
 		for (int32 Y = 0; Y < CSCityField_PageCells; Y++)
@@ -434,14 +2433,10 @@ TArray<ACSCityFieldActor::FMapTile> ACSCityFieldActor::BuildMap() const
 			for (int32 X = 0; X < CSCityField_PageCells;)
 			{
 				const int32 Index = Y * CSCityField_PageCells + X;
-				const FColor Color = CSCityField_Color(BrushChannel, Page.Cells[Index], Page.Heights.Num() > 0 ? Page.Heights[Index] : int8(0));
+				auto ColorAt = [&Page, this](int32 Cell) { return CSCityField_Color(BrushChannel, Page.Cells[Cell], Page.Heights.Num() > 0 ? Page.Heights[Cell] : int8(0), Page.Styles.Num() > 0 ? Page.Styles[Cell] : uint8(0)); };
+				const FColor Color = ColorAt(Index);
 				int32 End = X + 1;
-				while (End < CSCityField_PageCells)
-				{
-					const int32 Next = Y * CSCityField_PageCells + End;
-					if (CSCityField_Color(BrushChannel, Page.Cells[Next], Page.Heights.Num() > 0 ? Page.Heights[Next] : int8(0)) != Color) break;
-					End++;
-				}
+				while (End < CSCityField_PageCells && ColorAt(Y * CSCityField_PageCells + End) == Color) End++;
 				if (Color.A > 0)
 				{
 					FMapTile& Tile = Out.AddDefaulted_GetRef();
@@ -463,6 +2458,7 @@ FBox2D ACSCityFieldActor::BrushBox() const
 
 uint8 ACSCityFieldActor::ValueAt(const FVector2D& World) const
 {
+	EnsureCpuCopy();
 	const int32 X = CSCityField_Cell(World.X);
 	const int32 Y = CSCityField_Cell(World.Y);
 	const FCSCityFieldPage* Page = Pages.Find(CSCityField_Page(X, Y));
@@ -486,38 +2482,74 @@ ECSCityGapStyle ACSCityFieldActor::GapStyleAt(FVector2D World) const
 
 float ACSCityFieldActor::ElevationAt(FVector2D World) const
 {
+	EnsureCpuCopy();
 	const int32 X = CSCityField_Cell(World.X);
 	const int32 Y = CSCityField_Cell(World.Y);
 	const FCSCityFieldPage* Page = Pages.Find(CSCityField_Page(X, Y));
 	return Page && Page->Heights.Num() > 0 ? float(Page->Heights[CSCityField_Index(X, Y)]) * float(CSCityField_HeightStep) * 0.01f : 0.0f;
 }
 
+int32 ACSCityFieldActor::BuildingStyleAt(FVector2D World) const
+{
+	EnsureCpuCopy();
+	const int32 X = CSCityField_Cell(World.X);
+	const int32 Y = CSCityField_Cell(World.Y);
+	const FCSCityFieldPage* Page = Pages.Find(CSCityField_Page(X, Y));
+	return Page && Page->Styles.Num() > 0 ? int32(Page->Styles[CSCityField_Index(X, Y)]) : 0;
+}
+
 double ACSCityFieldActor::MaxElevation() const
 {
+	EnsureCpuCopy();
 	int32 Most = 0;
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages) for (const int8 Height : Pair.Value.Heights) Most = FMath::Max(Most, FMath::Abs(int32(Height)));
 	return Most * CSCityField_HeightStep;
 }
 
-uint64 ACSCityFieldActor::HashBox(const FBox2D& Box) const
+uint64 ACSCityFieldActor::HashBox(const FBox2D& Box, ECSCityFieldLayers Read) const
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_HashBox);
+	EnsureCpuCopy();
 	if (Pages.Num() == 0 || !Box.bIsValid) return 0;
-	const FIntPoint Min = CSCityField_Page(CSCityField_Cell(Box.Min.X), CSCityField_Cell(Box.Min.Y));
-	const FIntPoint Max = CSCityField_Page(CSCityField_Cell(Box.Max.X), CSCityField_Cell(Box.Max.Y));
+	uint8 Bits = 0;
+	if (EnumHasAnyFlags(Read, ECSCityFieldLayers::Overhang)) Bits |= CSCityField_OverhangMask;
+	if (EnumHasAnyFlags(Read, ECSCityFieldLayers::Corner)) Bits |= CSCityField_CornerMask;
+	if (EnumHasAnyFlags(Read, ECSCityFieldLayers::Gap)) Bits |= CSCityField_GapMask;
+	const bool bHeights = EnumHasAnyFlags(Read, ECSCityFieldLayers::Height);
+	const bool bStyles = EnumHasAnyFlags(Read, ECSCityFieldLayers::Style);
+	const FIntPoint Min(CSCityField_Cell(Box.Min.X), CSCityField_Cell(Box.Min.Y));
+	const FIntPoint Max(CSCityField_Cell(Box.Max.X), CSCityField_Cell(Box.Max.Y));
+	const FIntPoint FirstPage = CSCityField_Page(Min.X, Min.Y);
+	const FIntPoint LastPage = CSCityField_Page(Max.X, Max.Y);
 	FXxHash64Builder Hash;
-	// Nothing painted over it is 0 whatever is painted elsewhere: a first dab somewhere says nothing to everything else.
+	// Only the cells in the box, only the layers asked for, and of them only what is painted: nothing painted there is 0 whatever is
+	// painted elsewhere or in another layer, so that a stroke only writes again what reads what it painted.
 	bool bAny = false;
-	for (int32 Y = Min.Y; Y <= Max.Y; Y++)
+	for (int32 PageY = FirstPage.Y; PageY <= LastPage.Y; PageY++)
 	{
-		for (int32 X = Min.X; X <= Max.X; X++)
+		for (int32 PageX = FirstPage.X; PageX <= LastPage.X; PageX++)
 		{
-			const FCSCityFieldPage* Page = Pages.Find(FIntPoint(X, Y));
+			const FCSCityFieldPage* Page = Pages.Find(FIntPoint(PageX, PageY));
 			if (!Page) continue;
-			bAny = true;
-			const FIntPoint Key(X, Y);
-			Hash.Update(&Key, sizeof(Key));
-			Hash.Update(Page->Cells.GetData(), Page->Cells.Num());
-			if (Page->Heights.Num() > 0) Hash.Update(Page->Heights.GetData(), Page->Heights.Num());
+			const bool bPageHeights = bHeights && Page->Heights.Num() > 0;
+			const bool bPageStyles = bStyles && Page->Styles.Num() > 0;
+			const int32 Y0 = FMath::Max(Min.Y, PageY * CSCityField_PageCells);
+			const int32 Y1 = FMath::Min(Max.Y, PageY * CSCityField_PageCells + CSCityField_PageCells - 1);
+			const int32 X0 = FMath::Max(Min.X, PageX * CSCityField_PageCells);
+			const int32 X1 = FMath::Min(Max.X, PageX * CSCityField_PageCells + CSCityField_PageCells - 1);
+			for (int32 Y = Y0; Y <= Y1; Y++)
+			{
+				for (int32 X = X0; X <= X1; X++)
+				{
+					const int32 Index = CSCityField_Index(X, Y);
+					const uint8 Values[3] = { uint8(Page->Cells[Index] & Bits), bPageHeights ? uint8(Page->Heights[Index]) : uint8(0), bPageStyles ? Page->Styles[Index] : uint8(0) };
+					if ((Values[0] | Values[1] | Values[2]) == 0) continue;
+					const int32 Cell[2] = { X, Y };
+					Hash.Update(Cell, sizeof(Cell));
+					Hash.Update(Values, sizeof(Values));
+					bAny = true;
+				}
+			}
 		}
 	}
 	return bAny ? Hash.Finalize().Hash : 0;
@@ -525,6 +2557,7 @@ uint64 ACSCityFieldActor::HashBox(const FBox2D& Box) const
 
 FBox2D ACSCityFieldActor::PaintedBox() const
 {
+	EnsureCpuCopy();
 	FBox2D Box(ForceInit);
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
 	{
@@ -532,45 +2565,23 @@ FBox2D ACSCityFieldActor::PaintedBox() const
 		Box += Min;
 		Box += Min + FVector2D(CSCityField_PageCm);
 	}
+	for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages)
+	{
+		const FVector2D Min(Pair.Key.X * CSCityField_TerracePageCm, Pair.Key.Y * CSCityField_TerracePageCm);
+		Box += Min;
+		Box += Min + FVector2D(CSCityField_TerracePageCm);
+	}
+	Box += PropPagesBox();
 	return Box;
 }
 
 TSharedPtr<CSCity::FFacadeFieldGpu> ACSCityFieldActor::GpuField() const
 {
-	if (Pages.Num() == 0) return nullptr;
-	if (Gpu && GpuRevision == Revision) return Gpu;
-	FIntPoint Min(MAX_int32, MAX_int32);
-	FIntPoint Max(MIN_int32, MIN_int32);
-	bool bHeights = false;
-	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
-	{
-		Min = Min.ComponentMin(Pair.Key);
-		Max = Max.ComponentMax(Pair.Key);
-		bHeights |= Pair.Value.Heights.Num() > 0;
-	}
-	const FIntPoint Size = Max - Min + FIntPoint(1, 1);
-	TArray<uint32> Table;
-	Table.SetNumZeroed(Size.X * Size.Y);
-	const int32 Words = Pages.Num() * CSCityField_PageBytes / int32(sizeof(uint32));
-	TArray<uint32> Packed;
-	Packed.SetNumZeroed(Words);
-	TArray<uint32> Heights;
-	if (bHeights) Heights.SetNumZeroed(Words);
-	int32 Index = 0;
-	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
-	{
-		Table[(Pair.Key.Y - Min.Y) * Size.X + (Pair.Key.X - Min.X)] = uint32(Index + 1);
-		for (int32 Cell = 0; Cell < CSCityField_PageBytes; Cell++)
-		{
-			const int32 Byte = Index * CSCityField_PageBytes + Cell;
-			Packed[Byte >> 2] |= uint32(Pair.Value.Cells[Cell]) << ((Byte & 3) * 8);
-			if (Pair.Value.Heights.Num() > 0) Heights[Byte >> 2] |= uint32(uint8(Pair.Value.Heights[Cell])) << ((Byte & 3) * 8);
-		}
-		Index++;
-	}
-	Gpu = CSCity::MakeFacadeField(MoveTemp(Table), MoveTemp(Packed), MoveTemp(Heights), Min, Size);
-	GpuRevision = Revision;
-	return Gpu;
+	// CityEditGpu G1: a pool of pages on the GPU (CSCityFieldGpu.h), each written again only when it changed on the CPU (the brush writes it
+	// there itself); while a stroke is on, the copy from before it as it was.
+	CSCity::FFieldResident& Resident = FieldResident();
+	if (!Resident.Pool.IsStroke()) EnsureCpuCopy();
+	return Resident.Update(Pages);
 }
 
 void ACSCityFieldActor::RedrawMap()
@@ -582,50 +2593,133 @@ void ACSCityFieldActor::RedrawMap()
 
 void ACSCityFieldActor::Changed(const FBox2D& Box)
 {
+	// CityEditGpu A4: an edit of several layers (EraseBox) tells of them once, when it is done.
+	if (bHoldChanged)
+	{
+		HeldBox += Box;
+		return;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityField_Changed);
 	Revision++;
 	RedrawMap();
-	UWorld* World = GetWorld();
-	if (!World) return;
 	// Whatever may look at those cells: a building's corners read the cells round them, so a cell further on all round.
-	const FBox2D Reach = Box.ExpandBy(CSCityField_CellCm);
-	for (ACSRoadNetworkActor* Network : TActorRange<ACSRoadNetworkActor>(World)) Network->FieldChanged(Reach);
-	for (ACSCityStreetActor* Street : TActorRange<ACSCityStreetActor>(World)) if (!ACSRoadNetworkActor::NetworkOf(Street)) Street->FieldChanged();
-	for (ACSCityBuildingActor* Building : TActorRange<ACSCityBuildingActor>(World))
-	{
-		const TArray<FVector2D> Footprint = Building->Footprint();
-		FBox2D Around(ForceInit);
-		for (const FVector2D& Corner : Footprint) Around += Corner;
-		if (Around.bIsValid && Around.Intersect(Reach)) Building->WriteModules();
-	}
+	GroundChanged(GetWorld(), Box.ExpandBy(CSCityField_CellCm));
+}
+
+void ACSCityFieldActor::GroundChanged(UWorld* World, const FBox2D& Box)
+{
+	if (!World) return;
+	for (ACSRoadNetworkActor* Network : TActorRange<ACSRoadNetworkActor>(World)) Network->FieldChanged(Box);
+	for (ACSCityStreetActor* Street : TActorRange<ACSCityStreetActor>(World)) if (!ACSRoadNetworkActor::NetworkOf(Street)) Street->FieldChanged(Box);
+	for (ACSCityBuildingActor* Building : TActorRange<ACSCityBuildingActor>(World)) Building->FieldChanged(Box);
 }
 
 void ACSCityFieldActor::PostRegisterAllComponents()
 {
 	Super::PostRegisterAllComponents();
+	// CityEditGpu G1: a stroke's pages still on their way land first: the pages below are all of them.
+	EnsureCpuCopy();
 	NumPages = Pages.Num();
+	NumTerracePages = TerracePages.Num();
+	TerraceRevision++;
+	// CityEditGpu A1, A2: the pages may not be those the copy on the GPU and the map were made of.
+	TerracePagesReplaced();
+	PropsReloaded();
 	// What loaded before this did not see it.
-	if (!IsTemplate() && Pages.Num() > 0) Changed(PaintedBox());
+	if (!IsTemplate() && (Pages.Num() > 0 || TerracePages.Num() > 0)) Changed(PaintedBox());
+	// CityEditGpu G4: in an editor, the compute pipelines a stroke uses made in the background (once a process), and the material the map's
+	// preview draws its edges in (Scripts/CS2Road/MakeCityFieldMapMaterial.py; the tiles' without it).
+	UWorld* InWorld = GetWorld();
+	if (IsTemplate() || !InWorld || InWorld->IsGameWorld() || IsRunningCommandlet()) return;
+	CSCity::WarmFieldPipelines();
+	if (!MapEdgeMaterial) MapEdgeMaterial = LoadObject<UMaterialInterface>(nullptr, CSCityField_MapMaterial, nullptr, LOAD_NoWarn | LOAD_Quiet);
 }
 
 void ACSCityFieldActor::Destroyed()
 {
+	// The pages still on their way land first (PaintedBox), and nothing lands after.
 	const FBox2D Box = PaintedBox();
+	StopReadbacks();
+	StopMapPreviewHook();
 	Super::Destroyed();
 	if (Box.bIsValid) Changed(Box);
+}
+
+bool ACSCityFieldActor::Modify(bool bAlwaysMarkDirty)
+{
+	// CityEditGpu G1, G4: a transaction's "before" is what the GPU has: the CPU's copy caught up the first time the field goes into one.
+	// Outside one nothing keeps it, and the edits write the GPU's pages (the few still on the CPU catch the copy up themselves). In the middle
+	// of a stroke, the stroke is split there (EndGpuStrokes): its next dab starts again from its pages and what the edit wrote. (The map's
+	// preview makes no component on the field any more, whose AddOwnedComponent called this in the middle of a stroke: CityEditGpu G4, 11-19.)
+	if (bStrokeOn) EndGpuStrokes();
+	if (GUndo && !GUndo->ContainsObject(this)) EnsureCpuCopy();
+	return Super::Modify(bAlwaysMarkDirty);
+}
+
+void ACSCityFieldActor::PreSave(FObjectPreSaveContext ObjectSaveContext)
+{
+	// CityEditGpu G1: the pages saved are the GPU's.
+	EnsureCpuCopy();
+	Super::PreSave(ObjectSaveContext);
+}
+
+void ACSCityFieldActor::PreDuplicate(FObjectDuplicationParameters& DupParams)
+{
+	EnsureCpuCopy();
+	Super::PreDuplicate(DupParams);
+}
+
+void ACSCityFieldActor::BeginDestroy()
+{
+	StopReadbacks();
+	Readbacks.Reset();
+	OutlineRun.Reset();
+	StopMapPreviewHook();
+	Super::BeginDestroy();
 }
 
 #if WITH_EDITOR
 void ACSCityFieldActor::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
+	// CityEditGpu G4: the preview shows the channel the brush paints, the terraces' edges at their steps.
+	bMapPreviewDirty = true;
+	// Every terrace's top is a number of steps: a step of another size moves them all.
+	if (PropertyChangedEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(ACSCityFieldActor, TerraceStep) && HasTerraces())
+	{
+		TerraceRevision++;
+		// CityEditGpu B4 (wave 4 W): no outline changes, every top does: the log cannot say which tiles changed, and the map's lines move.
+		bTerraceLogAll = true;
+		// CityEditGpu wave 7 T7: and where a road stands off a top (half a step) may change: the cut worked out again.
+		if (TerraceRoadCutOn())
+		{
+			TerraceWrites++;
+			bCutStale = true;
+		}
+		Changed(PaintedBox());
+		return;
+	}
 	// The map shows the channel the brush paints.
 	RedrawMap();
+}
+
+void ACSCityFieldActor::PreEditUndo()
+{
+	// CityEditGpu G1: what is on its way lands first, so that what redo puts back (the field as it is now, saved after this) has it.
+	EnsureCpuCopy();
+	Super::PreEditUndo();
 }
 
 void ACSCityFieldActor::PostEditUndo()
 {
 	Super::PostEditUndo();
+	// CityEditGpu G1: the pages are what the undo put back: a stroke on the GPU is over (they are all written again from them below).
+	DropGpuStroke();
 	NumPages = Pages.Num();
+	NumTerracePages = TerracePages.Num();
+	TerraceRevision++;
+	TerracePagesReplaced();
+	PropsReloaded();
 	const FBox2D Box = PaintedBox();
 	// Whatever the undo took away is somewhere the buildings were written from: let them all look.
 	Changed(Box.bIsValid ? Box.ExpandBy(1e7) : FBox2D(FVector2D(-1e7), FVector2D(1e7)));

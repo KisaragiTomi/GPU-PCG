@@ -2,6 +2,18 @@
 
 #pragma once
 
+// -----------------------------------------------------------------------------
+// 藤蔓 GPU 常驻化的现状（原 Docs/VineGpuResidency.md，2026-11-12 并入此处后删除）：
+//  - 表面体素 → 空间竞争 → VisVine 网格全程在 GPU，结果常驻 VineGeometry（UCSMesh），存盘走 VineGpuMesh->SaveToStaticMesh
+//    （local space 用 actor 变换烘，叶子钉在 identity 世界变换上）。
+//  - GenerateVineGPUWithGlobalDistanceField（2026-10-09）：跳过三角收集 / Nanite 解码 / BVH / 表面体素，直接在匹配本世界的
+//    渲染视图里采样当帧 GDF（迭代投影：最大 200 cm、容差 1 cm、最多 8 次），单点失败保留原位、不偷偷退回三角或体素；
+//    没有渲染视图的环境完成不了（10 秒未就绪报失败、保留旧藤蔓）；不支持 actor tag 筛选，薄壁和锐角吸附取决于 GDF 分辨率。
+//  - 风险：每源容量被 MaxVinePointCount（默认 262144，决定常驻显存，未按真实场景校准）压到时静默截断；N 个源时 SC 是
+//    N × (3 + 5 × Iteration + 10) 个 pass；DrawDebugCachedVineSCStagePoints 只是保留给蓝图的存根。SC pass 不能换
+//    FComputeShaderUtils::AddPass（会丢 RDG 依赖边挂 GPU，验证开 r.RDG.ImmediateMode）。
+// -----------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Curves/CurveLinearColor.h"

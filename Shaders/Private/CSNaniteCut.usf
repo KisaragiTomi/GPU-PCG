@@ -8,7 +8,7 @@
 //
 // 两趟：计数趟（逐层遍历层级 → 叶切片展开成候选 cluster → 按规则挑选 → 记录）回读给 CPU，CPU 按稳定键
 // 排序、算好每个 cluster 的写出偏移、按需扩容后，写出趟再按这张计划逐 cluster 解码写出。
-// 设计与限制见插件根 NaniteClusterHLOD_Plan.md。
+// 设计与限制见插件根 CSNaniteCut.h。
 
 #include "/Engine/Private/Common.ush"
 #include "/Engine/Private/ComputeShaderUtils.ush"

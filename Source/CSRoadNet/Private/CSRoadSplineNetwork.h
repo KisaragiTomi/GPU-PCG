@@ -73,14 +73,34 @@ struct FSplineNetworkSettings
 	// Segments whose ends are closer are merged into their neighbour where the point between them is
 	// a plain bend of one spline; splits never go below it.
 	double MinEdgeLength = 8.0;
-	// Points this close share a node, and a road ending this close to another one joins it. Points
+	// Points or compatible end-of-lane ports this close share a node; a road ending this close to another joins it. Points
 	// of fixed splines only ever share a node within a centimetre.
 	double SnapDistance = 1.0;
 	// Roads crossing at most this far apart in height meet in a junction; farther, one passes over.
 	double JunctionHeight = 2.0;
+	// Lane ports use the same handedness as the rendered edge composition.
+	bool bLeftHandTraffic = false;
 	// An alley is cut back this far from a main road's edge, past its own half width.
 	double AlleyClearance = 1.0;
+	// The ground is made under the roads (a network that builds its own ground, CSCityGround.h): a road no spline lifts stands on it,
+	// its elevation 0, whatever the terrain says. Off: elevations are measured from the terrain, or the plane y = 0, and a road over
+	// it is a bridge, its deck and rails with it.
+	bool bOnGround = false;
 };
+
+// One physical driving-lane port at an open spline end, in the road's coordinate space (metres, y up).
+// A two-way lane still has one port, allowing both travel directions. Sidewalks/parking are excluded.
+struct FSplineLanePort
+{
+	int32 Point = 0;
+	int32 Lane = 0;
+	FVector3d Position = FVector3d::ZeroVector;
+	FVector3d Outward = FVector3d::ZeroVector;
+	bool bIncoming = false;
+	bool bOutgoing = false;
+};
+
+TArray<FSplineLanePort> BuildSplineLanePorts(FAssets& Assets, const FSplineRoad& Road, bool bLeftHandTraffic = false);
 
 struct FSplineNetworkStats
 {
@@ -113,6 +133,18 @@ struct FSplineNetworkStats
 	int32 Rounds = 0;
 	double DiffMs = 0.0;
 	double MergeMs = 0.0;
+	// Source comparisons and spatial candidates, rather than the size of the cached network.
+	bool bInputDelta = false;
+	int32 ComparedSplines = 0;
+	int32 QueriedSplines = 0;
+	// Cached edge records tested for influence, and unchanged boundary neighbours found by adjacency.
+	int32 QueriedEdges = 0;
+	int32 BoundaryEdges = 0;
+	// Persistent snapshots: records written in their existing slots, without assembling the network.
+	bool bPatchedSlots = false;
+	int32 WrittenRoads = 0;
+	int32 WrittenNodes = 0;
+	int32 CopiedSnapshotRecords = 0;
 	// With bVerify: values that differ from converting every spline, which is then used instead.
 	int32 Mismatches = 0;
 };
@@ -124,10 +156,32 @@ struct FSplineNetworkDiff
 {
 	// Against the build before; otherwise everything is new.
 	bool bValid = false;
+	// BuildSnapshot only: unchanged records retain their slots, against this exact snapshot.
+	// Weak ownership keeps the two-buffer snapshot pool reusable by downstream consumers.
+	bool bStableSlots = false;
+	TWeakPtr<const FSavedNetwork> BaseSnapshot;
 	TArray<int32> AddedRoads;
 	TArray<int32> RemovedRoads;
 	TArray<int32> AddedNodes;
 	TArray<int32> RemovedNodes;
+	// Source edits for consumers whose inputs are the drawn curves, including plot-only changes.
+	// Changed indices address the current spline array; removed ids address the previous cache.
+	bool bSplineChangesValid = false;
+	TArray<int32> ChangedSplines;
+	TArray<uint64> RemovedSplines;
+};
+
+// Changes since the cache's last successful build. Updated also includes unchanged inputs whose
+// array index moved (RemoveAtSwap, for example). Unlisted inputs retain both content and index.
+// Keep accumulating until a build succeeds; pass nullptr when this contract cannot be guaranteed.
+struct FSplineInputDelta
+{
+	TMap<uint64, int32> Updated;
+	TSet<uint64> Removed;
+
+	void Update(uint64 Id, int32 Index) { Removed.Remove(Id); Updated.Add(Id, Index); }
+	void Remove(uint64 Id) { Updated.Remove(Id); Removed.Add(Id); }
+	void Reset() { Updated.Reset(); Removed.Reset(); }
 };
 
 // What a build leaves for the next one (BuildSplineNetwork with a cache): the splines, told apart by
@@ -139,12 +193,26 @@ public:
 	FSplineNetworkCache();
 	~FSplineNetworkCache();
 	void Reset();
+	// Immutable output for asynchronous consumers. Reuses an unreferenced older buffer, catching it up
+	// with the last delta. Ordinary edits patch slots; structural edits may assemble a fresh snapshot.
+	bool BuildSnapshot(FAssets& Assets, const TArray<FSplineRoad>& Splines, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
+		TSharedPtr<FSavedNetwork>& Out, FSplineNetworkStats& Stats, FString& Error, bool bVerify = false, const FSplineInputDelta* InputDelta = nullptr);
+	// Geometry's deterministic processing order, independent of persistent record slots. Only sorts
+	// the requested subset, and only when Roads belongs to this cache's current snapshot.
+	bool OrderRoads(const TArray<FRoadSpec>& Roads, TArray<int32>& Indices) const;
 
 	// What the last build changed against the one before it.
 	FSplineNetworkDiff Diff;
 
 	struct FState;
 	TUniquePtr<FState> State;
+
+private:
+	TSharedPtr<FSavedNetwork> CurrentOutput;
+	TSharedPtr<FSavedNetwork> SpareOutput;
+	TArray<int32> OutputRoadChanges;
+	TArray<int32> OutputNodeChanges;
+	bool bSpareDelta = false;
 };
 
 // Terrain (optional) is the ground elevations are measured from; without it, the plane y = 0.
@@ -160,7 +228,7 @@ public:
 // its Diff what this build changed.
 bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Splines, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
 	TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError, FSplineNetworkCache* Cache = nullptr,
-	bool bVerify = false);
+	bool bVerify = false, const FSplineInputDelta* InputDelta = nullptr);
 
 // A snapshot (nodes and the source edges referencing them) as fixed splines. Edges are chained
 // where the road goes on: same prefab and upgrades, the next edge starting where the last one

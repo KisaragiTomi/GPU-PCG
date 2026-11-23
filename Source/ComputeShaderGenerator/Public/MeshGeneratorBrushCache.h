@@ -1,5 +1,9 @@
 #pragma once
 
+// 实例笔刷（原 Docs/InstanceBrushPaintDesign.md，2026-11-12 删除）：笔刷由目标 actor 发起，结果归该 actor 自己的 HISM；
+// 按下和拖拽期间不建实例，只维护待写点并用 DrawDebugPoint 预览，松开后一次写入（CommitPaintInstances）。
+// ⚠️ 已知问题：InstanceBrush* 参数没有 UPROPERTY、InstanceBrushMesh 无处赋值，所以目前笔刷配置不了（待定）。
+
 #include "ComputeShaderMeshGenerator.h"
 #include "MeshGeneratorBrushCache.generated.h"
 

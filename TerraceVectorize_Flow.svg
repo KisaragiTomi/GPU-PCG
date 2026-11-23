@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" font-family="Microsoft YaHei, sans-serif" font-size="13">
+<style>
+.box{fill:#f4f7fb;stroke:#4a6fa5;rx:6}
+.h{font-size:18px;font-weight:bold;fill:#222}
+.t{font-size:14px;font-weight:bold;fill:#222}
+.s{font-size:12px;fill:#555}
+.c0{fill:#dfe8d0}.c1{fill:#b9d39a}.c2{fill:#8fb86a}
+.edge{stroke:#c0392b;stroke-width:2;fill:none}
+.line{stroke:#1f4e9c;stroke-width:2.5;fill:none}
+.warn{fill:#fff1e0;stroke:#d08020}
+.a{stroke:#666;stroke-width:1.5;marker-end:url(#m)}
+</style>
+<defs>
+<marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#666"/></marker>
+<pattern id="g" width="12" height="12" patternUnits="userSpaceOnUse"><path d="M12 0H0V12" fill="none" stroke="#999" stroke-width="0.5"/></pattern>
+</defs>
+<rect width="1200" height="760" fill="#fff"/>
+<text x="20" y="32" class="h">台地层位图 → 折线（VectorizeTerraces，CPU，整图）</text>
+
+<!-- step 1 -->
+<rect x="20" y="55" width="270" height="250" class="box"/>
+<text x="32" y="78" class="t">① 格子 → 台阶边</text>
+<g transform="translate(45,90)">
+<rect width="216" height="144" class="c0"/>
+<path class="c1" d="M36 24H156V48H180V96H156V120H60V96H36Z"/>
+<path class="c2" d="M84 48H132V96H84Z"/>
+<rect width="216" height="144" fill="url(#g)"/>
+<path class="edge" d="M36 24H156V48H180V96H156V120H60V96H36Z M84 48H132V96H84Z"/>
+</g>
+<text x="32" y="255" class="s">0.5 m 一格，存层级</text>
+<text x="32" y="273" class="s">相邻两格层级不同 → 那条格边是台阶边</text>
+<text x="32" y="291" class="s">（红：锯齿阶梯线）</text>
+
+<!-- step 2 -->
+<rect x="310" y="55" width="270" height="250" class="box"/>
+<text x="322" y="78" class="t">② 台阶边 → 链</text>
+<g transform="translate(335,90)">
+<path class="edge" d="M20 110H50V86H74V62H98V38H140V14H200"/>
+<circle cx="20" cy="110" r="5" fill="#333"/><circle cx="200" cy="14" r="5" fill="#333"/>
+<circle cx="140" cy="120" r="24" fill="none" stroke="#c0392b" stroke-width="2"/>
+<circle cx="140" cy="96" r="4" fill="#d08020"/>
+</g>
+<text x="322" y="255" class="s">按行优先把首尾相接的格边串成链</text>
+<text x="322" y="273" class="s">● 三层交汇的格角 → 断点</text>
+<text x="322" y="291" class="s">闭合环从「拐得最急」处起头（橙点）</text>
+
+<!-- step 3 -->
+<rect x="600" y="55" width="270" height="250" class="box"/>
+<text x="612" y="78" class="t">③ 贪心拟合直线</text>
+<g transform="translate(625,90)">
+<path class="edge" d="M20 110H50V86H74V62H98V38H140V14H200" opacity="0.35"/>
+<path class="line" d="M20 110L110 40L200 14"/>
+<line x1="110" y1="30" x2="110" y2="52" stroke="#333" stroke-dasharray="3 2"/>
+</g>
+<text x="612" y="255" class="s">从起点往后延伸，偏离 ≤ 容差就继续，</text>
+<text x="612" y="273" class="s">超出就断开、开新的一段</text>
+<text x="612" y="291" class="s">起点附近一改，后面所有分界都跟着移</text>
+
+<!-- step 4 -->
+<rect x="890" y="55" width="290" height="250" class="box"/>
+<text x="902" y="78" class="t">④ 方向吸附</text>
+<g transform="translate(915,95)">
+<path d="M10 120L120 108" stroke="#1f4e9c" stroke-width="2" opacity="0.35"/>
+<path d="M10 120L120 120" class="line"/>
+<path d="M130 20L140 120" stroke="#1f4e9c" stroke-width="2" opacity="0.35"/>
+<path d="M140 20L140 120" class="line"/>
+<path d="M175 70l50 0M200 45l0 50" stroke="#d08020" stroke-width="3"/>
+</g>
+<text x="902" y="255" class="s">整组（经交汇点连通）按长度加权求主方向，</text>
+<text x="902" y="273" class="s">与主方向相差 3° 内的线吸附过去</text>
+<text x="902" y="291" class="s">→ 横平竖直；一条线变，整组都可能动</text>
+
+<!-- step 5-6 -->
+<rect x="20" y="330" width="370" height="200" class="box"/>
+<text x="32" y="353" class="t">⑤ 合并 + ⑥ 求角点</text>
+<g transform="translate(45,365)">
+<path d="M10 100H80" class="line"/><path d="M84 100H160" class="line" stroke-dasharray="4 3"/>
+<path d="M10 100H160V20H300" class="line" transform="translate(0,0)" opacity="0"/>
+<path d="M190 100H260V20H330" class="line"/>
+<circle cx="260" cy="100" r="4" fill="#333"/><circle cx="260" cy="20" r="4" fill="#333"/>
+</g>
+<text x="32" y="495" class="s">共线相邻线段合并、清掉碎边；</text>
+<text x="32" y="513" class="s">相邻两线求交点 → 折线顶点</text>
+
+<!-- step 7 -->
+<rect x="410" y="330" width="370" height="200" class="box"/>
+<text x="422" y="353" class="t">⑦ 切尖角（11-13，FTerraceSquarer）</text>
+<g transform="translate(440,370)">
+<path d="M10 110L300 110L60 20Z" fill="#b9d39a" stroke="#1f4e9c" stroke-width="2" opacity="0.45"/>
+<path d="M60 20L84 110" stroke="#c0392b" stroke-width="2" stroke-dasharray="4 3"/>
+<path d="M10 110L60 20L84 110Z" fill="#dfe8d0" stroke="#c0392b"/>
+</g>
+<text x="422" y="495" class="s">&lt;90° 的角在 3 m 宽处垂直长边切掉，尖头归邻层；</text>
+<text x="422" y="513" class="s">单格孤岛去掉；被改的格子记进 SquaredCells</text>
+
+<!-- step 8 -->
+<rect x="800" y="330" width="380" height="200" class="box"/>
+<text x="812" y="353" class="t">⑧ 换算厘米 → 输出</text>
+<text x="812" y="385" class="s">折线（台地边）→ 地面 pass：最近边 75 cm 内由边决定，</text>
+<text x="812" y="405" class="s">更远处读格子（含 SquaredCells 覆盖）</text>
+<text x="812" y="430" class="s">折线 → 场地图显示</text>
+<text x="812" y="455" class="s">G2 起：台地边作为常驻 GPU 输入上传</text>
+
+<path class="a" d="M290 180H310"/><path class="a" d="M580 180H600"/><path class="a" d="M870 180H890"/>
+<path class="a" d="M1035 305V318H205V330"/><path class="a" d="M390 430H410"/><path class="a" d="M780 430H800"/>
+
+<!-- problems -->
+<rect x="20" y="555" width="1160" height="185" class="warn" rx="6"/>
+<text x="32" y="580" class="t">现状的问题 → B4 的改法</text>
+<text x="32" y="606" class="s">· 不局部：③ 贪心分段、② 环起点、④ 整组主方向，都看整条链 / 整组线。涂一小笔，远处最多约 150 m 的边会变，实测一笔重写 39 个 tile</text>
+<text x="32" y="630" class="s">· 整图、单线程、CPU：每笔收笔时算一次，65–72 ms；G1 后格子在 GPU 上写，这一步要等读回</text>
+<text x="32" y="660" class="t">B4：</text>
+<text x="70" y="660" class="s">链在 tile 边界和交汇点断开 → 只重算脏 tile（加一圈冗余），跟路面 / 地面 tile 同批</text>
+<text x="70" y="684" class="s">GPU 版：逐格并行找台阶边 → 指针倍增排链 → 一个线程组拟合一条链 → 尖角逐角并行切</text>
+<text x="70" y="708" class="s">CPU 版保留作逐链对拍基准（City.TerraceVector、City.TerraceCorners）</text>
+</svg>

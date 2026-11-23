@@ -7,6 +7,8 @@
 #include "CSGpuInstancedMeshComponent.h" // FCSGpuInstanceSourceGPU / FCSGpuInstancePointSourceGPU
 #include "CSGpuInstancedNaniteComponent.generated.h"
 
+class IConsoleVariable;
+
 /**
  * GPU-Scene 写入 pass 读实例的地方，三选一，与 UCSGpuInstancedMeshComponent 的三种实例源一一对应。
  *
@@ -75,6 +77,38 @@ struct FCSGpuNaniteWriteStats
  * 与距离场场景对 GPU-only 实例是 `check()`（LumenScene.cpp / DistanceFieldObjectManagement.cpp），
  * 不关就是断言崩溃，不是画面问题。光追不受影响：Nanite 代理的缓存光追实例从 GPU-Scene 取变换，
  * HIDDEN 的槽在建 TLAS 时被剔掉。
+ *
+ * -----------------------------------------------------------------------------
+ * When the stand-in runs (CityEditGpu C6, 2026-11-20)
+ * -----------------------------------------------------------------------------
+ * An idle stand-in costs nothing a frame: its tick is off and it is on no list. Before C6 every stand-in ticked every frame to pull
+ * its owner's settings, and every one was a subscriber of FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates, so each
+ * SendAllEndOfFrameUpdates (the world's, every viewport's, every scene capture's) called all of them. Measured then: Palmsland about
+ * 5,770 stand-in ticks a frame, 1.9 ms on the game thread (11-16/17 profiling); L_RoadTierMini 112, 0.06 ms (11-19 trace, scope
+ * CSGpuInstancedNaniteComponent). The broadcasts were not measured: one handler call per stand-in for each of them. Now:
+ *   · The tick stays on while every frame needs it (NeedsEveryFrameTick): a GPU source that does not promise change notices, or any GPU
+ *     source under r.CSGpuInstanced.Nanite.SkipUnchangedWrites 0 (the old contract: rewritten every frame); a distance band, which
+ *     follows the view. Re-decided on SetFeed, when a sync turns the band on or off, and when that CVar changes. On the city levels
+ *     (Palmsland, L_RoadTierMini) that should leave the traffic's two stand-ins (bodies, cabins: rewritten by the simulation every
+ *     frame); not yet measured. The Tiny Glade producers that hand over without notices (house decor, wall vines, skirt decor) and the
+ *     point brush keep ticking too where they are on the Nanite path, and the ground cover's banded near / far entries.
+ *   · The tick goes on for one frame (RequestOwnerSync) when the owner says something changed: NotifyInstanceSourceChanged; the owner's
+ *     render state marked dirty (UActorComponent::MarkRenderStateDirtyEvent, one shared binding: SetCastShadow, SetRenderCustomDepth,
+ *     SetLightingChannels, a MarkRenderStateDirty after a direct write, CPU instance edits); the owner registered again, edited in the
+ *     details panel or undone. That tick does what the per-frame tick did (SyncFromOwner, then any owed write) in the same tick group,
+ *     so a change made before TG_PostUpdateWork still lands in that frame. It ticks once more while the owner is still marked dirty,
+ *     since MarkRenderStateDirty only reports the first change before the owner's end-of-frame update.
+ *   · Visibility is copied at once: the owner's OnVisibilityChanged / OnHiddenInGameChanged call SyncFromOwner.
+ *   · An owed GPU-Scene write (a new proxy, including one a bulk re-register makes after CreateRenderState_Concurrent; a notified source)
+ *     puts the stand-in on one shared before-render list, served by one OnWorldPreSendAllEndOfFrameUpdates handler (bound while any
+ *     stand-in is registered). It leaves the list once written. It stays while it owes a write and should be in the scene (the mesh
+ *     compiling, PSOs precaching); a hidden one leaves, since showing it again recreates the proxy and owes the write anew.
+ *   · Moving needs no tick: SendRenderTransform_Concurrent rewrites the instances (the engine never re-uploads GPU-only ones).
+ * What no longer follows on its own: a direct write of an owner property (InstanceMaterial, the band, InstanceWPODisableDistance,
+ * ShadowCacheInvalidationBehavior, bCastDynamicShadow, custom primitive data) with nothing after it. The classic path needs a
+ * MarkRenderStateDirty or a new handover for those as well, and the stand-in follows either; every in-plugin producer hands over or
+ * notifies after writing them (the ground cover's only gap: a scatter that fails before its handover leaves them to the retry).
+ * Diagnostics: DebugGetTickCount, DebugIsAwaitingRender; CSV stat CSGpuInstanced/NaniteStandInTicks. Test: GpuInstancedMesh.NaniteIdleTick.
  */
 UCLASS(MinimalAPI, ClassGroup = Rendering, NotBlueprintable, HideCategories = (Collision, Physics, Navigation, Cooking, HLOD, MeshPainting, Mobile, TextureStreaming))
 class UCSGpuInstancedNaniteComponent : public UStaticMeshComponent
@@ -86,8 +120,9 @@ public:
 
 	/**
 	 * 从本体抄"画什么、怎么画"：网格、材质、投影、可见性、自定义深度、剔除距离。有变化才标脏。
-	 * 本体推一次（每次重建实例数据），替身每帧再拉一次 —— 生产者会直接改本体的 UPROPERTY
-	 * （`InstanceMaterial = ...`、`SetCastShadow(...)`），那些路径上没有任何回调能通知到替身。
+	 * The owner pushes it (each instance-data rebuild, SetInstanceMaterial, its visibility hooks); every other owner change reaches it
+	 * through RequestOwnerSync and the tick that follows (see "When the stand-in runs" above). It no longer runs every frame for every
+	 * stand-in, only in the ticks of the stand-ins that tick anyway.
 	 */
 	void SyncFromOwner(const UCSGpuInstancedMeshComponent& Owner);
 
@@ -95,14 +130,30 @@ public:
 	 *  CreateRenderState_Concurrent 负责写；槽数没变就当帧重发一次写入。 */
 	void SetFeed(FCSGpuNaniteInstanceFeed&& InFeed, const FBox& InInstancesLocalBounds);
 
-	/** 生产者原地改写了源（UCSGpuInstancedMeshComponent::NotifyInstanceSourceChanged 转过来的）：欠一次写入，渲染前补上。 */
-	void NotifyFeedChanged() { bWritePending = true; }
+	/** 生产者原地改写了源（UCSGpuInstancedMeshComponent::NotifyInstanceSourceChanged 转过来的）：欠一次写入，渲染前补上。
+	 *  It also asks for a sync: producers write owner settings directly before a notice-only handover (the ground cover). */
+	void NotifyFeedChanged();
+
+	/**
+	 * The owner changed something the stand-in copies: turn the tick on until SyncFromOwner has run (see "When the stand-in runs").
+	 * Any thread; off the game thread the before-render service turns the tick on, for the next frame.
+	 */
+	void RequestOwnerSync();
 
 	uint32 GetGpuSceneSlotCount() const { return NumGpuSceneSlots; }
 	bool IsFeedingGpuSource() const { return Feed.IsGpu(); }
 
 	/** 渲染线程上真正派发过几次写入（每次 = 一个 GPU-Scene 更新里的一个写入 pass）。 */
 	uint32 DebugGetDispatchedWriteCount() const { return Stats.IsValid() ? Stats->DispatchedWrites.load() : 0u; }
+
+	/** How many times TickComponent ran (game thread). An idle stand-in's count stands still. */
+	uint32 DebugGetTickCount() const { return DebugTickCount; }
+
+	/** On the before-render list: it owes a GPU-Scene write (or a sync asked for off the game thread) to be served before the next render. */
+	bool DebugIsAwaitingRender() const { return bAwaitingRender.load(); }
+
+	/** `r.CSGpuInstanced.Nanite.SkipUnchangedWrites` changed: every registered stand-in re-decides its tick. Only that CVar's callback calls it. */
+	static void HandleSkipUnchangedWritesChanged(IConsoleVariable* Variable);
 
 	/**
 	 * 「画面上的是不是我们以为的那一族」—— 空串 = 是。**阻塞**（会先把挂在帧末的渲染状态落地）。
@@ -136,7 +187,8 @@ protected:
 
 private:
 	/**
-	 * 每次 SendAllEndOfFrameUpdates 开头（FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates）补发欠着的写入。
+	 * 每次 SendAllEndOfFrameUpdates 开头（FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates）补发欠着的写入 —— for the
+	 * stand-ins of InWorld on the before-render list (AwaitRender), not for every stand-in: one shared binding (C6).
 	 *
 	 * 为什么非有不可：游戏线程的帧末更新把"渲染状态脏了"的静态网格组件交给
 	 * FStaticMeshComponentBulkReregisterContext 批量重建（LevelTick.cpp 的 Update_GameThread）——
@@ -146,8 +198,28 @@ private:
 	 * check(!bPostTickComponentUpdate)），能接上的只剩下一次 SendAllEndOfFrameUpdates 的开头 ——
 	 * 而渲染器在 BeginRenderingViewFamily 里、场景捕获在 CaptureScene 里都会先调一次，所以补写
 	 * 仍然赶在这一帧渲染之前。实测症状（不补的话）：换容量那一帧整族消失，下一帧 Tick 才补回来。
+	 * Served in a batch taken off the list first: what is put on it while serving waits for the next broadcast, as a delegate
+	 * bound during a broadcast would.
 	 */
-	void HandlePreEndOfFrameUpdates(UWorld* InWorld);
+	static void ServeAwaitingRender(UWorld* InWorld);
+
+	/** UActorComponent::MarkRenderStateDirtyEvent (fires for every component): an owner's render state marked dirty asks its stand-in to sync. */
+	static void HandleAnyRenderStateDirty(UActorComponent& Component);
+
+	/** Put this stand-in on the before-render list (once; any thread). */
+	void AwaitRender();
+
+	/** One stand-in's turn before a render: an off-game-thread sync request turns the tick on, an owed write goes out. */
+	void ServeBeforeRender();
+
+	/** The old contract's per-frame rewrite: a GPU source that does not promise notices, or SkipUnchangedWrites off. */
+	bool WritesEveryFrame() const;
+
+	/** Every frame needs the tick: there is something to write, and it is rewritten every frame or a distance band follows the view. */
+	bool NeedsEveryFrameTick() const;
+
+	/** Tick on while every frame needs it or a sync is owed, off otherwise. Game thread only (the tick function is game-thread state). */
+	void UpdateTickState();
 
 	/** 当前代理还没收到过写入（新建的、或上次发写入时代理还不存在）。 */
 	bool NeedsWrite() const;
@@ -203,7 +275,19 @@ private:
 	/** "没走 Nanite、退到了引擎 ISM 代理" 只提醒一次。 */
 	bool bWarnedNotNanite = false;
 
-	FDelegateHandle PreEndOfFrameUpdatesHandle;
+	/** The owner changed and SyncFromOwner has not run since (game thread). Holds the tick on. */
+	bool bOwnerSyncPending = false;
+
+	/** RequestOwnerSync from another thread: the before-render service sets bOwnerSyncPending on the game thread. */
+	std::atomic<bool> bOwnerSyncRequestedOffGameThread{ false };
+
+	/** On the before-render list (set when added, cleared when served), so it is listed at most once. */
+	std::atomic<bool> bAwaitingRender{ false };
+
+	/** Counted among the registered stand-ins that keep the two shared bindings (OnRegister / OnUnregister). */
+	bool bCountedRegistered = false;
+
+	uint32 DebugTickCount = 0;
 
 	/** 由写入委托（渲染线程）与诊断（游戏线程）共享，所以是引用计数的而不是成员。 */
 	TSharedPtr<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe> Stats;

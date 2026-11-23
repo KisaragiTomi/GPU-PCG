@@ -135,7 +135,7 @@ Landscape、自定义 GPU 几何和 TinyGlade 组件需分别核实能否通过�
 > 2026-10-08 方向更新：用户决定用 Nanite 的低面数截面恢复三角形吸附。运行时方案应保留解码几何，
 > 建立 GPU 空间索引，用三角形最近点 / 几何法线做最终约束，平滑之后重新校正。体素或采样池可以用于
 > targets 分布及粗查询，不能成为最终表面位置的唯一依据。当前 `AVineContainer` 已接入同步准备的试验
-> 路径（见 `Docs/VineGpuResidency.md`），运行时 Actor 的异步接口、连通性及线段 / 管径防穿透仍待实现。
+> 路径（见 `GeometryEditorActor.h` 文件头），运行时 Actor 的异步接口、连通性及线段 / 管径防穿透仍待实现。
 > 同日预算更新：Nanite 与普通网格共用 128 MiB 表面缓冲预算；现试验实现包含抽取临时缓冲、位置汤及 BVH，
 > 按混合批次换算面数。尚未实现逐 mesh 区域剔除、压实回收后再追加；现容量检查仍按区域剔除前的分配量。
 
@@ -212,7 +212,7 @@ Actor 被显式销毁、关卡卸载或结束 PIE 时，停止提交新工作、
 - [CSNaniteCut.h](Source/ComputeShaderGenerator/Public/CSNaniteCut.h)：cut 精度、状态、缺页策略、同步接口与显式驻留请求。
 - [CSNaniteCut.cpp](Source/ComputeShaderGenerator/Private/CSNaniteCut.cpp)：计数 / 回读 / 写出、资源就绪、页请求，以及计数到写出期间页地址有效性的现有同步前提。
 - [CSNaniteCut.usf](Shaders/Private/CSNaniteCut.usf)：不依赖玩家视图的层级遍历、cluster 选择与三角形 / 属性解码。
-- [NaniteClusterHLOD_Plan.md](NaniteClusterHLOD_Plan.md)：现有抽取器设计及支持边界，不将 HLOD 的同步用途直接当作运行时实现。
+- [NaniteClusterHLOD_Plan.md](Source/ComputeShaderGenerator/Public/CSNaniteCut.h)：现有抽取器设计及支持边界，不将 HLOD 的同步用途直接当作运行时实现。
 - [GeometryEditorActor.cpp](Source/ComputeShaderGenerator/Private/GeometryEditorActor.cpp)：共用构建逻辑、GPU 表面体素分支、融合 SC 输入及容量策略。
 - [CSMesh.cpp](Source/ComputeShaderGenerator/Private/CSMesh.cpp)：异步编辑、同步容量接口与延迟资源释放。
 - [ComputeShaderMeshGenerator.cpp](Source/ComputeShaderGenerator/Private/ComputeShaderMeshGenerator.cpp)：现有表面体素输入与场景几何准备，需适配新的 Nanite GPU 几何来源。

@@ -7,7 +7,7 @@ not geometry variants. The native VS uses sign-based resizing, not uniform box s
 the bevel and the wide-end flare are sized by the tile's *thickness*, not by its width.
 
 SCALE_T_CM is TG's own per-tile scale_t (2026-09-29, tiny-glade.exe + PDB,
-system_roof::utils::assemble_rectangular_roof, evidence in Docs/TinyGlade/Roof_TerraceAndRidge.md):
+system_roof::utils::assemble_rectangular_roof, evidence in Docs/TinyGlade/index.md):
   width  = row length / max(ceil(2 * row length m), 3)      -> <= 50 cm, typically ~45
   length = (0.8 + 0.4 * rand) * row spacing / 0.7           -> row spacing ~45 cm, so ~64 cm
   depth  = 0.1 m, a literal constant

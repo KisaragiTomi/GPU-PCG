@@ -51,8 +51,9 @@ const TCHAR* ACSStairsActor::DefaultBrickMeshPath = TEXT("/PCGPlugins/HouseTest/
 
 ACSStairsActor::ACSStairsActor()
 {
-	PrimaryActorTick.bCanEverTick = true;
-	PrimaryActorTick.bStartWithTickEnabled = false;
+	// 标脏后的兑现在父类（ACSGpuMeshActor）；LEVELTICK_TimeOnly / Slate 拖动节流可能完全跳过 actor tick，另挂一次性的核心
+	// ticker 兜底，兼容非实时视口及无头编辑器。
+	bUpdateWithoutActorTick = true;
 	// 楼梯路径（用户 2026-09-16："默认 actor 中添加 spline component"）。默认一条上行的三点样条：
 	// 水平约 520 cm、升 250 cm，坡度 ≈ 0.48 —— 落在踏步档（0.25 < s ≤ 2.5）里，放进关卡不调参就出楼梯。
 	Spline = CreateDefaultSubobject<USplineComponent>(TEXT("Spline"));
@@ -129,7 +130,7 @@ void ACSStairsActor::GetTerraceConnections(TArray<FCSStairsTerraceLink>& OutLink
 
 int32 ACSStairsActor::GetTerraceConnectionCount() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	TArray<FCSStairsTerraceLink> Links;
 	GetTerraceConnections(Links);
 	return Links.Num();
@@ -228,7 +229,9 @@ void ACSStairsActor::RebuildStairs()
 {
 	if (bInRebuild || bConnectionsDisabled || IsTemplate() || !GetWorld() || !BrickComponent) return;
 	TGuardValue<bool> Guard(bInRebuild, true);
-	bReevaluatePending = false;
+	// 欠账在开头清，tick 也先歇着（直接调用也一样：闲置的楼梯零开销）；重建途中新到的通知会把它重新打开，冻结要 tick 时
+	// 父类在 Tick 末尾 / 写入之后再叫醒。
+	ConsumeUpdateRequest();
 	SetActorTickEnabled(false);
 	SubscribeChanges();
 
@@ -395,7 +398,7 @@ void ACSStairsActor::UnsubscribeGround()
 
 void ACSStairsActor::HandleGroundChanged(ACSGroundActor* ChangedGround, const FBox& ChangedBounds)
 {
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 void ACSStairsActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -418,36 +421,20 @@ void ACSStairsActor::Destroyed()
 	Super::Destroyed();
 }
 
-void ACSStairsActor::RequestReevaluate()
+bool ACSStairsActor::RunUpdate()
 {
-	if (bConnectionsDisabled || IsTemplate() || !GetWorld()) return;
-	bReevaluatePending = true;
-	SetActorTickEnabled(true);
-#if WITH_EDITOR
-	// LEVELTICK_TimeOnly / Slate 拖动节流可能完全跳过 actor tick。Core ticker 只挂一次，
-	// 在完整的样条编辑操作结束后消费通知，兼容非实时视口及无头编辑器。
-	if (!GetWorld()->IsGameWorld() && !EditorRebuildTicker.IsValid())
-	{
-		EditorRebuildTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this](float)
-		{
-			EditorRebuildTicker.Reset();
-			FlushPendingReevaluate();
-			return false;
-		}));
-	}
-#endif
+	RebuildStairs();
+	return true;
 }
 
-void ACSStairsActor::FlushPendingReevaluate() const
+bool ACSStairsActor::AcceptsUpdates() const
 {
-	if (bReevaluatePending && !bInRebuild) const_cast<ACSStairsActor*>(this)->RebuildStairs();
+	return !bConnectionsDisabled && !IsTemplate() && GetWorld();
 }
 
-void ACSStairsActor::Tick(float DeltaSeconds)
+bool ACSStairsActor::IsUpdateRunning() const
 {
-	Super::Tick(DeltaSeconds);
-	FlushPendingReevaluate();
-	SetActorTickEnabled(bReevaluatePending);
+	return bInRebuild || Super::IsUpdateRunning();
 }
 
 void ACSStairsActor::SubscribeChanges()
@@ -462,18 +449,15 @@ void ACSStairsActor::SubscribeChanges()
 	// UE 5.7 原生通知：Updated 覆盖可视化器直接改曲线后 UpdateSpline；Changed 也覆盖组件独立撤销。
 	// 只入队，不能在 setter 尚未结束或组件重建途中同步重建楼梯。
 PRAGMA_DISABLE_EXPERIMENTAL_WARNINGS
-	SplineChangedHandle = Spline->GetOnSplineChanged().AddUObject(this, &ACSStairsActor::RequestReevaluate);
-	SplineUpdatedHandle = Spline->GetOnSplineUpdated().AddUObject(this, &ACSStairsActor::RequestReevaluate);
+	SplineChangedHandle = Spline->GetOnSplineChanged().AddUObject(this, &ACSStairsActor::RequestUpdate);
+	SplineUpdatedHandle = Spline->GetOnSplineUpdated().AddUObject(this, &ACSStairsActor::RequestUpdate);
 PRAGMA_ENABLE_EXPERIMENTAL_WARNINGS
 	SplineTransformChangedHandle = Spline->TransformUpdated.AddUObject(this, &ACSStairsActor::HandleComponentTransformChanged);
 }
 
 void ACSStairsActor::UnsubscribeChanges()
 {
-#if WITH_EDITOR
-	FTSTicker::RemoveTicker(EditorRebuildTicker);
-	EditorRebuildTicker.Reset();
-#endif
+	// The update ticker goes with the parent's EndPlay / Destroyed (ACSGpuMeshActor), after this.
 	UnsubscribeSplineChanges();
 	ACSHouseActor::OnTerraceChanged.Remove(TerraceChangedHandle);
 	TerraceChangedHandle.Reset();
@@ -501,17 +485,17 @@ void ACSStairsActor::NotifyTerraces() const
 {
 	TArray<ACSHouseActor*> Houses;
 	UCSHouseLibrary::GetHouses(GetWorld(), Houses);
-	for (ACSHouseActor* House : Houses) if (!House->IsActorBeingDestroyed()) House->RequestReevaluate();
+	for (ACSHouseActor* House : Houses) if (!House->IsActorBeingDestroyed()) House->RequestUpdate();
 }
 
 void ACSStairsActor::HandleTerraceChanged(ACSHouseActor* House)
 {
-	if (House && House->GetWorld() == GetWorld()) RequestReevaluate();
+	if (House && House->GetWorld() == GetWorld()) RequestUpdate();
 }
 
 void ACSStairsActor::HandleComponentTransformChanged(USceneComponent* Component, EUpdateTransformFlags Flags, ETeleportType Teleport)
 {
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 void ACSStairsActor::PostRegisterAllComponents()
@@ -520,7 +504,7 @@ void ACSStairsActor::PostRegisterAllComponents()
 	if (IsTemplate() || !GetWorld()) return;
 	bConnectionsDisabled = false;
 	SubscribeChanges();
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 #if WITH_EDITOR
@@ -529,8 +513,8 @@ void ACSStairsActor::PostEditMove(bool bFinished)
 	Super::PostEditMove(bFinished);
 	// Spline visualizer 每次控制点/切线拖动都会发 PostEditMove(false)。原生类及关闭
 	// Run Construction Script on Drag 的蓝图也要跟手，不能只依赖 OnConstruction。
-	RequestReevaluate();
-	if (bFinished) FlushPendingReevaluate();
+	RequestUpdate();
+	if (bFinished) FlushPendingUpdate();
 }
 
 void ACSStairsActor::PostEditUndo()

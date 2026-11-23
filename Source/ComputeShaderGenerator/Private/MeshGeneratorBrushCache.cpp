@@ -4,7 +4,7 @@
 // 原先整段住在 ComputeShaderMeshGenerator.cpp（该文件一度 6677 行）；2026-08 整理
 // 归位到本文件。现在只剩实例笔刷（StartInstanceBrush / paint 组件）。
 // 同住过的体素分页三角形缓存产出全程无人消费：2026-08-12 删过一次（fd95aff），被 08-14 的
-// 工作区快照提交带回，2026-11-05 再次删除。设计记录见 Docs/ComputeShaderMeshGeneratorVoxelTriangleCache.md。
+// 工作区快照提交带回，2026-11-05 再次删除。设计记录见 git fd95aff。
 // -----------------------------------------------------------------------------
 
 #include "MeshGeneratorBrushCache.h"

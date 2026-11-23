@@ -1,0 +1,25 @@
+// The index tail of a GPU mesh made degenerate after an edit that rewrote its counts and draw args (CSMesh.cpp,
+// CSMesh_FinalizeGraph; CityEditGpu M1 second tier, 2026-11-18). Every index from the mesh's index count up to its index
+// capacity becomes 0, so a triangle there has three equal corners and covers nothing. The draw counts read back before
+// the edit stay up for the virtual shadow maps until the edit's own have landed (FCSMeshResident::GetShadowDrawArgs);
+// past the new end they reach only these triangles, never the previous geometry's indices pointing at re-used vertices.
+//
+// One thread an index slot, the whole capacity dispatched: the CPU does not know the new count when the GPU decided it.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"   // GetUnWrappedDispatchThreadId: >65535 groups wrap to 2D
+
+Buffer<uint>   InMeshCounters;   // [0] = vertex count, [1] = index count
+RWBuffer<uint> RW_Indices;
+uint IndexCapacity;
+
+// Must match CSMesh_IndexTailGroupSize in CSMesh.cpp.
+#define CSMESH_INDEX_TAIL_GROUP_SIZE 64
+
+[numthreads(CSMESH_INDEX_TAIL_GROUP_SIZE, 1, 1)]
+void ClearIndexTailCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint K = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, CSMESH_INDEX_TAIL_GROUP_SIZE);
+	if (K >= IndexCapacity || K < InMeshCounters[1]) return;
+	RW_Indices[K] = 0u;
+}

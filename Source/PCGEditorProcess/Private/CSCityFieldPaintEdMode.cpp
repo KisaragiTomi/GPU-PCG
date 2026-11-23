@@ -41,6 +41,8 @@ void FCSCityFieldPaintEdMode::SamplePendingPoints()
 		GEditor->BeginTransaction(NSLOCTEXT("CSCityFieldPaint", "Stroke", "Paint City Field"));
 		Target->Modify();
 		bInTransaction = true;
+		// A terrace stroke takes its top from the ground where it starts, and keeps it however far it goes.
+		if (Target->BrushChannel == ECSCityFieldChannel::Terrace) Target->BeginTerraceStroke(GetBrushLocation());
 	}
 	Target->PaintDab(FVector2D(GetBrushLocation()));
 }

@@ -1,0 +1,196 @@
+// The city field's brush on the GPU (CityEditGpu G1, G4; CSCityFieldGpu.h): a dab writes the cells of the pages it reaches, in their slots
+// of a pool of the field's pages (the terraces' 0.5 m levels, 16 bits a cell; the 4 m field's three byte layers; the ground props' float
+// layers). A box tool is a dab too, of the cells of a box. The first time a stroke touches a page the page has a slot of the stroke's own:
+// the thread first copies the page's word there, every layer (from the page's slot, from a page all one value, or what no page holds).
+//
+// FieldDabCS (the terraces and the 4 m field): a thread a word of each page listed. In the layer the dab writes, it sets the bits of
+// DabMask of each cell of its word that is the dab's to DabValue's. A cell is a disc dab's when its middle is within the radius of the
+// dab's middle (the rule the CPU's loop had, in floats relative to the page's corner), a box dab's when it is within the box's cells.
+// CityEditGpu B4 (wave 4 W): two more shapes, of the terraces' writes that were the CPU's. A polygon's (ACSCityFieldActor::SetTerraceInPolygon):
+// a cell whose middle is inside it by how many of its sides a ray along +X crosses, the rule the CPU's loop had, in floats in cells from the
+// dab's first cell (a cell whose middle lies within a float's rounding of a side may come out the other way: the GPU's is the field's). A
+// fill's (FillEmptyTerraceCells): each page its levels in DabFill, laid out as the page's own words; a cell given one (not DabEmpty's) takes
+// it only where it holds DabEmpty's (no terrace): what is painted stays.
+//
+// PropDabCS (the ground props, a float4 a cell: type, density, dirt, 0; CSCityFieldProps.h): a thread a cell of each page listed. A cell of
+// the dab's takes DabValue's float hard in its DabLayer (the type always, a value taken off, a box). Soft, density and dirt fade over
+// DabSoft cm inside the radius: a weight min((radius - distance) / DabSoft, 1); the cell goes from what it held before the stroke (unset as
+// 0) as far towards the value as the most weight the stroke has given it, kept in the stroke's slot of the second layer, which its first
+// touch clears: passing over it again does not build it up (the CPU's rule before G4, ACSCityFieldActor::PaintPropDab).
+
+#include "/Engine/Public/Platform.ush"
+
+// A page's entry all one value: this bit, and the value in the low 16 (the terraces only; CSCity::TerraceUniformEntry).
+#define DAB_UNIFORM 0x80000000u
+// DabShape (CSCity::FPageDab::EShape).
+#define DAB_DISC 0u
+#define DAB_BOX 1u
+#define DAB_POLYGON 2u
+#define DAB_FILL 3u
+
+uint DabNumPages;
+uint DabWords;                              // a layer's words a page
+uint DabLayers;                             // the pool's layers FieldDabCS copies: 1 or 3
+uint DabSide;                               // cells a side of a page
+uint DabBits;                               // a cell's bits: 16 or 8 (FieldDabCS)
+uint DabEmpty;                              // a word of a page there is none of (FieldDabCS)
+uint DabLayer;                              // the layer it writes
+uint DabMask;                               // of a cell's bits, those it writes (FieldDabCS)
+uint DabValue;                              // what it writes there (PropDabCS: a float's bits)
+uint DabShape;                              // DAB_DISC, DAB_BOX, DAB_POLYGON (FieldDabCS) or DAB_FILL (FieldDabCS)
+float DabCellSize;                          // a cell's side (cm)
+float DabRadius;                            // the disc's radius (cm)
+float DabRadius2;                           // the radius squared (cm2)
+float DabSoft;                              // PropDabCS: how far in from the radius a soft value fades (cm); 0 hard
+StructuredBuffer<uint4> DabPages;           // a page: its slot, where its cells come from (slot + 1: its own; DAB_UNIFORM | value; 0 none), its entry before the stroke, 0
+StructuredBuffer<float4> DabShapes;         // a page: a disc's middle relative to its corner (cm), 0, 0; a box's first and last cells x, y, relative to its first cell; a polygon's: its first cell less the dab's first, 0, 0
+#if !DAB_PROPS
+uint DabNumPoints;                          // DAB_POLYGON: its corners
+StructuredBuffer<float4> DabPoints;         // DAB_POLYGON: a corner's x, y in cells from the dab's first cell, 0, 0
+StructuredBuffer<uint> DabFill;             // DAB_FILL: each page's levels as its own words (DabWords a page, in DabPages' order); DabEmpty's where none is given
+RWStructuredBuffer<uint> DabLayer0;
+RWStructuredBuffer<uint> DabLayer1;
+RWStructuredBuffer<uint> DabLayer2;
+
+uint DabRead(uint Layer, uint Index)
+{
+	if (Layer == 0u) return DabLayer0[Index];
+	if (Layer == 1u) return DabLayer1[Index];
+	return DabLayer2[Index];
+}
+
+void DabWrite(uint Layer, uint Index, uint Word)
+{
+	if (Layer == 0u) DabLayer0[Index] = Word;
+	else if (Layer == 1u) DabLayer1[Index] = Word;
+	else DabLayer2[Index] = Word;
+}
+#else
+RWStructuredBuffer<float4> DabCells;        // a cell: type, density, dirt, 0
+RWStructuredBuffer<float4> DabSeen;         // a cell of a stroke's slot: the weight it has given each of them so far
+#endif
+
+// Whether a cell of a page (its index, row by row) is the dab's; Distance, how far its middle is from the disc's (0 for a box).
+bool DabInside(uint Page, uint Cell, out float Distance)
+{
+	const float2 Local = float2(float(Cell % DabSide), float(Cell / DabSide));
+	const float4 Shape = DabShapes[Page];
+	Distance = 0.0;
+	if (DabShape == DAB_BOX) return all(Local >= Shape.xy) && all(Local <= Shape.zw);
+	const float2 D = (Local + 0.5) * DabCellSize - Shape.xy;
+	const float D2 = dot(D, D);
+	Distance = sqrt(D2);
+	return D2 <= DabRadius2;
+}
+
+#if !DAB_PROPS
+// A polygon dab's cell: its middle inside by the crossings of a ray along +X (ACSCityFieldActor::SetTerraceInPolygon's rule), in cells from the
+// dab's first cell.
+bool DabInPolygon(uint Page, uint Cell)
+{
+	const float2 Local = float2(float(Cell % DabSide), float(Cell / DabSide));
+	const float2 P = DabShapes[Page].xy + Local + 0.5;
+	bool bInside = false;
+	uint J = DabNumPoints - 1u;
+	for (uint I = 0u; I < DabNumPoints; I++)
+	{
+		const float2 A = DabPoints[I].xy;
+		const float2 B = DabPoints[J].xy;
+		if ((A.y > P.y) != (B.y > P.y) && P.x < (B.x - A.x) * (P.y - A.y) / (B.y - A.y) + A.x) bInside = !bInside;
+		J = I;
+	}
+	return bInside;
+}
+
+[numthreads(64, 1, 1)]
+void FieldDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Page = DispatchThreadId.x / DabWords;
+	if (Page >= DabNumPages) return;
+	const uint Word = DispatchThreadId.x - Page * DabWords;
+	const uint4 Entry = DabPages[Page];
+	const uint Slot = Entry.x;
+	const uint Source = Entry.y;
+	const uint At = Slot * DabWords + Word;
+	// The stroke's first touch of the page: its cells into the stroke's slot first.
+	if (Source != Slot + 1u)
+	{
+		for (uint Layer = 0u; Layer < DabLayers; Layer++)
+		{
+			uint Copy = DabEmpty;
+			if ((Source & DAB_UNIFORM) != 0u) Copy = (Source & 0xFFFFu) | ((Source & 0xFFFFu) << 16);
+			else if (Source != 0u) Copy = DabRead(Layer, (Source - 1u) * DabWords + Word);
+			DabWrite(Layer, At, Copy);
+		}
+	}
+	// The cells of its word that are the dab's.
+	const uint PerWord = 32u / DabBits;
+	const uint CellMask = (1u << DabBits) - 1u;
+	const uint EmptyCell = DabEmpty & CellMask;
+	const uint Given = DabShape == DAB_FILL ? DabFill[Page * DabWords + Word] : 0u;
+	uint Value = DabRead(DabLayer, At);
+	for (uint K = 0u; K < PerWord; K++)
+	{
+		const uint Shift = K * DabBits;
+		const uint Old = (Value >> Shift) & CellMask;
+		uint New = Old;
+		if (DabShape == DAB_FILL)
+		{
+			// A level given where the cell has none; what is painted stays.
+			const uint Level = (Given >> Shift) & CellMask;
+			if (Level == EmptyCell || Old != EmptyCell) continue;
+			New = Level;
+		}
+		else
+		{
+			float Distance;
+			const bool bIn = DabShape == DAB_POLYGON ? DabInPolygon(Page, Word * PerWord + K) : DabInside(Page, Word * PerWord + K, Distance);
+			if (!bIn) continue;
+			New = (Old & ~DabMask) | (DabValue & DabMask);
+		}
+		Value = (Value & ~(CellMask << Shift)) | ((New & CellMask) << Shift);
+	}
+	DabWrite(DabLayer, At, Value);
+}
+#else
+[numthreads(64, 1, 1)]
+void PropDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint PageCells = DabSide * DabSide;
+	const uint Page = DispatchThreadId.x / PageCells;
+	if (Page >= DabNumPages) return;
+	const uint Cell = DispatchThreadId.x - Page * PageCells;
+	const uint4 Entry = DabPages[Page];
+	const uint Slot = Entry.x;
+	const uint Source = Entry.y;
+	const uint Before = Entry.z;
+	const uint At = Slot * PageCells + Cell;
+	// The stroke's first touch of the page: its cells into the stroke's slot, no weight given yet.
+	if (Source != Slot + 1u)
+	{
+		DabCells[At] = Source != 0u ? DabCells[(Source - 1u) * PageCells + Cell] : float4(-1.0, -1.0, -1.0, 0.0);
+		DabSeen[At] = float4(0.0, 0.0, 0.0, 0.0);
+	}
+	float Distance;
+	if (!DabInside(Page, Cell, Distance)) return;
+	const float Value = asfloat(DabValue);
+	float4 Cells = DabCells[At];
+	if (DabSoft <= 0.0)
+	{
+		Cells[DabLayer] = Value;
+		DabCells[At] = Cells;
+		return;
+	}
+	// Soft: no further than the most weight the stroke has given the cell, from what it held before the stroke.
+	precise float Weight = min((DabRadius - Distance) / DabSoft, 1.0);
+	float4 Seen = DabSeen[At];
+	if (Weight <= Seen[DabLayer]) return;
+	Seen[DabLayer] = Weight;
+	DabSeen[At] = Seen;
+	const float Was = Before != 0u ? DabCells[(Before - 1u) * PageCells + Cell][DabLayer] : -1.0;
+	const float Base = max(Was, 0.0);
+	precise float Faded = Base + (Value - Base) * Weight;
+	Cells[DabLayer] = Weight >= 1.0 ? Value : Faded;
+	DabCells[At] = Cells;
+}
+#endif

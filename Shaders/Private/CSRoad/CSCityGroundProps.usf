@@ -1,0 +1,654 @@
+// The city's ground props, a ground tile at a time (CSCityGroundProps.h, CSCityGroundPropsWrite.h): what stands on the free ground, a mesh at
+// a time, as the field's prop layers ask and each mesh's data asset allows. The ground's inputs and its queries are CSCityGroundQuery.ush's
+// (GroundAt: on the map or not, its height, how far from the roads, the plots and the levels' edges; GroundPathDist), bound as the ground's
+// passes bind them; the stairs are not listed here, and the paths, which they and their wells lie on, keep the props off them.
+//
+// GroundPropCandidateCS, a thread per cell of the candidates' grid (CandidatePitch, world-aligned, over the tile and a margin round it): the
+// cell's point, jittered by the world's hash, takes the field's tags there (PropTagsAt, the twin of CSCity::GroundPropTagsAt: the type of the
+// cell it is in; the density and the dirt of the four cells round it, each with the set's defaults where unset, interpolated, the dirt then
+// made a tag), tries the odds (density x the type's AttemptsPerM2 x the cell's square metres), picks a prop by weight from the (type, dirt)
+// bucket, scores it (PropScore, the twin of CSCity::GroundPropScore; v1: KerbDist is the ground's RoadDist, WallDist its PlotDist, Dirt the
+// interpolated dirt, the zone Forecourt) and stays at the odds times the score, if the ground is free for the prop's footprint: on the map,
+// its reach off the levels' edges, off the roads and the plots by its type's clearances and its reach, off the paths by its reach. It turns
+// as its Facing says. Run as GROUND_PROPS_PASS_COUNT it only counts: each prop's candidates in the tile (the room its buffers need), the
+// tile's cells and its tries; as GROUND_PROPS_PASS_CANDIDATES it writes each cell's candidate.
+//
+// GroundPropLinkCS puts each candidate into the list of its 4 m bin, as GroundMeshLinkCS does. GroundPropResolveCS, a thread per candidate
+// a round, 8 rounds, weighs the candidates that meet: footprints closer than the larger of their clearances (two of one mesh its
+// MinSameSpacing further), or middles nearer than their spacing group's GroupSpacing (the larger of the two's). One is kept when no
+// undecided one it meets comes before it and no kept one meets it, dropped when a kept one does; the last round drops what is left.
+// Before: the lower Layer, then the larger footprint, then the hash, then the world cell; never the buffer's order, which atomics make.
+// GroundPropWriteCS writes the kept ones whose point is in the tile, up to 5 meshes a run, each footprint's middle on its point and its
+// bottom on the ground plus ZOffset. Candidates in the margin take part in the weighing but are not written: their own tile writes them.
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityGroundQuery.ush"
+
+#define GROUND_PROPS_PASS_COUNT 1
+#define GROUND_PROPS_PASS_CANDIDATES 2
+#define GROUND_PROPS_PASS_LINK 3
+#define GROUND_PROPS_PASS_RESOLVE 4
+#define GROUND_PROPS_PASS_WRITE 5
+
+// As CSCity::GroundPropTags, GroundPropMeasures and PropCellCm (the field's 4 m cells, PropPageCells to a page's side).
+#define PROP_TAGS 16u
+#define PROP_MEASURES 8u
+#define PROP_CELL 400.0
+// ECSCityPropMeasure's that v1 has a source for.
+#define PROP_MEASURE_KERB 0u
+#define PROP_MEASURE_WALL 1u
+#define PROP_MEASURE_DIRT 7u
+// ECSCityPropFacing.
+#define PROP_FACING_RANDOM 0u
+#define PROP_FACING_KERB 1u
+#define PROP_FACING_WALL 2u
+#define PROP_FACING_NEAREST 3u
+#define PROP_FACING_ALONG 4u
+// A prop's rows in PropTableF (CSCityGroundPropsWrite.cpp): its box once turned (min, footprint m2), its size (and its footprint's reach,
+// half its diagonal), its room (clearance, ZOffset, MinSameSpacing, GroupSpacing), its yaw jitter (radians) and its group's widest spacing.
+#define PROP_ROWS 4u
+// A candidate's float4s and uint4s.
+#define PROP_CAND_F 3u
+#define PROP_CAND_U 2u
+// A candidate's state.
+#define PROP_EMPTY 0u
+#define PROP_UNDECIDED 1u
+#define PROP_KEPT 2u
+#define PROP_DROPPED 3u
+#define PROP_NONE 0xFFFFFFFFu
+// A candidate's flags (PropCandU[1].x >> 16).
+#define PROP_FLAG_IN_TILE 1u
+#define PROP_FLAG_ATTEMPT 2u
+// After the props' counts: the tile's cells, its tries, its candidates (that found room), and the candidates of tile and margin.
+#define PROP_STATS 4u
+// A bin's list is never this long; a guard all the same.
+#define PROP_LIST_GUARD 65536u
+
+// The prop set's table (CSCity::FGroundPropTable).
+StructuredBuffer<float4> PropTableF;          // PROP_ROWS a prop
+StructuredBuffer<uint4> PropTableU;           // a prop: turns | facing << 4 | layer << 8 | zones << 16, first term, terms, same-mesh key | group + 1 << 16
+StructuredBuffer<float4> PropTermRanges;      // a term: A, B, C, D
+StructuredBuffer<uint> PropTermInfo;          // a term: its measure, 256 where it starts a group
+StructuredBuffer<uint> PropBuckets;           // by type * 16 + dirt: its first pick | how many << 16
+StructuredBuffer<uint> PropPickProps;         // a pick's prop
+StructuredBuffer<float> PropPickUpTo;         // its share of its bucket's weight, up to and with it
+float4 PropTypeRates[PROP_TAGS];              // a type's AttemptsPerM2, DefaultDensity, DefaultDirtiness
+float4 PropTypeClear[PROP_TAGS];              // its BuildingClearance, RoadClearance
+uint4 PropStyleTypes[4];                      // by building style, 4 a row: the type + 1, 0 not set
+uint PropNumStyleTypes;
+uint PropAutoType;
+float PropAutoDensity;
+float PropPitch;                              // the candidates' cells (cm)
+uint PropSeed;
+uint PropNumProps;
+uint PropAvailable;                           // a bit for each measure with a source
+uint PropZone;                                // the zone every candidate is in (v1: Forecourt)
+// The field's prop layers (CSCity::FPropFieldGpu): a page table as the field's, a float4 a cell: type, density, dirt (-1 unset).
+StructuredBuffer<uint> PropFieldTable;
+StructuredBuffer<float4> PropFieldCells;
+int4 PropFieldBox;                            // its first page x, y, pages across, down
+uint PropFieldOn;
+// The field's building styles, laid out as its pages (GroundFieldIndex finds a cell's byte).
+StructuredBuffer<uint> PropStyles;
+uint PropStylesOn;
+// The candidates' grid and bins.
+int4 PropGrid;                                // its first world cell x, y, cells across, down
+float4 PropTileWorld;                         // the tile's corner (world xy) and size
+float4 PropBins;                              // the bins' corner (relative to the origin), a bin's size, bins across
+uint PropNumBinsY;
+float PropMaxReach;                           // the most a footprint's reach, a clearance and a MinSameSpacing come to
+
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_COUNT
+RWStructuredBuffer<uint> PropCounts;          // each prop's candidates in the tile, then PROP_STATS
+#elif GROUND_PROPS_PASS == GROUND_PROPS_PASS_CANDIDATES
+RWStructuredBuffer<float4> PropCandF;         // PROP_CAND_F a cell: (point xy, ground, yaw), (X axis xy, world point xy), (KerbDist, WallDist, dirt, score)
+RWStructuredBuffer<uint4> PropCandU;          // PROP_CAND_U a cell: (prop, world cell x, y, key), (type | dirt tag << 8 | flags << 16, priority, density, 0)
+RWStructuredBuffer<uint> PropState;
+#elif GROUND_PROPS_PASS == GROUND_PROPS_PASS_LINK
+StructuredBuffer<float4> PropCandF;
+StructuredBuffer<uint> PropState;
+RWStructuredBuffer<uint> PropHead;            // a bin each: the first candidate in its list
+RWStructuredBuffer<uint> PropNext;            // a candidate each: the next in its bin's list
+#elif GROUND_PROPS_PASS == GROUND_PROPS_PASS_RESOLVE
+StructuredBuffer<float4> PropCandF;
+StructuredBuffer<uint4> PropCandU;
+StructuredBuffer<uint> PropHead;
+StructuredBuffer<uint> PropNext;
+StructuredBuffer<uint> PropStateIn;
+RWStructuredBuffer<uint> PropStateOut;
+uint PropFinal;                               // the last round: drop what is still undecided
+#elif GROUND_PROPS_PASS == GROUND_PROPS_PASS_WRITE
+StructuredBuffer<float4> PropCandF;
+StructuredBuffer<uint4> PropCandU;
+StructuredBuffer<uint> PropState;
+uint4 PropSlotIdsLo;                          // the props this run writes (PROP_NONE: none), 0 to 3
+uint PropSlotIdsHi;                           // and 4
+uint4 PropCapacityLo;
+uint PropCapacityHi;
+RWBuffer<float4> PropOut0;
+RWBuffer<float4> PropOut1;
+RWBuffer<float4> PropOut2;
+RWBuffer<float4> PropOut3;
+RWBuffer<float4> PropOut4;
+RWBuffer<uint> PropOutCounter0;
+RWBuffer<uint> PropOutCounter1;
+RWBuffer<uint> PropOutCounter2;
+RWBuffer<uint> PropOutCounter3;
+RWBuffer<uint> PropOutCounter4;
+#endif
+
+uint PropCells()
+{
+	return uint(PropGrid.z) * uint(PropGrid.w);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The twins of the C++ (CSCityGroundProps.h): the same operations in the same order, in float.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// As CSCity::GroundPropTag: floor(V + 0.5), clamped to 0..15. Never round(), which takes halves to even.
+uint PropTag(float V)
+{
+	precise float Up = floor(V + 0.5);
+	return uint(clamp(int(Up), 0, int(PROP_TAGS) - 1));
+}
+
+// As CSCity::GroundPropTrapezoid: 0 outside [A, D], 1 on [B, C], straight between; where A == B or C == D the edge itself counts 1.
+float PropTrapezoid(float X, float A, float B, float C, float D)
+{
+	if (X < A || X > D) return 0.0;
+	if (X >= B && X <= C) return 1.0;
+	precise float Out = 0.0;
+	if (X < B) Out = (X - A) / (B - A);
+	else Out = (D - X) / (D - C);
+	return Out;
+}
+
+// As CSCity::GroundPropScore for Prop at a candidate of zone PropZone: 0 where its zones leave that out; else, through its terms in their
+// order, the best group's product, a term on a measure without a source counting 1; no terms, 1.
+float PropScore(uint Prop, float Kerb, float Wall, float Dirt)
+{
+	const uint4 Info = PropTableU[Prop];
+	const uint Zones = (Info.x >> 16) & 0xFFFFu;
+	if ((Zones & (1u << PropZone)) == 0u) return 0.0;
+	precise float Best = 0.0;
+	precise float Product = 1.0;
+	for (uint I = 0u; I < Info.z; I++)
+	{
+		const uint Term = Info.y + I;
+		const uint Measure = PropTermInfo[Term] & 255u;
+		if (I > 0u && (PropTermInfo[Term] & 256u) != 0u)
+		{
+			Best = max(Best, Product);
+			Product = 1.0;
+		}
+		if (Measure >= PROP_MEASURES || (PropAvailable & (1u << Measure)) == 0u) continue;
+		const float X = Measure == PROP_MEASURE_KERB ? Kerb : Measure == PROP_MEASURE_WALL ? Wall : Measure == PROP_MEASURE_DIRT ? Dirt : 0.0;
+		const float4 R = PropTermRanges[Term];
+		Product *= PropTrapezoid(X, R.x, R.y, R.z, R.w);
+	}
+	return max(Best, Product);
+}
+
+// As FGroundPropTable::Pick: the first of the (Type, Dirt) bucket's props whose share reaches past U, else its last; PROP_NONE for none.
+uint PropPick(uint Type, uint Dirt, float U)
+{
+	const uint Run = PropBuckets[min(Type, PROP_TAGS - 1u) * PROP_TAGS + min(Dirt, PROP_TAGS - 1u)];
+	const uint First = Run & 0xFFFFu;
+	const uint Count = Run >> 16;
+	if (Count == 0u) return PROP_NONE;
+	for (uint I = First; I + 1u < First + Count; I++) if (U < PropPickUpTo[I]) return PropPickProps[I];
+	return PropPickProps[First + Count - 1u];
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The field's prop layers.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A cell of the prop layers: type, density, dirt (-1 unset).
+float3 PropFieldCell(int X, int Y)
+{
+	if (PropFieldOn == 0u) return float3(-1.0, -1.0, -1.0);
+	const int PageX = (X >> 4) - PropFieldBox.x;
+	const int PageY = (Y >> 4) - PropFieldBox.y;
+	if (PageX < 0 || PageY < 0 || PageX >= PropFieldBox.z || PageY >= PropFieldBox.w) return float3(-1.0, -1.0, -1.0);
+	const uint Entry = PropFieldTable[uint(PageY * PropFieldBox.z + PageX)];
+	if (Entry == 0u) return float3(-1.0, -1.0, -1.0);
+	return PropFieldCells[(Entry - 1u) * 256u + uint((Y & 15) * 16 + (X & 15))].xyz;
+}
+
+// The building style of a cell (0: none).
+uint PropStyleAt(int X, int Y)
+{
+	if (PropStylesOn == 0u) return 0u;
+	const int Index = GroundFieldIndex(X, Y);
+	if (Index < 0) return 0u;
+	return (PropStyles[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
+}
+
+// A cell with what it leaves unset taken from the set (FGroundPropTable::ResolveCell): the type painted, else the building style's, else
+// AutoType; the density painted, else AutoDensity for AutoType so taken, else the type's default; the dirt painted, else the type's default.
+struct FPropCell
+{
+	uint Type;
+	float Density;
+	float Dirt;
+};
+
+FPropCell PropResolveCell(int X, int Y)
+{
+	const float3 V = PropFieldCell(X, Y);
+	FPropCell Out;
+	bool bAuto = false;
+	if (V.x >= 0.0) Out.Type = PropTag(V.x);
+	else
+	{
+		const uint Style = PropStyleAt(X, Y);
+		const uint Set = Style < PropNumStyleTypes ? PropStyleTypes[Style >> 2][Style & 3u] : 0u;
+		if (Set > 0u) Out.Type = Set - 1u;
+		else
+		{
+			Out.Type = PropAutoType;
+			bAuto = true;
+		}
+	}
+	const float4 Rates = PropTypeRates[min(Out.Type, PROP_TAGS - 1u)];
+	Out.Density = V.y >= 0.0 ? V.y : bAuto ? PropAutoDensity : Rates.y;
+	Out.Dirt = V.z >= 0.0 ? V.z : Rates.z;
+	return Out;
+}
+
+// What a candidate at a world point takes: the type of the cell it is in; the density and the dirt of the four cells round it, interpolated,
+// the dirt then made a tag.
+struct FPropTags
+{
+	uint Type;
+	float Density;
+	float Dirt;
+	uint DirtTag;
+};
+
+FPropTags PropTagsAt(float2 World)
+{
+	FPropTags Out;
+	const int2 Cell = int2(floor(World / PROP_CELL));
+	Out.Type = PropResolveCell(Cell.x, Cell.y).Type;
+	const float2 G = World / PROP_CELL - 0.5;
+	const int2 C0 = int2(floor(G));
+	const float2 F = G - float2(C0);
+	const FPropCell C00 = PropResolveCell(C0.x, C0.y);
+	const FPropCell C10 = PropResolveCell(C0.x + 1, C0.y);
+	const FPropCell C01 = PropResolveCell(C0.x, C0.y + 1);
+	const FPropCell C11 = PropResolveCell(C0.x + 1, C0.y + 1);
+	Out.Density = lerp(lerp(C00.Density, C10.Density, F.x), lerp(C01.Density, C11.Density, F.x), F.y);
+	Out.Dirt = lerp(lerp(C00.Dirt, C10.Dirt, F.x), lerp(C01.Dirt, C11.Dirt, F.x), F.y);
+	Out.DirtTag = PropTag(Out.Dirt);
+	return Out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The candidates.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A world cell's key: its own, whatever tile it falls in, and the set's Seed.
+uint PropKey(int2 Cell)
+{
+	return GroundHash(GroundHash(uint(Cell.x) + PropSeed * 0x9E3779B9u) ^ (uint(Cell.y) * 0x85EBCA6Bu));
+}
+
+// How far a point is from the nearest plot (negative in it), and the way to it, by its distance's slope.
+float PropPlotDist(float2 P)
+{
+	float Best = 1e9;
+	for (uint L = 0u; L < GroundNumLots; L++) Best = min(Best, GroundLotDist(L, P));
+	return Best;
+}
+
+float2 PropToWall(float2 P)
+{
+	const float H = 5.0;
+	const float2 Slope = float2(PropPlotDist(P + float2(H, 0.0)) - PropPlotDist(P - float2(H, 0.0)), PropPlotDist(P + float2(0.0, H)) - PropPlotDist(P - float2(0.0, H)));
+	const float Length = length(Slope);
+	float2 Out = float2(0.0, -1.0);
+	if (Length > 1e-4) Out = -Slope / Length;
+	return Out;
+}
+
+struct FPropCandidate
+{
+	int2 Cell;
+	uint Key;
+	float2 World;
+	float2 Local;
+	bool bInTile;
+	bool bAttempt;
+	bool bLive;
+	uint Prop;
+	uint Type;
+	uint DirtTag;
+	float Density;
+	float Dirt;
+	float Kerb;
+	float Wall;
+	float Score;
+	float Height;
+	float Yaw;
+	uint Priority;
+};
+
+// Which way a prop turns (its yaw: its +Y, its front once its QuarterTurns are applied, is (-sin, cos)), as its Facing says: its back to
+// the kerb, to the wall (a plot's edge), to whichever of the two is nearer, its X along that edge, its front either way, or any way; then
+// up to YawJitter either way.
+float PropYaw(uint Prop, uint Key, float2 Local, float2 ToKerb, float Kerb, float Wall)
+{
+	const uint Facing = (PropTableU[Prop].x >> 4) & 15u;
+	const float Jitter = PropTableF[Prop * PROP_ROWS + 3u].x;
+	float Yaw = 0.0;
+	if (Facing == PROP_FACING_RANDOM) Yaw = 6.28318531 * GroundUnit(Key ^ 0x165667B1u);
+	else
+	{
+		const bool bKerb = Facing == PROP_FACING_KERB || (Facing != PROP_FACING_WALL && Kerb <= Wall);
+		float2 ToEdge = ToKerb;
+		if (!bKerb) ToEdge = PropToWall(Local);
+		float2 Front = -ToEdge;
+		if (Facing == PROP_FACING_ALONG && GroundUnit(Key ^ 0x27D4EB2Fu) < 0.5) Front = ToEdge;
+		Yaw = atan2(-Front.x, Front.y);
+	}
+	return Yaw + Jitter * (2.0 * GroundUnit(Key ^ 0x3C6EF372u) - 1.0);
+}
+
+// The candidate of grid cell Index: its point, its tags, its try, its prop, its score and its room, in that order; bLive when it is one.
+FPropCandidate PropCandidateAt(uint Index)
+{
+	FPropCandidate C;
+	C.Cell = PropGrid.xy + int2(int(Index % uint(PropGrid.z)), int(Index / uint(PropGrid.z)));
+	C.Key = PropKey(C.Cell);
+	C.World = (float2(C.Cell) + float2(GroundUnit(C.Key ^ 0x68E31DA4u), GroundUnit(C.Key ^ 0xB5297A4Du))) * PropPitch;
+	C.Local = C.World - GroundOrigin.xy;
+	// The tile's own: the world point by itself, so that every tile decides alike.
+	C.bInTile = all(C.World >= PropTileWorld.xy) && all(C.World < PropTileWorld.xy + PropTileWorld.z);
+	C.bAttempt = false;
+	C.bLive = false;
+	C.Prop = PROP_NONE;
+	C.Kerb = 0.0;
+	C.Wall = 0.0;
+	C.Score = 0.0;
+	C.Height = 0.0;
+	C.Yaw = 0.0;
+	C.Priority = 0u;
+	const FPropTags Tags = PropTagsAt(C.World);
+	C.Type = Tags.Type;
+	C.DirtTag = Tags.DirtTag;
+	C.Density = Tags.Density;
+	C.Dirt = Tags.Dirt;
+	// The odds: the density of the type's tries a square metre, over the cell's square metres.
+	const float Metres = PropPitch * 0.01;
+	const float Odds = C.Type == 0u ? 0.0 : C.Density * PropTypeRates[min(C.Type, PROP_TAGS - 1u)].x * Metres * Metres;
+	const float Try = GroundUnit(C.Key ^ 0x1B56C4E9u);
+	C.bAttempt = Try < Odds;
+	if (!C.bAttempt) return C;
+	C.Prop = PropPick(C.Type, C.DirtTag, GroundUnit(C.Key ^ 0x7FEB352Du));
+	if (C.Prop == PROP_NONE) return C;
+	// The ground there: its measures and the prop's score of them; kept at the odds times the score.
+	const FGroundPoint G = GroundAt(C.Local, false);
+	C.Kerb = G.RoadDist;
+	C.Wall = G.PlotDist;
+	C.Height = G.Height;
+	C.Score = PropScore(C.Prop, C.Kerb, C.Wall, C.Dirt);
+	if (!(Try < Odds * C.Score)) return C;
+	// Room for its footprint, wherever it turns: on the map, off the levels' edges, the roads, the plots and the paths.
+	const float Reach = PropTableF[C.Prop * PROP_ROWS + 1u].w;
+	const float4 Clear = PropTypeClear[min(C.Type, PROP_TAGS - 1u)];
+	if (!G.bGround || G.TerraceEdge < Reach || G.RoadDist < Clear.y + Reach || G.PlotDist < Clear.x + Reach) return C;
+	if (GroundNumPaths > 0u && GroundPathDist(C.Local) < Reach) return C;
+	C.Yaw = PropYaw(C.Prop, C.Key, C.Local, G.ToRoad, C.Kerb, C.Wall);
+	C.Priority = GroundHash(C.Key ^ 0x2C1B3C6Du);
+	C.bLive = true;
+	return C;
+}
+
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_COUNT || GROUND_PROPS_PASS == GROUND_PROPS_PASS_CANDIDATES
+// A thread per cell of the grid: as GROUND_PROPS_PASS_COUNT, the counts; as GROUND_PROPS_PASS_CANDIDATES, its candidate (or an empty one).
+[numthreads(64, 1, 1)]
+void GroundPropCandidateCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= PropCells()) return;
+	const FPropCandidate C = PropCandidateAt(I);
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_COUNT
+	if (C.bInTile)
+	{
+		InterlockedAdd(PropCounts[PropNumProps], 1u);
+		if (C.bAttempt) InterlockedAdd(PropCounts[PropNumProps + 1u], 1u);
+		if (C.bLive)
+		{
+			InterlockedAdd(PropCounts[PropNumProps + 2u], 1u);
+			InterlockedAdd(PropCounts[C.Prop], 1u);
+		}
+	}
+	if (C.bLive) InterlockedAdd(PropCounts[PropNumProps + 3u], 1u);
+#else
+	const uint Flags = (C.bInTile ? PROP_FLAG_IN_TILE : 0u) | (C.bAttempt ? PROP_FLAG_ATTEMPT : 0u);
+	PropCandF[I * PROP_CAND_F] = float4(C.Local, C.Height, C.Yaw);
+	PropCandF[I * PROP_CAND_F + 1u] = float4(cos(C.Yaw), sin(C.Yaw), C.World);
+	PropCandF[I * PROP_CAND_F + 2u] = float4(C.Kerb, C.Wall, C.Dirt, C.Score);
+	PropCandU[I * PROP_CAND_U] = uint4(C.Prop, uint(C.Cell.x), uint(C.Cell.y), C.Key);
+	PropCandU[I * PROP_CAND_U + 1u] = uint4(C.Type | (C.DirtTag << 8) | (Flags << 16), C.Priority, asuint(C.Density), 0u);
+	PropState[I] = C.bLive ? PROP_UNDECIDED : PROP_EMPTY;
+#endif
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Weighing them against each other.
+// ---------------------------------------------------------------------------------------------------------------------
+
+int2 PropBinOf(float2 P)
+{
+	const int2 Last = int2(int(PropBins.w), int(PropNumBinsY)) - 1;
+	return clamp(int2(floor((P - PropBins.xy) / PropBins.z)), int2(0, 0), Last);
+}
+
+uint PropBin(int2 B)
+{
+	return uint(B.y) * uint(PropBins.w) + uint(B.x);
+}
+
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_LINK
+[numthreads(64, 1, 1)]
+void GroundPropLinkCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= PropCells() || PropState[I] != PROP_UNDECIDED) return;
+	uint Was;
+	InterlockedExchange(PropHead[PropBin(PropBinOf(PropCandF[I * PROP_CAND_F].xy))], I, Was);
+	PropNext[I] = Was;
+}
+#endif
+
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_RESOLVE
+// Whether two footprints, seen from above, come closer than M: their middles, half sizes along their own X and Y, their X directions
+// (unit). Separating axes: each one's X and Y (as CSCityFacade.usf's AttachOverlap2D).
+bool PropOverlap(float2 C1, float2 H1, float2 X1, float2 C2, float2 H2, float2 X2, float M)
+{
+	const float2 Y1 = float2(-X1.y, X1.x);
+	const float2 Y2 = float2(-X2.y, X2.x);
+	const float2 D = C2 - C1;
+	const float2 Axes[4] = { X1, Y1, X2, Y2 };
+	for (uint K = 0u; K < 4u; K++)
+	{
+		const float2 A = Axes[K];
+		const float Reach = H1.x * abs(dot(X1, A)) + H1.y * abs(dot(Y1, A)) + H2.x * abs(dot(X2, A)) + H2.y * abs(dot(Y2, A));
+		if (abs(dot(D, A)) >= Reach + M) return false;
+	}
+	return true;
+}
+
+// Whether candidates I and K meet: in one spacing group and nearer than its GroupSpacing (the larger of the two's), middle to middle; or
+// their footprints closer than the larger of their clearances, and two of one mesh its MinSameSpacing further.
+bool PropMeet(uint I, uint K)
+{
+	const float4 FI = PropCandF[I * PROP_CAND_F];
+	const float4 FK = PropCandF[K * PROP_CAND_F];
+	const uint PI = PropCandU[I * PROP_CAND_U].x;
+	const uint PK = PropCandU[K * PROP_CAND_U].x;
+	const uint WI = PropTableU[PI].w;
+	const uint WK = PropTableU[PK].w;
+	const float4 RoomI = PropTableF[PI * PROP_ROWS + 2u];
+	const float4 RoomK = PropTableF[PK * PROP_ROWS + 2u];
+	const float Apart = length(FK.xy - FI.xy);
+	if ((WI >> 16) != 0u && (WI >> 16) == (WK >> 16) && Apart < max(RoomI.w, RoomK.w)) return true;
+	float M = max(RoomI.x, RoomK.x);
+	if ((WI & 0xFFFFu) == (WK & 0xFFFFu)) M += max(RoomI.z, RoomK.z);
+	const float4 SizeI = PropTableF[PI * PROP_ROWS + 1u];
+	const float4 SizeK = PropTableF[PK * PROP_ROWS + 1u];
+	if (Apart >= SizeI.w + SizeK.w + M) return false;
+	return PropOverlap(FI.xy, 0.5 * SizeI.xy, PropCandF[I * PROP_CAND_F + 1u].xy, FK.xy, 0.5 * SizeK.xy, PropCandF[K * PROP_CAND_F + 1u].xy, M);
+}
+
+// Whether candidate K is weighed before candidate I: the lower layer, the larger footprint, the lower priority hash, the lower world cell
+// (y, then x). Candidates are each a world cell's, so no two tie.
+bool PropBefore(uint K, uint I)
+{
+	const uint PK = PropCandU[K * PROP_CAND_U].x;
+	const uint PI = PropCandU[I * PROP_CAND_U].x;
+	const uint LK = (PropTableU[PK].x >> 8) & 15u;
+	const uint LI = (PropTableU[PI].x >> 8) & 15u;
+	if (LK != LI) return LK < LI;
+	const float AK = PropTableF[PK * PROP_ROWS].w;
+	const float AI = PropTableF[PI * PROP_ROWS].w;
+	if (AK != AI) return AK > AI;
+	const uint HK = PropCandU[K * PROP_CAND_U + 1u].y;
+	const uint HI = PropCandU[I * PROP_CAND_U + 1u].y;
+	if (HK != HI) return HK < HI;
+	const int2 CK = int2(PropCandU[K * PROP_CAND_U].yz);
+	const int2 CI = int2(PropCandU[I * PROP_CAND_U].yz);
+	if (CK.y != CI.y) return CK.y < CI.y;
+	return CK.x < CI.x;
+}
+
+// A thread per candidate, a round: an undecided one is dropped if a kept one meets it, kept if no undecided one it meets comes before it,
+// else left for the next round; the last round drops it. Only the bins within its reach (or its group's spacing) are looked through.
+[numthreads(64, 1, 1)]
+void GroundPropResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= PropCells()) return;
+	const uint State = PropStateIn[I];
+	if (State != PROP_UNDECIDED)
+	{
+		PropStateOut[I] = State;
+		return;
+	}
+	const float2 At = PropCandF[I * PROP_CAND_F].xy;
+	const uint Prop = PropCandU[I * PROP_CAND_U].x;
+	const float Reach = max(PropTableF[Prop * PROP_ROWS + 1u].w + PropMaxReach, PropTableF[Prop * PROP_ROWS + 3u].y);
+	const int2 Lo = PropBinOf(At - Reach);
+	const int2 Hi = PropBinOf(At + Reach);
+	bool bBlocked = false;
+	for (int Y = Lo.y; Y <= Hi.y; Y++)
+	{
+		for (int X = Lo.x; X <= Hi.x; X++)
+		{
+			uint K = PropHead[PropBin(int2(X, Y))];
+			[loop] for (uint Guard = 0u; K != PROP_NONE && Guard < PROP_LIST_GUARD; Guard++)
+			{
+				const uint Next = PropNext[K];
+				const uint Other = K == I ? PROP_EMPTY : PropStateIn[K];
+				if ((Other == PROP_KEPT || (Other == PROP_UNDECIDED && !bBlocked)) && PropMeet(I, K))
+				{
+					if (Other == PROP_KEPT)
+					{
+						PropStateOut[I] = PROP_DROPPED;
+						return;
+					}
+					if (PropBefore(K, I)) bBlocked = true;
+				}
+				K = Next;
+			}
+		}
+	}
+	PropStateOut[I] = !bBlocked ? PROP_KEPT : PropFinal != 0u ? PROP_DROPPED : PROP_UNDECIDED;
+}
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Writing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#if GROUND_PROPS_PASS == GROUND_PROPS_PASS_WRITE
+#define PROP_APPEND(N, Capacity) \
+	{ \
+		uint Index; \
+		InterlockedAdd(PropOutCounter##N[0], 1u, Index); \
+		if (Index < Capacity) \
+		{ \
+			const uint At = Index * CS_GPU_INSTANCED_ROW_FLOAT4S; \
+			PropOut##N[At + 0] = Row0; \
+			PropOut##N[At + 1] = Row1; \
+			PropOut##N[At + 2] = Row2; \
+			PropOut##N[At + 3] = Row3; \
+			PropOut##N[At + 4] = Row4; \
+		} \
+	}
+
+// A mesh-local vector turned by the prop's quarter turns, counter-clockwise from above (as the ground's GroundTurn).
+float3 PropTurn(float3 V, uint Turns)
+{
+	if (Turns == 1u) return float3(-V.y, V.x, V.z);
+	if (Turns == 2u) return float3(-V.x, -V.y, V.z);
+	if (Turns == 3u) return float3(V.y, -V.x, V.z);
+	return V;
+}
+
+// A thread per candidate: a kept one in the tile written to its prop's mesh, if this run writes it. Its box once turned, its footprint's
+// middle on the point and its bottom ZOffset over the ground; its random from its key.
+[numthreads(64, 1, 1)]
+void GroundPropWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= PropCells() || PropState[I] != PROP_KEPT) return;
+	const uint4 U0 = PropCandU[I * PROP_CAND_U];
+	const uint4 U1 = PropCandU[I * PROP_CAND_U + 1u];
+	if (((U1.x >> 16) & PROP_FLAG_IN_TILE) == 0u) return;
+	const uint Prop = U0.x;
+	uint Local = 5u;
+	if (Prop == PropSlotIdsLo.x) Local = 0u;
+	else if (Prop == PropSlotIdsLo.y) Local = 1u;
+	else if (Prop == PropSlotIdsLo.z) Local = 2u;
+	else if (Prop == PropSlotIdsLo.w) Local = 3u;
+	else if (Prop == PropSlotIdsHi) Local = 4u;
+	if (Local == 5u) return;
+	const float4 F0 = PropCandF[I * PROP_CAND_F];
+	const float4 F1 = PropCandF[I * PROP_CAND_F + 1u];
+	const float4 Min = PropTableF[Prop * PROP_ROWS];
+	const float4 Size = PropTableF[Prop * PROP_ROWS + 1u];
+	const float ZOffset = PropTableF[Prop * PROP_ROWS + 2u].y;
+	const uint Turns = PropTableU[Prop].x & 3u;
+	const float3 X = float3(F1.x, F1.y, 0.0);
+	const float3 Y = float3(-F1.y, F1.x, 0.0);
+	const float3 Z = float3(0.0, 0.0, 1.0);
+	const float3 Anchor = float3(Min.xy + 0.5 * Size.xy, Min.z);
+	const float3 On = float3(F0.xy, F0.z + ZOffset);
+	const float3 Origin = On - (X * Anchor.x + Y * Anchor.y + Z * Anchor.z);
+	float3 Axis[3];
+	for (uint K = 0u; K < 3u; K++)
+	{
+		const float3 Turned = PropTurn(float3(K == 0u ? 1.0 : 0.0, K == 1u ? 1.0 : 0.0, K == 2u ? 1.0 : 0.0), Turns);
+		Axis[K] = X * Turned.x + Y * Turned.y + Z * Turned.z;
+	}
+	const float3 Middle = Min.xyz + 0.5 * Size.xyz;
+	const float3 Centre = Origin + X * Middle.x + Y * Middle.y + Z * Middle.z;
+	const float4 Row0 = float4(Axis[0], 0.0);
+	const float4 Row1 = float4(Axis[1], 0.0);
+	const float4 Row2 = float4(Axis[2], 0.0);
+	const float4 Row3 = float4(Origin, GroundUnit(U0.w ^ 0x5851F42Du));
+	const float4 Row4 = float4(Centre, 0.5 * length(Size.xyz));
+	if (Local == 0u) PROP_APPEND(0, PropCapacityLo.x)
+	else if (Local == 1u) PROP_APPEND(1, PropCapacityLo.y)
+	else if (Local == 2u) PROP_APPEND(2, PropCapacityLo.z)
+	else if (Local == 3u) PROP_APPEND(3, PropCapacityLo.w)
+	else PROP_APPEND(4, PropCapacityHi)
+}
+#endif

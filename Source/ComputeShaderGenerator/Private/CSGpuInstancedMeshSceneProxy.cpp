@@ -23,7 +23,7 @@
 DEFINE_LOG_CATEGORY_STATIC(LogCSGpuInstancedProxy, Log, All);
 
 // 分段 GPU 计时（`stat gpu` / `r.GPUCsvStatsEnabled 1` 的 CSV）。每个 pass 一条，全部代理累加到同一条上；
-// 基线与每一步优化的 A/B 都读这几条（InstanceCullingOptimization.md §4.1），所以改 pass 结构时别把 scope 弄丢。
+// 基线与每一步优化的 A/B 都读这几条（CSGpuInstancedMeshComponent.h），所以改 pass 结构时别把 scope 弄丢。
 DECLARE_GPU_STAT_NAMED(CSGpuInstancedPackPoints, TEXT("CSGpuInstanced PackPoints"));
 DECLARE_GPU_STAT_NAMED(CSGpuInstancedClusterCull, TEXT("CSGpuInstanced ClusterCull"));
 DECLARE_GPU_STAT_NAMED(CSGpuInstancedInstanceCull, TEXT("CSGpuInstanced InstanceCull"));
@@ -31,13 +31,13 @@ DECLARE_GPU_STAT_NAMED(CSGpuInstancedBuildArgs, TEXT("CSGpuInstanced BuildArgs")
 
 CSV_DEFINE_CATEGORY(CSGpuInstanced, true);
 
-// 每个代理每帧的剔除建图（InstanceCullingOptimization.md §6.4：组件多了之后这是最大的一笔固定成本）。
+// 每个代理每帧的剔除建图（CSGpuInstancedMeshComponent.h：组件多了之后这是最大的一笔固定成本）。
 // 两项各占一位，可以单独开关（单独量、单独排查）：
 //   位 0（1）只登记剔除真用到的常驻流（间接参数 + aux，不登记基础网格那七八条）；
 //   位 1（2）CPU 实例数组的行数走 uniform，不再每帧建一块计数 buffer 再清一遍（每个代理每帧 5 个 pass → 4 个）。
 // 0 = 2026-10-02 以前的做法，留作对照。
 // 逐 LOD 计数器的清零 pass 留着：把它并进 BuildArgs（抄完顺手清）量过，与位 1 同开时 GPU 反而更慢，见
-// Docs/InstanceCulling/Step3_20261002.md。
+// CSGpuInstancedMeshComponent.h。
 namespace CSGpuInstancedLeanCull
 {
 	constexpr int32 SubsetStreams = 1;
@@ -322,8 +322,7 @@ void FCSGpuInstancedMeshSceneProxy::EnsureCullServiceStarted()
 
 FCSGpuInstancedMeshSceneProxy::FCSGpuInstancedMeshSceneProxy(UCSGpuInstancedMeshComponent* Component, const FCSMeshResidentRef& InResident,
 	const TArray<UMaterialInterface*>& InDrawMaterials)
-	: FCSGpuMeshSceneProxy(Component, InDrawMaterials.Num() > 0 ? InDrawMaterials[0] : nullptr, "FCSGpuInstancedMeshSceneProxy")
-	, Resident(InResident)
+	: FCSGpuMeshSceneProxy(Component, InDrawMaterials.Num() > 0 ? InDrawMaterials[0] : nullptr, "FCSGpuInstancedMeshSceneProxy", InResident)
 	, LODs(Component->GetBaseMeshSnapshot().LODs)
 	, Sections(Component->GetBaseMeshSnapshot().Sections)
 	, GpuSource(Component->GetInstanceSourceGPU())
@@ -337,10 +336,9 @@ FCSGpuInstancedMeshSceneProxy::FCSGpuInstancedMeshSceneProxy(UCSGpuInstancedMesh
 	, bShadowOnly(Component->IsClassicShadowCopyActive())
 	, Layout(Component->GetGpuLayout())
 {
-	// Holding the shared reference (not a raw pointer) is what makes both teardown orders safe:
-	// the component can be destroyed first, or the mesh object can be collected first.
-	SetExternalStreams(InResident);
-
+	// The base holds the resident set as a shared reference (not a raw pointer), which is what makes
+	// both teardown orders safe: the component can be destroyed first, or the mesh object collected first.
+	//
 	// The base recomputed Lumen visibility in its own constructor, where this leaf's
 	// WantsRayTracingGeometry() override was not yet visible; recompute with it in place so an
 	// instanced primitive without a BLAS is not reported to Lumen as traceable.
@@ -578,7 +576,8 @@ void FCSGpuInstancedMeshSceneProxy::OnStreamsAllocated(FRHICommandListBase& RHIC
 				*GetOwnerName().ToString(), Rows ? 1 : 0, VisibleIndices ? 1 : 0, CustomData ? 1 : 0);
 			return;
 		}
-		static_cast<FCSGpuInstancedIndexedVertexFactory*>(InstancedVF)->SetIndexedInstanceStreams(Rows, VisibleIndices, CustomData, bSourceCustomData);
+		static_cast<FCSGpuInstancedIndexedVertexFactory*>(InstancedVF)->SetIndexedInstanceStreams(Rows, VisibleIndices, CustomData, bSourceCustomData,
+			bSourceCustomData ? GpuSource.CustomDataFloats : 0u);
 		return;
 	}
 
@@ -812,7 +811,7 @@ void FCSGpuInstancedMeshSceneProxy::RunCulling(FRDGBuilder& GraphBuilder, const 
 		Permutation.Set<FCSInstancedInstanceCullCS::FCountUniform>(bCountUniform);
 		TShaderMapRef<FCSInstancedInstanceCullCS> Shader(ShaderMap, Permutation);
 		RDG_EVENT_SCOPE_STAT(GraphBuilder, CSGpuInstancedInstanceCull, "CSGpuInstanced.InstanceCull");
-		// 派发范围 = 布局里的源行数，不是容量（InstanceCullingOptimization.md §6.2）：CPU 实例数组的行数 CPU 自己知道，
+		// 派发范围 = 布局里的源行数，不是容量（CSGpuInstancedMeshComponent.h）：CPU 实例数组的行数 CPU 自己知道，
 		// 容量按 1.5 倍棘轮，多出来的那三分之一线程组一进来就返回、没必要派。GPU 源的行数只有 GPU 计数器知道，
 		// 布局里记的就是容量，仍然整段派发 —— 改成间接派发要多一个建参数的 pass，而实测 70 万行空槽才 0.06–0.08 ms，不划算。
 		const uint32 DispatchRows = FMath::Clamp(Layout.NumSourceInstances, 1u, Layout.InstanceCapacity);
@@ -904,7 +903,7 @@ FPrimitiveViewRelevance FCSGpuInstancedMeshSceneProxy::GetViewRelevance(const FS
 void FCSGpuInstancedMeshSceneProxy::GetDynamicMeshElements(const TArray<const FSceneView*>& Views,
 	const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
 {
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr || !VertexFactory) return;
+	if (!DrawDesc.bValid || !VertexFactory) return;
 	if (DrawDesc.IndirectArgsBuffer == nullptr || !Layout.IsValid()) return;
 	if (Sections.IsEmpty() || DrawMaterials.Num() != Sections.Num()) return;
 

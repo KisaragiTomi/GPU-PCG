@@ -5,7 +5,7 @@
 #include "CSHouseRoof.generated.h"
 
 /**
- * 屋面的共享求值器（Plan_House.md D4「屋面：抽一个共享求值器，脊向要显式」）。
+ * 屋面的共享求值器（Docs/TinyGlade/index.md D4「屋面：抽一个共享求值器，脊向要显式」）。
  *
  * 为什么必须共享：Tiny Glade 的屋面是被瓦、梁、尖顶、雪、老虎窗**共同引用的单一求值器**
  * （逆向报告 §3.3【确凿】：支撑梁沿 circle_normal 按 roof_profile 平移并施加与瓦片**完全
@@ -47,7 +47,7 @@
  * 09-13 那句「脊长与角斜脊都是推论，不是参数，别给它们加旋钮」**作废**：TG 的脊长是存盘参数
  * `RoofShapeParams::ridge_length_01`，玩家拿 `ui_edit_roof_ridge_length` 的抓手拖；
  * `Roof::is_gable` ⇔ `ridge_length_01 == 1.0`，此时两端的坡面消失、端墙升成三角形
- * （`RecalculateGableRoofWallHeights`）。逐条证据与地址见 `Docs/TinyGlade/RE_RoofRidgeGable.md`。
+ * （`RecalculateGableRoofWallHeights`）。逐条证据与地址见 `Docs/TinyGlade/index.md`。
  *
  * TG 的屋面是「檐口矩形（墙矩形外扩）→ 脊矩形（脊长 × 0.1 m）」之间的一张放样面：两端坡面的水平进深
  * = (檐口矩形顺脊长 − 脊长) / 2，与两侧坡面的进深无关 ⇒ **两端坡面的坡度与两侧不同**。落到上面那条
@@ -461,7 +461,7 @@ inline bool CSHouseRoof_IsUnderRoof(const FCSRoofDesc& Desc, const FVector2D& Lo
 }
 
 // -----------------------------------------------------------------------------
-// TG 的脊参数（`country_core::resources::roofs::{roof_shape, roof_ridge}`，反汇编见 RE_RoofRidgeGable.md）
+// TG 的脊参数（`country_core::resources::roofs::{roof_shape, roof_ridge}`，反汇编见 Docs/TinyGlade/index.md）
 // -----------------------------------------------------------------------------
 
 /**

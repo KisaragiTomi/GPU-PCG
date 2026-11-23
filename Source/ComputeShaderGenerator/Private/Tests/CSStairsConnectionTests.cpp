@@ -109,7 +109,7 @@ bool FCSStairsTerraceLifecycleTest::RunTest(const FString& Parameters)
 	Spline = Stairs->GetSpline();
 	House->WallHeight = 340;
 	House->ReevaluateSite();
-	Stairs->FlushPendingReevaluate();
+	Stairs->FlushPendingUpdate();
 	Stairs->BuildRuns(Runs);
 	TestTrue(TEXT("House changes update the connected endpoint"), !Runs.IsEmpty() && FMath::IsNearlyEqual(Runs.Last().Samples.Last().Position.Z,340.5));
 	House->RoofPitch = 35;
@@ -131,7 +131,7 @@ bool FCSStairsTerraceLifecycleTest::RunTest(const FString& Parameters)
 	Stairs->bConnectTerraces = true;
 	Stairs->RebuildStairs();
 	House->GetTerraceEntranceCount();
-	Stairs->FlushPendingReevaluate();
+	Stairs->FlushPendingUpdate();
 	const int32 Uploads = Stairs->GetUploadCount();
 	for (int32 I = 0; I < 3; ++I)
 	{

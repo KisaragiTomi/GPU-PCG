@@ -1,5 +1,18 @@
 #pragma once
 
+// -----------------------------------------------------------------------------
+// 设计边界与状态（原 Docs/GpuClothSim_Plan.md，2026-11-12 并入此处后删除）：
+//  - 定位是「固定拓扑的每帧形变器」：运行期只改位置与法线，计数在 setup 时 CPU 已知。求解器自写 XPBD（Chaos 布料没有 GPU 路径）。
+//  - sim 状态不进 UCSMesh 流集合，由 UCSClothSimComponent 自持（FCSClothGpuState），每帧经 FCSMeshRenderThreadEdit 借图写回；
+//    运行循环零回读零阻塞（HangingCloth 断言 120 帧 GetBlockingFlushCount 增量 0）；CopyToStaticMesh 读的就是被模拟的流。
+//  - 已做：P0、P1，另提前做了 tether 与约束上色（GS 默认，另有 Jacobi）；风、解析碰撞体、顶点色钉点、钉点跟宿主。没做：P2 场景碰撞
+//    （LBVH 还是 GDF 未定）、自碰撞、多实例批处理（沉降姊妹篇 GpuRigidSettle_Plan.md 先落地批处理）。
+//  - 已知限制：顶点工厂没有上一帧位置（TAA/TSR 拖影）；光追 BLAS 停在 rest 姿态；连不到钉点的布按 rest 尺寸放宽包围盒；
+//    每帧约 substep × (颜色数 + 2) + 3 个 pass，几十块同屏时录制开销显出来；定点累加器的比例与上限在 CSClothLayout.ush。
+//  - 测试 PCGPlugins.ComputeShaderGenerator.ClothSim.* / ClothSplit.*（真 RHI，-NullRHI 下 compute shader 不存在）；
+//    真编辑器检查 Scripts/RunClothEditorModeCheck.ps1。
+// -----------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "CSClothSim.generated.h"
 
@@ -9,7 +22,7 @@ struct FCSGpuMeshCPUData;
 COMPUTESHADERGENERATOR_API DECLARE_LOG_CATEGORY_EXTERN(LogCSCloth, Log, All);
 
 // -----------------------------------------------------------------------------
-// GPU 布料：XPBD 常驻算子逐帧驱动 UCSMesh 形变（Docs/GpuClothSim_Plan.md）。
+// GPU 布料：XPBD 常驻算子逐帧驱动 UCSMesh 形变（CSClothSim.h）。
 //
 // 本头文件是与 RHI 无关的那一半：编辑面板上的数据类型，以及 setup 的 CPU 半程（焊接 → 粒子表 →
 // 约束 → 质量 / 钉点 / tether）。运行期的 GPU 状态与 pass 在 Private/CSClothSimRender.h，
@@ -79,6 +92,38 @@ struct COMPUTESHADERGENERATOR_API FCSClothPinBox
 	TObjectPtr<AActor> AttachActor = nullptr;
 };
 
+/** 约束怎么解。 */
+UENUM(BlueprintType)
+enum class ECSClothConstraintSolver : uint8
+{
+	/** 上色的 Gauss-Seidel：同色约束不共享粒子，一种颜色一次派发、按顺序解。收敛好，派发次数 = 颜色数 × substep。 */
+	ColoredGaussSeidel,
+	/** 全部约束一次并行：修正原子累加、每个粒子取平均。每次迭代只两次派发，但收敛慢得多，布更软、更容易被拉长。 */
+	Jacobi,
+};
+
+/** 收回段先拽条带的哪一端（值与 CSClothLayout.ush 的 CS_CLOTH_TOW_* 一致）。 */
+UENUM(BlueprintType)
+enum class ECSClothReturnTowEnd : uint8
+{
+	/** 旋流上游的那一端：尾巴顺着旋流甩在后面，绕身体卷成螺旋。 */
+	SwirlUpstream = 0,
+	/** 外端（切成两截时是原来条带的两头）。 */
+	OuterEnd = 1,
+	/** 另一端：切成两截时是切口，两截从断开的地方先被拽回去。 */
+	Cut = 2,
+};
+
+/** 每一块收回进度的形状（值与 CSClothLayout.ush 的 CS_CLOTH_EASE_* 一致）。 */
+UENUM(BlueprintType)
+enum class ECSClothReturnEase : uint8
+{
+	/** smoothstep：起步和到家都缓，中段最快 —— 收得慢的块要到全局进度过半才最快。 */
+	SmoothStep = 0,
+	/** 1 − (1 − x)³：一开始就最快，越近家越慢、到家时速度为 0。起步的那一下要靠收回曲线自己从 0 斜率起（否则每块一帧起速）。 */
+	EaseOut = 1,
+};
+
 /** 顶点色钉点（P1）：哪个通道当钉点遮罩。 */
 UENUM(BlueprintType)
 enum class ECSClothPinColorChannel : uint8
@@ -98,7 +143,7 @@ enum class ECSClothPinColorChannel : uint8
  * 每渲染顶点的外部绑定（可选）：宿主在 setup 前交给组件，setup 按焊接结果归到粒子上（每粒子取它焊接簇里第一个顶点的值）。
  *
  * 带状分块（CSClothBandSplit.h）的产物走这里：切口两侧的顶点位置相同，不带焊接键就会被焊回一块；锚点与场方向
- * 是 AnimationFallSplit 的模拟要的逐点数据（Docs/HoudiniFallSplit_Port.md）。非空的数组长度必须等于渲染顶点数，
+ * 是 AnimationFallSplit 的模拟要的逐点数据（CSClothBandSplit.h）。非空的数组长度必须等于渲染顶点数，
  * 否则整份绑定作废（写日志，按没有绑定 setup）。
  */
 struct COMPUTESHADERGENERATOR_API FCSClothVertexBinding
@@ -119,6 +164,25 @@ struct COMPUTESHADERGENERATOR_API FCSClothVertexBinding
 
 	/** 场的方向（单位向量，世界空间、setup 时刻）。带状分块给的是「沿条带」的旋流方向。空 = 没有场。 */
 	TArray<FVector3f> SwirlDirs;
+
+	/**
+	 * 沿条带的坐标，打包成 ±(1 + S)：S ∈ [0, 1] 是这一段条带上从「外端」到另一端的位置（切成两截时另一端是切口），
+	 * 正号 = 旋流从外端流向另一端（外端在上游）。收回时按它决定先拽哪一端（组件的 ReturnTowEnd / ReturnTowDelay）。
+	 * 空 = 没有条带坐标，整段一起收。
+	 */
+	TArray<float> StripCoords;
+
+	/**
+	 * 胶：渲染顶点对（不是逐顶点数组，不受长度规则约束）。每对的两个顶点焊接键不同、各成粒子，setup 在它们之间
+	 * 加一条长度 0 的胶约束，放开后到断开时刻（组件的 GlueBreakTimeRange）就松开 —— 条带由此断成两截。
+	 */
+	TArray<FIntPoint> GluePairs;
+
+	/**
+	 * 与 GluePairs 一一对应：1 = 这一对在放开后 GlueRingOpenTime 就断（闭合的圈上挑出来的那条切口，圈从这里先开口），
+	 * 0 = 按 GlueBreakTimeRange 断。空 = 全部按 GlueBreakTimeRange。
+	 */
+	TArray<uint8> GlueEarly;
 
 	bool HasAnchors() const { return AnchorParams.Num() > 0; }
 };
@@ -188,15 +252,24 @@ struct COMPUTESHADERGENERATOR_API FCSClothSetupData
 	TArray<FUintVector4> Constraints;
 	int32 NumStretch = 0;
 	int32 NumBend = 0;
+	/** 胶约束数（绑定的 GluePairs 去重后），存放在弯曲之后、tether 之前，自成一组颜色、最后求解。 */
+	int32 NumGlue = 0;
 	int32 NumTether = 0;
 
 	/**
-	 * Gauss-Seidel 上色：每种颜色一段 [X = Offset, Y = Count)，按求解顺序排（拉伸 + 弯曲的颜色在前，tether 的在最后）。
+	 * 胶的颜色在 ColorRanges 里的 [GlueColorBegin, GlueColorEnd)，没有胶时两者相等。Jacobi 模式在平均求解之后
+	 * 再按这几种颜色逐色解一遍胶：胶的伙伴在同一个位置，平均进去会被拉伸的修正冲淡，断开前就裂开几厘米。
+	 */
+	int32 GlueColorBegin = 0;
+	int32 GlueColorEnd = 0;
+
+	/**
+	 * Gauss-Seidel 上色：每种颜色一段 [X = Offset, Y = Count)，按求解顺序排（拉伸 + 弯曲的颜色在前，tether 其次，胶的在最后）。
 	 *
 	 * 同一种颜色里的约束两两不共享可动粒子，一次派发内每条约束直接改写两端位置，没有竞争。计划 D3 原先选的是
 	 * Jacobi + 定点原子累加（上色列在 P4），2026-10-26 实测不过 P0 的验收：每个粒子的修正要除以挂在它身上的
 	 * 约束数（拉伸 6 + 弯曲 6 + tether 1），拉伸一个 substep 只修回约 1/9，21² 的悬挂布最大边长误差 12.8%、
-	 * 181² 的超过 100%。上色后的实测见 Docs/GpuClothSim_Plan.md 的「实施状态」（21² 布最大 3.25%）。
+	 * 181² 的超过 100%。上色后的实测见 CSClothSim.h 的「实施状态」（21² 布最大 3.25%）。
 	 */
 	TArray<FIntPoint> ColorRanges;
 
@@ -214,11 +287,15 @@ struct COMPUTESHADERGENERATOR_API FCSClothSetupData
 
 	/**
 	 * 锚点与场（只有带锚点的绑定才填，否则全空、GPU 侧只建占位 buffer）。每粒子：
-	 * AnchorParams = (High, RandomU, ReleaseSign, 有锚点 ? 1 : 0)；FieldDirs = (场方向, 0)，sim 空间单位向量（没有场时为零）；
+	 * AnchorParams = (High, RandomU, ReleaseSign, 有锚点 ? 1 + 所在那一块的随机数 [0, 1) : 0)；FieldDirs = (场方向, 条带坐标)，
+	 * 场方向是 sim 空间单位向量（没有场时为零），条带坐标即 FCSClothVertexBinding::StripCoords 的 ±(1 + S)（没有时为 0）；
 	 * AnchorSources / AnchorWeights 只在 CPU 上用（组件每帧按它们把源位置收成每粒子的锚点）。
 	 */
 	TArray<FVector4f> AnchorParams;
 	TArray<FVector4f> FieldDirs;
+
+	/** 场绕竖轴（Z）的转向：rest 场方向在「绕粒子质心竖轴的切向」上的投影之和的正负（+1 = 从上往下看逆时针）。收回段的旋涡沿用它。 */
+	float VortexSense = 1.0f;
 	TArray<FIntVector> AnchorSources;
 	TArray<FVector3f> AnchorWeights;
 	int32 NumAnchored = 0;

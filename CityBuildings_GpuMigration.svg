@@ -1,0 +1,429 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1936" width="1400" height="1936">
+<title>城市楼宇逻辑上 GPU 的进度</title>
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+.c{font-family:Consolas,"Cascadia Mono","SF Mono",monospace;font-size:0.92em}
+.bg{fill:#fcfcfb}
+.h{font-size:22px;font-weight:bold;fill:#0b0b0b}
+.sub{font-size:13px;fill:#52514e}
+.lg{font-size:12.5px;fill:#52514e}
+.pt{font-size:16px;font-weight:bold;fill:#0b0b0b}
+.colh{font-size:12.5px;font-weight:bold;fill:#52514e}
+.st{font-size:13.5px;font-weight:bold;fill:#0b0b0b}
+.st2{font-size:11.5px;fill:#898781}
+.num{font-size:11.5px;font-weight:bold;fill:#52514e}
+.numc{fill:#fcfcfb;stroke:#c3c2b7;stroke-width:1.2}
+.nt{font-size:13px;font-weight:bold;fill:#0b0b0b}
+.nd{font-size:12px;fill:#3d3c39}
+.gt{font-size:13px;font-weight:bold;fill:#7a7973}
+.gd{font-size:12px;fill:#898781}
+.pnt{font-size:13px;font-weight:bold;fill:#0f766e}
+.note{font-size:12px;fill:#52514e}
+.tag-done{font-size:11.5px;font-weight:bold;fill:#0f766e}
+.tag-todo{font-size:11.5px;font-weight:bold;fill:#b45309}
+.tag-stay{font-size:11.5px;font-weight:bold;fill:#6b6a65}
+.tag2{font-size:11px;fill:#898781}
+.lane-cpu{fill:#f4f3ef}
+.lane-gpu{fill:#effaf7}
+.rule{stroke:#e8e7e1;stroke-width:1}
+.n-gpu{fill:url(#gpu-kernel-dot-bg);stroke:#0d9488;stroke-width:1.2}
+.n-todo{fill:url(#cpu-pending-hatch-bg);stroke:#d97706;stroke-width:1.2}
+.n-cpu{fill:#efeee9;stroke:#c3c2b7;stroke-width:1.2}
+.n-ghost{fill:#f7f7f5;stroke:#c3c2b7;stroke-width:1.2;stroke-dasharray:5 4}
+.n-plan{fill:#fcfcfb;stroke:#0d9488;stroke-width:1.2;stroke-dasharray:5 4}
+.chip{fill:#f5f3ff;stroke:#7c3aed;stroke-width:1.1;stroke-dasharray:4 3}
+.chipt{font-size:11.5px;fill:#5b21b6}
+.a-done{stroke:#0d9488;stroke-width:1.8;fill:none}
+.ah-done{fill:#0d9488}
+.a-todo{stroke:#d97706;stroke-width:1.8;fill:none;stroke-dasharray:6 4}
+.ah-todo{fill:#d97706}
+.mh{font-size:13px;font-weight:bold;fill:#0b0b0b}
+.mrow{font-size:13px;font-weight:bold;fill:#0b0b0b}
+.mrow2{font-size:11px;fill:#898781}
+.mc{font-size:12px;fill:#3d3c39}
+.mwarn{font-size:12px;fill:#b45309}
+.mnone{font-size:12px;fill:#a9a8a1}
+.mgrid{stroke:#e1e0d9;stroke-width:1}
+.mhead{fill:#f4f3ef}
+.box{fill:#fcfcfb;stroke:#c3c2b7;stroke-width:1.2}
+.box-dec{fill:#faf8ff;stroke:#7c3aed;stroke-width:1.2;stroke-dasharray:6 4}
+.bt{font-size:14px;font-weight:bold;fill:#0b0b0b}
+.bt-dec{font-size:14px;font-weight:bold;fill:#5b21b6}
+.bl{font-size:12.5px;fill:#3d3c39}
+.bn{font-size:12.5px;font-weight:bold;fill:#5b21b6}
+.foot{font-size:12px;fill:#6b6a65}
+@media (prefers-color-scheme: dark){
+.bg{fill:#1a1a19}
+.h,.pt,.st,.nt,.mh,.mrow,.bt{fill:#f0efec}
+.sub,.lg,.colh,.note,.num{fill:#c3c2b7}
+.st2,.tag2,.mrow2{fill:#8f8e88}
+.numc{fill:#1a1a19;stroke:#5d5c57}
+.nd,.mc,.bl{fill:#d6d5cf}
+.gt{fill:#a3a29c}
+.gd{fill:#8f8e88}
+.pnt,.tag-done{fill:#5eead4}
+.tag-todo,.mwarn{fill:#fbbf24}
+.tag-stay{fill:#a3a29c}
+.lane-cpu{fill:#20201e}
+.lane-gpu{fill:#152523}
+.rule{stroke:#2c2c2a}
+.n-gpu{stroke:#2dd4bf}
+.n-todo{stroke:#f59e0b}
+.n-cpu{fill:#262624;stroke:#6b6a65}
+.n-ghost{fill:#1e1e1d;stroke:#6b6a65}
+.n-plan{fill:#1a1a19;stroke:#2dd4bf}
+.chip{fill:#241f33;stroke:#a78bfa}
+.chipt,.bn,.bt-dec{fill:#ddd6fe}
+.a-done{stroke:#2dd4bf}
+.ah-done{fill:#2dd4bf}
+.a-todo{stroke:#f59e0b}
+.ah-todo{fill:#f59e0b}
+.mnone{fill:#6b6a65}
+.mgrid{stroke:#2c2c2a}
+.mhead{fill:#20201e}
+.box{fill:#1a1a19;stroke:#4a4944}
+.box-dec{fill:#1f1b2b;stroke:#a78bfa}
+.foot{fill:#a3a29c}
+.pg-b{fill:#123a36}
+.pg-d{fill:#2dd4bf;opacity:.331169}
+.pa-b{fill:#3a2a0c}
+.pa-d{fill:#f59e0b;opacity:.272727}
+}
+</style>
+<defs>
+<pattern id="gpu-kernel-dot-bg" patternUnits="userSpaceOnUse" width="12" height="12">
+  <rect class="pg-b" width="12" height="12" fill="#ccfbf1"/>
+  <circle class="pg-d" cx="3" cy="3" r="1.25" fill="#0d9488" opacity="0.267016"/>
+  <circle class="pg-d" cx="9" cy="9" r="1.25" fill="#0d9488" opacity="0.267016"/>
+</pattern>
+<pattern id="cpu-pending-hatch-bg" patternUnits="userSpaceOnUse" width="10" height="10" patternTransform="rotate(45)">
+  <rect class="pa-b" width="10" height="10" fill="#fef3c7"/>
+  <rect class="pa-d" x="0" y="0" width="10" height="2" fill="#d97706" opacity="0.264249"/>
+</pattern>
+</defs>
+<rect class="bg" width="1400" height="1936"/>
+<text class="h" x="40.0" y="44.0">城市楼宇逻辑上 GPU：现在到哪一步（2026-11-22）</text>
+<text class="sub" x="40.0" y="70.0">范围：路网批量楼、沿街楼带、手放楼、悬空体量；Tiny Glade 房子、墙、楼梯这轮不管（用户 11-18）。</text>
+<text class="sub" x="40.0" y="90.0">① 按一次编辑的先后列出批量楼的每个阶段，左边 CPU、右边 GPU、中间的箭头是迁移；② 三类楼逐项对照；③ 待拍板的与精简清单。</text>
+<rect class="n-gpu" x="40.0" y="104.0" width="26" height="16" rx="3"/>
+<text class="lg" x="74.0" y="117.0">已在 GPU</text>
+<rect class="n-ghost" x="153.8" y="104.0" width="26" height="16" rx="3"/>
+<text class="lg" x="187.8" y="117.0">原来的 CPU 做法（已删）</text>
+<rect class="n-todo" x="358.8" y="104.0" width="26" height="16" rx="3"/>
+<text class="lg" x="392.8" y="117.0">还在 CPU，计划要迁</text>
+<rect class="n-plan" x="535.0" y="104.0" width="26" height="16" rx="3"/>
+<text class="lg" x="569.0" y="117.0">计划的 GPU 做法</text>
+<rect class="n-cpu" x="690.0" y="104.0" width="26" height="16" rx="3"/>
+<text class="lg" x="724.0" y="117.0">留在 CPU（按设计或已收紧）</text>
+<rect class="chip" x="916.2" y="104.0" width="26" height="16" rx="8"/>
+<text class="lg" x="950.2" y="117.0">待定</text>
+<text class="pt" x="40.0" y="160.0">① 路网批量楼：一次编辑依次经过的阶段（拖一条路、涂一笔属性场）</text>
+<text class="colh" x="74.0" y="190.0">阶段</text>
+<text class="colh" x="400.0" y="190.0" text-anchor="middle">CPU（游戏线程）</text>
+<text class="colh" x="866.0" y="190.0" text-anchor="middle">GPU</text>
+<text class="colh" x="1076.0" y="190.0">实测 / 说明</text>
+<rect class="lane-cpu" x="206" y="200.0" width="388" height="1060.5" rx="8"/>
+<rect class="lane-gpu" x="672" y="200.0" width="388" height="1060.5" rx="8"/>
+<rect class="n-cpu" x="214" y="208.0" width="372" height="46.5" rx="6"/>
+<text class="nt" x="226.0" y="228.0">样条转换 <tspan class="c">BuildSnapshot</tspan></text>
+<text class="nd" x="226.0" y="244.5">吸附、交叉、切分、合并短段</text>
+<circle class="numc" cx="54" cy="223.0" r="11"/>
+<text class="num" x="54.0" y="227.0" text-anchor="middle">1</text>
+<text class="st" x="74.0" y="228.0">路</text>
+<text class="st2" x="74.0" y="245.0">输入</text>
+<text class="tag-stay" x="633.0" y="229.2" text-anchor="middle">裁决</text>
+<text class="tag2" x="633.0" y="245.2" text-anchor="middle">用户 11-18</text>
+<text class="note" x="1076.0" y="228.0">用户 11-18 定：拓扑属于上游输入，留 CPU</text>
+<text class="note" x="1076.0" y="244.5">拖路局部 3–5 ms；整网 326–364 ms</text>
+<line class="rule" x1="40" y1="262.5" x2="1360" y2="262.5"/>
+<rect class="n-ghost" x="214" y="270.5" width="372" height="63.0" rx="6"/>
+<text class="gt" x="226.0" y="290.5">原：逐格写 CPU 页</text>
+<text class="gd" x="226.0" y="307.0"><tspan class="c">Fill*</tspan>、<tspan class="c">PaintCell</tspan> 各写一份，</text>
+<text class="gd" x="226.0" y="323.5">每次改动整张重打包上传</text>
+<rect class="n-gpu" x="680" y="270.5" width="372" height="63.0" rx="6"/>
+<text class="nt" x="692.0" y="290.5">笔刷、框选直接写 GPU 页</text>
+<text class="nd" x="692.0" y="307.0"><tspan class="c">CSCityFieldGpu</tspan>；收笔回读一份，</text>
+<text class="nd" x="692.0" y="323.5">只给存盘和撤销用</text>
+<circle class="numc" cx="54" cy="285.5" r="11"/>
+<text class="num" x="54.0" y="289.5" text-anchor="middle">2</text>
+<text class="st" x="74.0" y="290.5">属性场笔刷</text>
+<text class="st2" x="74.0" y="307.5">输入</text>
+<line class="a-done" x1="590.0" y1="302.0" x2="668.0" y2="302.0"/>
+<path class="ah-done" d="M676.0 302.0 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="294.0" text-anchor="middle">G1</text>
+<text class="tag2" x="633.0" y="319.0" text-anchor="middle">11-19</text>
+<text class="note" x="1076.0" y="290.5">含原 B7（用户 11-18 定上 GPU）</text>
+<text class="note" x="1076.0" y="307.0">消掉审查 C07</text>
+<line class="rule" x1="40" y1="341.5" x2="1360" y2="341.5"/>
+<rect class="n-cpu" x="214" y="349.5" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="369.5">收改动、传改动盒</text>
+<text class="nd" x="226.0" y="386.0">新来的路采样、打包（每段 48 B）；</text>
+<text class="nd" x="226.0" y="402.5">改动盒 → 候选楼 tile 与其中的底稿地块</text>
+<circle class="numc" cx="54" cy="364.5" r="11"/>
+<text class="num" x="54.0" y="368.5" text-anchor="middle">3</text>
+<text class="st" x="74.0" y="369.5">改动</text>
+<text class="st2" x="74.0" y="386.5">→ 候选 tile</text>
+<text class="tag-stay" x="633.0" y="385.0" text-anchor="middle">按设计</text>
+<text class="note" x="1076.0" y="369.5">CPU 只接事件、传改动盒（用户 11-18）</text>
+<text class="note" x="1076.0" y="386.0">不算哈希、不比指纹</text>
+<line class="rule" x1="40" y1="420.5" x2="1360" y2="420.5"/>
+<rect class="n-cpu" x="214" y="428.5" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="448.5"><tspan class="c">LayoutLots</tspan> 整网排一次</text>
+<text class="nd" x="226.0" y="465.0">开局、开关 Batch Buildings、</text>
+<text class="nd" x="226.0" y="481.5">改地块设置时；编辑不重排</text>
+<rect class="n-gpu" x="680" y="428.5" width="372" height="46.5" rx="6"/>
+<text class="nt" x="692.0" y="448.5">底稿常驻显存</text>
+<text class="nd" x="692.0" y="465.0"><tspan class="c">FLotsGpu::SetBase</tspan>，编辑从不改它</text>
+<circle class="numc" cx="54" cy="443.5" r="11"/>
+<text class="num" x="54.0" y="447.5" text-anchor="middle">4</text>
+<text class="st" x="74.0" y="448.5">地块底稿</text>
+<text class="st2" x="74.0" y="465.5">开局、改设置时</text>
+<line class="a-done" x1="590.0" y1="451.8" x2="668.0" y2="451.8"/>
+<path class="ah-done" d="M676.0 451.8 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="443.8" text-anchor="middle">方案一</text>
+<text class="tag2" x="633.0" y="468.8" text-anchor="middle">上传一次</text>
+<text class="note" x="1076.0" y="448.5">测试场景排一次 20.5 ms</text>
+<rect class="chip" x="1076" y="452.0" width="204.4" height="19" rx="9.5"/>
+<text class="chipt" x="1084.0" y="465.5">待定 §6.10：Rebuild 要不要也重排</text>
+<line class="rule" x1="40" y1="499.5" x2="1360" y2="499.5"/>
+<rect class="n-ghost" x="214" y="507.5" width="372" height="63.0" rx="6"/>
+<text class="gt" x="226.0" y="527.5">原：每轮重排碰到的楼 tile</text>
+<text class="gd" x="226.0" y="544.0"><tspan class="c">LayoutLots</tspan>、<tspan class="c">LotSite</tspan>、<tspan class="c">SeatLot</tspan>、空地抽签；</text>
+<text class="gd" x="226.0" y="560.5">Palmsland 每轮 29–67 ms</text>
+<rect class="n-gpu" x="680" y="507.5" width="372" height="63.0" rx="6"/>
+<text class="nt" x="692.0" y="527.5"><tspan class="c">LotsDeriveCS</tspan> 只推导附近地块</text>
+<text class="nd" x="692.0" y="544.0">投射到路缘、被路切开、修回矩形或梯形；</text>
+<text class="nd" x="692.0" y="560.5">小路、台地每次现查（<tspan class="c">SiteLot</tspan> 的规则）</text>
+<circle class="numc" cx="54" cy="522.5" r="11"/>
+<text class="num" x="54.0" y="526.5" text-anchor="middle">5</text>
+<text class="st" x="74.0" y="527.5">地块推导</text>
+<line class="a-done" x1="590.0" y1="539.0" x2="668.0" y2="539.0"/>
+<path class="ah-done" d="M676.0 539.0 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="531.0" text-anchor="middle">C1</text>
+<text class="tag2" x="633.0" y="556.0" text-anchor="middle">11-20</text>
+<text class="note" x="1076.0" y="527.5">楼宇段每轮 20–27 → 0.5–1.3 ms</text>
+<text class="note" x="1076.0" y="544.0">（<tspan class="c">L_RoadTierMini</tspan>，11-19 → 11-20）</text>
+<text class="note" x="1076.0" y="560.5">GPU 每轮 0.72 ms；删路回到底稿</text>
+<line class="rule" x1="40" y1="578.5" x2="1360" y2="578.5"/>
+<rect class="n-ghost" x="214" y="586.5" width="372" height="63.0" rx="6"/>
+<text class="gt" x="226.0" y="606.5">原：CPU 上算指纹</text>
+<text class="gd" x="226.0" y="623.0">每个地块、悬空体量调 <tspan class="c">HashBox</tspan>；</text>
+<text class="gd" x="226.0" y="639.5">全部 10,118 个输入的指纹每轮重算</text>
+<rect class="n-gpu" x="680" y="586.5" width="372" height="63.0" rx="6"/>
+<text class="nt" x="692.0" y="606.5"><tspan class="c">LotsTilePrintCS</tspan> + G3 扫描</text>
+<text class="nd" x="692.0" y="623.0">每个楼 tile 两路指纹：地块、立面格；</text>
+<text class="nd" x="692.0" y="639.5">只回读脏 tile 表</text>
+<circle class="numc" cx="54" cy="601.5" r="11"/>
+<text class="num" x="54.0" y="605.5" text-anchor="middle">6</text>
+<text class="st" x="74.0" y="606.5">判脏</text>
+<line class="a-done" x1="590.0" y1="618.0" x2="668.0" y2="618.0"/>
+<path class="ah-done" d="M676.0 618.0 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="610.0" text-anchor="middle">C1 + G3</text>
+<text class="tag2" x="633.0" y="635.0" text-anchor="middle">11-20</text>
+<text class="note" x="1076.0" y="606.5">楼宇段的 <tspan class="c">HashBox</tspan> 已全删</text>
+<text class="note" x="1076.0" y="623.0">只涂风格、悬挑：地块不动，</text>
+<text class="note" x="1076.0" y="639.5">只重写立面</text>
+<line class="rule" x1="40" y1="657.5" x2="1360" y2="657.5"/>
+<rect class="n-cpu" x="214" y="665.5" width="372" height="46.5" rx="6"/>
+<text class="nt" x="226.0" y="685.5">落地后重建 <tspan class="c">TileLots</tspan></text>
+<text class="nd" x="226.0" y="702.0">每批最多 16 个 tile，近相机先</text>
+<circle class="numc" cx="54" cy="680.5" r="11"/>
+<text class="num" x="54.0" y="684.5" text-anchor="middle">7</text>
+<text class="st" x="74.0" y="685.5">交互数据</text>
+<text class="tag-stay" x="633.0" y="692.8" text-anchor="middle">按设计</text>
+<text class="note" x="1076.0" y="685.5">CPU 那份整份丢掉、按 GPU 结果</text>
+<text class="note" x="1076.0" y="702.0">重建，所以地块 ID 不用稳定</text>
+<line class="rule" x1="40" y1="720.0" x2="1360" y2="720.0"/>
+<rect class="n-todo" x="214" y="728.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="748.0"><tspan class="c">LayoutAirLots</tspan> 照旧在 CPU 排</text>
+<text class="nd" x="226.0" y="764.5">每个要写的 tile 都排；每个候选位</text>
+<text class="nd" x="226.0" y="781.0">扫所有路带和挡地块</text>
+<rect class="n-plan" x="680" y="728.0" width="372" height="63.0" rx="6"/>
+<text class="pnt" x="692.0" y="748.0">计划：候选位在 GPU 并行打分</text>
+<text class="nd" x="692.0" y="764.5">路带、挡地块进常驻输入和 tile 索引；</text>
+<text class="nd" x="692.0" y="781.0">重叠按附属件那套多轮互斥</text>
+<circle class="numc" cx="54" cy="743.0" r="11"/>
+<text class="num" x="54.0" y="747.0" text-anchor="middle">8</text>
+<text class="st" x="74.0" y="748.0">悬空体量</text>
+<line class="a-todo" x1="590.0" y1="759.5" x2="668.0" y2="759.5"/>
+<path class="ah-todo" d="M676.0 759.5 l-10 -5.5 v11 z"/>
+<text class="tag-todo" x="633.0" y="751.5" text-anchor="middle">C2</text>
+<text class="tag2" x="633.0" y="776.5" text-anchor="middle">待做</text>
+<text class="note" x="1076.0" y="748.0">全图近似平方（估）</text>
+<text class="note" x="1076.0" y="764.5">归房屋会话；消审查 A24、C16</text>
+<line class="rule" x1="40" y1="799.0" x2="1360" y2="799.0"/>
+<rect class="n-cpu" x="214" y="807.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="827.0"><tspan class="c">FindKitTables</tspan> 按修订号缓存</text>
+<text class="nd" x="226.0" y="843.5">kit、附属件、放置区域、网格改了才重算；</text>
+<text class="nd" x="226.0" y="860.0">附属件网格不阻塞加载</text>
+<circle class="numc" cx="54" cy="822.0" r="11"/>
+<text class="num" x="54.0" y="826.0" text-anchor="middle">9</text>
+<text class="st" x="74.0" y="827.0">kit 表</text>
+<text class="tag-stay" x="633.0" y="836.5" text-anchor="middle">已收紧</text>
+<text class="tag2" x="633.0" y="852.5" text-anchor="middle">A5 · 11-18</text>
+<text class="note" x="1076.0" y="827.0">原：每次构建算 1 + 风格 kit 数遍，</text>
+<text class="note" x="1076.0" y="843.5">每个 bank 再一遍</text>
+<text class="note" x="1076.0" y="860.0">消掉审查 A02、A13</text>
+<line class="rule" x1="40" y1="878.0" x2="1360" y2="878.0"/>
+<rect class="n-todo" x="214" y="886.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="906.0">每个 bank 各准备、上传一遍</text>
+<text class="nd" x="226.0" y="922.5">每个风格 kit 一遍：取整、线程前缀、</text>
+<text class="nd" x="226.0" y="939.0">包围盒循环、上传楼数据</text>
+<rect class="n-plan" x="680" y="886.0" width="372" height="63.0" rx="6"/>
+<text class="pnt" x="692.0" y="906.0">计划：楼数据只传一次</text>
+<text class="nd" x="692.0" y="922.5">取整、前缀用 GPU 前缀和；包围盒在</text>
+<text class="nd" x="692.0" y="939.0">计数 pass 里原子累计，随计数读回</text>
+<circle class="numc" cx="54" cy="901.0" r="11"/>
+<text class="num" x="54.0" y="905.0" text-anchor="middle">10</text>
+<text class="st" x="74.0" y="906.0">楼数据上传</text>
+<line class="a-todo" x1="590.0" y1="917.5" x2="668.0" y2="917.5"/>
+<path class="ah-todo" d="M676.0 917.5 l-10 -5.5 v11 z"/>
+<text class="tag-todo" x="633.0" y="909.5" text-anchor="middle">B6</text>
+<text class="tag2" x="633.0" y="934.5" text-anchor="middle">待做</text>
+<text class="note" x="1076.0" y="906.0">每次构建最多 16 个 tile × bank 数</text>
+<text class="note" x="1076.0" y="922.5">归房屋会话；消审查 A22、C28</text>
+<line class="rule" x1="40" y1="957.0" x2="1360" y2="957.0"/>
+<rect class="n-ghost" x="214" y="965.0" width="372" height="46.5" rx="6"/>
+<text class="gt" x="226.0" y="985.0">原：体量、开间布局在 CPU</text>
+<text class="gd" x="226.0" y="1001.5">用户 11-06 定「楼的逻辑尽量在 GPU」后搬走</text>
+<rect class="n-gpu" x="680" y="965.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="692.0" y="985.0"><tspan class="c">FacadeMassCS</tspan> 每栋一线程</text>
+<text class="nd" x="692.0" y="1001.5">画体量；按墙上的格子投一次风格，</text>
+<text class="nd" x="692.0" y="1018.0">整栋用一个 kit</text>
+<circle class="numc" cx="54" cy="980.0" r="11"/>
+<text class="num" x="54.0" y="984.0" text-anchor="middle">11</text>
+<text class="st" x="74.0" y="985.0">体量、风格投票</text>
+<line class="a-done" x1="590.0" y1="988.2" x2="668.0" y2="988.2"/>
+<path class="ah-done" d="M676.0 988.2 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="980.2" text-anchor="middle">11-06</text>
+<text class="tag2" x="633.0" y="1005.2" text-anchor="middle">11-12 投票</text>
+<text class="note" x="1076.0" y="985.0">现在每个 bank 各跑一遍，</text>
+<text class="note" x="1076.0" y="1001.5">B6 之后只跑一遍</text>
+<line class="rule" x1="40" y1="1036.0" x2="1360" y2="1036.0"/>
+<rect class="n-ghost" x="214" y="1044.0" width="372" height="46.5" rx="6"/>
+<text class="gt" x="226.0" y="1064.0">原：<tspan class="c">AssembleBlock</tspan> 在 CPU 拼</text>
+<text class="gd" x="226.0" y="1080.5">11-05 被 GPU 立面套件取代</text>
+<rect class="n-gpu" x="680" y="1044.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="692.0" y="1064.0"><tspan class="c">FacadeCellCS</tspan> 每开间一线程</text>
+<text class="nd" x="692.0" y="1080.5">计数 → 异步读回 → 写实例；附属件试放、</text>
+<text class="nd" x="692.0" y="1097.0">贴墙、多轮互斥；管道同一 pass 写</text>
+<circle class="numc" cx="54" cy="1059.0" r="11"/>
+<text class="num" x="54.0" y="1063.0" text-anchor="middle">12</text>
+<text class="st" x="74.0" y="1064.0">开间、附属件</text>
+<text class="st2" x="74.0" y="1081.0">含管道</text>
+<line class="a-done" x1="590.0" y1="1067.2" x2="668.0" y2="1067.2"/>
+<path class="ah-done" d="M676.0 1067.2 l-10 -5.5 v11 z"/>
+<text class="tag-done" x="633.0" y="1059.2" text-anchor="middle">11-05 起</text>
+<text class="note" x="1076.0" y="1064.0">附属件 11-12、管道 11-13 加入</text>
+<text class="note" x="1076.0" y="1080.5">不等渲染线程、不等 GPU；</text>
+<text class="note" x="1076.0" y="1097.0">旧的画到新的落地</text>
+<line class="rule" x1="40" y1="1115.0" x2="1360" y2="1115.0"/>
+<rect class="n-todo" x="214" y="1123.0" width="372" height="63.0" rx="6"/>
+<text class="nt" x="226.0" y="1143.0">按 tile × 槽位建组件</text>
+<text class="nd" x="226.0" y="1159.5">每 tick 拷计数；每 bank <tspan class="c">LandSlot</tspan> 53 次；</text>
+<text class="nd" x="226.0" y="1176.0">旧楼 tile 由 <tspan class="c">OldBuildingTiles</tspan> 手抄退役</text>
+<rect class="n-plan" x="680" y="1123.0" width="372" height="63.0" rx="6"/>
+<text class="pnt" x="692.0" y="1143.0">计划：实例源按 tile 分段</text>
+<text class="nd" x="692.0" y="1159.5">每个路网每个槽位一个组件，落地不再</text>
+<text class="nd" x="692.0" y="1176.0"><tspan class="c">NewObject</tspan>；旧 tile 并进 <tspan class="c">UCSTiledMeshSet</tspan></text>
+<circle class="numc" cx="54" cy="1138.0" r="11"/>
+<text class="num" x="54.0" y="1142.0" text-anchor="middle">13</text>
+<text class="st" x="74.0" y="1143.0">组件与落地</text>
+<line class="a-todo" x1="590.0" y1="1154.5" x2="668.0" y2="1154.5"/>
+<path class="ah-todo" d="M676.0 1154.5 l-10 -5.5 v11 z"/>
+<text class="tag-todo" x="633.0" y="1146.5" text-anchor="middle">C7</text>
+<text class="tag2" x="633.0" y="1171.5" text-anchor="middle">待做</text>
+<text class="note" x="1076.0" y="1143.0">A10 已收紧：容量分档、盒子取整，</text>
+<text class="note" x="1076.0" y="1159.5">重写多半只发通知</text>
+<text class="note" x="1076.0" y="1176.0">归房屋会话；消审查 C06、C12</text>
+<line class="rule" x1="40" y1="1194.0" x2="1360" y2="1194.0"/>
+<rect class="n-cpu" x="214" y="1202.0" width="372" height="46.5" rx="6"/>
+<text class="nt" x="226.0" y="1222.0">替身组件有事才 tick</text>
+<text class="nd" x="226.0" y="1238.5">原来每帧每个都 tick</text>
+<circle class="numc" cx="54" cy="1217.0" r="11"/>
+<text class="num" x="54.0" y="1221.0" text-anchor="middle">14</text>
+<text class="st" x="74.0" y="1222.0">Nanite 替身</text>
+<text class="tag-stay" x="633.0" y="1223.2" text-anchor="middle">已收紧</text>
+<text class="tag2" x="633.0" y="1239.2" text-anchor="middle">C6 · 11-20</text>
+<text class="note" x="1076.0" y="1222.0">Palmsland 约 5,770 次/帧、1.9 ms（11-17）</text>
+<text class="note" x="1076.0" y="1238.5"><tspan class="c">L_RoadTierMini</tspan>：114 → 2 个（11-20）</text>
+<text class="pt" x="40.0" y="1312.5">② 三类楼各走到哪</text>
+<rect class="mhead" x="40" y="1330.5" width="1320" height="32" rx="6"/>
+<text class="mh" x="200.0" y="1351.5">路网批量楼 <tspan class="c">ACSRoadNetworkActor</tspan></text>
+<text class="mh" x="590.7" y="1351.5">沿街楼带 <tspan class="c">ACSCityStreetActor</tspan></text>
+<text class="mh" x="981.3" y="1351.5">手放楼 <tspan class="c">ACSCityBuildingActor</tspan></text>
+<text class="mrow" x="48.0" y="1385.5">判脏</text>
+<rect class="n-gpu" x="200.0" y="1373.5" width="16" height="16" rx="3"/>
+<text class="mc" x="226.0" y="1385.5">G3 指纹表（C1，11-20）</text>
+<rect class="n-todo" x="590.7" y="1373.5" width="16" height="16" rx="3"/>
+<text class="mc" x="616.7" y="1385.5">CPU <tspan class="c">HashBox</tspan>（立面层）</text>
+<text class="mc" x="616.7" y="1402.0">归房屋会话，计划里没编号</text>
+<rect class="n-todo" x="981.3" y="1373.5" width="16" height="16" rx="3"/>
+<text class="mc" x="1007.3" y="1385.5">CPU <tspan class="c">HashBox</tspan>（立面层）</text>
+<text class="mc" x="1007.3" y="1402.0">归房屋会话，计划里没编号</text>
+<line class="mgrid" x1="40" y1="1419.5" x2="1360" y2="1419.5"/>
+<text class="mrow" x="48.0" y="1442.5">地块与落位</text>
+<rect class="n-gpu" x="200.0" y="1430.5" width="16" height="16" rx="3"/>
+<text class="mc" x="226.0" y="1442.5">底稿在 CPU 排一次；</text>
+<text class="mc" x="226.0" y="1459.0">编辑时 GPU 推导、落位</text>
+<rect class="n-todo" x="590.7" y="1430.5" width="16" height="16" rx="3"/>
+<text class="mc" x="616.7" y="1442.5">每轮 CPU <tspan class="c">LayoutLots</tspan> + <tspan class="c">SiteLot</tspan></text>
+<text class="mc" x="616.7" y="1459.0">C1 的楼带那半没做（审查 C08、C29）</text>
+<rect class="n-cpu" x="981.3" y="1430.5" width="16" height="16" rx="3"/>
+<text class="mc" x="1007.3" y="1442.5">位置归用户；<tspan class="c">FootprintSite</tspan> 只判不挪</text>
+<text class="mwarn" x="1007.3" y="1459.0">未做：只切批量地块、不当投射目标（§6.11）</text>
+<line class="mgrid" x1="40" y1="1476.5" x2="1360" y2="1476.5"/>
+<text class="mrow" x="48.0" y="1499.5">悬空体量</text>
+<rect class="n-todo" x="200.0" y="1487.5" width="16" height="16" rx="3"/>
+<text class="mc" x="226.0" y="1499.5">CPU <tspan class="c">LayoutAirLots</tspan>（C2）</text>
+<rect class="n-todo" x="590.7" y="1487.5" width="16" height="16" rx="3"/>
+<text class="mc" x="616.7" y="1499.5">CPU <tspan class="c">LayoutAirLots</tspan>（C2）</text>
+<text class="mnone" x="1007.3" y="1499.5">没有</text>
+<line class="mgrid" x1="40" y1="1517.0" x2="1360" y2="1517.0"/>
+<text class="mrow" x="48.0" y="1540.0">立面写入</text>
+<text class="mrow2" x="48.0" y="1557.0">含体量、附属件、管道</text>
+<rect class="n-gpu" x="200.0" y="1528.0" width="16" height="16" rx="3"/>
+<text class="mc" x="226.0" y="1540.0">同一套 <tspan class="c">WriteFacade</tspan>；</text>
+<text class="mc" x="226.0" y="1556.5">每个 bank 重复准备（B6）</text>
+<rect class="n-gpu" x="590.7" y="1528.0" width="16" height="16" rx="3"/>
+<text class="mc" x="616.7" y="1540.0">同一套 <tspan class="c">WriteFacade</tspan>；</text>
+<text class="mc" x="616.7" y="1556.5">A7：不再每次回读 64 B/栋</text>
+<rect class="n-gpu" x="981.3" y="1528.0" width="16" height="16" rx="3"/>
+<text class="mc" x="1007.3" y="1540.0">同一套 <tspan class="c">WriteFacade</tspan></text>
+<line class="mgrid" x1="40" y1="1574.0" x2="1360" y2="1574.0"/>
+<text class="mrow" x="48.0" y="1597.0">组件与落地</text>
+<rect class="n-todo" x="200.0" y="1585.0" width="16" height="16" rx="3"/>
+<text class="mc" x="226.0" y="1597.0">按 tile × 槽位建组件（C7）</text>
+<rect class="n-todo" x="590.7" y="1585.0" width="16" height="16" rx="3"/>
+<text class="mc" x="616.7" y="1597.0">自己一套组件（审查 C12 → C7）</text>
+<rect class="n-todo" x="981.3" y="1585.0" width="16" height="16" rx="3"/>
+<text class="mc" x="1007.3" y="1597.0">自己一套组件（审查 C12 → C7）</text>
+<line class="mgrid" x1="40" y1="1614.5" x2="1360" y2="1614.5"/>
+<line class="mgrid" x1="188.0" y1="1336.5" x2="188.0" y2="1614.5"/>
+<line class="mgrid" x1="578.7" y1="1336.5" x2="578.7" y2="1614.5"/>
+<line class="mgrid" x1="969.3" y1="1336.5" x2="969.3" y2="1614.5"/>
+<text class="pt" x="40.0" y="1666.5">③ 待拍板的、精简清单</text>
+<rect class="box-dec" x="40" y="1684.5" width="610" height="187.8" rx="8"/>
+<rect class="box" x="670" y="1684.5" width="690" height="187.8" rx="8"/>
+<text class="bt-dec" x="56.0" y="1710.5">待定（要用户拍板，与楼有关的 3 条）</text>
+<text class="bn" x="56.0" y="1739.5">1.</text>
+<text class="bl" x="74.0" y="1739.5">§6.10 底稿什么时候重排：Rebuild 按钮要不要也重排（补丁已备好）；</text>
+<text class="bl" x="74.0" y="1758.4">路挪开后地块最多往外长 40 m，要不要再设小一点</text>
+<text class="bn" x="56.0" y="1785.4">2.</text>
+<text class="bl" x="74.0" y="1785.4">§6.11 楼的密度、大小、高度、朝向四张图（一页四字节）要不要开工；</text>
+<text class="bl" x="74.0" y="1804.4">手放楼只切批量地块、不当投射目标（用户 11-20 定）随它一起做</text>
+<text class="bn" x="56.0" y="1831.4">3.</text>
+<text class="bl" x="74.0" y="1831.4">B18 <tspan class="c">DoorI</tspan> 里的 <tspan class="c">&amp;&amp; bFacade</tspan> 恒为真：本意是不是「有墙才放门」</text>
+<text class="bt" x="686.0" y="1710.5">精简清单 <tspan class="c">Docs/Review_HouseRedundancy.md</tspan>：还剩 64 条（11-18 后没更新）</text>
+<text class="bl" x="688.0" y="1739.5">•</text>
+<text class="bl" x="702.0" y="1739.5">迁 GPU 15 条：随 B6、C1、C2、C7 消掉。按现在的代码，A02、A13（A5）、</text>
+<text class="bl" x="702.0" y="1758.4">C07（G1）、C27（<tspan class="c">LayoutAfter</tspan>）已消掉；C02 的两份签名只剩楼带那份</text>
+<text class="bl" x="688.0" y="1785.4">•</text>
+<text class="bl" x="702.0" y="1785.4">GPU 上去重 18 条：先做 A03（槽数等常量由 C++ 下发）</text>
+<text class="bl" x="688.0" y="1812.4">•</text>
+<text class="bl" x="702.0" y="1812.4">CPU 零碎 30 条；要用户拍板 1 条（B18）</text>
+<text class="bl" x="688.0" y="1839.4">•</text>
+<text class="bl" x="702.0" y="1839.4">分工：B6、C2、C7 和楼带、手放楼的判脏归房屋会话（11-18 后离线）；</text>
+<text class="bl" x="702.0" y="1858.3">C1 由计划会话代做（11-20）</text>
+<text class="foot" x="40.0" y="1906.3">依据：<tspan class="c">CityEditGpu_Plan.md</tspan> 2.3、3.2–3.4 与第 5 节补测；源码头注释 <tspan class="c">CSCityLotsGpu.h</tspan>、<tspan class="c">CSCityFacade.h</tspan>、<tspan class="c">CSCityFieldGpu.h</tspan>、<tspan class="c">CSCityStreetActor.h</tspan>。</text>
+</svg>

@@ -1,0 +1,398 @@
+// The ground's inputs and the queries on them (CSCityGround.h): the tile, the roads' surfaces and outer edges, the plots, the field, the
+// map's levels (their edges and cells), and the paths with the stairs listed along them, as FCSCityGroundCommon binds them
+// (CSCityGroundGpuInputs.h); and GroundAt, the map's height at a point and how far it is from the roads, the plots and the levels' edges,
+// with GroundPathDist and what they are made of. Included by CSCityGround.usf; its passes, slots and gap styles stay there.
+#pragma once
+
+// As ACSCityFieldActor's cells.
+#define FIELD_CELL 400.0
+// As CSCity::TerraceCellCm.
+#define TERRACE_CELL 50.0
+#define TERRACE_NONE -1e9
+// The field's terrace pages as the GPU keeps them (CSCityTerraceGpu.h, CityEditGpu A1): 128 cells a side, a table entry with this bit a page
+// all one level (in its low 16 bits), else 1 + the page's slot in the pool, TERRACE_PAGE_SIZE levels a slot, two to a word.
+#define TERRACE_PAGE_UNIFORM 0x80000000u
+#define TERRACE_PAGE_SIZE 16384u
+// Within this of a terrace edge the edge says which side a point is on; further in, the cells.
+#define TERRACE_EDGE_REACH 75.0
+// A stair in the list: 4 float4s (GroundStairAt).
+#define STAIR_FLOAT4S 4u
+
+StructuredBuffer<float4> GroundSurfaces;       // 4 per quad of the roads' surfaces as their meshes lie: its corners round it (xyz, relative to the origin)
+StructuredBuffer<float4> GroundBorders;        // 2 per piece of their outer edges: its ends (xyz)
+uint GroundNumSurfaces;
+uint GroundNumBorders;
+StructuredBuffer<float4> GroundLots;           // 2 per plot: (middle xy, front xy), (half width, half depth, 0, 0): what stands there, which planters
+                                               // and carts keep clear of
+StructuredBuffer<uint> GroundFieldTable;       // as FacadeFieldTable
+StructuredBuffer<uint> GroundFieldPages;       // as FacadeFieldPages
+StructuredBuffer<float4> GroundTerraceEdges;   // 3 per edge: (a xy, b xy), (the edge before's direction, the edge after's; 0 where none), (top on the left, on the right, 0, 0)
+StructuredBuffer<uint> GroundTerraceTable;     // the field's terrace pages (GroundTerraceLevel): an entry a page of GroundTerracePages' box
+StructuredBuffer<uint> GroundTerracePool;      // their cells, a slot a page: levels, two to a word, row by row
+StructuredBuffer<float4> GroundPaths;          // 2 per piece: (a xy, b xy), (half width, 0, 0, 0)
+StructuredBuffer<float4> GroundStairs;         // STAIR_FLOAT4S per stair, as GroundStairCS lists them
+StructuredBuffer<uint> GroundStairCount;       // how many it listed
+uint GroundStairCapacity;
+uint GroundStairsOn;                           // 0 while they are being listed, and where there are no paths
+int4 GroundFieldBox;
+uint GroundFieldOn;
+int4 GroundTerraceWindow;                      // the cells the tile reads (world cells): the first, how many each way; past them none
+int4 GroundTerracePages;                       // the table's first page xy (world pages), how many pages each way
+float GroundTerraceStep;
+uint GroundTerraceOn;
+uint GroundNumTerraceEdges;
+uint GroundNumPaths;
+float4 GroundOrigin;                           // world position everything is relative to
+float4 GroundTile;                             // the tile's corner xy, its size, 0
+uint GroundNumX;
+uint GroundNumLots;
+
+uint GroundHash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+float GroundUnit(uint X)
+{
+	return float(GroundHash(X) >> 8) * (1.0 / 16777216.0);
+}
+
+bool GroundInTile(float2 P)
+{
+	return all(P >= GroundTile.xy) && all(P < GroundTile.xy + GroundTile.z);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The field.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The cell at a place in the table, or -1 outside any page.
+int GroundFieldIndex(int CellX, int CellY)
+{
+	if (GroundFieldOn == 0u) return -1;
+	const int PageX = (CellX >> 4) - GroundFieldBox.x;
+	const int PageY = (CellY >> 4) - GroundFieldBox.y;
+	if (PageX < 0 || PageY < 0 || PageX >= GroundFieldBox.z || PageY >= GroundFieldBox.w) return -1;
+	const uint Entry = GroundFieldTable[uint(PageY * GroundFieldBox.z + PageX)];
+	if (Entry == 0u) return -1;
+	return int((Entry - 1u) * 256u + uint((CellY & 15) * 16 + (CellX & 15)));
+}
+
+uint GroundFieldByte(int Index)
+{
+	return (GroundFieldPages[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Terraces and paths.
+// ---------------------------------------------------------------------------------------------------------------------
+
+bool GroundIsTerrace(float Top)
+{
+	return Top > TERRACE_NONE * 0.5;
+}
+
+// A terrace cell's level as the field's copy on the GPU has it (world cells; ACSCityFieldActor::TerraceAt): -32768 where none.
+int GroundTerraceLevel(int2 Cell)
+{
+	const int2 Page = (Cell >> 7) - GroundTerracePages.xy;
+	if (Page.x < 0 || Page.y < 0 || Page.x >= GroundTerracePages.z || Page.y >= GroundTerracePages.w) return -32768;
+	const uint Entry = GroundTerraceTable[uint(Page.y * GroundTerracePages.z + Page.x)];
+	if (Entry == 0u) return -32768;
+	uint Bits = Entry & 0xFFFFu;
+	if ((Entry & TERRACE_PAGE_UNIFORM) == 0u)
+	{
+		const uint I = (Entry - 1u) * TERRACE_PAGE_SIZE + uint(Cell.y & 127) * 128u + uint(Cell.x & 127);
+		Bits = (GroundTerracePool[I >> 1u] >> ((I & 1u) * 16u)) & 0xFFFFu;
+	}
+	return Bits >= 32768u ? int(Bits) - 65536 : int(Bits);
+}
+
+// The terrace's top at the cell under a point, within the cells the tile reads.
+float GroundTerraceCellTop(float2 P)
+{
+	if (GroundTerraceOn == 0u || GroundTerraceWindow.z <= 0) return TERRACE_NONE;
+	const int2 Cell = int2(floor((GroundOrigin.xy + P) / TERRACE_CELL));
+	const int2 C = Cell - GroundTerraceWindow.xy;
+	if (C.x < 0 || C.y < 0 || C.x >= GroundTerraceWindow.z || C.y >= GroundTerraceWindow.w) return TERRACE_NONE;
+	const int V = GroundTerraceLevel(Cell);
+	return V == -32768 ? TERRACE_NONE : float(V) * GroundTerraceStep;
+}
+
+// The terrace's top at a point (TERRACE_NONE: none), and how far it is from the nearest terrace edge. Near an edge the edge decides, by the side
+// of it the point is on; where the nearest point of it is a corner of its outline, by both edges there, as a polygon has it: inside the corner
+// where the point is on the inside of both edges at a corner that turns towards that side, of either at one that turns away (CSCityGround.h
+// 19.9). Further in, the cells.
+float GroundTerraceAt(float2 P, out float EdgeDist)
+{
+	EdgeDist = 1e9;
+	if (GroundTerraceOn == 0u) return TERRACE_NONE;
+	uint Best = 0xFFFFFFFFu;
+	float BestT = 0.0;
+	for (uint E = 0u; E < GroundNumTerraceEdges; E++)
+	{
+		const float4 AB = GroundTerraceEdges[E * 3u];
+		const float2 D = AB.zw - AB.xy;
+		const float T = saturate(dot(P - AB.xy, D) / max(dot(D, D), 1e-3));
+		const float Dist = length(P - (AB.xy + D * T));
+		if (Dist < EdgeDist)
+		{
+			EdgeDist = Dist;
+			Best = E;
+			BestT = T;
+		}
+	}
+	if (Best != 0xFFFFFFFFu && EdgeDist < TERRACE_EDGE_REACH)
+	{
+		const float4 AB = GroundTerraceEdges[Best * 3u];
+		const float4 Around = GroundTerraceEdges[Best * 3u + 1u];
+		const float4 Tops = GroundTerraceEdges[Best * 3u + 2u];
+		const float2 Dir = normalize(AB.zw - AB.xy);
+		const float2 Foot = AB.xy + (AB.zw - AB.xy) * BestT;
+		bool bLeft = Dir.x * (P.y - Foot.y) - Dir.y * (P.x - Foot.x) >= 0.0;
+		// At a corner of the outline, the edge before it or after it too.
+		const bool bBefore = BestT <= 0.0 && dot(Around.xy, Around.xy) > 0.5;
+		const bool bAfter = !bBefore && BestT >= 1.0 && dot(Around.zw, Around.zw) > 0.5;
+		if (bBefore || bAfter)
+		{
+			const float2 Other = bBefore ? Around.xy : Around.zw;
+			const bool bLeftOther = Other.x * (P.y - Foot.y) - Other.y * (P.x - Foot.x) >= 0.0;
+			// Walking the outline from the edge before the corner to the edge after it.
+			const float2 In = bBefore ? Other : Dir;
+			const float2 Out = bBefore ? Dir : Other;
+			bLeft = In.x * Out.y - In.y * Out.x >= 0.0 ? (bLeft && bLeftOther) : (bLeft || bLeftOther);
+		}
+		return bLeft ? Tops.x : Tops.y;
+	}
+	return GroundTerraceCellTop(P);
+}
+
+// Whether P is in the triangle A B C (either way round), and the height of its plane there.
+bool GroundInTriangle(float2 P, float3 A, float3 B, float3 C, out float Z)
+{
+	Z = 0.0;
+	const float2 V0 = B.xy - A.xy;
+	const float2 V1 = C.xy - A.xy;
+	const float2 V2 = P - A.xy;
+	const float Den = V0.x * V1.y - V1.x * V0.y;
+	if (abs(Den) < 1e-2) return false;
+	const float U = (V2.x * V1.y - V1.x * V2.y) / Den;
+	const float V = (V0.x * V2.y - V2.x * V0.y) / Den;
+	if (U < -1e-5 || V < -1e-5 || U + V > 1.0 + 1e-5) return false;
+	Z = A.z + U * (B.z - A.z) + V * (C.z - A.z);
+	return true;
+}
+
+// Where a point is to the roads as their meshes lie (CSCityGround.h): how far from their outer edges (negative under them), the edge's
+// height nearest, the way to the road (into it: from under it, away from that edge), and under one, the surface's height above it.
+struct FGroundRoadHit
+{
+	float Dist;
+	float EdgeZ;
+	float2 Toward;
+	bool bUnder;
+	float SurfaceZ;
+};
+
+FGroundRoadHit GroundRoadAt(float2 P)
+{
+	FGroundRoadHit Out;
+	Out.Dist = 1e9;
+	Out.EdgeZ = 0.0;
+	Out.Toward = float2(0.0, 1.0);
+	Out.bUnder = false;
+	Out.SurfaceZ = 0.0;
+	for (uint E = 0u; E < GroundNumBorders; E++)
+	{
+		const float3 A = GroundBorders[E * 2u].xyz;
+		const float3 B = GroundBorders[E * 2u + 1u].xyz;
+		const float2 AB = B.xy - A.xy;
+		const float T = saturate(dot(P - A.xy, AB) / max(dot(AB, AB), 1e-4));
+		const float2 Foot = A.xy + AB * T;
+		const float Dist = length(P - Foot);
+		if (Dist < Out.Dist)
+		{
+			Out.Dist = Dist;
+			Out.EdgeZ = lerp(A.z, B.z, T);
+			Out.Toward = Dist > 1e-3 ? (Foot - P) / Dist : float2(-AB.y, AB.x) / max(length(AB), 1e-3);
+		}
+	}
+	for (uint S = 0u; S < GroundNumSurfaces; S++)
+	{
+		const float3 C0 = GroundSurfaces[S * 4u].xyz;
+		const float3 C1 = GroundSurfaces[S * 4u + 1u].xyz;
+		const float3 C2 = GroundSurfaces[S * 4u + 2u].xyz;
+		const float3 C3 = GroundSurfaces[S * 4u + 3u].xyz;
+		float Z;
+		if (GroundInTriangle(P, C0, C1, C2, Z) || GroundInTriangle(P, C0, C2, C3, Z))
+		{
+			Out.bUnder = true;
+			Out.SurfaceZ = Z;
+			break;
+		}
+	}
+	if (Out.bUnder)
+	{
+		Out.Dist = -Out.Dist;
+		Out.Toward = -Out.Toward;
+	}
+	return Out;
+}
+
+// How far a point is from the roads' outer edges (negative under them).
+float GroundRoadDist(float2 P)
+{
+	return GroundRoadAt(P).Dist;
+}
+
+// Where between A and B the roads' outer edge is (A is off the roads and B under one, or the other way): found by halving the exact distance.
+float2 GroundOutlineCross(float2 A, float2 B)
+{
+	const bool bOffA = GroundRoadDist(A) > 0.0;
+	float Lo = 0.0;
+	float Hi = 1.0;
+	for (uint K = 0u; K < 12u; K++)
+	{
+		const float Mid = 0.5 * (Lo + Hi);
+		if ((GroundRoadDist(lerp(A, B, Mid)) > 0.0) == bOffA) Lo = Mid;
+		else Hi = Mid;
+	}
+	return lerp(A, B, 0.5 * (Lo + Hi));
+}
+
+// A stair GroundStairCS listed. Along Up from O (where the path's middle crosses the step) to Top is where its top end is, from there it goes
+// down along -Up. With bWell it is cut into the higher side: its well is from Near to Top along Up, HalfWidth either side of the path's middle,
+// its floor at Floor; CrossLeft and CrossRight are where the step crosses the well's two sides, along Up from O.
+struct FGroundStair
+{
+	float2 O;
+	float2 Up;
+	float HalfWidth;
+	float Near;
+	float Top;
+	float Floor;
+	float High;
+	float Low;
+	bool bWell;
+	uint Key;
+	float CrossLeft;
+	float CrossRight;
+};
+
+uint GroundNumStairs()
+{
+	return GroundStairsOn != 0u ? min(GroundStairCount[0], GroundStairCapacity) : 0u;
+}
+
+FGroundStair GroundStairAt(uint I)
+{
+	const float4 R0 = GroundStairs[I * STAIR_FLOAT4S];
+	const float4 R1 = GroundStairs[I * STAIR_FLOAT4S + 1u];
+	const float4 R2 = GroundStairs[I * STAIR_FLOAT4S + 2u];
+	const float4 R3 = GroundStairs[I * STAIR_FLOAT4S + 3u];
+	FGroundStair Out;
+	Out.O = R0.xy;
+	Out.Up = R0.zw;
+	Out.HalfWidth = R1.x;
+	Out.Near = R1.y;
+	Out.Top = R1.z;
+	Out.Floor = R1.w;
+	Out.High = R2.x;
+	Out.Low = R2.y;
+	Out.bWell = R2.z > 0.5;
+	Out.Key = uint(R2.w);
+	Out.CrossLeft = R3.x;
+	Out.CrossRight = R3.y;
+	return Out;
+}
+
+// A point in a well (and its floor there, the lowest where two meet); either way, how far it is from a well's walls (its sides and top end).
+bool GroundInWell(float2 P, inout float Floor, inout float WallDist)
+{
+	bool bIn = false;
+	const uint Count = GroundNumStairs();
+	for (uint S = 0u; S < Count; S++)
+	{
+		const FGroundStair W = GroundStairAt(S);
+		if (!W.bWell) continue;
+		const float2 D = P - W.O;
+		const float Along = dot(D, W.Up);
+		const float Across = abs(dot(D, float2(-W.Up.y, W.Up.x)));
+		const float ToSides = length(float2(Across - W.HalfWidth, max(max(W.Near - Along, Along - W.Top), 0.0)));
+		const float ToEnd = length(float2(Along - W.Top, max(Across - W.HalfWidth, 0.0)));
+		WallDist = min(WallDist, min(ToSides, ToEnd));
+		if (Along < W.Near || Along > W.Top || Across > W.HalfWidth) continue;
+		Floor = bIn ? min(Floor, W.Floor) : W.Floor;
+		bIn = true;
+	}
+	return bIn;
+}
+
+// How far a point is from the nearest path's side (negative on it).
+float GroundPathDist(float2 P)
+{
+	float Best = 1e9;
+	for (uint I = 0u; I < GroundNumPaths; I++)
+	{
+		const float4 AB = GroundPaths[I * 2u];
+		const float2 D = AB.zw - AB.xy;
+		const float T = saturate(dot(P - AB.xy, D) / max(dot(D, D), 1e-3));
+		Best = min(Best, length(P - (AB.xy + D * T)) - GroundPaths[I * 2u + 1u].x);
+	}
+	return Best;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The height.
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct FGroundPoint
+{
+	float Height;       // the ground's height: the map's here (its level's top), in a stair's well its floor; 0 where the map has none
+	bool bGround;       // the map has ground here
+	float RoadDist;     // to the roads' outer edge (negative under one)
+	float2 ToRoad;      // the way to the nearest road
+	float RoadEdge;     // the height of that road's edge, nearest
+	float PlotDist;     // to the nearest thing standing (negative on it)
+	float TerraceEdge;  // to the nearest edge of the map's levels, or a well's wall
+};
+
+// How far a point is from a plot (negative in it).
+float GroundLotDist(uint L, float2 P)
+{
+	const float4 L0 = GroundLots[L * 2u];
+	const float4 L1 = GroundLots[L * 2u + 1u];
+	const float2 AxisX = float2(L0.w, -L0.z);
+	const float2 Local = float2(dot(P - L0.xy, AxisX), dot(P - L0.xy, L0.zw));
+	const float2 Q = abs(Local) - L1.xy;
+	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
+}
+
+// The ground at a point (CSCityGround.h): the user's height map and nothing else, each cell an absolute height (its level's top); with
+// bWells the stairs' wells cut in it. The roads only say where the ground is cut (GroundEmitCuts) and how high their edge stands beside it
+// (GroundOutlineWall).
+FGroundPoint GroundAt(float2 P, bool bWells)
+{
+	FGroundPoint Out;
+	const FGroundRoadHit Road = GroundRoadAt(P);
+	Out.RoadDist = Road.Dist;
+	Out.ToRoad = Road.Toward;
+	Out.RoadEdge = Road.EdgeZ;
+	Out.PlotDist = 1e9;
+	for (uint L = 0u; L < GroundNumLots; L++) Out.PlotDist = min(Out.PlotDist, GroundLotDist(L, P));
+	Out.TerraceEdge = 1e9;
+	float Top = GroundTerraceAt(P, Out.TerraceEdge);
+	if (bWells)
+	{
+		float Floor = 0.0;
+		if (GroundInWell(P, Floor, Out.TerraceEdge)) Top = Floor;
+	}
+	Out.bGround = GroundIsTerrace(Top);
+	Out.Height = Out.bGround ? Top : 0.0;
+	return Out;
+}

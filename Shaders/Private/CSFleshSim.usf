@@ -1,0 +1,1275 @@
+// GPU 肉块：VBD（Vertex Block Descent，Chen 2024）四面体求解 + 全局接触域（Docs/GpuFleshSim_Survey.md「推荐方案」）。
+//
+// 每帧一张图：
+//   for s in Substeps:
+//     if 有接触 && s % DetectEvery == 0:     在 x_t（本 substep 开始时，无相交）上检测：
+//       Clear(GridCounts, TVCounts)
+//       BinTrianglesCS      1 线程/表面三角   三角的 AABB 落进哈希格
+//       DetectCS            1 线程/表面槽     查 27 格：最近距离 → MinDistBits；近的三角 → VTList（升序）与 TVList
+//       SortTVCS            1 线程/表面三角   TVList 按粒子号升序：求和顺序与检测时的调度无关
+//       BoundsCS            1 线程/粒子       位移上界 = BoundScale × 最近距离；DetectPositions = x_t
+//     PredictCS             1 线程/粒子       记 x_t、惯性目标 y、自适应初值（截断到上界）；
+//                                             运动学点（骨）与睡着的粒子直接摆到动画位置
+//     for it in Iterations:
+//       Copy(ContactSnapshot ← Positions)     有接触时：接触对里「别人的」那一侧读它
+//       for c in Colors（对称时奇数次迭代倒着走）:
+//         SolveCS           1 线程/本色粒子   Σ四面体 + 惯性 + 阻尼 + 地面 / 墙 + 抓手胶囊 + 拉回弹簧 + 接触
+//                                             → 3×3 牛顿步 → 截断 → 写回；睡着的粒子直接返回
+//                                             最后一次迭代顺手写出本顶点允许的力（动量校正用）
+//     MomentumReduceCS      1 线程组/肉体     动量、角动量、允许的冲量、惯量归约 → 每块的 ΔV、Δω（被骨头钉着的块不校正）
+//     UpdateVelocityCS      1 线程/粒子       v = (x − x_t)/h + ΔV + Δω × (x − c)，记沿重力的加速度比；
+//                                             运动学点与睡着的粒子得到动画速度
+//   AccumulateNormalsCS     1 线程/渲染三角   嵌入位置 → 角度加权面法线（定点原子累加）
+//   FinalizeNormalsCS       1 线程/渲染顶点   归一化，清零累加器
+//   WriteBackCS             1 线程/渲染顶点   嵌入位置 + 旋转后的切线基写回 UCSMesh 的常驻流
+//
+// 单位：cm、kg、s。μ、λ 是 kg/(cm·s²)（= Pa × 0.01），接触刚度是 kg/s²（= N/m）。
+// 粒子位置一律在 sim 空间（相对 SimOrigin），只有 WriteBack 加回原点。
+// 共用常量在 CSFleshLayout.ush，与 C++ 同一份。
+
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"   // GetUnWrappedDispatchThreadId
+#include "/Plugin/PCGPlugins/Shaders/Private/CSFleshLayout.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSPackedVertex.ush"
+
+#ifndef THREADGROUPSIZE_X
+#define THREADGROUPSIZE_X 64
+#endif
+
+// --- 粒子域（sim 空间，setup 时按颜色重排：同色连续）--------------------------------
+RWStructuredBuffer<float4> RW_Positions;        // xyz 位置，w = InvMass（0 = 运动学点，不解）
+RWStructuredBuffer<float4> RW_PrevPositions;    // xyz = 本 substep 开始时的位置 x_t
+RWStructuredBuffer<float4> RW_InertiaTargets;   // xyz = 惯性目标 y = x_t + h·v + h²·g
+RWStructuredBuffer<float4> RW_Velocities;       // xyz 速度，w = 上一步沿重力的加速度比（自适应初值用）
+RWStructuredBuffer<float4> RW_DetectPositions;  // xyz = 上次检测时的位置，w = 位移上界
+RWStructuredBuffer<uint>   RW_MinDistBits;      // 检测期间到别人的图元的最近距离（float 位，InterlockedMin）
+StructuredBuffer<float4>   Positions;
+StructuredBuffer<float4>   PrevPositions;
+StructuredBuffer<float4>   InertiaTargets;
+StructuredBuffer<float4>   Velocities;
+StructuredBuffer<float4>   DetectPositions;
+StructuredBuffer<float4>   ContactSnapshot;     // 本次迭代开始时的位置
+StructuredBuffer<uint>     ParticleSurfSlot;    // 表面槽号；CS_FLESH_NOT_SURFACE = 内部粒子
+StructuredBuffer<uint>     ParticleBody;        // 肉体号
+
+// --- 动量校正 --------------------------------------------------------------------
+StructuredBuffer<uint>     BodyParticleOffsets; // CSR：肉体 → 粒子表
+StructuredBuffer<uint>     BodyParticles;
+RWStructuredBuffer<float4> RW_AllowedForces;    // xyz = 最后一次迭代里本顶点「允许」的力：重力 + 外力（线性化到落脚点）+ 截断约束力
+StructuredBuffer<float4>   AllowedForces;
+RWStructuredBuffer<float4> RW_BodyCorrections;  // 3 个 float4 / 肉体：(ΔV, 0)、(Δω, 0)、(质心, 0)
+StructuredBuffer<float4>   BodyCorrections;
+
+// --- 拓扑域（setup 上传，只读）------------------------------------------------------
+StructuredBuffer<uint4>    Tets;                // 4 个粒子号，正向（det(Dm) > 0）
+StructuredBuffer<float4>   TetRest;             // 3 个 float4 / 四面体：Dm⁻¹ 的三行；[0].w = rest 体积，[1].w = asfloat(材料号)
+StructuredBuffer<uint>     VertexTetOffsets;    // CSR：粒子 → [Offsets[i], Offsets[i + 1])
+StructuredBuffer<uint>     VertexTetEntries;    // (四面体号 << 2) | 本粒子在四面体里的角号
+StructuredBuffer<float4>   Materials;           // (μ, λ, 阻尼 kd（秒）, 0)，每帧上传
+
+// --- 表面与接触域 ----------------------------------------------------------------
+StructuredBuffer<uint2>    SurfVerts;           // 表面槽 → (粒子号, 肉体号)
+StructuredBuffer<uint4>    SurfTris;            // (a, b, c, 肉体号)：cross(b − a, c − a) 朝外
+StructuredBuffer<uint>     VertexTriOffsets;    // CSR：表面槽 → 相邻表面三角
+StructuredBuffer<uint>     VertexTriEntries;
+RWStructuredBuffer<uint>   RW_GridCounts;       // 哈希桶 → 放进来的三角数（可能超过槽数）
+RWStructuredBuffer<uint>   RW_GridEntries;      // CS_FLESH_BUCKET_SLOTS / 桶
+StructuredBuffer<uint>     GridCounts;
+StructuredBuffer<uint>     GridEntries;
+RWStructuredBuffer<uint>   RW_VTCounts;         // 表面槽 → 作为「点」的接触数
+RWStructuredBuffer<uint>   RW_VTList;           // CS_FLESH_MAX_VT / 表面槽：三角号，升序
+RWStructuredBuffer<uint>   RW_TVCounts;         // 表面三角 → 作为「三角」的接触数（原子计数，可能超过容量）
+RWStructuredBuffer<uint>   RW_TVList;           // CS_FLESH_MAX_TV / 表面三角：粒子号，SortTVCS 之后升序
+StructuredBuffer<uint>     VTCounts;
+StructuredBuffer<uint>     VTList;
+StructuredBuffer<uint>     TVCounts;
+StructuredBuffer<uint>     TVList;
+RWStructuredBuffer<uint>   RW_Status;           // CS_FLESH_STATUS_UINTS
+
+// --- 渲染映射与网格常驻流 ----------------------------------------------------------
+StructuredBuffer<uint4>    EmbedIndices;        // 渲染顶点 → 4 个粒子号
+StructuredBuffer<float4>   EmbedWeights;        // 对应的重心权重
+StructuredBuffer<uint>     RenderTriangles;     // 3 渲染顶点号 / 三角（引擎绕序：cross(C − A, B − A) 朝外）
+RWStructuredBuffer<int>    RW_NormalAccum;      // 3 int / 渲染顶点：定点法线和
+RWStructuredBuffer<float4> RW_RenderNormals;
+StructuredBuffer<float4>   RenderNormals;
+StructuredBuffer<float4>   RestNormals;         // setup 时同一套 pass 算出的 rest 法线
+StructuredBuffer<uint>     RestTangents;        // 2 uint / 渲染顶点：setup 时网格切线流的原样拷贝（含副切线符号）
+RWBuffer<float>            RW_MeshPositions;    // UCSMesh Position 流：3 float / 顶点，世界空间
+RWBuffer<uint>             RW_MeshTangents;     // UCSMesh TangentBasis 流：2 packed 8888 / 顶点
+
+uint NumParticles;
+uint NumSurfVerts;
+uint NumSurfTris;
+uint NumRenderVertices;
+uint NumRenderTriangles;
+uint ColorOffset;          // 本次派发的颜色在粒子数组里的起点
+uint ColorCount;
+
+uint NumBuckets;           // 2 的幂
+float InvCellSize;
+float QueryRadius;         // 这么远以内的别人的三角才算「附近」；也是孤立顶点的上界基准
+float RecordRadius;        // 记进接触表的距离
+float CornerRadius;        // 比这近的点-三角对才去收紧三角三个角的上界（见 DetectCS）
+float BoundScale;          // 位移上界 = BoundScale × 最近距离（< 0.5 才保证两次检测之间不穿）
+float MinBound;            // 上界下限：贴死的顶点也留一点点挪动的余地
+
+float SubstepDt;
+float InvSubstepDt;
+float InvSubstepDtSq;
+float3 Gravity;
+float MaxSpeed;
+uint bTruncate;
+uint bConserveMomentum;
+uint bRecordAllowed;     // SolveCS 的最后一次迭代：把本顶点允许的力写进 RW_AllowedForces
+
+StructuredBuffer<float4> Planes;   // 解析平面（地面、墙，sim 空间）：(朝里的单位法线 n, d)，肉块待在 n·x ≥ d 那一侧
+uint NumPlanes;
+float GroundStiffness;    // 地面与墙共用
+float GroundFriction;
+
+uint bContacts;
+float ContactRadius;       // 接触厚度：距离小于它就开始推
+float ContactStiffness;
+float Friction;
+float FrictionEpsilon;     // 静摩擦到动摩擦的滑移阈值（cm）= 速度阈值 × h
+float MaxPenetration;      // 面背后多深以内还算接触；更深的交给以后的「救回」
+
+float3 SimOrigin;
+
+// --- 动画、局部模拟（醒睡）、抓手 -------------------------------------------------
+StructuredBuffer<float4> RestPositions;    // xyz = rest 位置（sim 空间）：动画目标 = BodyAnim · rest
+StructuredBuffer<float4> BodyAnim;         // CS_FLESH_BODY_ANIM_FLOAT4S / 肉体：帧首、帧末的 3×4 仿射行（sim → sim）
+StructuredBuffer<uint>   BodyFlags;        // CS_FLESH_BODY_*
+StructuredBuffer<uint>   ParticleRegions;  // 主区域 | 次区域 << 8 | 次区域的混合比例（0–255）<< 16
+StructuredBuffer<float2> RegionWeights;    // 每区域 (帧首, 帧末) 的醒睡权重：0 = 睡（跟动画走、不解），1 = 全醒
+StructuredBuffer<float4> Capsules;         // CS_FLESH_CAPSULE_FLOAT4S / 个：帧首 (A, 半径)(B, 0)、帧末 (A, 半径)(B, 0)
+uint NumCapsules;
+float3 CapsuleBoundsMin;   // 整只手（帧首、帧末）的包围盒外扩最大半径 + 两倍最长 rest 表面边：盒外的粒子连相邻三角都够不着胶囊
+float3 CapsuleBoundsMax;
+float CapsuleStiffness;
+float CapsuleFriction;
+float AnimAlpha0;          // 本 substep 开始、结束在帧内的位置 [0, 1]：动画、醒睡权重、胶囊都按它插值
+float AnimAlpha1;
+uint bDrive;               // 有醒睡权重：睡着的粒子摆到动画上，醒着的被拉回弹簧拉向动画
+float DriveLogOmegaSleep;  // ln(2π·DriveSleepFrequency)
+float DriveLogOmegaAwake;  // ln(2π·DriveAwakeFrequency)
+float DriveAwakeDampingRatio;
+
+static const float3x3 CSFlesh_Identity = float3x3(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+
+// -----------------------------------------------------------------------------
+// 小工具
+// -----------------------------------------------------------------------------
+
+bool CSFlesh_IsFinite(float3 V)
+{
+	return all(abs(V) < 1e30f);   // NaN 的比较恒假
+}
+
+// 宽相用：太远的坐标换格号会溢出 int，当成坏点跳过。
+bool CSFlesh_IsInRange(float3 V)
+{
+	return all(abs(V) < 1e7f);
+}
+
+float3 CSFlesh_SafeNormalize(float3 V, float3 Fallback)
+{
+	const float LenSq = dot(V, V);
+	return LenSq > 1e-20f ? V * rsqrt(LenSq) : Fallback;
+}
+
+float3x3 CSFlesh_Outer(float3 A, float3 B)
+{
+	return float3x3(A.x * B, A.y * B, A.z * B);
+}
+
+int3 CSFlesh_Cell(float3 P)
+{
+	return int3(floor(P * InvCellSize));
+}
+
+uint CSFlesh_Bucket(int3 Cell)
+{
+	return ((uint(Cell.x) * 73856093u) ^ (uint(Cell.y) * 19349663u) ^ (uint(Cell.z) * 83492791u)) & (NumBuckets - 1u);
+}
+
+// 对称矩阵 H·X = B：伴随矩阵求逆（行的叉积就是逆的列）。奇异或结果非有限时返回 false。
+bool CSFlesh_Solve3x3(float3x3 H, float3 B, out float3 X)
+{
+	const float3 R0 = H[0];
+	const float3 R1 = H[1];
+	const float3 R2 = H[2];
+	const float3 C0 = cross(R1, R2);
+	const float3 C1 = cross(R2, R0);
+	const float3 C2 = cross(R0, R1);
+	const float Det = dot(R0, C0);
+	const float Scale = abs(R0.x) + abs(R1.y) + abs(R2.z);
+	X = float3(0.0f, 0.0f, 0.0f);
+	if (!(abs(Det) > 1e-12f * Scale * Scale * Scale)) return false;
+	X = (C0 * B.x + C1 * B.y + C2 * B.z) / Det;
+	return CSFlesh_IsFinite(X);
+}
+
+// 截断：本粒子离上次检测时的位置不超过它的上界（各向同性，OGC 的保守做法）。
+float3 CSFlesh_Truncate(uint I, float3 X)
+{
+	const float4 D = DetectPositions[I];
+	const float3 Disp = X - D.xyz;
+	const float LenSq = dot(Disp, Disp);
+	if (LenSq > D.w * D.w) return D.xyz + Disp * (D.w * rsqrt(LenSq));
+	return X;
+}
+
+// 点到三角的最近点的重心坐标（Ericson 的区域法）。落在边 / 顶点区域时对应分量是精确的 0，
+// 接触按此判断最近特征是面、边还是顶点。退化三角返回顶点 A。
+float3 CSFlesh_ClosestBary(float3 P, float3 A, float3 B, float3 C)
+{
+	const float3 AB = B - A;
+	const float3 AC = C - A;
+	const float3 AP = P - A;
+	const float D1 = dot(AB, AP);
+	const float D2 = dot(AC, AP);
+	if (D1 <= 0.0f && D2 <= 0.0f) return float3(1.0f, 0.0f, 0.0f);
+
+	const float3 BP = P - B;
+	const float D3 = dot(AB, BP);
+	const float D4 = dot(AC, BP);
+	if (D3 >= 0.0f && D4 <= D3) return float3(0.0f, 1.0f, 0.0f);
+
+	const float VC = D1 * D4 - D3 * D2;
+	if (VC <= 0.0f && D1 >= 0.0f && D3 <= 0.0f)
+	{
+		const float V = D1 / (D1 - D3);
+		return float3(1.0f - V, V, 0.0f);
+	}
+
+	const float3 CP = P - C;
+	const float D5 = dot(AB, CP);
+	const float D6 = dot(AC, CP);
+	if (D6 >= 0.0f && D5 <= D6) return float3(0.0f, 0.0f, 1.0f);
+
+	const float VB = D5 * D2 - D1 * D6;
+	if (VB <= 0.0f && D2 >= 0.0f && D6 <= 0.0f)
+	{
+		const float W = D2 / (D2 - D6);
+		return float3(1.0f - W, 0.0f, W);
+	}
+
+	const float VA = D3 * D6 - D5 * D4;
+	if (VA <= 0.0f && (D4 - D3) >= 0.0f && (D5 - D6) >= 0.0f)
+	{
+		const float W = (D4 - D3) / ((D4 - D3) + (D5 - D6));
+		return float3(0.0f, 1.0f - W, W);
+	}
+
+	const float Sum = VA + VB + VC;
+	if (!(Sum > 1e-30f)) return float3(1.0f, 0.0f, 0.0f);
+	const float V = VB / Sum;
+	const float W = VC / Sum;
+	return float3(1.0f - V - W, V, W);
+}
+
+// 表面粒子挂着几个表面三角（顶点特征被几个三角共享）。
+float CSFlesh_Valence(uint Particle)
+{
+	const uint Slot = ParticleSurfSlot[Particle];
+	if (Slot == CS_FLESH_NOT_SURFACE) return 1.0f;
+	return float(max(VertexTriOffsets[Slot + 1] - VertexTriOffsets[Slot], 1u));
+}
+
+// 点 P 对三角 (A, B, C) 的接触。返回 false = 不接触。
+//   Depth  = ContactRadius − 距离（> 0）
+//   N      = 把点推开的方向：最近点在面内部时是面法线，在边 / 顶点上时是「最近点 → 点」（offset 几何的法线）
+//   Bary   = 三角上最近点的重心坐标
+//   Weight = 最近特征被几个三角共享的倒数（面 1、边 1/2、顶点 1/价数）：同一个特征在相邻三角里各算一次，合起来正好一份
+// 点在面背后时只认「最近点在面内部、深度不超过 MaxPenetration」的情形；背后的边 / 顶点交给相邻的面去管。
+bool CSFlesh_EvalContact(float3 P, float3 A, float3 B, float3 C, uint3 Corners,
+	out float3 N, out float Depth, out float3 Bary, out float Weight)
+{
+	N = float3(0.0f, 0.0f, 1.0f);
+	Depth = 0.0f;
+	Weight = 0.0f;
+	Bary = CSFlesh_ClosestBary(P, A, B, C);
+
+	const float3 FaceRaw = cross(B - A, C - A);
+	const float FaceLenSq = dot(FaceRaw, FaceRaw);
+	if (!(FaceLenSq > 1e-16f)) return false;
+	const float3 Face = FaceRaw * rsqrt(FaceLenSq);
+
+	const float3 D = P - (Bary.x * A + Bary.y * B + Bary.z * C);
+	const float Side = dot(D, Face);
+	const uint Zeros = uint(Bary.x == 0.0f) + uint(Bary.y == 0.0f) + uint(Bary.z == 0.0f);
+	float Dist;
+	if (Side >= 0.0f)
+	{
+		Dist = length(D);
+		N = Dist > 1e-6f ? D / Dist : Face;
+	}
+	else
+	{
+		if (Zeros != 0u) return false;
+		Dist = Side;
+		N = Face;
+		if (Dist < -MaxPenetration) return false;
+	}
+	if (!(Dist < ContactRadius)) return false;
+
+	Depth = ContactRadius - Dist;
+	if (Zeros == 0u) Weight = 1.0f;
+	else if (Zeros == 1u) Weight = 0.5f;
+	else Weight = 1.0f / CSFlesh_Valence(Bary.x > 0.0f ? Corners.x : (Bary.y > 0.0f ? Corners.y : Corners.z));
+	return true;
+}
+
+// IPC 的平滑 Coulomb 摩擦（VBD §3.7）：f = −S·u_T，Hessian ≈ S·(I − nnᵀ)。
+// S = μ·λ·f1(y)/y，f1(y) = 2y/ε − y²/ε²（y < ε），否则 1。λ = 法向力大小，y = 切向滑移长度。
+float CSFlesh_FrictionScale(float Mu, float NormalForce, float Slip)
+{
+	if (!(Mu > 0.0f) || !(NormalForce > 0.0f)) return 0.0f;
+	const float Eps = max(FrictionEpsilon, 1e-6f);
+	if (Slip > Eps) return Mu * NormalForce / Slip;
+	return Mu * NormalForce * (2.0f / Eps - Slip / (Eps * Eps));
+}
+
+// 胶囊接触的单侧权重：接触只许把体表往体内推。c = 推的方向 N 与体表朝外法线的夹角余弦：c ≤ −0.2 全算，c ≥ 0.3 不算，
+// 中间 smoothstep。肉翻到指头外侧（c > 0：胶囊陷在体表底下）时既不推也不拖 —— 否则指头一撤就把它兜出来，皮肤绷着包住
+// 指头、张力把肉压在指头上，摩擦就一路拽着走（2026-11-16 Human 抓握松手后肉被带出 3–10 cm，关掉摩擦几乎为 0）。
+float CSFlesh_CapsuleOneSided(float3 N, float3 SurfaceNormal)
+{
+	const float T = saturate((0.3f - dot(N, SurfaceNormal)) * 2.0f);
+	return T * T * (3.0f - 2.0f * T);
+}
+
+// 一个接触点 P（上一 substep 末在 Pt）对一根胶囊（本 substep 末的轴段 SegA–SegB、开始时的 SegAt–SegBt）：
+// 能量 Weight·k/2·(r − d)²，摩擦按相对胶囊表面（轴上同一参数点）的滑移。接触点的力按 Share（本粒子在点里的重心权重）
+// 分给本粒子、Hessian 乘 Share²；Hessian 只留法向项（曲率项不定，丢掉 = 投影牛顿）。bHasNormal 时按体表法线取单侧权重。
+void CSFlesh_CapsulePoint(float3 P, float3 Pt, float3 SegA, float3 SegB, float3 SegAt, float3 SegBt, float Radius,
+	float3 SurfaceNormal, bool bHasNormal, float Weight, float Share, inout float3 Force, inout float3x3 H)
+{
+	const float3 Axis = SegB - SegA;
+	const float S01 = saturate(dot(P - SegA, Axis) / max(dot(Axis, Axis), 1e-8f));
+	const float3 Q = SegA + S01 * Axis;
+	const float3 D = P - Q;
+	const float Dist = length(D);
+	if (!(Dist < Radius)) return;
+	const float3 N = Dist > 1e-5f ? D / Dist : (bHasNormal ? -SurfaceNormal : CSFlesh_SafeNormalize(P - Pt, float3(0.0f, 0.0f, 1.0f)));
+	const float W = Weight * (bHasNormal ? CSFlesh_CapsuleOneSided(N, SurfaceNormal) : 1.0f);
+	if (!(W > 0.0f)) return;
+	const float K = CapsuleStiffness * W;
+	const float Depth = Radius - Dist;
+	const float3x3 NN = CSFlesh_Outer(N, N);
+	const float3 U = (P - Pt) - (Q - lerp(SegAt, SegBt, S01));
+	const float3 UT = U - N * dot(N, U);
+	const float S = CSFlesh_FrictionScale(CapsuleFriction, K * Depth, length(UT));
+	Force += Share * (K * Depth * N - S * UT);
+	H += (Share * Share) * (K * NN + S * (CSFlesh_Identity - NN));
+}
+
+// 动画目标：本粒子所在肉体的仿射（帧首、帧末两份按 Alpha 插值）作用在 rest 位置上。
+float3 CSFlesh_AnimTarget(uint I, float Alpha)
+{
+	const uint Base = ParticleBody[I] * CS_FLESH_BODY_ANIM_FLOAT4S;
+	const float4 R = float4(RestPositions[I].xyz, 1.0f);
+	const float3 P0 = float3(dot(BodyAnim[Base + 0], R), dot(BodyAnim[Base + 1], R), dot(BodyAnim[Base + 2], R));
+	const float3 P1 = float3(dot(BodyAnim[Base + 3], R), dot(BodyAnim[Base + 4], R), dot(BodyAnim[Base + 5], R));
+	return lerp(P0, P1, Alpha);
+}
+
+// 醒睡权重：主区域与次区域的权重（各自帧首→帧末插值）按 setup 时的空间混合比例混合。没有醒睡（bDrive = 0）时恒为 1。
+float CSFlesh_WakeWeight(uint I, float Alpha)
+{
+	if (bDrive == 0u) return 1.0f;
+	const uint Code = ParticleRegions[I];
+	const float2 A = RegionWeights[Code & 0xFFu];
+	const float2 B = RegionWeights[(Code >> 8) & 0xFFu];
+	const float Blend = float((Code >> 16) & 0xFFu) * (1.0f / 255.0f);
+	return saturate(lerp(lerp(A.x, A.y, Alpha), lerp(B.x, B.y, Alpha), Blend));
+}
+
+// 拉回弹簧的系数（除以质量）：ω 在 ω_sleep 与 ω_awake 之间按对数插值，再除以 √w —— w → 0 时刚度趋于无穷、
+// 粒子收敛到动画上，于是 w 降到 0、改成直接摆到动画上的那一刻位置是连续的（睡下无跳变）；醒来时反过来，
+// 刚度从无穷大一路降下来，粒子从动画位置（带着动画速度）连续地离开。阻尼比从 1（临界）降到 DriveAwakeDampingRatio。
+void CSFlesh_DriveCoefficients(float W, out float KOverM, out float COverM)
+{
+	const float Omega = exp(lerp(DriveLogOmegaSleep, DriveLogOmegaAwake, W)) * rsqrt(max(W, 1e-4f));
+	const float Zeta = lerp(1.0f, DriveAwakeDampingRatio, W);
+	KOverM = Omega * Omega;
+	COverM = 2.0f * Zeta * Omega;
+}
+
+// 一个四面体对它的第 Corner 个角的贡献：stable Neo-Hookean（Ψ = μ/2·(‖F‖² − 3) + λ/2·(J − α)²，α = 1 + μ/λ，
+// rest 处应力为零）的负梯度，加黏性阻尼力，累加进 Force；块 Hessian 累加进 H
+// （J 对单个顶点是仿射的，二阶项为零 ⇒ 弹性块 Hessian = V·(μ‖g‖²I + λ·ddᵀ) 恒半正定）。
+//
+// 阻尼是 Kelvin–Voigt 黏性：按本 substep 的 Green 应变增量 Ê = sym(Fᵀ·dF)（dF = 四个顶点的位移给出的形变增量），
+// S_v = (kd/h)·(2μ·Ê + λ_d·tr(Ê)·I)，P_v = F·S_v，力 = −V·P_v·g。整体平移 dF = 0、整体转动 Fᵀ·dF 反对称 ⇒ Ê = 0，
+// 都不受阻；耗散 S_v : Ê ≥ 0 对任何形状都成立；本顶点的 Jacobian V·(kd/h)·(μ‖g‖²·FFᵀ + (μ + λ_d)·(Fg)(Fg)ᵀ) 恒半正定。
+// λ_d = max(λ − μ, 0)：stable Neo-Hookean 在 rest 处线性化后的 Lamé 参数是 (μ, λ − μ)，这样小应变时正好是刚度比例阻尼
+// （= kd × 线性化的弹性应力率，与上一版在 rest 附近逐项相同）。用 λ 时体积阻尼多一成，叠堆顶上那块滑掉、对撞动量漂到 0.12。
+// （只用对角块 H_ii·(x_i − x_t) 会把整体平移也当成形变来阻尼：kd = 0.002 s 时肉块像泡在糖浆里。上一版用弹性 Hessian 乘增量
+//  dP[dF]：受压时它的几何项 λ(J − α)·d(cof F) 不定，「阻尼」在薄而轻的单元上反向做功 —— 人体去掉表面薄片以后小腿、
+//  肚子不抓也在第 20 帧前后炸开，阻尼置 0 就不炸，迭代 / substep 越多炸得越早。2026-11-12 Diagnostics.HumanStability。）
+void CSFlesh_AccumulateTet(uint Entry, float3 X, float3 Xt, inout float3 Force, inout float3x3 H)
+{
+	const uint T = Entry >> 2;
+	const uint Corner = Entry & 3u;
+	const uint4 Ids = Tets[T];
+	float3 X0 = RW_Positions[Ids.x].xyz;
+	float3 X1 = RW_Positions[Ids.y].xyz;
+	float3 X2 = RW_Positions[Ids.z].xyz;
+	float3 X3 = RW_Positions[Ids.w].xyz;
+	float3 P0 = PrevPositions[Ids.x].xyz;
+	float3 P1 = PrevPositions[Ids.y].xyz;
+	float3 P2 = PrevPositions[Ids.z].xyz;
+	float3 P3 = PrevPositions[Ids.w].xyz;
+	if (Corner == 0u) { X0 = X; P0 = Xt; }
+	else if (Corner == 1u) { X1 = X; P1 = Xt; }
+	else if (Corner == 2u) { X2 = X; P2 = Xt; }
+	else { X3 = X; P3 = Xt; }
+
+	const float4 R0 = TetRest[T * 3 + 0];
+	const float4 R1 = TetRest[T * 3 + 1];
+	const float4 R2 = TetRest[T * 3 + 2];
+	const float Volume = R0.w;
+	const float4 Mat = Materials[asuint(R1.w)];
+	const float Mu = Mat.x;
+	const float Lambda = Mat.y;
+
+	// F = Ds·Dm⁻¹ 的三列，Ds = [X1 − X0, X2 − X0, X3 − X0]
+	const float3 E1 = X1 - X0;
+	const float3 E2 = X2 - X0;
+	const float3 E3 = X3 - X0;
+	const float3 F0 = E1 * R0.x + E2 * R1.x + E3 * R2.x;
+	const float3 F1 = E1 * R0.y + E2 * R1.y + E3 * R2.y;
+	const float3 F2 = E1 * R0.z + E2 * R1.z + E3 * R2.z;
+
+	// 本角的形函数梯度 g（F = Σ x_k·g_kᵀ）：角 1..3 是 Dm⁻¹ 的行，角 0 是它们的负和
+	float3 G;
+	if (Corner == 0u) G = -(R0.xyz + R1.xyz + R2.xyz);
+	else if (Corner == 1u) G = R0.xyz;
+	else if (Corner == 2u) G = R1.xyz;
+	else G = R2.xyz;
+
+	// cof(F) 的三列 = ∂J/∂F
+	const float3 C0 = cross(F1, F2);
+	const float3 C1 = cross(F2, F0);
+	const float3 C2 = cross(F0, F1);
+	const float J = dot(F0, C0);
+	const float Alpha = Lambda > 0.0f ? 1.0f + Mu / Lambda : 1.0f;
+	const float3 FG = F0 * G.x + F1 * G.y + F2 * G.z;   // F·g
+	const float3 DJ = C0 * G.x + C1 * G.y + C2 * G.z;   // ∂J/∂x_corner = cof(F)·g
+
+	// 形变增量 dF（同 F 的公式，位置换成本 substep 的位移）→ Green 应变增量 Ê = sym(Fᵀ·dF)（(Fᵀ·dF)_ab = F_a·dF_b）
+	const float3 DE1 = (X1 - P1) - (X0 - P0);
+	const float3 DE2 = (X2 - P2) - (X0 - P0);
+	const float3 DE3 = (X3 - P3) - (X0 - P0);
+	const float3 DF0 = DE1 * R0.x + DE2 * R1.x + DE3 * R2.x;
+	const float3 DF1 = DE1 * R0.y + DE2 * R1.y + DE3 * R2.y;
+	const float3 DF2 = DE1 * R0.z + DE2 * R1.z + DE3 * R2.z;
+	const float E00 = dot(F0, DF0);
+	const float E11 = dot(F1, DF1);
+	const float E22 = dot(F2, DF2);
+	const float E01 = 0.5f * (dot(F0, DF1) + dot(F1, DF0));
+	const float E02 = 0.5f * (dot(F0, DF2) + dot(F2, DF0));
+	const float E12 = 0.5f * (dot(F1, DF2) + dot(F2, DF1));
+	const float TraceE = E00 + E11 + E22;
+	// S_v·g（不含 kd/h），再左乘 F（按列）
+	const float LambdaD = max(Lambda - Mu, 0.0f);
+	const float3 SG = float3(
+		2.0f * Mu * (E00 * G.x + E01 * G.y + E02 * G.z) + LambdaD * TraceE * G.x,
+		2.0f * Mu * (E01 * G.x + E11 * G.y + E12 * G.z) + LambdaD * TraceE * G.y,
+		2.0f * Mu * (E02 * G.x + E12 * G.y + E22 * G.z) + LambdaD * TraceE * G.z);
+	const float DampingOverDt = Mat.z * InvSubstepDt;
+	const float GG = dot(G, G);
+
+	Force -= Volume * (Mu * FG + Lambda * (J - Alpha) * DJ);
+	Force -= (DampingOverDt * Volume) * (F0 * SG.x + F1 * SG.y + F2 * SG.z);
+	H += Volume * (Mu * GG * CSFlesh_Identity + Lambda * CSFlesh_Outer(DJ, DJ));
+	const float3x3 FFt = CSFlesh_Outer(F0, F0) + CSFlesh_Outer(F1, F1) + CSFlesh_Outer(F2, F2);
+	H += (DampingOverDt * Volume) * (Mu * GG * FFt + (Mu + LambdaD) * CSFlesh_Outer(FG, FG));
+}
+
+// -----------------------------------------------------------------------------
+// 检测
+// -----------------------------------------------------------------------------
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void BinTrianglesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint T = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (T >= NumSurfTris) return;
+
+	const uint4 Tri = SurfTris[T];
+	const float3 A = Positions[Tri.x].xyz;
+	const float3 B = Positions[Tri.y].xyz;
+	const float3 C = Positions[Tri.z].xyz;
+	const float3 Lo = min(min(A, B), C);
+	const float3 Hi = max(max(A, B), C);
+	if (!CSFlesh_IsInRange(Lo) || !CSFlesh_IsInRange(Hi)) return;
+
+	const int3 Cell0 = CSFlesh_Cell(Lo);
+	int3 Cell1 = CSFlesh_Cell(Hi);
+	if (any(Cell1 - Cell0 >= CS_FLESH_MAX_CELL_SPAN))
+	{
+		InterlockedAdd(RW_Status[CS_FLESH_STATUS_BUCKET_OVERFLOW], 1u);
+		Cell1 = min(Cell1, Cell0 + (CS_FLESH_MAX_CELL_SPAN - 1));
+	}
+
+	for (int Z = Cell0.z; Z <= Cell1.z; ++Z)
+	{
+		for (int Y = Cell0.y; Y <= Cell1.y; ++Y)
+		{
+			for (int X = Cell0.x; X <= Cell1.x; ++X)
+			{
+				const uint Bucket = CSFlesh_Bucket(int3(X, Y, Z));
+				uint Slot;
+				InterlockedAdd(RW_GridCounts[Bucket], 1u, Slot);
+				if (Slot < CS_FLESH_BUCKET_SLOTS) RW_GridEntries[Bucket * CS_FLESH_BUCKET_SLOTS + Slot] = T;
+				else InterlockedAdd(RW_Status[CS_FLESH_STATUS_BUCKET_OVERFLOW], 1u);
+			}
+		}
+	}
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void DetectCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint S = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (S >= NumSurfVerts) return;
+
+	const uint2 SV = SurfVerts[S];
+	const uint P = SV.x;
+	const float3 X = Positions[P].xyz;
+
+	float MinDist = QueryRadius;
+	uint Count = 0u;
+	bool bOverflow = false;
+	uint ListT[CS_FLESH_MAX_VT];
+	float ListD[CS_FLESH_MAX_VT];
+
+	if (CSFlesh_IsInRange(X))
+	{
+		// 格边长 ≥ QueryRadius ⇒ 距离 QueryRadius 以内的三角的 AABB 必定碰到本格周围 27 格之一
+		const int3 Center = CSFlesh_Cell(X);
+		const int3 QueryMin = Center - int3(1, 1, 1);
+		for (int DZ = -1; DZ <= 1; ++DZ)
+		{
+			for (int DY = -1; DY <= 1; ++DY)
+			{
+				for (int DX = -1; DX <= 1; ++DX)
+				{
+					const int3 Cell = Center + int3(DX, DY, DZ);
+					const uint Bucket = CSFlesh_Bucket(Cell);
+					const uint NumEntries = min(GridCounts[Bucket], uint(CS_FLESH_BUCKET_SLOTS));
+					for (uint K = 0u; K < NumEntries; ++K)
+					{
+						const uint T = GridEntries[Bucket * CS_FLESH_BUCKET_SLOTS + K];
+						const uint4 Tri = SurfTris[T];
+						if (Tri.w == SV.y) continue;   // 只管肉体之间（本体自接触留到 P3）
+
+						const float3 A = Positions[Tri.x].xyz;
+						const float3 B = Positions[Tri.y].xyz;
+						const float3 C = Positions[Tri.z].xyz;
+						// 一个三角的 AABB 跨几格就进几个桶：只在「查询范围 ∩ 三角范围」的第一格里算这一对，每对恰好一次。
+						// 哈希冲突混进来的别格三角要么过不了这一关，要么离得比 QueryRadius 远（第一版在这里重复算 2–8 遍、
+						// 还对每遍做三次原子 min，十块肉落箱一次检测近 1 ms —— 2026-11-12 Diagnostics.Timing）。
+						if (any(max(CSFlesh_Cell(min(min(A, B), C)), QueryMin) != Cell)) continue;
+
+						const float3 Bary = CSFlesh_ClosestBary(X, A, B, C);
+						const float Dist = length(X - (Bary.x * A + Bary.y * B + Bary.z * C));
+						if (!(Dist < QueryRadius)) continue;
+						MinDist = min(MinDist, Dist);
+
+						// 上界是两边的事：点离三角近，三角的三个角也不能走远。离得比 CornerRadius 远的对子不用管角 ——
+						// 角的上界最多是孤立值 γ·r_q，点的上界 ≤ γ·d，γ·r_q + γ·d < d ⟺ d > γ·r_q/(1 − γ)。
+						if (Dist < CornerRadius)
+						{
+							const uint Bits = asuint(Dist);
+							InterlockedMin(RW_MinDistBits[Tri.x], Bits);
+							InterlockedMin(RW_MinDistBits[Tri.y], Bits);
+							InterlockedMin(RW_MinDistBits[Tri.z], Bits);
+						}
+						if (!(Dist < RecordRadius)) continue;
+
+						if (Count < CS_FLESH_MAX_VT)
+						{
+							ListT[Count] = T;
+							ListD[Count] = Dist;
+							++Count;
+						}
+						else
+						{
+							// 满了：留最近的那几条
+							bOverflow = true;
+							uint Far = 0u;
+							for (uint J2 = 1u; J2 < CS_FLESH_MAX_VT; ++J2) Far = ListD[J2] > ListD[Far] ? J2 : Far;
+							if (Dist < ListD[Far])
+							{
+								ListT[Far] = T;
+								ListD[Far] = Dist;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	InterlockedMin(RW_MinDistBits[P], asuint(MinDist));
+	if (bOverflow) InterlockedAdd(RW_Status[CS_FLESH_STATUS_VT_OVERFLOW], 1u);
+
+	// 按三角号升序：求和顺序与检测时的调度无关。
+	// （插入排序的内层不写成 `J > 0 && List[J − 1] > Key`：老 HLSL 的 && 不短路，J = 0 时会越界读本地数组。）
+	for (uint I = 1u; I < Count; ++I)
+	{
+		const uint Key = ListT[I];
+		uint J = I;
+		[loop] while (J > 0u)
+		{
+			const uint Prev = ListT[J - 1u];
+			if (Prev <= Key) break;
+			ListT[J] = Prev;
+			--J;
+		}
+		ListT[J] = Key;
+	}
+
+	RW_VTCounts[S] = Count;
+	for (uint K2 = 0u; K2 < Count; ++K2)
+	{
+		const uint T = ListT[K2];
+		RW_VTList[S * CS_FLESH_MAX_VT + K2] = T;
+		uint TVSlot;
+		InterlockedAdd(RW_TVCounts[T], 1u, TVSlot);
+		if (TVSlot < CS_FLESH_MAX_TV) RW_TVList[T * CS_FLESH_MAX_TV + TVSlot] = P;
+		else InterlockedAdd(RW_Status[CS_FLESH_STATUS_TV_OVERFLOW], 1u);
+	}
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void SortTVCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint T = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (T >= NumSurfTris) return;
+
+	const uint Count = min(TVCounts[T], uint(CS_FLESH_MAX_TV));
+	if (Count < 2u) return;
+
+	uint Items[CS_FLESH_MAX_TV];
+	for (uint K = 0u; K < Count; ++K) Items[K] = RW_TVList[T * CS_FLESH_MAX_TV + K];
+	for (uint I = 1u; I < Count; ++I)
+	{
+		const uint Key = Items[I];
+		uint J = I;
+		[loop] while (J > 0u)
+		{
+			const uint Prev = Items[J - 1u];
+			if (Prev <= Key) break;
+			Items[J] = Prev;
+			--J;
+		}
+		Items[J] = Key;
+	}
+	for (uint K2 = 0u; K2 < Count; ++K2) RW_TVList[T * CS_FLESH_MAX_TV + K2] = Items[K2];
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void BoundsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint I = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (I >= NumParticles) return;
+
+	// 附近没有别人的图元：按 QueryRadius 算（别人离得至少这么远）。内部粒子永远走这一支。
+	const float Nearest = min(asfloat(RW_MinDistBits[I]), QueryRadius);
+	RW_MinDistBits[I] = CS_FLESH_FLT_MAX_BITS;
+	RW_DetectPositions[I] = float4(Positions[I].xyz, max(BoundScale * Nearest, MinBound));
+}
+
+// -----------------------------------------------------------------------------
+// 求解
+// -----------------------------------------------------------------------------
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint I = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (I >= NumParticles) return;
+
+	const float4 XW = RW_Positions[I];
+	RW_PrevPositions[I] = float4(XW.xyz, 0.0f);
+	// 运动学点（骨）与睡着的粒子不解：直接摆到本 substep 末的动画位置（UpdateVelocityCS 据此给出动画速度）
+	if (!(XW.w > 0.0f) || !(CSFlesh_WakeWeight(I, AnimAlpha1) > 0.0f))
+	{
+		const float3 Target = CSFlesh_AnimTarget(I, AnimAlpha1);
+		RW_InertiaTargets[I] = float4(Target, 0.0f);
+		RW_Positions[I] = float4(Target, XW.w);
+		return;
+	}
+
+	const float4 V = Velocities[I];
+	const float DtSq = SubstepDt * SubstepDt;
+	const float3 Drift = XW.xyz + V.xyz * SubstepDt;
+	RW_InertiaTargets[I] = float4(Drift + Gravity * DtSq, 0.0f);
+
+	// 自适应初值（VBD §3.6）：外力只按上一步实际兑现的比例加进初值 —— 自由落体取满，压在别的东西上取零，
+	// 不然每一步都先把顶点按重力压进接触里、再靠迭代推出来。
+	float3 XInit = Drift + Gravity * (DtSq * saturate(V.w));
+	if (bTruncate) XInit = CSFlesh_Truncate(I, XInit);
+	RW_Positions[I] = float4(XInit, XW.w);
+}
+
+// 本 substep 的抓手胶囊，每根 4 个 float4：(A, 半径)、(B, 0) 插值到 substep 末，(A, 0)、(B, 0) 插值到 substep 初。
+// 体表粒子逐三角、逐采样点反复读，放组内共享内存（THREADGROUPSIZE_X ≥ CS_FLESH_MAX_CAPSULES，每个线程装一根）。
+groupshared float4 CSFlesh_Hand[CS_FLESH_MAX_CAPSULES * 4];
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void SolveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	// 全组先装好胶囊再各自提前返回（屏障之前不许 return）
+	if (GroupIndex < NumCapsules)
+	{
+		const uint CapsuleBase = GroupIndex * CS_FLESH_CAPSULE_FLOAT4S;
+		const float4 A0 = Capsules[CapsuleBase + 0];
+		const float4 B0 = Capsules[CapsuleBase + 1];
+		const float4 A1 = Capsules[CapsuleBase + 2];
+		const float4 B1 = Capsules[CapsuleBase + 3];
+		CSFlesh_Hand[GroupIndex * 4u + 0u] = float4(lerp(A0.xyz, A1.xyz, AnimAlpha1), lerp(A0.w, A1.w, AnimAlpha1));
+		CSFlesh_Hand[GroupIndex * 4u + 1u] = float4(lerp(B0.xyz, B1.xyz, AnimAlpha1), 0.0f);
+		CSFlesh_Hand[GroupIndex * 4u + 2u] = float4(lerp(A0.xyz, A1.xyz, AnimAlpha0), 0.0f);
+		CSFlesh_Hand[GroupIndex * 4u + 3u] = float4(lerp(B0.xyz, B1.xyz, AnimAlpha0), 0.0f);
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	const uint Local = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (Local >= ColorCount) return;
+	const uint I = ColorOffset + Local;
+
+	const float4 XW = RW_Positions[I];
+	if (!(XW.w > 0.0f)) return;
+	const float Wake = CSFlesh_WakeWeight(I, AnimAlpha1);
+	if (!(Wake > 0.0f)) return;   // 睡着：PredictCS 已经摆到动画上
+	const float3 X = XW.xyz;
+	const float3 Xt = PrevPositions[I].xyz;
+	const float MassOverDtSq = InvSubstepDtSq / XW.w;
+
+	// 惯性：(m/h²)·‖x − y‖²/2
+	float3 Force = -MassOverDtSq * (X - InertiaTargets[I].xyz);
+	float3x3 H = MassOverDtSq * CSFlesh_Identity;
+
+	// 外力（地面 + 接触）
+	float3 ExtForce = float3(0.0f, 0.0f, 0.0f);
+	float3x3 ExtH = (float3x3)0;
+
+	// 内力 = 弹性 + 阻尼（同色粒子两两不共四面体：读到的邻居要么是上一种颜色刚写的，要么这一派发不碰）
+	float3 IntForce = float3(0.0f, 0.0f, 0.0f);
+	float3x3 IntH = (float3x3)0;
+	const uint TetBegin = VertexTetOffsets[I];
+	const uint TetEnd = VertexTetOffsets[I + 1];
+	for (uint K = TetBegin; K < TetEnd; ++K)
+	{
+		CSFlesh_AccumulateTet(VertexTetEntries[K], X, Xt, IntForce, IntH);
+	}
+
+	// 解析平面（地面、墙）：二次惩罚 + 摩擦
+	for (uint PlaneIndex = 0u; PlaneIndex < NumPlanes; ++PlaneIndex)
+	{
+		const float4 Plane = Planes[PlaneIndex];
+		const float Dist = dot(Plane.xyz, X) - Plane.w;
+		if (!(Dist < ContactRadius)) continue;
+		const float Depth = ContactRadius - Dist;
+		const float3x3 NN = CSFlesh_Outer(Plane.xyz, Plane.xyz);
+		const float3 U = X - Xt;
+		const float3 UT = U - Plane.xyz * dot(Plane.xyz, U);
+		const float S = CSFlesh_FrictionScale(GroundFriction, GroundStiffness * Depth, length(UT));
+		ExtForce += GroundStiffness * Depth * Plane.xyz - S * UT;
+		ExtH += GroundStiffness * NN + S * (CSFlesh_Identity - NN);
+	}
+
+	// 运动学胶囊（抓手）：接触点 = 本粒子 + 相邻每个表面三角上的 4 个采样点（重心 (2/3, 1/6, 1/6) 轮换 + 形心，各算
+	// CS_FLESH_CAPSULE_FACE_WEIGHT 份）。只查顶点时，胶囊会从顶点之间（格长 1.5 cm、指头粗 1.8 cm）切进面里，肉从两边翻上来
+	// 盖住指头（Diagnostics.HumanStick 量到切进 0.6–0.9 cm）。体表粒子按体表法线取单侧权重（CSFlesh_CapsuleOneSided）。
+	// 读法按延迟排：手的包围盒外的粒子整段跳过；胶囊在组内共享内存里；相邻三角按「先量范围、再只对近处的胶囊采样」
+	// 读两遍。以前逐胶囊重读三角（16 根 × 6 个三角的串行读），握着前臂时每帧多 3.5 ms，现在多 1.8 ms。
+	const uint Slot = ParticleSurfSlot[I];
+	if (NumCapsules > 0u && all(X >= CapsuleBoundsMin) && all(X <= CapsuleBoundsMax))
+	{
+		const bool bSurface = Slot != CS_FLESH_NOT_SURFACE;
+		const uint TriBegin = bSurface ? VertexTriOffsets[Slot] : 0u;
+		const uint TriEnd = bSurface ? VertexTriOffsets[Slot + 1u] : 0u;
+		// 第一遍读相邻三角：顶点法线 + 最远的顶点（采样点都在这个球里）。用实际的距离挑近处的胶囊比按最长边保守地挑快
+		// （后者几乎每根都算近，2026-11-16 实测握着前臂 4.6 ms vs 4.0 ms）
+		float3 VertexNormal = float3(0.0f, 0.0f, 0.0f);
+		float ReachSq = 0.0f;
+		for (uint E = TriBegin; E < TriEnd; ++E)
+		{
+			const uint4 Tri = SurfTris[VertexTriEntries[E]];
+			const float3 TA = Tri.x == I ? X : RW_Positions[Tri.x].xyz;
+			const float3 TB = Tri.y == I ? X : RW_Positions[Tri.y].xyz;
+			const float3 TC = Tri.z == I ? X : RW_Positions[Tri.z].xyz;
+			VertexNormal += cross(TB - TA, TC - TA);
+			ReachSq = max(ReachSq, max(max(dot(TA - X, TA - X), dot(TB - X, TB - X)), dot(TC - X, TC - X)));
+		}
+		VertexNormal = CSFlesh_SafeNormalize(VertexNormal, float3(0.0f, 0.0f, 0.0f));
+		const bool bVertexNormal = dot(VertexNormal, VertexNormal) > 0.5f;
+		const float Reach = sqrt(ReachSq);
+
+		// 粒子本身的接触（体表粒子按顶点法线取单侧权重，内部粒子照旧按径向推），顺手挑出离得近的胶囊：
+		// 粒子离轴段不到 半径 + Reach（CS_FLESH_MAX_CAPSULES ≤ 32）
+		uint NearMask = 0u;
+		for (uint CapsuleIndex = 0u; CapsuleIndex < NumCapsules; ++CapsuleIndex)
+		{
+			const float4 SegARadius = CSFlesh_Hand[CapsuleIndex * 4u + 0u];
+			const float3 SegB = CSFlesh_Hand[CapsuleIndex * 4u + 1u].xyz;
+			CSFlesh_CapsulePoint(X, Xt, SegARadius.xyz, SegB, CSFlesh_Hand[CapsuleIndex * 4u + 2u].xyz, CSFlesh_Hand[CapsuleIndex * 4u + 3u].xyz,
+				SegARadius.w, VertexNormal, bVertexNormal, 1.0f, 1.0f, ExtForce, ExtH);
+			const float3 Axis = SegB - SegARadius.xyz;
+			const float3 ToAxis = X - (SegARadius.xyz + saturate(dot(X - SegARadius.xyz, Axis) / max(dot(Axis, Axis), 1e-8f)) * Axis);
+			if (bSurface && dot(ToAxis, ToAxis) < (SegARadius.w + Reach) * (SegARadius.w + Reach)) NearMask |= 1u << CapsuleIndex;
+		}
+
+		// 第二遍读相邻三角：只在有近处胶囊时，对它们做面上的采样点
+		for (uint E2 = TriBegin; NearMask != 0u && E2 < TriEnd; ++E2)
+		{
+			// 轮换成 (I, J, K)，绕序不变：cross(XJ − X, XK − X) 朝外
+			const uint4 Tri = SurfTris[VertexTriEntries[E2]];
+			const uint J = Tri.x == I ? Tri.y : (Tri.y == I ? Tri.z : Tri.x);
+			const uint K = Tri.x == I ? Tri.z : (Tri.y == I ? Tri.x : Tri.y);
+			const float3 XJ = RW_Positions[J].xyz;
+			const float3 XK = RW_Positions[K].xyz;
+			const float3 FaceRaw = cross(XJ - X, XK - X);
+			const float FaceLenSq = dot(FaceRaw, FaceRaw);
+			if (!(FaceLenSq > 1e-16f)) continue;
+			const float3 Face = FaceRaw * rsqrt(FaceLenSq);
+			const float3 Center = (X + XJ + XK) * (1.0f / 3.0f);
+			const float TriReach = sqrt(max(max(dot(X - Center, X - Center), dot(XJ - Center, XJ - Center)), dot(XK - Center, XK - Center)));
+			const float3 XJt = PrevPositions[J].xyz;
+			const float3 XKt = PrevPositions[K].xyz;
+			uint Remaining = NearMask;
+			while (Remaining != 0u)
+			{
+				const uint CapsuleIndex = firstbitlow(Remaining);
+				Remaining &= Remaining - 1u;
+				const float4 SegARadius = CSFlesh_Hand[CapsuleIndex * 4u + 0u];
+				const float Radius = SegARadius.w;
+				const float3 SegA = SegARadius.xyz;
+				const float3 SegB = CSFlesh_Hand[CapsuleIndex * 4u + 1u].xyz;
+				// 粗筛：形心到轴段的距离超过半径 + 三角的外接半径就碰不到
+				const float3 Axis = SegB - SegA;
+				const float3 ToCenter = Center - (SegA + saturate(dot(Center - SegA, Axis) / max(dot(Axis, Axis), 1e-8f)) * Axis);
+				if (dot(ToCenter, ToCenter) > (Radius + TriReach) * (Radius + TriReach)) continue;
+				const float3 SegAt = CSFlesh_Hand[CapsuleIndex * 4u + 2u].xyz;
+				const float3 SegBt = CSFlesh_Hand[CapsuleIndex * 4u + 3u].xyz;
+				for (uint Sample = 0u; Sample < 4u; ++Sample)
+				{
+					const float3 Bary = Sample == 0u ? float3(2.0f / 3.0f, 1.0f / 6.0f, 1.0f / 6.0f)
+						: (Sample == 1u ? float3(1.0f / 6.0f, 2.0f / 3.0f, 1.0f / 6.0f)
+						: (Sample == 2u ? float3(1.0f / 6.0f, 1.0f / 6.0f, 2.0f / 3.0f) : float3(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f)));
+					const float3 P = Bary.x * X + Bary.y * XJ + Bary.z * XK;
+					const float3 Pt = Bary.x * Xt + Bary.y * XJt + Bary.z * XKt;
+					CSFlesh_CapsulePoint(P, Pt, SegA, SegB, SegAt, SegBt, Radius, Face, true, CS_FLESH_CAPSULE_FACE_WEIGHT, Bary.x, ExtForce, ExtH);
+				}
+			}
+		}
+	}
+
+	// 拉回弹簧（局部模拟）：k·(x − a) 拉向本 substep 末的动画位置 a，阻尼只管相对动画的速度（跟着动画整体走不受阻）
+	if (bDrive != 0u)
+	{
+		float KOverM;
+		float COverM;
+		CSFlesh_DriveCoefficients(Wake, KOverM, COverM);
+		const float Mass = 1.0f / XW.w;
+		const float3 Target = CSFlesh_AnimTarget(I, AnimAlpha1);
+		const float3 TargetT = CSFlesh_AnimTarget(I, AnimAlpha0);
+		const float K = Mass * KOverM;
+		const float C = Mass * COverM * InvSubstepDt;
+		ExtForce -= K * (X - Target) + C * ((X - Xt) - (Target - TargetT));
+		ExtH += (K + C) * CSFlesh_Identity;
+	}
+
+	// 肉体之间：能量 = Weight·k/2·(r − d)²，r = ContactRadius
+	if (bContacts && Slot != CS_FLESH_NOT_SURFACE)
+	{
+		// 作为「点」：三角是别人的，读本次迭代开始时的快照
+		const uint NumVT = min(VTCounts[Slot], uint(CS_FLESH_MAX_VT));
+		for (uint K1 = 0u; K1 < NumVT; ++K1)
+		{
+			const uint T = VTList[Slot * CS_FLESH_MAX_VT + K1];
+			const uint4 Tri = SurfTris[T];
+			const float3 A = ContactSnapshot[Tri.x].xyz;
+			const float3 B = ContactSnapshot[Tri.y].xyz;
+			const float3 C = ContactSnapshot[Tri.z].xyz;
+			float3 N;
+			float Depth;
+			float3 Bary;
+			float Weight;
+			if (!CSFlesh_EvalContact(X, A, B, C, Tri.xyz, N, Depth, Bary, Weight)) continue;
+
+			const float Kc = Weight * ContactStiffness;
+			const float3x3 NN = CSFlesh_Outer(N, N);
+
+			// 摩擦：点相对三角上最近点、在本 substep 里的切向滑移
+			const float3 DQ = Bary.x * (A - PrevPositions[Tri.x].xyz) + Bary.y * (B - PrevPositions[Tri.y].xyz)
+				+ Bary.z * (C - PrevPositions[Tri.z].xyz);
+			const float3 U = (X - Xt) - DQ;
+			const float3 UT = U - N * dot(N, U);
+			const float S = CSFlesh_FrictionScale(Friction, Kc * Depth, length(UT));
+			ExtForce += Kc * Depth * N - S * UT;
+			ExtH += Kc * NN + S * (CSFlesh_Identity - NN);
+		}
+
+		// 作为某个表面三角的一个角：点是别人的，读快照；同一个三角的另外两个角与本粒子共四面体
+		// ⇒ 颜色不同、这一派发里不会被写，读最新值（Gauss-Seidel）
+		const uint TriBegin = VertexTriOffsets[Slot];
+		const uint TriEnd = VertexTriOffsets[Slot + 1];
+		for (uint E = TriBegin; E < TriEnd; ++E)
+		{
+			const uint T = VertexTriEntries[E];
+			const uint NumTV = min(TVCounts[T], uint(CS_FLESH_MAX_TV));
+			if (NumTV == 0u) continue;
+
+			const uint4 Tri = SurfTris[T];
+			float3 A = RW_Positions[Tri.x].xyz;
+			float3 B = RW_Positions[Tri.y].xyz;
+			float3 C = RW_Positions[Tri.z].xyz;
+			uint Me = 2u;
+			if (Tri.x == I) { A = X; Me = 0u; }
+			else if (Tri.y == I) { B = X; Me = 1u; }
+			else C = X;
+			const float3 At = PrevPositions[Tri.x].xyz;
+			const float3 Bt = PrevPositions[Tri.y].xyz;
+			const float3 Ct = PrevPositions[Tri.z].xyz;
+
+			for (uint K2 = 0u; K2 < NumTV; ++K2)
+			{
+				const uint P = TVList[T * CS_FLESH_MAX_TV + K2];
+				const float3 PX = ContactSnapshot[P].xyz;
+				float3 N;
+				float Depth;
+				float3 Bary;
+				float Weight;
+				if (!CSFlesh_EvalContact(PX, A, B, C, Tri.xyz, N, Depth, Bary, Weight)) continue;
+				const float Beta = Me == 0u ? Bary.x : (Me == 1u ? Bary.y : Bary.z);
+				if (!(Beta > 0.0f)) continue;
+
+				const float Kc = Weight * ContactStiffness;
+				const float3x3 NN = CSFlesh_Outer(N, N);
+				const float3 DQ = Bary.x * (A - At) + Bary.y * (B - Bt) + Bary.z * (C - Ct);
+				const float3 U = (PX - PrevPositions[P].xyz) - DQ;
+				const float3 UT = U - N * dot(N, U);
+				const float S = CSFlesh_FrictionScale(Friction, Kc * Depth, length(UT));
+				ExtForce += (Beta * S) * UT - Kc * Depth * Beta * N;
+				ExtH += (Kc * Beta * Beta) * NN + (Beta * Beta * S) * (CSFlesh_Identity - NN);
+			}
+		}
+	}
+
+	Force += IntForce + ExtForce;
+	H += IntH + ExtH;
+
+	float3 Delta;
+	float3 XNew = X;
+	if (CSFlesh_Solve3x3(H, Force, Delta))
+	{
+		XNew = X + Delta;
+		if (bTruncate) XNew = CSFlesh_Truncate(I, XNew);
+		if (!CSFlesh_IsFinite(XNew)) XNew = X;
+	}
+	RW_Positions[I] = float4(XNew, XW.w);
+
+	// 最后一次迭代：线性化方程在落脚点 x' 上是 (m/h²)(x' − y) = f_int,lin + f_ext,lin − R，R = Force − H·(x' − x)
+	// 是截断（或解失败）留下的残差。「允许」的力 = 重力 + f_ext,lin − R：内力以外、求解器实际让它生效的全部。
+	if (bRecordAllowed)
+	{
+		const float3 Step = XNew - X;
+		const float3 Allowed = Gravity / XW.w + (ExtForce - mul(ExtH, Step)) - (Force - mul(H, Step));
+		RW_AllowedForces[I] = float4(CSFlesh_IsFinite(Allowed) ? Allowed : float3(0.0f, 0.0f, 0.0f), 0.0f);
+	}
+}
+
+// -----------------------------------------------------------------------------
+// 动量校正（FCSFleshFrameParams::bConserveMomentum）
+//
+// 每块肉一个 substep 的动量变化应当只来自「允许」的力：重力、外力（地面 + 接触，线性化到落脚点）、截断约束力。
+// 内力精确求值时成对抵消，但逐色 Gauss-Seidel 没收敛时每个顶点用的是不同时刻的邻居，内力生出假动量与假力矩
+// （失重挤压回弹质心漂几厘米、落地的球自己滚走、一硬一软对撞动量漂 0.7 个球）。这里按块归约，把速度补到
+// P_old + h·ΣF_allowed 与 L_old + h·Σr × F_allowed：v += ΔV + Δω × (x − c)。线动量的修正量正好等于 −h·Σf_int,lin；
+// 角动量按「目标 − 实测」补，连隐式欧拉自己的 O(h²) 角动量误差一起扣掉（只扣内力合力矩时 |L| 还剩 10–40）。
+// 截断约束力算「允许」：前两版没算它，持续接触的叠堆把截断吞掉的冲量当成速度补回去、越补越快、直接炸飞
+// （2026-11-12 实测）。只改速度、不挪位置（挪位置会把顶点推进接触里）。
+// -----------------------------------------------------------------------------
+
+groupshared float4 CSFlesh_Shared0[THREADGROUPSIZE_X];
+groupshared float4 CSFlesh_Shared1[THREADGROUPSIZE_X];
+groupshared float4 CSFlesh_Shared2[THREADGROUPSIZE_X];
+groupshared float4 CSFlesh_Shared3[THREADGROUPSIZE_X];
+
+// 四组 groupshared 同时做树形求和（结果在 [0]），固定顺序 ⇒ 逐位确定。
+void CSFlesh_ReduceShared(uint Tid)
+{
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Stride = THREADGROUPSIZE_X / 2; Stride > 0u; Stride >>= 1)
+	{
+		if (Tid < Stride)
+		{
+			CSFlesh_Shared0[Tid] += CSFlesh_Shared0[Tid + Stride];
+			CSFlesh_Shared1[Tid] += CSFlesh_Shared1[Tid + Stride];
+			CSFlesh_Shared2[Tid] += CSFlesh_Shared2[Tid + Stride];
+			CSFlesh_Shared3[Tid] += CSFlesh_Shared3[Tid + Stride];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+}
+
+// 一个线程组 = 一块肉。两趟：先质量、质心、动量、允许的合力；再绕质心的角动量、允许的合力矩、惯量张量。
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void MomentumReduceCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Body = GroupId.x;
+	const uint Tid = GroupIndex;
+	// 被骨头钉着的肉体：骨头的约束力是外力、又不记进「允许的力」，按块守恒动量反而错 —— 不校正（整组一起返回，不碰屏障）
+	if ((BodyFlags[Body] & CS_FLESH_BODY_KINEMATIC) != 0u)
+	{
+		if (Tid == 0u)
+		{
+			RW_BodyCorrections[Body * 3 + 0] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			RW_BodyCorrections[Body * 3 + 1] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+			RW_BodyCorrections[Body * 3 + 2] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+		return;
+	}
+	const uint Begin = BodyParticleOffsets[Body];
+	const uint End = BodyParticleOffsets[Body + 1];
+
+	float Mass = 0.0f;
+	float3 MX = float3(0.0f, 0.0f, 0.0f);
+	float3 MXt = float3(0.0f, 0.0f, 0.0f);
+	float3 PNew = float3(0.0f, 0.0f, 0.0f);
+	float3 POld = float3(0.0f, 0.0f, 0.0f);
+	float3 FAllowed = float3(0.0f, 0.0f, 0.0f);
+	for (uint K = Begin + Tid; K < End; K += THREADGROUPSIZE_X)
+	{
+		const uint P = BodyParticles[K];
+		const float4 XW = Positions[P];
+		if (!(XW.w > 0.0f)) continue;
+		const float M = 1.0f / XW.w;
+		const float3 Xt = PrevPositions[P].xyz;
+		Mass += M;
+		MX += M * XW.xyz;
+		MXt += M * Xt;
+		PNew += M * (XW.xyz - Xt) * InvSubstepDt;
+		POld += M * Velocities[P].xyz;
+		FAllowed += AllowedForces[P].xyz;
+	}
+	CSFlesh_Shared0[Tid] = float4(MX, Mass);
+	CSFlesh_Shared1[Tid] = float4(MXt, FAllowed.x);
+	CSFlesh_Shared2[Tid] = float4(PNew, FAllowed.y);
+	CSFlesh_Shared3[Tid] = float4(POld, FAllowed.z);
+	CSFlesh_ReduceShared(Tid);
+
+	const float TotalMass = CSFlesh_Shared0[0].w;
+	const float InvMass = TotalMass > 0.0f ? 1.0f / TotalMass : 0.0f;
+	const float3 Center = CSFlesh_Shared0[0].xyz * InvMass;
+	const float3 CenterT = CSFlesh_Shared1[0].xyz * InvMass;
+	const float3 TotalPNew = CSFlesh_Shared2[0].xyz;
+	const float3 TotalPOld = CSFlesh_Shared3[0].xyz;
+	const float3 TotalForce = float3(CSFlesh_Shared1[0].w, CSFlesh_Shared2[0].w, CSFlesh_Shared3[0].w);
+	GroupMemoryBarrierWithGroupSync();   // 大家都读完合计，才能复用 groupshared
+
+	float3 LNew = float3(0.0f, 0.0f, 0.0f);
+	float3 LOld = float3(0.0f, 0.0f, 0.0f);
+	float3 Torque = float3(0.0f, 0.0f, 0.0f);
+	float3 InertiaDiag = float3(0.0f, 0.0f, 0.0f);   // (Ixx, Iyy, Izz)
+	float3 InertiaOff = float3(0.0f, 0.0f, 0.0f);    // (Ixy, Ixz, Iyz)
+	for (uint K2 = Begin + Tid; K2 < End; K2 += THREADGROUPSIZE_X)
+	{
+		const uint P = BodyParticles[K2];
+		const float4 XW = Positions[P];
+		if (!(XW.w > 0.0f)) continue;
+		const float M = 1.0f / XW.w;
+		const float3 Xt = PrevPositions[P].xyz;
+		const float3 R = XW.xyz - Center;
+		LNew += M * cross(R, (XW.xyz - Xt) * InvSubstepDt);
+		LOld += M * cross(Xt - CenterT, Velocities[P].xyz);
+		Torque += cross(R, AllowedForces[P].xyz);
+		const float RR = dot(R, R);
+		InertiaDiag += M * (RR - R * R);
+		InertiaOff -= M * float3(R.x * R.y, R.x * R.z, R.y * R.z);
+	}
+	CSFlesh_Shared0[Tid] = float4(LNew, InertiaDiag.x);
+	CSFlesh_Shared1[Tid] = float4(LOld, InertiaDiag.y);
+	CSFlesh_Shared2[Tid] = float4(Torque, InertiaDiag.z);
+	CSFlesh_Shared3[Tid] = float4(InertiaOff, 0.0f);
+	CSFlesh_ReduceShared(Tid);
+
+	if (Tid != 0u) return;
+	const float3 DeltaV = (TotalPOld + SubstepDt * TotalForce - TotalPNew) * InvMass;
+	const float3 DeltaL = CSFlesh_Shared1[0].xyz + SubstepDt * CSFlesh_Shared2[0].xyz - CSFlesh_Shared0[0].xyz;
+	const float3 Off = CSFlesh_Shared3[0].xyz;
+	const float3x3 Inertia = float3x3(
+		CSFlesh_Shared0[0].w, Off.x, Off.y,
+		Off.x, CSFlesh_Shared1[0].w, Off.z,
+		Off.y, Off.z, CSFlesh_Shared2[0].w);
+	float3 DeltaW;
+	if (!CSFlesh_Solve3x3(Inertia, DeltaL, DeltaW)) DeltaW = float3(0.0f, 0.0f, 0.0f);
+	const bool bFinite = CSFlesh_IsFinite(DeltaV) && CSFlesh_IsFinite(DeltaW) && CSFlesh_IsFinite(Center);
+	RW_BodyCorrections[Body * 3 + 0] = float4(bFinite ? DeltaV : float3(0.0f, 0.0f, 0.0f), 0.0f);
+	RW_BodyCorrections[Body * 3 + 1] = float4(bFinite ? DeltaW : float3(0.0f, 0.0f, 0.0f), 0.0f);
+	RW_BodyCorrections[Body * 3 + 2] = float4(bFinite ? Center : float3(0.0f, 0.0f, 0.0f), 0.0f);
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void UpdateVelocityCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint I = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (I >= NumParticles) return;
+
+	const float4 XW = Positions[I];
+	float3 V = (XW.xyz - PrevPositions[I].xyz) * InvSubstepDt;
+	if (!(XW.w > 0.0f))
+	{
+		// 运动学点：速度 = 动画速度（摩擦与醒来时的交接都要它）
+		RW_Velocities[I] = float4(CSFlesh_IsFinite(V) ? V : float3(0.0f, 0.0f, 0.0f), 0.0f);
+		return;
+	}
+
+	// 睡着的粒子走的也是这一支：位置是 PredictCS 摆的动画位置，V 就是动画速度 —— 醒来时带着它出发，不会顿一下
+	const float3 Old = RW_Velocities[I].xyz;
+	if (bConserveMomentum)
+	{
+		const uint Body = ParticleBody[I];
+		V += BodyCorrections[Body * 3 + 0].xyz + cross(BodyCorrections[Body * 3 + 1].xyz, XW.xyz - BodyCorrections[Body * 3 + 2].xyz);
+	}
+	const float GravitySq = dot(Gravity, Gravity);
+	float Ratio = GravitySq > 0.0f ? dot((V - Old) * InvSubstepDt, Gravity) / GravitySq : 0.0f;
+	const float Speed = length(V);
+	if (Speed > MaxSpeed) V *= MaxSpeed / Speed;
+	if (!CSFlesh_IsFinite(V)) V = float3(0.0f, 0.0f, 0.0f);
+	if (!(abs(Ratio) < 1e30f)) Ratio = 0.0f;
+	RW_Velocities[I] = float4(V, Ratio);
+}
+
+// -----------------------------------------------------------------------------
+// 法线与写回
+// -----------------------------------------------------------------------------
+
+float3 CSFlesh_Embed(uint V)
+{
+	const uint4 Ids = EmbedIndices[V];
+	const float4 W = EmbedWeights[V];
+	return Positions[Ids.x].xyz * W.x + Positions[Ids.y].xyz * W.y + Positions[Ids.z].xyz * W.z + Positions[Ids.w].xyz * W.w;
+}
+
+// 顶点 P 处、夹在 A 与 B 之间的内角。
+float CSFlesh_CornerAngle(float3 P, float3 A, float3 B)
+{
+	const float3 U = CSFlesh_SafeNormalize(A - P, float3(0.0f, 0.0f, 0.0f));
+	const float3 W = CSFlesh_SafeNormalize(B - P, float3(0.0f, 0.0f, 0.0f));
+	return acos(clamp(dot(U, W), -1.0f, 1.0f));
+}
+
+void CSFlesh_AddNormal(uint V, float3 N)
+{
+	const int3 Q = int3(round(N * CS_FLESH_FIXED_SCALE));
+	InterlockedAdd(RW_NormalAccum[V * 3 + 0], Q.x);
+	InterlockedAdd(RW_NormalAccum[V * 3 + 1], Q.y);
+	InterlockedAdd(RW_NormalAccum[V * 3 + 2], Q.z);
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void AccumulateNormalsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint T = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (T >= NumRenderTriangles) return;
+
+	const uint I0 = RenderTriangles[T * 3 + 0];
+	const uint I1 = RenderTriangles[T * 3 + 1];
+	const uint I2 = RenderTriangles[T * 3 + 2];
+	const float3 A = CSFlesh_Embed(I0);
+	const float3 B = CSFlesh_Embed(I1);
+	const float3 C = CSFlesh_Embed(I2);
+
+	// 引擎正面口径：cross(C − A, B − A) 朝外
+	const float3 Face = cross(C - A, B - A);
+	const float FaceLen = length(Face);
+	if (!(FaceLen > 1e-12f)) return;
+	const float3 Unit = Face / FaceLen;
+
+	// 角度加权：每个角按自己的内角贡献（每角 ≤ π，定点不溢出，同布料）
+	CSFlesh_AddNormal(I0, Unit * CSFlesh_CornerAngle(A, B, C));
+	CSFlesh_AddNormal(I1, Unit * CSFlesh_CornerAngle(B, C, A));
+	CSFlesh_AddNormal(I2, Unit * CSFlesh_CornerAngle(C, A, B));
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void FinalizeNormalsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint V = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (V >= NumRenderVertices) return;
+
+	const float3 Sum = float3(
+		float(RW_NormalAccum[V * 3 + 0]),
+		float(RW_NormalAccum[V * 3 + 1]),
+		float(RW_NormalAccum[V * 3 + 2])) / CS_FLESH_FIXED_SCALE;
+	RW_NormalAccum[V * 3 + 0] = 0;
+	RW_NormalAccum[V * 3 + 1] = 0;
+	RW_NormalAccum[V * 3 + 2] = 0;
+
+	// 被压成零面积的顶点保留上一帧的法线
+	const float LenSq = dot(Sum, Sum);
+	if (LenSq > 1e-12f) RW_RenderNormals[V] = float4(Sum * rsqrt(LenSq), 0.0f);
+}
+
+// 把 V 按「From 转到 To」的最小旋转转过去：Axis = cross(From, To)（长度 = sinθ），CosAngle = dot(From, To)。
+// Rodrigues 用未归一化的轴：v·cosθ + Axis × v + Axis·(Axis·v)/(1 + cosθ)。
+float3 CSFlesh_Rotate(float3 V, float3 Axis, float CosAngle)
+{
+	return V * CosAngle + cross(Axis, V) + Axis * (dot(Axis, V) / (1.0f + CosAngle));
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void WriteBackCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint V = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (V >= NumRenderVertices) return;
+
+	const float3 X = CSFlesh_Embed(V);
+	if (!CSFlesh_IsFinite(X))
+	{
+		// NaN 不进常驻流：这个顶点留着上一帧的值，计数交给游戏线程去停摆
+		InterlockedAdd(RW_Status[CS_FLESH_STATUS_NONFINITE], 1u);
+		return;
+	}
+
+	const float3 World = X + SimOrigin;
+	RW_MeshPositions[V * 3 + 0] = World.x;
+	RW_MeshPositions[V * 3 + 1] = World.y;
+	RW_MeshPositions[V * 3 + 2] = World.z;
+
+	// 切线基：把 rest 切线基按法线从 rest 到当前的最小旋转转过去；rest 姿态下旋转是恒等（同布料的 SkinBack）
+	const float3 From = CSFlesh_SafeNormalize(RestNormals[V].xyz, float3(0.0f, 0.0f, 1.0f));
+	const float3 To = CSFlesh_SafeNormalize(RenderNormals[V].xyz, From);
+	const float4 TanX = UnpackSnorm8888(RestTangents[V * 2 + 0]);
+	const float4 TanZ = UnpackSnorm8888(RestTangents[V * 2 + 1]);
+
+	float3 NewZ;
+	float3 NewX;
+	const float CosAngle = dot(From, To);
+	if (CosAngle < -0.9999f)
+	{
+		NewZ = -TanZ.xyz;
+		NewX = TanX.xyz;
+	}
+	else
+	{
+		const float3 Axis = cross(From, To);
+		NewZ = CSFlesh_Rotate(TanZ.xyz, Axis, CosAngle);
+		NewX = CSFlesh_Rotate(TanX.xyz, Axis, CosAngle);
+	}
+	NewZ = CSFlesh_SafeNormalize(NewZ, To);
+	NewX = CSFlesh_SafeNormalize(NewX - NewZ * dot(NewX, NewZ), float3(1.0f, 0.0f, 0.0f));
+
+	RW_MeshTangents[V * 2 + 0] = PackSnorm8888(float4(NewX, 0.0f));
+	RW_MeshTangents[V * 2 + 1] = PackSnorm8888(float4(NewZ, TanZ.w));
+}

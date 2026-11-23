@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""岩壳缝隙出图（`Docs/TinyGlade/RockShell_Sparse.md`「七」的配图来源）。只改内存里的属性、不存盘。
+"""岩壳缝隙出图（`Docs/TinyGlade/index.md`「七」的配图来源）。只改内存里的属性、不存盘。
 
 三档，同机位（北面 / 西面各一近一中，路从 L_TerrainOpsDemo 土台的 +X 面爬上去，所以不拍东面）：
   asis    关卡原样（L_TerrainOpsDemo 的 Ground_Demo 带 09-06 实调覆盖，含 ChipAmount 35）
   chip0   只把 ChipAmount 归 0（TG 没有加性磕碰）
-  cdo     `Ground_Tuning.md` 那 8 个实调覆盖换回 C++ 默认（胞腔尺寸保留关卡值，只比缝）
+  cdo     `Docs/TinyGlade/index.md` 那 8 个实调覆盖换回 C++ 默认（胞腔尺寸保留关卡值，只比缝）
 
 用法（真编辑器 + -ExecCmds，-ExecutePythonScript 跑完即退、tick 回调来不及触发）::
 

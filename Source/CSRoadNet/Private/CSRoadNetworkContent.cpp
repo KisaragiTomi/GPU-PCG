@@ -16,17 +16,10 @@ ACSRoadNetworkContent::ACSRoadNetworkContent()
 	// The decals are DBuffer mesh decals: they show only on receivers.
 	RoadMesh->bReceivesDecals = true;
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
-	TrafficBodies = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("TrafficBodies"));
-	TrafficCabins = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("TrafficCabins"));
 	BridgePiers = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("BridgePiers"));
-	for (UInstancedStaticMeshComponent* Component : {TrafficBodies.Get(), TrafficCabins.Get(), BridgePiers.Get()})
-	{
-		Component->SetupAttachment(RootComponent);
-		Component->SetMobility(EComponentMobility::Movable);
-		Component->SetStaticMesh(Cube.Object);
-		Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Component->SetCanEverAffectNavigation(false);
-	}
-	TrafficBodies->SetVisibility(false);
-	TrafficCabins->SetVisibility(false);
+	BridgePiers->SetupAttachment(RootComponent);
+	BridgePiers->SetMobility(EComponentMobility::Movable);
+	BridgePiers->SetStaticMesh(Cube.Object);
+	BridgePiers->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	BridgePiers->SetCanEverAffectNavigation(false);
 }

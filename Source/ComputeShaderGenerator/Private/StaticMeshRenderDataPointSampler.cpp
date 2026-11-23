@@ -1,7 +1,7 @@
 #include "StaticMeshRenderDataPointSampler.h"
 
 #include "Engine/StaticMesh.h"
-#include "CSMesh.h"   // UCSMesh::CountedBlockingFlush —— 阻塞刷新的唯一计数入口
+#include "CSMesh.h"   // CSMeshReadback::ReadGraphSync —— 一次计数 flush 的回读（阻塞刷新的唯一计数入口在它里面）
 #include "GlobalShader.h"
 #include "RawIndexBuffer.h"
 #include "RenderGraphBuilder.h"
@@ -233,16 +233,18 @@ bool FStaticMeshRenderDataPointSampler::SamplePointsSync(const TArray<FStaticMes
 	}
 	const uint32 PointReadbackBytes = uint32(PointReadbackBytes64);
 	const uint32 RequestCountReadbackBytes = uint32(RequestCountReadbackBytes64);
-	FRHIGPUBufferReadback* PointReadback = new FRHIGPUBufferReadback(TEXT("StaticMeshPointSamplerPointReadback"));
-	FRHIGPUBufferReadback* CountReadback = new FRHIGPUBufferReadback(TEXT("StaticMeshPointSamplerCountReadback"));
-	bool bRenderWorkQueued = false;
+	TArray<uint32> RequestCounts;
+	RequestCounts.SetNumZeroed(RequestCountBufferNum);
+	TArray<FVector4f> CompactPointData;
+	CompactPointData.SetNumZeroed(CompactCapacity);
 
-	ENQUEUE_RENDER_COMMAND(StaticMeshPointSampler)(
-		[ResolvedRequests = MoveTemp(ResolvedRequests), PointReadback, CountReadback, PointReadbackBytes, RequestCountReadbackBytes,
-		 TotalSampleCount, CompactCapacity, RequestCountBufferNum, HashSlotCount, HashOrigin, CompactCellSize,
-		 &bRenderWorkQueued](FRHICommandListImmediate& RHICmdList)
+	// The module's one-flush readback (CSMeshReadback::ReadGraphSync, CityEditGpu M3): the sampling and compaction passes,
+	// the two copies, the wait for the GPU and the reads are one render command behind one counted flush (was two of each).
+	const bool bReadbackSucceeded = CSMeshReadback::ReadGraphSync(TEXT("StaticMeshPointSampler"),
+		[&ResolvedRequests, PointReadbackBytes, RequestCountReadbackBytes, TotalSampleCount, CompactCapacity, RequestCountBufferNum,
+		 HashSlotCount, HashOrigin, CompactCellSize, &RequestCounts, &CompactPointData](FRDGBuilder& GraphBuilder, TArray<CSMeshReadback::FGraphRead>& OutReads)
 		{
-			FRDGBuilder GraphBuilder(RHICmdList);
+			FRHICommandListImmediate& RHICmdList = GraphBuilder.RHICmdList;
 			FRDGBufferRef RawPointsBuffer = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), TotalSampleCount),
 				TEXT("StaticMeshPointSampler_RawPoints"));
@@ -250,8 +252,6 @@ bool FStaticMeshRenderDataPointSampler::SamplePointsSync(const TArray<FStaticMes
 			AddClearUAVPass(GraphBuilder, RawPointsUAV, 0.0f);
 
 			TShaderMapRef<FStaticMeshPointSamplerCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-			TArray<FShaderResourceViewRHIRef> IndexBufferSRVs;
-			IndexBufferSRVs.Reserve(ResolvedRequests.Num());
 			int32 OutputOffset = 0;
 			for (const FResolvedStaticMeshPointSampleRequest& Request : ResolvedRequests)
 			{
@@ -263,10 +263,12 @@ bool FStaticMeshRenderDataPointSampler::SamplePointsSync(const TArray<FStaticMes
 					OutputOffset += SampleCount;
 					continue;
 				}
-				IndexBufferSRVs.Add(IndexBufferSRV);
+				// SHADER_PARAMETER_SRV holds no reference and the graph executes after this callback returns: the view is the
+				// graph's to keep alive until then.
+				const FShaderResourceViewRHIRef* KeptIndexBufferSRV = GraphBuilder.AllocObject<FShaderResourceViewRHIRef>(IndexBufferSRV);
 
 				FStaticMeshPointSamplerCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FStaticMeshPointSamplerCS::FParameters>();
-				PassParameters->IndexBuffer = IndexBufferSRVs.Last().GetReference();
+				PassParameters->IndexBuffer = KeptIndexBufferSRV->GetReference();
 				PassParameters->PositionBuffer = PositionBufferSRV;
 				PassParameters->RW_OutPoints = RawPointsUAV;
 				PassParameters->LocalToWorld = Request.LocalToWorld;
@@ -330,101 +332,20 @@ bool FStaticMeshRenderDataPointSampler::SamplePointsSync(const TArray<FStaticMes
 					FComputeShaderUtils::Dispatch(InRHICmdList, CompactShader, *CompactParameters, FComputeShaderUtils::GetGroupCount(FIntVector(TotalSampleCount, 1, 1), 64));
 				});
 
-			AddEnqueueCopyPass(GraphBuilder, PointReadback, CompactPointsBuffer, PointReadbackBytes);
-			AddEnqueueCopyPass(GraphBuilder, CountReadback, RequestCountsBuffer, RequestCountReadbackBytes);
-			GraphBuilder.Execute();
-			bRenderWorkQueued = true;
+			CSMeshReadback::FGraphRead& PointRead = OutReads.AddDefaulted_GetRef();
+			PointRead.Buffer = CompactPointsBuffer;
+			PointRead.Bytes = PointReadbackBytes;
+			PointRead.Dest = CompactPointData.GetData();
+			CSMeshReadback::FGraphRead& CountRead = OutReads.AddDefaulted_GetRef();
+			CountRead.Buffer = RequestCountsBuffer;
+			CountRead.Bytes = RequestCountReadbackBytes;
+			CountRead.Dest = RequestCounts.GetData();
 		});
-
-	UCSMesh::CountedBlockingFlush();
-
-	if (!bRenderWorkQueued)
-	{
-		delete PointReadback;
-		delete CountReadback;
-		return false;
-	}
-
-	TArray<uint32> RequestCounts;
-	RequestCounts.SetNumZeroed(RequestCountBufferNum);
-	TArray<FVector4f> CompactPointData;
-	CompactPointData.SetNumZeroed(CompactCapacity);
-	bool bReadbackSucceeded = false;
-
-	ENQUEUE_RENDER_COMMAND(StaticMeshPointSamplerReadback)(
-		[PointReadback, CountReadback, PointReadbackBytes, RequestCountReadbackBytes,
-		 RequestCountBufferNum, CompactCapacity, &RequestCounts, &CompactPointData, &bReadbackSucceeded](FRHICommandListImmediate& RHICmdList)
-		{
-			if (!PointReadback || !CountReadback)
-			{
-				return;
-			}
-
-			if (!PointReadback->IsReady() || !CountReadback->IsReady())
-			{
-				RHICmdList.SubmitAndBlockUntilGPUIdle();
-			}
-
-			if (!PointReadback->IsReady() || !CountReadback->IsReady())
-			{
-				UE_LOG(LogTemp, Warning, TEXT("[StaticMeshPointSampler] GPU readback was not ready after flush."));
-				delete PointReadback;
-				delete CountReadback;
-				return;
-			}
-
-			if (PointReadback->GetGPUSizeBytes() < PointReadbackBytes ||
-				CountReadback->GetGPUSizeBytes() < RequestCountReadbackBytes)
-			{
-				UE_LOG(LogTemp, Warning, TEXT("[StaticMeshPointSampler] GPU readback size mismatch. Point=%llu/%u Count=%llu/%u"),
-					PointReadback->GetGPUSizeBytes(),
-					PointReadbackBytes,
-					CountReadback->GetGPUSizeBytes(),
-					RequestCountReadbackBytes);
-				delete PointReadback;
-				delete CountReadback;
-				return;
-			}
-
-			bool bCountLocked = false;
-			if (const uint32* CountPtr = static_cast<const uint32*>(CountReadback->Lock(RequestCountReadbackBytes)))
-			{
-				FMemory::Memcpy(RequestCounts.GetData(), CountPtr, RequestCountReadbackBytes);
-				CountReadback->Unlock();
-				bCountLocked = true;
-			}
-			if (!bCountLocked)
-			{
-				UE_LOG(LogTemp, Warning, TEXT("[StaticMeshPointSampler] Failed to lock count readback."));
-				delete PointReadback;
-				delete CountReadback;
-				return;
-			}
-
-			bool bPointLocked = false;
-			if (const FVector4f* ResultPtr = static_cast<const FVector4f*>(PointReadback->Lock(PointReadbackBytes)))
-			{
-				FMemory::Memcpy(CompactPointData.GetData(), ResultPtr, PointReadbackBytes);
-				PointReadback->Unlock();
-				bPointLocked = true;
-			}
-			if (!bPointLocked)
-			{
-				UE_LOG(LogTemp, Warning, TEXT("[StaticMeshPointSampler] Failed to lock point readback."));
-				delete PointReadback;
-				delete CountReadback;
-				return;
-			}
-
-			bReadbackSucceeded = true;
-			delete PointReadback;
-			delete CountReadback;
-		});
-
-	UCSMesh::CountedBlockingFlush();
 
 	if (!bReadbackSucceeded)
 	{
+		UE_LOG(LogTemp, Warning, TEXT("[StaticMeshPointSampler] GPU readback did not complete (%u point bytes, %u count bytes)."),
+			PointReadbackBytes, RequestCountReadbackBytes);
 		return false;
 	}
 

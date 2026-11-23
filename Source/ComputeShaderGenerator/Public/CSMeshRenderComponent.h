@@ -4,20 +4,57 @@
 #include "CSGpuMeshComponent.h"
 #include "CSMeshRenderComponent.generated.h"
 
+class FCSMeshBake;
 class UCSMesh;
 class UMaterialInterface;
+class UStaticMesh;
+class UStaticMeshComponent;
+struct FCSMeshEditContext;
+namespace CSMeshWrite
+{
+enum class EResult : uint8;
+}
+
+/** One tick of a component's freeze (UCSMeshRenderComponent::TickFreeze), as its actor paces it (ACSGpuMeshActor). */
+struct FCSMeshFreezeTick
+{
+	// Outer of the static mesh baked into (the component keeps it alive); null: the component's owner.
+	UObject* Outer = nullptr;
+	// Seconds (FPlatformTime): now, how long the mesh must have stood, and until when this tick may start a bake, hand
+	// one to the compiler or put one on screen.
+	double Now = 0.0;
+	double SettleSeconds = 0.3;
+	double Deadline = 0.0;
+};
+
+enum class ECSMeshFreeze : uint8
+{
+	// Nothing to freeze: no GPU mesh of its own with anything in it, or one that could not be baked (it stays until written again).
+	Idle,
+	// A GPU mesh that has not stood long enough, is still being written, or found the tick's time spent.
+	Waiting,
+	// A bake on its way.
+	Baking,
+	// The bake just took the GPU mesh's place, which was freed.
+	Frozen,
+	// The bake just failed: the GPU mesh stays.
+	Failed,
+};
 
 /**
  * Renders a UCSMesh. The GPU counterpart of UDynamicMeshComponent: it draws a mesh object
  * someone else owns and edits, and generates nothing itself.
  *
- * The other leaves of UCSGpuMeshComponent own their buffers through the scene proxy, which
- * means every render-state recreation re-runs that leaf's generation compute and the geometry's
- * lifetime is the render state's lifetime. This leaf inverts that: the buffers belong to the
- * UCSMesh, the proxy only binds them, and a recreation costs a rebind.
+ * The buffers belong to the UCSMesh and the scene proxy only borrows them, so a render-state
+ * recreation costs a rebind, never a regeneration. Every GPU mesh in the plugin lives in a UCSMesh
+ * now: the box-scene display, the road (URoadMeshComponent derives from this class), the vine
+ * geometry, the city's tiles and Tiny Glade's houses draw through this component; the instanced
+ * leaf (UCSGpuInstancedMeshComponent) keeps its source mesh in a UCSMesh of its own and borrows it
+ * through its own proxy, whose vertex factory fetches the instance transforms.
  *
- * The migration onto this leaf is in progress: the box-scene display path and the road are done
- * (URoadMeshComponent now derives from this class), vine and instanced still own their buffers.
+ * A bound mesh's draw-args mirror is read for this component (its proxy's shadow batches, BLAS and
+ * capture batches, and the lighting refresh), so binding adds the component as a reader of it and
+ * letting go removes it (UCSMesh::AddDrawArgsMirrorReader, CityEditGpu M4).
  *
  * 显存各归各：网格的 Outer 是本组件时它**归本组件**，组件销毁时自己把它的显存还掉
  * （OnComponentDestroyed，不阻塞）；生产方挂在自己身上、只借本组件显示的网格一个字节都不动。
@@ -97,9 +134,87 @@ public:
 		bool bEnableNanite = false, UCSMesh* SourceMeshOverride = nullptr);
 #endif
 
-	/** One step of the surface-cache poll, exactly as the core ticker runs it; returns whether the
+	// -------------------------------------------------------------------------
+	// Two forms of one mesh
+	//
+	// The one place that decides what is on screen for a mesh that is edited now and then: its GPU mesh while it is
+	// being edited, a Nanite bake of it once it has stood (editor only), and the GPU mesh again as soon as anything
+	// writes it. Every user of the component has both forms (the city's road and ground tiles through UCSTiledMeshSet,
+	// Tiny Glade's houses and walls); nobody freezes or unfreezes by hand. When a mesh freezes is its actor's
+	// (ACSGpuMeshActor, the parent of every actor whose meshes switch: CSGpuMeshActor.h):
+	//  - Whatever lands in the bound mesh (an edit in place, a newer mesh taking its place) is drawn from then on, and
+	//    the bake of what it was is dropped. Until it lands the bake stays drawn, so nothing blinks; a mesh bound while
+	//    still empty (allocated for a write on its way) does not count as landed.
+	//  - Its actor calls TickFreeze from its tick (the component holds no timer and there is no manager): once the
+	//    mesh has stood SettleSeconds with no write on its way it is baked (CSMeshBake.h), and
+	//    the bake is drawn in its place by a UStaticMeshComponent of the component's own, attached to it; the GPU mesh
+	//    is unbound and freed. Only a mesh the component owns (its Outer) freezes. GetGpuMesh() is null while frozen.
+	//  - A host unbinding the mesh (SetGpuMesh(nullptr)) clears both forms.
+	//  - Frozen, the host's part is small: a move is MoveFrozen (the bake is in the space the GPU mesh was written
+	//    in), new materials are SetFrozenMaterials. The bake draws what the GPU mesh drew: a section each in its
+	//    slot's material, or all of it in MeshMaterial when the mesh had no sections.
+	// (This was FCSMeshSlot, and before that the per-tile half of ACSRoadNetworkActor; made the component's on
+	// 2026-11-12 so that the city and Tiny Glade share one rule. Not frozen yet: Tiny Glade's ground, which other
+	// passes read on the GPU.)
+	// -------------------------------------------------------------------------
+
+	/** Writes the mesh the component draws without waiting for the render thread (CSMeshWrite::WriteMeshAsync into a
+	 *  mesh of the component's own): drawn once it has landed, in place of the mesh drawn before or of the bake.
+	 *  BeforeShown runs once the edit has run, before the mesh is drawn (null: it went first): the place to publish
+	 *  its sections. bSupersede: a write still on its way is left to land and this one goes into a new mesh; else it
+	 *  is refused as Busy. */
+	CSMeshWrite::EResult WriteAsync(const TArray<TObjectPtr<UMaterialInterface>>& Materials, uint32 Vertices, uint32 Indices, int32 NumSlots,
+		TFunction<void(FCSMeshEditContext&)> Edit, TFunction<void(UCSMesh*)> BeforeShown = nullptr, bool bSupersede = false);
+
+	/** The mesh last written for the component, drawn once it has landed. A host that writes it there and then (waiting)
+	 *  makes and binds it itself through this; one that edits the bound mesh in place never needs it. */
+	TObjectPtr<UCSMesh>& GetLatestMesh() { return LatestMesh; }
+
+	/** A write is on its way: a WriteAsync not yet landed, or an edit of the bound mesh in flight. */
+	bool IsWriteInFlight() const;
+
+	/** Drawn from its bake, with no GPU mesh. */
+	UFUNCTION(BlueprintPure, Category = "CS GpuMesh")
+	bool IsFrozen() const;
+
+	/** Holds a GPU mesh of its own that TickFreeze could freeze, now or once what is being written has landed: a host
+	 *  that ticks only while there is something to do keeps ticking while this holds. */
+	bool CanFreeze() const;
+
+	/** Moves the freeze on, as far as it goes without waiting. Editor only (Idle elsewhere). */
+	ECSMeshFreeze TickFreeze(const FCSMeshFreezeTick& Tick);
+
+	/** Frozen: the bake moved by Delta in the world, as a transform pass would have moved the GPU mesh. */
+	void MoveFrozen(const FTransform& Delta);
+
+	/** Frozen: the bake drawn in these materials, slot by slot (see above for how slots map). */
+	void SetFrozenMaterials(const TArray<TObjectPtr<UMaterialInterface>>& SlotMaterials);
+
+	UStaticMeshComponent* GetFrozenComponent() const { return FrozenComponent; }
+
+	/** What the component that draws the bake is named (made unique); empty: this component's name and "_Nanite". */
+	FString FrozenName;
+
+	/** The bake's fallback mesh keeps 32-bit UVs (CSMeshBake::NewNaniteMesh): for a mesh textured by the world. */
+	bool bFrozenFullPrecisionUVs = false;
+
+	/** Both forms gone and the component's own meshes freed; the component stays. */
+	void ReleaseContent();
+
+	/** What the component's own GPU meshes hold as a budget counts it: every stream at the capacity the game thread
+	 *  knows, in the pools' 64 KiB granules, for the mesh drawn and a newer one on its way, and the BLAS (about 31
+	 *  bytes a triangle). 0 once frozen. */
+	int64 GetGpuBytes() const;
+	/** The same for a mesh of the standard streams with that many vertices and indices, before it is written. */
+	static int64 EstimateGpuBytes(uint32 Vertices, uint32 Indices);
+
+	/** One step of the lighting poll, exactly as the core ticker runs it; returns whether the
 	 *  poll wants another. For tests: a synchronous test never reaches the next frame. */
-	bool TickSurfaceCacheRefreshForTest() { return TickSurfaceCacheRefresh(0.0f); }
+	bool TickMeshLightingRefreshForTest() { return TickMeshLightingRefresh(0.0f); }
+
+	/** Transform updates and proxy replacements this component has sent for its mesh's content: each invalidates the
+	 *  virtual shadow map pages the mesh covers. An attribute-only edit sends none (CityEditGpu M1). For tests. */
+	uint32 GetMeshShadowInvalidationsForTest() const { return MeshShadowInvalidations; }
 
 	//~ UPrimitiveComponent interface
 	virtual FPrimitiveSceneProxy* CreateSceneProxy() override;
@@ -113,12 +228,50 @@ public:
 protected:
 	//~ UCSGpuMeshComponent interface
 	virtual UMaterialInterface* GetRenderMaterial() const override { return MeshMaterial; }
-	virtual bool IsGpuMeshProxyActive() const override;
 
 	virtual void OnComponentDestroyed(bool bDestroyingHierarchy) override;
 	virtual void BeginDestroy() override;
+	// The bake is shown and hidden with the component.
+	virtual void OnVisibilityChanged() override;
+	virtual void OnHiddenInGameChanged() override;
 
 private:
+	// ---- Two forms of one mesh (CSMeshRenderFreeze.cpp) ----
+
+	// A WriteAsync landed (Landed: the mesh written, null if it went first).
+	void Land(UCSMesh* Landed);
+	// A mesh was bound or unbound; an edit may have landed in the bound mesh.
+	void NoteBound();
+	void NoteChanged();
+	// The bound mesh holds something new: drawn from here, the bake of what it was dropped, the wait to freeze begun again.
+	void ContentArrived();
+	// The bake's component and whatever is being baked, gone.
+	void DestroyFrozen();
+
+	UPROPERTY(Transient)
+	TObjectPtr<UCSMesh> LatestMesh;
+
+	/** Draws the bake while frozen; made when first needed, attached to this component. */
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMeshComponent> FrozenComponent;
+
+	/** What a bake in progress builds. */
+	UPROPERTY(Transient)
+	TObjectPtr<UStaticMesh> FreezeTarget;
+
+	TSharedPtr<FCSMeshBake> Freeze;
+	// WriteAsync writes not yet landed.
+	int32 WritesInFlight = 0;
+	// The bound mesh's generation as last looked at, and when its content last moved on.
+	uint32 SeenGeneration = 0;
+	double ContentSeconds = 0.0;
+	// The mesh as it stands could not be baked: it stays until written again.
+	bool bFreezeFailed = false;
+	// TickFreeze is unbinding the mesh it just baked.
+	bool bFreezing = false;
+	// The bake's slots are the mesh's sections' (else all of it drew in MeshMaterial).
+	bool bFrozenBySections = false;
+
 	void BindMeshDelegate();
 	void UnbindMeshDelegate();
 	void HandleMeshChanged(UCSMesh* ChangedMesh);
@@ -135,15 +288,15 @@ private:
 	bool bMeshChangedDeferred = false;
 
 	/**
-	 * Lumen surface cache upkeep (the proxy side is FCSGpuMeshSceneProxy::DrawStaticElements).
+	 * VSM invalidation and Lumen surface cache upkeep, independent of the surface-cache cvar.
 	 *
 	 * The proxy's card-capture batches carry the published draw counts, and the engine collects
 	 * static batches only when the primitive is added or its transform is updated — while a landed
 	 * readback has no game-thread event of its own. So after every edit, and after every proxy
 	 * creation (whose batches may have been collected before any count was known), this polls the
-	 * resident set's publish serial. When it moves: a transform update, which makes the engine
-	 * collect the batches again with the landed counts, and a surface-cache invalidation, which
-	 * recaptures the cards from them.
+	 * resident set's count-publication and content serials. When either moves, a transform update
+	 * invalidates VSM pages and recollects static batches. If surface-cache captures are enabled,
+	 * their invalidation recaptures the cards from the updated batches.
 	 *
 	 * Geometry that grew past the bounds the live proxy's cards were built from gets a new proxy
 	 * instead. Lumen builds a primitive's card set once and afterwards only moves it
@@ -151,23 +304,46 @@ private:
 	 *
 	 * A poll rather than a flag the render thread raises: this component's state is game-thread
 	 * state, and the only ways back from the render thread are the task hops DeferMeshChanged
-	 * already documents as unsafe. Armed only while a publication is expected; costs one lock per
-	 * frame while it is. Same ticker discipline as DeferMeshChanged: a weak lambda and a flag, no
+	 * already documents as unsafe. Armed only after an edit or proxy creation; waits only while
+	 * counts are unknown. Same ticker discipline as DeferMeshChanged: a weak lambda and a flag, no
 	 * handle — a collected component unbinds the delegate and the core ticker drops it.
+	 *
+	 * When only the attribute serial moved (an attribute-only edit: CSMesh.h, CityEditGpu M1) the
+	 * counts and the geometry are as they were, so the batches stand and so do the shadow pages:
+	 * no transform update, only the surface-cache invalidation that recaptures the cards in the new
+	 * colours. Unless AttributesShapeShadows().
 	 */
-	void ArmSurfaceCacheRefresh();
-	bool TickSurfaceCacheRefresh(float DeltaTime);
-	bool bSurfaceCacheTickerArmed = false;
+	void ArmMeshLightingRefresh();
+	bool TickMeshLightingRefresh(float DeltaTime);
+	bool bMeshLightingTickerArmed = false;
 
 	/** Publish serial the live proxy's capture batches were last collected against. */
-	uint32 SurfaceCacheServedSerial = 0;
+	uint32 MeshLightingServedSerial = 0;
+	uint32 MeshLightingServedContentSerial = 0;
+	uint32 MeshLightingServedAttributeSerial = 0;
+
+	/** The mesh's content and attribute serials as the last change event (or proxy creation) saw them: a change event after
+	 *  which only the attribute serial moved came from an attribute-only edit. */
+	uint32 SeenContentSerial = 0;
+	uint32 SeenAttributeSerial = 0;
+
+	/** See GetMeshShadowInvalidationsForTest. */
+	uint32 MeshShadowInvalidations = 0;
+
+	/**
+	 * Whether a batch material can shape the mesh's shadow from its vertex attributes: masked (the colour may be its opacity),
+	 * or moving or offsetting what it draws (WPO, displacement, pixel depth offset). Whether it really reads them is not known
+	 * here, so any of these counts, and an attribute-only edit then invalidates the shadow pages as a geometry edit does (the
+	 * BLAS still stays: a hit shader reads the attributes live). Game thread.
+	 */
+	bool AttributesShapeShadows() const;
 
 	/** Bounds the live proxy built its cards from — its local bounds when it joined the scene. */
 	FBox SurfaceCacheCardBounds = FBox(ForceInit);
 
 	/** When the poll was last armed. A readback that publishes nothing leaves the counts unknown
 	 *  until the next edit (which re-arms), so the wait is bounded instead of permanent. */
-	double SurfaceCacheArmedAt = 0.0;
+	double MeshLightingArmedAt = 0.0;
 
 	/**
 	 * The material of every draw batch, in batch order — batch i draws from indirect arg set i.

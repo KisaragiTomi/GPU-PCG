@@ -7,7 +7,7 @@
 Two by two blocks of 80 m on flat ground, bounded by small roads (tier Alley: alleys east-west, small roads
 north-south), 2 m lanes through the western blocks and three main roads (Medium Road), 13 spline roads in all, in
 64 m tiles. Everything comes from the plugin: the buildings are put together from its default facade kit
-(DA_FacadeKit_Simple, MakeFacadeKit.py), filling the blocks, so the level opens the same on any machine. Docs/CS2RoadsGpu.md, "小路与大路小场景", says what to try:
+(DA_FacadeKit_Simple, MakeFacadeKit.py), filling the blocks, so the level opens the same on any machine. CSRoadNet.h, "小路与大路小场景", says what to try:
 
 - A Drag me: south of the blocks, clear of every small road: drag it into the grid and back;
 - B Drawn: along the west side, each alley ending on one of its points: T junctions kept as drawn, until B moves;

@@ -119,9 +119,17 @@ public:
 	// Every change of the curve, from the editor's spline tools (each step of a drag) or from code.
 	virtual void UpdateSpline() override;
 	virtual void PostLoad() override;
+	virtual void PostRename(UObject* OldOuter, const FName OldName) override;
+	virtual void OnRegister() override;
+	virtual void OnUnregister() override;
+	virtual void OnUpdateTransform(EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport = ETeleportType::None) override;
+	virtual void OnAttachmentChanged() override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditUndo() override;
+	virtual FPrimitiveSceneProxy* CreateSceneProxy() override;
+	virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override;
+	virtual void GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials = false) const override;
 #endif
 
 	// The network building this spline: the network actor owning it or one it hangs under, else the
@@ -133,9 +141,13 @@ public:
 	mutable uint32 Revision = 0;
 	// Has that network rebuild on its next tick.
 	void NotifyNetwork() const;
+	void ForgetNetwork() const;
 
 	UFUNCTION()
 	TArray<FString> GetRoadPrefabOptions() const;
+
+private:
+	mutable TWeakObjectPtr<ACSRoadNetworkActor> NotifiedNetwork;
 };
 
 /** One road of an ACSRoadNetworkActor building from splines. */
@@ -151,6 +163,7 @@ public:
 	TObjectPtr<UCSRoadSplineComponent> Spline;
 
 	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void PostRename(UObject* OldOuter, const FName OldName) override;
 	virtual void Destroyed() override;
 #if WITH_EDITOR
 	virtual void PostEditMove(bool bFinished) override;

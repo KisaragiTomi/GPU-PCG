@@ -179,7 +179,7 @@ float  CoverPatchSparse;             // 片外相对片内的密度比例
 
 // 三层值噪声（权重 4/7、2/7、1/7，倍频 2.03）的标准差，离线实测 0.1403（200 万点，分布接近正态）。
 // 分位数用正态 CDF 的 logistic 近似 1/(1+e^(−1.702z)) 换算：覆盖比例 0.1 / 0.2 / 0.35 / 0.5 / 0.7 实测
-// 0.105 / 0.222 / 0.368 / 0.499 / 0.677。改了噪声的层数或权重就得重测这个数（脚本思路见 Docs/TinyGlade/Ground_Cover.md）。
+// 0.105 / 0.222 / 0.368 / 0.499 / 0.677。改了噪声的层数或权重就得重测这个数（脚本思路见 Docs/TinyGlade/index.md）。
 #define CSCOVER_PATCH_SIGMA 0.1403f
 
 /** 与 CSGpuInstancedMesh.usf:120-126 / CSGroundStairs.usf 同一份哈希的收尾段（uint → [0,1)）。 */

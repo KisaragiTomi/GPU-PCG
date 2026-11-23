@@ -1,7 +1,7 @@
 # Ranks Night City's building facade modules by how often they are placed (world HISM + region chunks), and folds
 # them into archetypes (role + size tokens, kit and variant stripped). Output: nc_rank.json, nc_bounds_list.json (the
 # meshes placed 30 times or more, for nc_bounds_dump.py) and a text summary. Order of the analysis
-# (NightCity_BuildingKit.md section 5): nc_rank.py, nc_bounds_dump.py (editor), nc_masses_prep.py, nc_shapes.py, nc_rhythm.py.
+# (CSCityFacadeKit.h's rulings; originally NightCity_BuildingKit.md section 5): nc_rank.py, nc_bounds_dump.py (editor), nc_masses_prep.py, nc_shapes.py, nc_rhythm.py.
 import collections
 import csv
 import json

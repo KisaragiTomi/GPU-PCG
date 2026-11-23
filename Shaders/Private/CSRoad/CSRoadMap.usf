@@ -1,0 +1,449 @@
+// The road map's passes (CSRoadMapGpu.h has the rules, the layouts and the numbers; CSRoadMapCommon.ush the records).
+//
+// ROADMAP_PASS (set by the C++) picks the entry, each with its own parameters:
+//  0 RoadMapClearCS: the records of the roads and nodes gone marked empty.
+//  1 RoadMapWriteCS: the roads a batch of road tiles draws, from the build's own geometry (CSRoadGpuGeometry.h), into their slots.
+//  2 RoadMapNodeCS: the nodes those roads end on, each with its roads in order round it, from their records.
+//  3 RoadMapGridCountCS, 4 RoadMapGridScanCS, 5 RoadMapGridFillCS: every road and node binned into the hashed grid again.
+//  6 RoadMapQueryCS: the queries at a list of points (tests).
+// Every loop has a bound, whatever the data.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef ROADMAP_PASS
+#define ROADMAP_PASS 0
+#endif
+
+#if ROADMAP_PASS == 1
+#include "CSRoadMath.ush"
+#include "CSRoadTypes.ush"
+#endif
+
+#if ROADMAP_PASS == 6
+#include "CSRoadMap.ush"
+#else
+#include "CSRoadMapCommon.ush"
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 0: what went.
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 0
+
+StructuredBuffer<uint> RoadMapClears;          // a road's slot, or ROADMAP_ITEM_NODE | a node's
+uint RoadMapNumClears;
+RWStructuredBuffer<float4> RoadMapRoadsRW;
+RWStructuredBuffer<float4> RoadMapNodesRW;
+
+[numthreads(64, 1, 1)]
+void RoadMapClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= RoadMapNumClears) return;
+	const uint Item = RoadMapClears[I];
+	if ((Item & ROADMAP_ITEM_NODE) != 0u) RoadMapNodesRW[(Item & ~ROADMAP_ITEM_NODE) * ROADMAP_NODE_STRIDE] = float4(0.0, 0.0, 0.0, 0.0);
+	else RoadMapRoadsRW[Item * ROADMAP_ROAD_STRIDE] = float4(0.0, 0.0, 0.0, 0.0);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1: the roads written, from the build's geometry.
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 1
+
+StructuredBuffer<uint4> RoadMapWrites;         // 2 a road: (slot, entity, flags (ROADMAP_ALLEY, ROADMAP_PLOTS), prefab), (start node's slot, end node's, 0, 0)
+uint RoadMapNumWrites;
+// The build's space (metres, y up) to the map's (cm, z up): the rows of a 3 x 4 transform; and cm a metre across (for widths and lengths).
+float4 RoadMapToMapX;
+float4 RoadMapToMapY;
+float4 RoadMapToMapZ;
+float RoadMapWidthScale;
+StructuredBuffer<EdgeGeometry> RoadMapEdgeGeometry;
+StructuredBuffer<EdgeNodeGeometry> RoadMapStartGeometry;
+StructuredBuffer<EdgeNodeGeometry> RoadMapEndGeometry;
+StructuredBuffer<Curve> RoadMapCurves;
+StructuredBuffer<Composition> RoadMapCompositions;
+StructuredBuffer<NetCompositionData> RoadMapCompositionData;
+RWStructuredBuffer<float4> RoadMapRoadsRW;
+
+float3 RoadMapPlace(float3 P)
+{
+	return float3(dot(RoadMapToMapX.xyz, P) + RoadMapToMapX.w, dot(RoadMapToMapY.xyz, P) + RoadMapToMapY.w, dot(RoadMapToMapZ.xyz, P) + RoadMapToMapZ.w);
+}
+
+// Curve K of the record at Base; its control points widen the box when it is one of the road's.
+void RoadMapPut(uint Base, uint K, Bezier4x3 Points, bool bCounts, inout float3 Lo, inout float3 Hi)
+{
+	const float3 A = RoadMapPlace(Points.a);
+	const float3 B = RoadMapPlace(Points.b);
+	const float3 C = RoadMapPlace(Points.c);
+	const float3 D = RoadMapPlace(Points.d);
+	const uint Row = Base + 3u + K * 3u;
+	RoadMapRoadsRW[Row] = float4(A, B.x);
+	RoadMapRoadsRW[Row + 1u] = float4(B.yz, C.xy);
+	RoadMapRoadsRW[Row + 2u] = float4(C.z, D);
+	if (bCounts)
+	{
+		Lo = min(Lo, min(min(A, B), min(C, D)));
+		Hi = max(Hi, max(max(A, B), max(C, D)));
+	}
+}
+
+// A road's share of a junction is there when either half of it is (as UpdateGroundShapes has it).
+bool RoadMapHasShare(EdgeNodeGeometry Node)
+{
+	return max(Node.m_Left.m_Length.x, Node.m_Left.m_Length.y) > 0.01 || max(Node.m_Right.m_Length.x, Node.m_Right.m_Length.y) > 0.01;
+}
+
+// Its middle curve runs from half way between its halves' inner curves to where the roads meet; where it is not set (all its points the
+// same) or starts elsewhere, the halves' inner curves meet each other (UpdateGroundShapes).
+bool RoadMapHasMiddle(EdgeNodeGeometry Node)
+{
+	const float3 Inner = (Node.m_Left.m_Right.a + Node.m_Right.m_Left.a) * 0.5;
+	return length(Node.m_Middle.a - Inner) < 0.5 && length(Node.m_Middle.a - Node.m_Middle.d) > 0.01;
+}
+
+[numthreads(64, 1, 1)]
+void RoadMapWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= RoadMapNumWrites) return;
+	const uint4 W0 = RoadMapWrites[I * 2u];
+	const uint4 W1 = RoadMapWrites[I * 2u + 1u];
+	const uint Base = W0.x * ROADMAP_ROAD_STRIDE;
+	const uint Entity = W0.y;
+	const EdgeGeometry Edge = RoadMapEdgeGeometry[Entity];
+	const EdgeNodeGeometry Start = RoadMapStartGeometry[Entity];
+	const EdgeNodeGeometry End = RoadMapEndGeometry[Entity];
+	const Curve Centre = RoadMapCurves[Entity];
+	const NetCompositionData Data = RoadMapCompositionData[RoadMapCompositions[Entity].m_Edge];
+
+	uint Flags = ROADMAP_VALID | (W0.z & (ROADMAP_ALLEY | ROADMAP_PLOTS));
+	if ((Data.m_Flags.m_General & CompositionFlags_General_Elevated) != 0u) Flags |= ROADMAP_ELEVATED;
+	if ((Data.m_Flags.m_General & CompositionFlags_General_Tunnel) != 0u) Flags |= ROADMAP_TUNNEL;
+	const bool bFirst = max(Edge.m_Start.m_Length.x, Edge.m_Start.m_Length.y) > 0.01;
+	const bool bSecond = max(Edge.m_End.m_Length.x, Edge.m_End.m_Length.y) > 0.01;
+	const bool bStart = RoadMapHasShare(Start);
+	const bool bEnd = RoadMapHasShare(End);
+	const bool bStartMiddle = bStart && RoadMapHasMiddle(Start);
+	const bool bEndMiddle = bEnd && RoadMapHasMiddle(End);
+	// The strips (CSRoadMapCommon.ush, RoadMapStripCurves) and outer edges (RoadMapBorderCurve) there are.
+	uint Strips = (bFirst ? 1u : 0u) | (bSecond ? 2u : 0u);
+	if (bStart) Strips |= bStartMiddle ? 0x3Cu : 0x4Cu;
+	if (bEnd) Strips |= bEndMiddle ? 0x780u : 0x980u;
+	uint Borders = (bFirst ? 0x3u : 0u) | (bSecond ? 0xCu : 0u) | (bStart ? 0x30u : 0u) | (bEnd ? 0xC0u : 0u);
+	Flags |= (Strips << ROADMAP_STRIP_SHIFT) | (Borders << ROADMAP_BORDER_SHIFT);
+
+	float3 Lo = float3(1.0e30, 1.0e30, 1.0e30);
+	float3 Hi = float3(-1.0e30, -1.0e30, -1.0e30);
+	RoadMapPut(Base, 0u, Centre.m_Bezier, true, Lo, Hi);
+	RoadMapPut(Base, 1u, Edge.m_Start.m_Left, bFirst, Lo, Hi);
+	RoadMapPut(Base, 2u, Edge.m_Start.m_Right, bFirst, Lo, Hi);
+	RoadMapPut(Base, 3u, Edge.m_End.m_Left, bSecond, Lo, Hi);
+	RoadMapPut(Base, 4u, Edge.m_End.m_Right, bSecond, Lo, Hi);
+	RoadMapPut(Base, 5u, Start.m_Left.m_Left, bStart, Lo, Hi);
+	RoadMapPut(Base, 6u, Start.m_Left.m_Right, bStart, Lo, Hi);
+	RoadMapPut(Base, 7u, Start.m_Right.m_Left, bStart, Lo, Hi);
+	RoadMapPut(Base, 8u, Start.m_Right.m_Right, bStart, Lo, Hi);
+	RoadMapPut(Base, 9u, Start.m_Middle, bStartMiddle, Lo, Hi);
+	RoadMapPut(Base, 10u, End.m_Left.m_Left, bEnd, Lo, Hi);
+	RoadMapPut(Base, 11u, End.m_Left.m_Right, bEnd, Lo, Hi);
+	RoadMapPut(Base, 12u, End.m_Right.m_Left, bEnd, Lo, Hi);
+	RoadMapPut(Base, 13u, End.m_Right.m_Right, bEnd, Lo, Hi);
+	RoadMapPut(Base, 14u, End.m_Middle, bEndMiddle, Lo, Hi);
+	RoadMapRoadsRW[Base] = float4(asfloat(Flags), asfloat(W1.x), asfloat(W1.y), asfloat(W0.w));
+	RoadMapRoadsRW[Base + 1u] = float4(Lo.xy, Hi.xy);
+	RoadMapRoadsRW[Base + 2u] = float4(Lo.z, Hi.z, Data.m_Width * 0.5 * RoadMapWidthScale, Centre.m_Length * RoadMapWidthScale);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2: the nodes the roads written end on.
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 2
+
+StructuredBuffer<uint4> RoadMapNodeWrites;     // 5 a node: (slot, roads, 0, 0), then its roads (a road's slot, ROADMAP_NODE_END where it ends here)
+uint RoadMapNumNodeWrites;
+StructuredBuffer<float4> RoadMapRoadsIn;
+RWStructuredBuffer<float4> RoadMapNodesRW;
+
+float3 RoadMapControlPoint(uint Road, uint K, uint P)
+{
+	// Control point P (0 .. 3) of curve K (CSRoadMapCommon.ush's packing).
+	const uint Row = Road * ROADMAP_ROAD_STRIDE + 3u + K * 3u;
+	const float4 R0 = RoadMapRoadsIn[Row];
+	const float4 R1 = RoadMapRoadsIn[Row + 1u];
+	const float4 R2 = RoadMapRoadsIn[Row + 2u];
+	if (P == 0u) return R0.xyz;
+	if (P == 1u) return float3(R0.w, R1.xy);
+	if (P == 2u) return float3(R1.zw, R2.x);
+	return R2.yzw;
+}
+
+[numthreads(64, 1, 1)]
+void RoadMapNodeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= RoadMapNumNodeWrites) return;
+	const uint4 Head = RoadMapNodeWrites[I * 5u];
+	const uint Slot = Head.x;
+	const uint Listed = min(Head.y, ROADMAP_NODE_ROADS);
+	uint Refs[ROADMAP_NODE_ROADS];
+	float Ways[ROADMAP_NODE_ROADS];
+	uint Count = 0u;
+	float3 At = float3(0.0, 0.0, 0.0);
+	float Reach = 0.0;
+	float ZLo = 1.0e30;
+	float ZHi = -1.0e30;
+	[loop] for (uint K = 0u; K < Listed; K++)
+	{
+		const uint Ref = RoadMapNodeWrites[I * 5u + 1u + (K >> 2u)][K & 3u];
+		const uint Road = Ref & ~ROADMAP_NODE_END;
+		const bool bEnd = (Ref & ROADMAP_NODE_END) != 0u;
+		const float4 Record = RoadMapRoadsIn[Road * ROADMAP_ROAD_STRIDE];
+		const uint Flags = asuint(Record.x);
+		// A road that is not there, or that no longer ends on this node (its slot given to another road): not listed.
+		if ((Flags & ROADMAP_VALID) == 0u || asuint(bEnd ? Record.z : Record.y) != Slot) continue;
+		const float3 A = RoadMapControlPoint(Road, 0u, 0u);
+		const float3 B = RoadMapControlPoint(Road, 0u, 1u);
+		const float3 C = RoadMapControlPoint(Road, 0u, 2u);
+		const float3 D = RoadMapControlPoint(Road, 0u, 3u);
+		const float3 Here = bEnd ? D : A;
+		if (Count == 0u) At = Here;
+		float2 Out = bEnd ? C.xy - D.xy : B.xy - A.xy;
+		if (dot(Out, Out) < 1.0) Out = bEnd ? A.xy - D.xy : D.xy - A.xy;
+		Refs[Count] = Ref;
+		Ways[Count] = atan2(Out.y, Out.x);
+		Count++;
+		// Its share of the junction here, as far as its curves' control points go.
+		const uint Share = bEnd ? 2u : 1u;
+		const uint Borders = (Flags >> ROADMAP_BORDER_SHIFT) & 0xFFu;
+		const bool bShare = (Borders & (bEnd ? 0xC0u : 0x30u)) != 0u;
+		Reach = max(Reach, RoadMapRoadsIn[Road * ROADMAP_ROAD_STRIDE + 2u].z);
+		if (bShare)
+		{
+			[loop] for (uint Of = 0u; Of < 5u; Of++)
+			{
+				[loop] for (uint P = 0u; P < 4u; P++)
+				{
+					const float3 Point = RoadMapControlPoint(Road, (Share == 1u ? 5u : 10u) + Of, P);
+					Reach = max(Reach, length(Point.xy - At.xy));
+					ZLo = min(ZLo, Point.z);
+					ZHi = max(ZHi, Point.z);
+				}
+			}
+		}
+		ZLo = min(ZLo, Here.z);
+		ZHi = max(ZHi, Here.z);
+	}
+	const uint Base = Slot * ROADMAP_NODE_STRIDE;
+	if (Count == 0u)
+	{
+		RoadMapNodesRW[Base] = float4(0.0, 0.0, 0.0, 0.0);
+		return;
+	}
+	// In order of their ways out (insertion: a handful), ties by slot.
+	[loop] for (uint J = 1u; J < Count; J++)
+	{
+		const uint Ref = Refs[J];
+		const float Way = Ways[J];
+		uint K = J;
+		[loop] while (K > 0u && (Ways[K - 1u] > Way || (Ways[K - 1u] == Way && Refs[K - 1u] > Ref)))
+		{
+			Refs[K] = Refs[K - 1u];
+			Ways[K] = Ways[K - 1u];
+			K--;
+		}
+		Refs[K] = Ref;
+		Ways[K] = Way;
+	}
+	RoadMapNodesRW[Base] = float4(At, asfloat(ROADMAP_VALID | (Count << 8u)));
+	RoadMapNodesRW[Base + 1u] = float4(Reach, ZLo, ZHi, 0.0);
+	[unroll] for (uint Row = 0u; Row < 4u; Row++)
+	{
+		uint4 R;
+		float4 V;
+		[unroll] for (uint C = 0u; C < 4u; C++)
+		{
+			const uint K = Row * 4u + C;
+			R[C] = K < Count ? Refs[K] : ROADMAP_NONE;
+			V[C] = K < Count ? Ways[K] : 0.0;
+		}
+		RoadMapNodesRW[Base + 2u + Row] = asfloat(R);
+		RoadMapNodesRW[Base + 6u + Row] = V;
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3-5: the grid.
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 3 || ROADMAP_PASS == 5
+
+StructuredBuffer<float4> RoadMapRoadsIn;
+StructuredBuffer<float4> RoadMapNodesIn;
+uint RoadMapRoadSlots;
+uint RoadMapNodeSlots;
+float RoadMapInvCellIn;
+RWStructuredBuffer<uint> RoadMapStatsRW;
+
+// Item I of all (the roads' slots, then the nodes'): its grid item and box; false when its slot is empty.
+bool RoadMapItemBox(uint I, out uint Item, out float2 Lo, out float2 Hi)
+{
+	Item = ROADMAP_NONE;
+	Lo = float2(0.0, 0.0);
+	Hi = float2(0.0, 0.0);
+	if (I < RoadMapRoadSlots)
+	{
+		const float4 Head = RoadMapRoadsIn[I * ROADMAP_ROAD_STRIDE];
+		if ((asuint(Head.x) & ROADMAP_VALID) == 0u) return false;
+		const float4 Box = RoadMapRoadsIn[I * ROADMAP_ROAD_STRIDE + 1u];
+		Item = I;
+		Lo = Box.xy;
+		Hi = Box.zw;
+		return true;
+	}
+	const uint Node = I - RoadMapRoadSlots;
+	if (Node >= RoadMapNodeSlots) return false;
+	const float4 Head = RoadMapNodesIn[Node * ROADMAP_NODE_STRIDE];
+	if ((asuint(Head.w) & ROADMAP_VALID) == 0u) return false;
+	const float Reach = RoadMapNodesIn[Node * ROADMAP_NODE_STRIDE + 1u].x;
+	Item = ROADMAP_ITEM_NODE | Node;
+	Lo = Head.xy - Reach;
+	Hi = Head.xy + Reach;
+	return true;
+}
+
+// The cells of a box; false (and counted) for a box past ROADMAP_MAX_CELLS a way or with no size.
+bool RoadMapCells(float2 Lo, float2 Hi, bool bCount, out int2 First, out int2 Last)
+{
+	First = int2(floor(Lo * RoadMapInvCellIn));
+	Last = int2(floor(Hi * RoadMapInvCellIn));
+	if (!all(Lo <= Hi) || any(Last - First >= ROADMAP_MAX_CELLS))
+	{
+		if (bCount) InterlockedAdd(RoadMapStatsRW[ROADMAP_STAT_HUGE], 1u);
+		return false;
+	}
+	return true;
+}
+
+#endif
+
+#if ROADMAP_PASS == 3
+
+RWStructuredBuffer<uint> RoadMapGridCounts;
+
+[numthreads(64, 1, 1)]
+void RoadMapGridCountCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Item;
+	float2 Lo, Hi;
+	if (!RoadMapItemBox(DispatchThreadId.x, Item, Lo, Hi)) return;
+	int2 First, Last;
+	if (!RoadMapCells(Lo, Hi, true, First, Last)) return;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++) InterlockedAdd(RoadMapGridCounts[RoadMapBucket(int2(X, Y))], 1u);
+	}
+}
+
+#endif
+
+#if ROADMAP_PASS == 4
+
+StructuredBuffer<uint> RoadMapGridCountsIn;
+RWStructuredBuffer<uint> RoadMapGridOffsetsRW; // ROADMAP_GRID_BUCKETS + 1: where each bucket's items start, then how many there are
+
+groupshared uint GsRoadMapPartial[1024];
+
+// One group: each thread sums 256 buckets, the group scans the sums, each thread writes its buckets' offsets.
+[numthreads(1024, 1, 1)]
+void RoadMapGridScanCS(uint Thread : SV_GroupIndex)
+{
+	const uint Per = ROADMAP_GRID_BUCKETS / 1024u;
+	uint Sum = 0u;
+	for (uint I = 0u; I < Per; I++) Sum += RoadMapGridCountsIn[Thread * Per + I];
+	GsRoadMapPartial[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < 1024u; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? GsRoadMapPartial[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsRoadMapPartial[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint Run = GsRoadMapPartial[Thread] - Sum;
+	for (uint J = 0u; J < Per; J++)
+	{
+		RoadMapGridOffsetsRW[Thread * Per + J] = Run;
+		Run += RoadMapGridCountsIn[Thread * Per + J];
+	}
+	if (Thread == 1023u) RoadMapGridOffsetsRW[ROADMAP_GRID_BUCKETS] = Run;
+}
+
+#endif
+
+#if ROADMAP_PASS == 5
+
+StructuredBuffer<uint> RoadMapGridOffsetsIn;
+RWStructuredBuffer<uint> RoadMapGridCursor;
+RWStructuredBuffer<uint> RoadMapGridItemsRW;
+uint RoadMapGridCapacity;
+
+[numthreads(64, 1, 1)]
+void RoadMapGridFillCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Item;
+	float2 Lo, Hi;
+	if (!RoadMapItemBox(DispatchThreadId.x, Item, Lo, Hi)) return;
+	int2 First, Last;
+	if (!RoadMapCells(Lo, Hi, false, First, Last)) return;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = RoadMapBucket(int2(X, Y));
+			uint Index;
+			InterlockedAdd(RoadMapGridCursor[Bucket], 1u, Index);
+			const uint At = RoadMapGridOffsetsIn[Bucket] + Index;
+			if (At < RoadMapGridCapacity) RoadMapGridItemsRW[At] = Item;
+			else InterlockedAdd(RoadMapStatsRW[ROADMAP_STAT_DROPPED], 1u);
+		}
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 6: queries (tests).
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 6
+
+StructuredBuffer<float4> RoadMapQueryPoints;   // a query: (xy, reach, asfloat(the flags it excludes)), the caller's frame
+uint RoadMapNumQueries;
+RWStructuredBuffer<float4> RoadMapQueryOut;    // 4 a query: (edge distance, foot xyz), (asfloat: its road, its part, the road it is on, that part),
+                                               // (surface z, asfloat: nearest junction, how many roads it has, 0) and (junction distance,
+                                               // asfloat: the corner's right road, its left road, 0)
+
+[numthreads(64, 1, 1)]
+void RoadMapQueryCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= RoadMapNumQueries) return;
+	const float4 Q = RoadMapQueryPoints[I];
+	const FRoadMapHit Hit = RoadMapAt(Q.xy, Q.z, asuint(Q.w));
+	float NodeDist;
+	const uint Node = RoadMapNearestNode(Q.xy, Q.z, 3u, NodeDist);
+	uint Right = ROADMAP_NONE;
+	uint Left = ROADMAP_NONE;
+	if (Node != ROADMAP_NONE) RoadMapCornerOf(Node, Q.xy, Right, Left);
+	RoadMapQueryOut[I * 4u] = float4(Hit.Dist, Hit.Foot);
+	RoadMapQueryOut[I * 4u + 1u] = asfloat(uint4(Hit.Road, Hit.Part, Hit.OnRoad, Hit.OnPart));
+	RoadMapQueryOut[I * 4u + 2u] = float4(Hit.SurfaceZ, asfloat(Node), asfloat(Node != ROADMAP_NONE ? RoadMapNodeRoadCount(Node) : 0u), 0.0);
+	RoadMapQueryOut[I * 4u + 3u] = float4(NodeDist, asfloat(Right), asfloat(Left), 0.0);
+}
+
+#endif

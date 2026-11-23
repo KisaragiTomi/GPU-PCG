@@ -58,6 +58,28 @@ bool FCSCityAttachmentValidationTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityAttachmentContactTest, "PCGPlugins.CSRoadNet.City.Attachment.Contact",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSCityAttachmentContactTest::RunTest(const FString& Parameters)
+{
+	auto* Profile = AttachmentTestProfile(ECSCityAttachmentAnchorRole::SurfaceMount);
+	auto& Anchor = Profile->Anchors[0];
+	FString Error;
+	TestTrue(TEXT("Legacy point anchor remains valid"), Profile->ValidateData(Error));
+	Anchor.ContactVertices = {FVector2D(0, 0), FVector2D(10, 0), FVector2D(10, 20), FVector2D(0, 20)};
+	TestFalse(TEXT("Vertices without topology"), Profile->ValidateData(Error));
+	Anchor.ContactTriangles = {FIntVector(0, 1, 2), FIntVector(0, 2, 3)};
+	TestTrue(TEXT("Contact faces the mate"), Profile->ValidateData(Error));
+	Anchor.ContactTriangles[0] = FIntVector(0, 2, 1);
+	TestFalse(TEXT("Reversed contact rejected"), Profile->ValidateData(Error));
+	Anchor.ContactTriangles[0] = FIntVector(0, 1, 4);
+	TestFalse(TEXT("Out of range contact rejected"), Profile->ValidateData(Error));
+	Anchor.ContactTriangles[0] = FIntVector(0, 1, 1);
+	TestFalse(TEXT("Degenerate contact rejected"), Profile->ValidateData(Error));
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityAttachmentCompatibilityTest, "PCGPlugins.CSRoadNet.City.Attachment.Compatibility",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

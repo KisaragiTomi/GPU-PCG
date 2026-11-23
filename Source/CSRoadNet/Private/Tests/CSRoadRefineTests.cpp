@@ -218,4 +218,221 @@ bool FCSRoadRefinePalmslandTest::RunTest(const FString& Parameters)
 	return Counts.Report(*this, FString::Printf(TEXT("palmsland, %d roads"), Network.Roads.Num()));
 }
 
+namespace
+{
+// The junctions the level-by-level refinement (CityEditGpu B8) is held against the depth-first one on.
+static const TCHAR* CSRoadRefineTests_Junctions[] = { TEXT("cross"), TEXT("tee"), TEXT("five-way"), TEXT("six-way@Medium_Road_Divided"), TEXT("elevated-cross"),
+	TEXT("asymmetric-tee@Highway_Twoway_-_2_lanes"), TEXT("sloped-junction"), TEXT("acute-y") };
+
+// A mesh input drawn as the tests read it back: the Unity-space vertices (8 floats each) and the refined instances' indices.
+struct FCSRoadRefineTests_Drawn
+{
+	TArray<float> Vertices;
+	TArray<uint32> Indices;
+};
+
+bool CSRoadRefineTests_Draw(FAutomationTestBase& Test, const FString& Label, const FGpuGeometryInput& Geometry, const FGpuRoadMeshInput& Mesh, FCSRoadRefineTests_Drawn& Out)
+{
+	FString Error;
+	if (RunDeformBlocking(Geometry, Mesh, Out.Vertices, nullptr, &Out.Indices, Error)) return true;
+	Test.AddError(FString::Printf(TEXT("%s: %s"), *Label, *Error));
+	return false;
+}
+
+// How many sizes differ between two inputs laid out over the same instances: each refined instance's leaves and midpoints, and the
+// unconverged leaves; the first few logged.
+int32 CSRoadRefineTests_SizeDifferences(FAutomationTestBase& Test, const FString& Label, const FGpuRoadMeshInput& Mine, const FGpuRoadMeshInput& Theirs)
+{
+	if (Mine.Instances.Num() != Theirs.Instances.Num())
+	{
+		Test.AddError(FString::Printf(TEXT("%s: %d instances, the depth-first input has %d"), *Label, Mine.Instances.Num(), Theirs.Instances.Num()));
+		return 1;
+	}
+	int32 Differences = Mine.NumUnconverged != Theirs.NumUnconverged ? 1 : 0;
+	for (int32 I = 0; I < Mine.Instances.Num(); I++)
+	{
+		const FGpuMeshInstance& A = Mine.Instances[I];
+		const FGpuMeshInstance& B = Theirs.Instances[I];
+		if (A.RefinedTriangleCount == B.RefinedTriangleCount && A.RefinedVertexCount == B.RefinedVertexCount) continue;
+		if (Differences++ < 3) Test.AddInfo(FString::Printf(TEXT("%s: instance %d has %u leaves and %u midpoints, depth first %u and %u"), *Label, I, A.RefinedTriangleCount,
+			A.RefinedVertexCount, B.RefinedTriangleCount, B.RefinedVertexCount));
+	}
+	return Differences;
+}
+
+// How many vertex floats (bit for bit) and indices differ between two drawings of inputs with the same layout; the first few logged.
+int32 CSRoadRefineTests_DrawnDifferences(FAutomationTestBase& Test, const FString& Label, const FCSRoadRefineTests_Drawn& Mine, const FCSRoadRefineTests_Drawn& Theirs)
+{
+	if (Mine.Vertices.Num() != Theirs.Vertices.Num() || Mine.Indices.Num() != Theirs.Indices.Num())
+	{
+		Test.AddError(FString::Printf(TEXT("%s: %d vertex floats and %d indices, depth first %d and %d"), *Label, Mine.Vertices.Num(), Mine.Indices.Num(), Theirs.Vertices.Num(),
+			Theirs.Indices.Num()));
+		return 1;
+	}
+	int32 Differences = 0;
+	for (int32 I = 0; I < Mine.Vertices.Num(); I++)
+	{
+		if (FMemory::Memcmp(&Mine.Vertices[I], &Theirs.Vertices[I], sizeof(float)) == 0) continue;
+		if (Differences++ < 3) Test.AddInfo(FString::Printf(TEXT("%s: vertex %d float %d is %.9g, depth first %.9g"), *Label, I / 8, I % 8, Mine.Vertices[I], Theirs.Vertices[I]));
+	}
+	for (int32 I = 0; I < Mine.Indices.Num(); I++)
+	{
+		if (Mine.Indices[I] == Theirs.Indices[I]) continue;
+		if (Differences++ < 6) Test.AddInfo(FString::Printf(TEXT("%s: index %d (triangle %d) is %u, depth first %u"), *Label, I, I / 3, Mine.Indices[I], Theirs.Indices[I]));
+	}
+	return Differences;
+}
+
+int32 CSRoadRefineTests_Leaves(const FGpuRoadMeshInput& Mesh)
+{
+	int32 Leaves = 0;
+	for (const FGpuMeshInstance& Instance : Mesh.Instances) Leaves += int32(Instance.RefinedTriangleCount);
+	return Leaves;
+}
+}
+
+// The level-by-level refinement (CityEditGpu B8, CSRoadGpuMesh.h) against the depth-first one it replaced, on a few junctions: the
+// same sizes for every refined instance and the same deformed vertices (bit for bit) and indices, so the same triangles in the same
+// order. For each junction:
+//  - the whole graph, counted and drawn each way;
+//  - a tile's share (the even roads drawn, the odd roads' node instances as context) drawn from the whole graph's count, as the road
+//    tiles of a round are (ApplyRefinementFrom), against the same share counted and drawn depth first; it is drawn before the whole
+//    graph, so its graph is the one that writes the shared refinement and the whole graph's copies from it;
+//  - counted with room for only 64 split triangles, waiting (RunRefineCountsBlocking) and without (FRefineCountsReadback, with an
+//    FRefineCountsExtra that leaves the tables out and copies the edge table back instead): it counts again with more room and comes out
+//    the same, and the extra copy that landed with the first round trip is the edge table.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadRefineLevelByLevelTest, "PCGPlugins.CSRoadNet.Refine.LevelByLevel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadRefineLevelByLevelTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddWarning(Lib.Error + TEXT(" (skipped)"));
+		return true;
+	}
+	int32 Compared = 0;
+	for (const TCHAR* Id : CSRoadRefineTests_Junctions)
+	{
+		TSharedPtr<FJsonObject> Golden;
+		TArray64<uint8> Bin;
+		if (!CSRoadTest::LoadGolden(Id, Golden, Bin))
+		{
+			AddWarning(FString::Printf(TEXT("%s: golden data missing (skipped)"), Id));
+			continue;
+		}
+		FGraph Graph;
+		Graph.bLeftHandTraffic = Golden->GetBoolField(TEXT("leftHand"));
+		FGpuGeometryInput Geometry;
+		FString Error;
+		if (!Graph.Build(Lib.Assets, CSRoadTest::ScenarioSpecs(Golden), TArray<FSavedNode>(), Error) || !Geometry.Build(Graph, Lib.Assets, nullptr, Error))
+		{
+			AddError(FString::Printf(TEXT("%s: %s"), Id, *Error));
+			continue;
+		}
+		const FString Name(Id);
+
+		// The whole graph, counted each way.
+		FGpuRoadMeshInput DepthFirst;
+		FGpuRoadMeshInput Levels;
+		DepthFirst.bLegacyRefine = true;
+		if (!DepthFirst.Build(Graph, Lib.Assets, Error) || !RunRefineCountsBlocking(Geometry, DepthFirst, Error) || !Levels.Build(Graph, Lib.Assets, Error)
+			|| !RunRefineCountsBlocking(Geometry, Levels, Error))
+		{
+			AddError(FString::Printf(TEXT("%s: %s"), Id, *Error));
+			continue;
+		}
+		if (!TestTrue(Name + TEXT(": refined instances"), DepthFirst.RefineInstances.Num() > 0)) continue;
+		TestEqual(Name + TEXT(": sizes that differ, whole graph"), CSRoadRefineTests_SizeDifferences(*this, Name + TEXT(" whole"), Levels, DepthFirst), 0);
+
+		// A tile's share, drawn from the whole graph's refinement (first: its graph writes it), against the share counted depth first.
+		TArray<FGpuInstanceRef> Drawn;
+		TArray<FGpuInstanceRef> Context;
+		for (int32 Road = 0; Road < Graph.Roads.Num(); Road++)
+		{
+			if (Road % 2 == 0) for (int32 Kind = 0; Kind < 3; Kind++) Drawn.Add({ Road, Kind });
+			else Context.Append({ FGpuInstanceRef{ Road, 1 }, FGpuInstanceRef{ Road, 2 } });
+		}
+		FGpuRoadMeshInput ShareDepthFirst;
+		FGpuRoadMeshInput Share;
+		ShareDepthFirst.bLegacyRefine = true;
+		if (!ShareDepthFirst.BuildSubset(Graph, Lib.Assets, Drawn, Context, nullptr, Error) || !RunRefineCountsBlocking(Geometry, ShareDepthFirst, Error)
+			|| !Share.BuildSubset(Graph, Lib.Assets, Drawn, Context, nullptr, Error) || !Share.ApplyRefinementFrom(Levels, Error))
+		{
+			AddError(FString::Printf(TEXT("%s share: %s"), Id, *Error));
+			continue;
+		}
+		TestTrue(Name + TEXT(": the share draws from the whole graph's refinement"), Share.Refinement.IsValid() && Share.Refinement == Levels.Refinement);
+		TestEqual(Name + TEXT(": sizes that differ, share"), CSRoadRefineTests_SizeDifferences(*this, Name + TEXT(" share"), Share, ShareDepthFirst), 0);
+		FCSRoadRefineTests_Drawn ShareDrawn;
+		FCSRoadRefineTests_Drawn ShareDepthFirstDrawn;
+		const bool bShareDrawn = CSRoadRefineTests_Draw(*this, Name + TEXT(" share"), Geometry, Share, ShareDrawn)
+			&& CSRoadRefineTests_Draw(*this, Name + TEXT(" share depth first"), Geometry, ShareDepthFirst, ShareDepthFirstDrawn);
+		if (bShareDrawn) TestEqual(Name + TEXT(": vertex floats and indices that differ, share"), CSRoadRefineTests_DrawnDifferences(*this, Name + TEXT(" share"), ShareDrawn, ShareDepthFirstDrawn), 0);
+
+		// The whole graph drawn each way (the level-by-level one copies what the share's graph wrote).
+		FCSRoadRefineTests_Drawn LevelsDrawn;
+		FCSRoadRefineTests_Drawn DepthFirstDrawn;
+		const bool bWholeDrawn = CSRoadRefineTests_Draw(*this, Name + TEXT(" whole"), Geometry, Levels, LevelsDrawn)
+			&& CSRoadRefineTests_Draw(*this, Name + TEXT(" whole depth first"), Geometry, DepthFirst, DepthFirstDrawn);
+		if (bWholeDrawn) TestEqual(Name + TEXT(": vertex floats and indices that differ, whole graph"), CSRoadRefineTests_DrawnDifferences(*this, Name + TEXT(" whole"), LevelsDrawn, DepthFirstDrawn), 0);
+
+		// Short of room, waiting: counted again with more, the same sizes and drawing.
+		FGpuRoadMeshInput Short;
+		if (!Short.Build(Graph, Lib.Assets, Error))
+		{
+			AddError(FString::Printf(TEXT("%s: %s"), Id, *Error));
+			continue;
+		}
+		Short.RefineRoomForTest = 64;
+		if (!RunRefineCountsBlocking(Geometry, Short, Error)) AddError(FString::Printf(TEXT("%s short of room: %s"), Id, *Error));
+		else
+		{
+			TestTrue(Name + TEXT(": short of room, counted again"), Short.NumRefineRecounts > 0);
+			TestEqual(Name + TEXT(": sizes that differ, short of room"), CSRoadRefineTests_SizeDifferences(*this, Name + TEXT(" short of room"), Short, DepthFirst), 0);
+			FCSRoadRefineTests_Drawn ShortDrawn;
+			if (bWholeDrawn && CSRoadRefineTests_Draw(*this, Name + TEXT(" short of room"), Geometry, Short, ShortDrawn)) TestEqual(Name + TEXT(": vertex floats and indices that differ, short of room"),
+				CSRoadRefineTests_DrawnDifferences(*this, Name + TEXT(" short of room"), ShortDrawn, DepthFirstDrawn), 0);
+		}
+
+		// Short of room without waiting, with an extra copy instead of the tables (CityEditGpu B1's hook).
+		FGpuRoadMeshInput Async;
+		FGpuGeometryResult Tables;
+		if (!Async.Build(Graph, Lib.Assets, Error) || !RunRefineCountsBlocking(Geometry, DepthFirst, Error, &Tables))
+		{
+			AddError(FString::Printf(TEXT("%s: %s"), Id, *Error));
+			continue;
+		}
+		Async.RefineRoomForTest = 64;
+		const uint32 TableWords = Geometry.NumEntities * uint32(sizeof(EdgeGeometry) / sizeof(uint32));
+		FRefineCountsExtra Extra;
+		Extra.bTables = false;
+		Extra.Words.Add(TableWords);
+		Extra.AddPasses = [](FRDGBuilder&, const FGpuGeometryOutput& GeometryOut) { return TArray<FRDGBufferRef>{ GeometryOut.EdgeGeometry }; };
+		FRefineCountsReadback Readback(FGpuGeometryInput(Geometry), MoveTemp(Async), TSharedPtr<const void>(), MoveTemp(Extra));
+		Readback.Wait();
+		FGpuGeometryInput Back;
+		FGpuRoadMeshInput Landed;
+		FGpuGeometryResult Result;
+		FPooledGeometry Kept;
+		TArray<TArray<uint32>> Copies;
+		if (!Readback.Finish(Back, Landed, Result, Kept, Error, &Copies)) AddError(FString::Printf(TEXT("%s without waiting: %s"), Id, *Error));
+		else
+		{
+			TestTrue(Name + TEXT(": short of room without waiting, counted again"), Landed.NumRefineRecounts > 0);
+			TestEqual(Name + TEXT(": sizes that differ, short of room without waiting"), CSRoadRefineTests_SizeDifferences(*this, Name + TEXT(" without waiting"), Landed, DepthFirst), 0);
+			TestEqual(Name + TEXT(": without waiting, no tables"), Result.Edges.Num(), 0);
+			TestTrue(Name + TEXT(": without waiting, the extra copy is the edge table"), Copies.Num() == 1 && Copies[0].Num() == int32(TableWords) && Tables.Edges.Num() == int32(Geometry.NumEntities)
+				&& FMemory::Memcmp(Copies[0].GetData(), Tables.Edges.GetData(), TableWords * sizeof(uint32)) == 0);
+		}
+		AddInfo(FString::Printf(TEXT("%s: %d refined instances, %d leaves, %u midpoints, %u unconverged; level by level counted again %u times (short of room: %u, without waiting: %u)"),
+			Id, Levels.RefineInstances.Num(), CSRoadRefineTests_Leaves(Levels), Levels.NumMidpoints, Levels.NumUnconverged, Levels.NumRefineRecounts, Short.NumRefineRecounts,
+			Landed.NumRefineRecounts));
+		Compared++;
+	}
+	TestTrue(TEXT("junctions compared"), Compared > 0 || !FPaths::DirectoryExists(CSRoadTest::GoldenDir()));
+	return true;
+}
+
 #endif

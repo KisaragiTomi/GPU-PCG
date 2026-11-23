@@ -3,7 +3,11 @@
 #include <atomic>
 
 #include "CSGpuMemoryBudget.h"
+#include "CSMeshRenderComponent.h"          // PostInitProperties: a mesh made inside one is read by it (CityEditGpu M4)
+#include "ComputeShaderGenerateHelper.h"   // CSGEN_SHADER_PERM_SM5
 #include "Async/Async.h"
+#include "DataDrivenShaderPlatformInfo.h"
+#include "GlobalShader.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/CoreDelegates.h"
 #include "RenderGraphBuilder.h"
@@ -12,18 +16,58 @@
 #include "RHI.h"
 #include "RHICommandList.h"
 #include "RHIGPUReadback.h"
+#include "ShaderParameterStruct.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogCSMesh, Log, All);
+
+/** Every index from the mesh's index count up to its index capacity set to 0, a degenerate triangle: what keeps the draw counts
+ *  read back before an edit safe to draw until the edit's own have landed (CityEditGpu M1; CSMeshIndexTail.usf). */
+class FCSMeshClearIndexTailCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FCSMeshClearIndexTailCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSMeshClearIndexTailCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, InMeshCounters)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, RW_Indices)
+		SHADER_PARAMETER(uint32, IndexCapacity)
+	END_SHADER_PARAMETER_STRUCT()
+
+	CSGEN_SHADER_PERM_SM5()
+};
+IMPLEMENT_GLOBAL_SHADER(FCSMeshClearIndexTailCS, "/Plugin/PCGPlugins/Shaders/Private/CSMeshIndexTail.usf", "ClearIndexTailCS", SF_Compute);
 
 // 阻塞刷新的进程级计数器。每一次 FlushRenderingCommands 都要走 CSMesh_CountedFlush ——
 // 直接调 FlushRenderingCommands 会让计数器悄悄失真，而它正是"交互热路径零设备同步"这条
 // 纪律唯一的自动化防线。
 static std::atomic<int64> GCSMeshBlockingFlushCount{ 0 };
 
+// How deep the game thread is in counted flushes, and the async-edit completion hops held meanwhile ("Game-thread work inside a
+// flush" in CSMesh.h). Game thread only, as the flush is.
+static int32 GCSMeshCountedFlushDepth = 0;
+static TArray<TUniqueFunction<void()>> GCSMeshHeldHops;
+static int64 GCSMeshHeldHopCount = 0;
+
+// Lands the hops held while a counted flush was in progress. Called each time one returns: every render command before it has
+// run by then, the synchronous one whose writes they had to wait for included. A hop can start a synchronous operation, whose
+// flush lands the hops held meanwhile, so the list is drained until it stays empty.
+static void CSMesh_RunHeldHops()
+{
+	while (GCSMeshHeldHops.Num() > 0)
+	{
+		TArray<TUniqueFunction<void()>> Hops = MoveTemp(GCSMeshHeldHops);
+		GCSMeshHeldHops.Reset();
+		for (TUniqueFunction<void()>& Hop : Hops) Hop();
+	}
+}
+
 static void CSMesh_CountedFlush()
 {
 	GCSMeshBlockingFlushCount.fetch_add(1, std::memory_order_relaxed);
+	++GCSMeshCountedFlushDepth;
 	FlushRenderingCommands();
+	--GCSMeshCountedFlushDepth;
+	CSMesh_RunHeldHops();
 }
 
 namespace
@@ -57,21 +101,49 @@ FVector3f CSMesh_UnpackSnorm8888XYZ(uint32 PackedValue)
 		CSMesh_UnpackSnorm8(PackedValue, 2)).GetSafeNormal();
 }
 
+/** Must match [numthreads] of ClearIndexTailCS (CSMeshIndexTail.usf). */
+constexpr int32 CSMesh_IndexTailGroupSize = 64;
+
+/** After an edit that rewrote the counts and args: every index from the new index count (the GPU's, read by the pass) to the
+ *  capacity made 0, so the counts read back before the edit, still drawn by the shadows until the edit's own land
+ *  (FCSMeshResident::GetShadowDrawArgs), reach the new triangles or degenerate ones and never the old indices left past the
+ *  new end, which point at re-used vertices (CityEditGpu M1). The last pass to touch the indices in the edit's graph. */
+void CSMesh_AddClearIndexTailPass(FCSMeshEditContext& Context)
+{
+	FRDGBufferRef Indices = Context.Indices();
+	FRDGBufferRef Counters = Context.Counters();
+	const uint32 Capacity = Context.Resident.IndexCapacity;
+	if (!Indices || !Counters || Capacity == 0) return;
+	FRDGBuilder& GraphBuilder = Context.GraphBuilder;
+	FCSMeshClearIndexTailCS::FParameters* Params = GraphBuilder.AllocParameters<FCSMeshClearIndexTailCS::FParameters>();
+	Params->InMeshCounters = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Counters, PF_R32_UINT));
+	Params->RW_Indices = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Indices, PF_R32_UINT));
+	Params->IndexCapacity = Capacity;
+	TShaderMapRef<FCSMeshClearIndexTailCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSMesh.ClearIndexTail"), Shader, Params,
+		FComputeShaderUtils::GetGroupCountWrapped(int32(FMath::Min<uint32>(Capacity, uint32(MAX_int32))), CSMesh_IndexTailGroupSize));
+}
+
 /** Restores every stream's per-role access state and executes. The owned-graph half of the
  *  discipline; FCSMeshEditContext::RestoreStreamAccess is where it actually lives, so the
  *  render-thread path cannot drift away from it. */
 void CSMesh_FinalizeGraph(FRDGBuilder& GraphBuilder, FCSMeshEditContext& Context)
 {
-	// Every owned-graph edit ends here, which makes this the one place that cannot forget to
-	// refresh the CPU-side copy of the arg sets' index counts — the counts a virtual shadow map
-	// needs because it will not read the GPU ones (FCSMeshResident::GetArgIndexCount).
+	// What the operator wrote, asked before the passes below write anything themselves (CityEditGpu M1).
+	const bool bAttributesOnly = Context.IsAttributeOnly();
+
+	// Only a counter/arg writer marks the mirror behind, and it clears its index tail first, which is what lets the mirror's
+	// counts stay up for the shadows meanwhile. A colour or position edit must not withdraw VSM's direct draw counts or keep
+	// restarting the initial readback every frame.
 	//
 	// Before RestoreStreamAccess, so the copy is an ordinary pass in this graph: RDG transitions
 	// the args to CopySrc for it and back to IndirectArgs in the epilogue. Added after, the copy
 	// would be reading a buffer the epilogue has already handed away.
-	Context.Resident.RequestDrawArgsReadback(GraphBuilder, Context.IndirectArgs());
+	if (Context.HaveDrawArgsChanged()) CSMesh_AddClearIndexTailPass(Context);
+	Context.Resident.RequestDrawArgsReadback(GraphBuilder, Context.IndirectArgs(), Context.HaveDrawArgsChanged());
 	Context.RestoreStreamAccess();
 	GraphBuilder.Execute();
+	Context.Resident.MarkContentChanged(bAttributesOnly);
 }
 
 /** Zeroes the counters and the indirect args: draws nothing, reads back as empty. */
@@ -112,19 +184,6 @@ FRDGBufferDesc CSMesh_MakeStreamBufferDesc(const FCSGpuStreamDesc& Desc, uint32 
 		Desc.BytesPerElement, Desc.ElementsPerUnit * CSMesh_StreamUnits(Desc, VertUnits, IdxUnits));
 	if (Desc.Role == ECSGpuStreamRole::Index) BufferDesc.Usage = (BufferDesc.Usage & ~EBufferUsageFlags::VertexBuffer) | EBufferUsageFlags::IndexBuffer;
 	return BufferDesc;
-}
-
-/** The resident set's standard descriptors. Both extras are forced on rather than exposed:
- *  every operator in CSMeshOps requires the material-id stream, and a retained mesh that ends
- *  up being saved wants its vertex colours to survive the trip. */
-void CSMesh_BuildStandardDescs(TArray<FCSGpuStreamDesc>& OutDescs, uint32 NumIndirectDraws, uint32 NumTexCoordSets = 1)
-{
-	CSGpuMeshStreams::FStandardStreamOptions Options;
-	Options.NumIndirectDraws = FMath::Max(NumIndirectDraws, 1u);
-	Options.bMaterialIds = true;
-	Options.bReadbackColors = true;
-	Options.NumTexCoordSets = FMath::Clamp(NumTexCoordSets, 1u, uint32(FCSGpuMeshCPUData::MaxTexCoordChannels));
-	CSGpuMeshStreams::BuildStandardTriangleStreamDescs(OutDescs, Options);
 }
 
 /** A descriptor that would allocate nothing is refused up front: the buffer would come back
@@ -360,12 +419,24 @@ void CSMesh_ReallocateIndirectArgs(FRHICommandListImmediate& RHICmdList, FCSMesh
 // FCSMeshResident
 // -----------------------------------------------------------------------------
 
+void FCSMeshResident::BuildStandardStreamDescs(TArray<FCSGpuStreamDesc>& OutDescs, uint32 InNumIndirectDraws, uint32 NumTexCoordSets)
+{
+	// Both extras are forced on rather than exposed: every operator in CSMeshOps requires the material-id stream, and a
+	// retained mesh that ends up being saved wants its vertex colours to survive the trip.
+	CSGpuMeshStreams::FStandardStreamOptions Options;
+	Options.NumIndirectDraws = FMath::Max(InNumIndirectDraws, 1u);
+	Options.bMaterialIds = true;
+	Options.bReadbackColors = true;
+	Options.NumTexCoordSets = FMath::Clamp(NumTexCoordSets, 1u, uint32(FCSGpuMeshCPUData::MaxTexCoordChannels));
+	CSGpuMeshStreams::BuildStandardTriangleStreamDescs(OutDescs, Options);
+}
+
 void FCSMeshResident::AddStandardTriangleStreams(uint32 InNumIndirectDraws)
 {
 	NumIndirectDraws = FMath::Max(InNumIndirectDraws, 1u);
 
 	TArray<FCSGpuStreamDesc> Descs;
-	CSMesh_BuildStandardDescs(Descs, NumIndirectDraws);
+	BuildStandardStreamDescs(Descs, NumIndirectDraws);
 
 	Streams.Reset(Descs.Num());
 	for (const FCSGpuStreamDesc& Desc : Descs)
@@ -461,10 +532,10 @@ void CSMesh_TrackDrawArgsPending(FCSMeshResident* Resident, bool bPending)
 
 FCSMeshResident::~FCSMeshResident()
 {
-	// Deliberately not check(IsInRenderingThread()): the readback view UCSGpuMeshComponent builds
-	// on the stack is a game-thread FCSMeshResident that never requests counts, and asserting here
-	// would make that legitimate use illegal. A set that does hold a readback can only have got it
-	// on the render thread and can only be released there, so the cleanup below is on it.
+	// Deliberately not check(IsInRenderingThread()): only the draw-args readback is render-thread
+	// state, and a set without one may be dropped anywhere (an async edit's game-thread hop can hold
+	// the last reference). A set that does hold a readback can only have got it on the render thread
+	// and can only be released there, so the cleanup below is on it.
 	if (DrawArgsReadback == nullptr) return;
 	CSMesh_TrackDrawArgsPending(this, false);
 	delete DrawArgsReadback;
@@ -474,15 +545,44 @@ FCSMeshResident::~FCSMeshResident()
 bool FCSMeshResident::GetDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const
 {
 	FScopeLock Lock(&PublishedDrawArgsLock);
+	if (!bPublishedDrawArgsCurrent || !PublishedDrawArgs.IsValidIndex(ArgSetIndex)) return false;
+	OutArgs = PublishedDrawArgs[ArgSetIndex];
+	return true;
+}
+
+bool FCSMeshResident::GetShadowDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const
+{
+	FScopeLock Lock(&PublishedDrawArgsLock);
 	if (!PublishedDrawArgs.IsValidIndex(ArgSetIndex)) return false;
 	OutArgs = PublishedDrawArgs[ArgSetIndex];
 	return true;
 }
 
-void FCSMeshResident::RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBufferRef IndirectArgsBuffer)
+void FCSMeshResident::RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBufferRef IndirectArgsBuffer, bool bArgsChanged)
 {
 	check(IsInRenderingThread());
 	if (IndirectArgsBuffer == nullptr) return;
+	if (!IsDrawArgsMirrorWanted())
+	{
+		// Nobody reads the mirror (CityEditGpu M4): no copy. Rewritten args still put what was published behind, and a copy
+		// still on its way from before would land counts this edit replaces, so it is abandoned (not waited on: the RHI
+		// keeps its staging buffer until the copy has retired). A reader arriving asks for the copy (RequestDrawArgsReadbackNow).
+		if (!bArgsChanged) return;
+		if (DrawArgsReadback != nullptr)
+		{
+			CSMesh_TrackDrawArgsPending(this, false);
+			delete DrawArgsReadback;
+			DrawArgsReadback = nullptr;
+		}
+		FScopeLock Lock(&PublishedDrawArgsLock);
+		bPublishedDrawArgsCurrent = false;
+		return;
+	}
+	if (!bArgsChanged)
+	{
+		FScopeLock Lock(&PublishedDrawArgsLock);
+		if (DrawArgsReadback || bPublishedDrawArgsCurrent) return;
+	}
 
 	const uint32 WantBytes = FMath::Max(NumIndirectDraws, 1u) * CSMesh_IndirectArgsUintsPerSet * sizeof(uint32);
 	// NumIndirectDraws and the args descriptor are kept in step by every path that moves either,
@@ -492,15 +592,16 @@ void FCSMeshResident::RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBuf
 	if (Bytes < sizeof(uint32) * CSMesh_IndirectArgsUintsPerSet) return;
 
 	// The edit about to execute makes what was published describe geometry that will no longer be
-	// there, so it is retired NOW rather than left standing until its replacement lands. The
-	// asymmetry is what forces this: an over-count is not a slightly wrong shadow, it is a wrong
-	// one — the index slots past the new end still hold the previous generation's indices, which
-	// now point at re-used vertex slots, so a mesh that shrinks would cast a shadow of scrambled
-	// triangles for the two or three frames the readback is in flight. Undercounting to nothing
-	// costs those same frames of shadow and is invisible.
+	// there. Until 2026-11-18 it was withdrawn here, because an over-count was not a slightly wrong
+	// shadow but a wrong one: the index slots past the new end still held the previous generation's
+	// indices, pointing at re-used vertex slots. Withdrawn, though, a mesh written every frame of a drag
+	// cast no virtual shadow for the whole drag. Now the edit makes those slots degenerate first
+	// (CSMesh_AddClearIndexTailPass, in the same graph), so the old counts stay up for the shadows
+	// (GetShadowDrawArgs) and only GetDrawArgs, which the BLAS and the lighting refresh read, treats
+	// them as gone until the new ones land (CityEditGpu M1, second tier).
 	{
 		FScopeLock Lock(&PublishedDrawArgsLock);
-		PublishedDrawArgs.Reset();
+		bPublishedDrawArgsCurrent = false;
 	}
 
 	// A request that arrives while one is in flight SUPERSEDES it rather than being dropped, and
@@ -513,6 +614,34 @@ void FCSMeshResident::RequestDrawArgsReadback(FRDGBuilder& GraphBuilder, FRDGBuf
 	if (DrawArgsReadback == nullptr) DrawArgsReadback = new FRHIGPUBufferReadback(TEXT("CSMesh.DrawArgs"));
 	AddEnqueueCopyPass(GraphBuilder, DrawArgsReadback, IndirectArgsBuffer, Bytes);
 	CSMesh_TrackDrawArgsPending(this, true);
+	FScopeLock Lock(&PublishedDrawArgsLock);
+	++DrawArgsCopyCount;
+}
+
+void FCSMeshResident::RequestDrawArgsReadbackNow(FRHICommandListImmediate& RHICmdList)
+{
+	check(IsInRenderingThread());
+	if (!IsDrawArgsMirrorWanted() || !IsAllocated()) return;
+	{
+		FScopeLock Lock(&PublishedDrawArgsLock);
+		if (DrawArgsReadback || bPublishedDrawArgsCurrent) return;
+	}
+	const FStream* Args = FindStream(ECSGpuStreamRole::IndirectArgs);
+	if (!Args) return;
+
+	// The initial copy an edit asks for when nothing is published or on its way, in a graph of its own: the args are in the
+	// state their role keeps them in between edits, and go back to it once the copy has read them.
+	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.DrawArgsMirror"));
+	FRDGBufferRef Buffer = GraphBuilder.RegisterExternalBuffer(Args->Pooled, Args->Desc.DebugName);
+	RequestDrawArgsReadback(GraphBuilder, Buffer, false);
+	CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, Buffer, ECSGpuStreamRole::IndirectArgs);
+	GraphBuilder.Execute();
+}
+
+uint32 FCSMeshResident::GetDrawArgsCopyCount() const
+{
+	FScopeLock Lock(&PublishedDrawArgsLock);
+	return DrawArgsCopyCount;
 }
 
 bool FCSMeshResident::TryPublishDrawArgs()
@@ -551,14 +680,15 @@ bool FCSMeshResident::TryPublishDrawArgs()
 	delete DrawArgsReadback;
 	DrawArgsReadback = nullptr;
 
-	// A read that produced nothing publishes nothing, which leaves the set in the same "unknown"
-	// state RequestDrawArgsReadback put it in: the shadow batch keeps falling back to the indirect
-	// form until some later edit's readback succeeds. A mesh that really emptied is a different
-	// case and lands here with real zeroes, which do get published.
+	// A read that produced nothing publishes nothing, which leaves the set in the state
+	// RequestDrawArgsReadback put it in: GetDrawArgs unknown, the shadows on the counts before, until
+	// some later edit's readback succeeds. A mesh that really emptied is a different case and lands
+	// here with real zeroes, which do get published.
 	if (Published.IsEmpty()) return true;
 
 	FScopeLock Lock(&PublishedDrawArgsLock);
 	PublishedDrawArgs = MoveTemp(Published);
+	bPublishedDrawArgsCurrent = true;
 	++DrawArgsPublishSerial;
 	return true;
 }
@@ -567,6 +697,26 @@ uint32 FCSMeshResident::GetDrawArgsPublishSerial() const
 {
 	FScopeLock Lock(&PublishedDrawArgsLock);
 	return DrawArgsPublishSerial;
+}
+
+uint32 FCSMeshResident::GetContentSerial() const
+{
+	FScopeLock Lock(&PublishedDrawArgsLock);
+	return ContentSerial;
+}
+
+uint32 FCSMeshResident::GetAttributeSerial() const
+{
+	FScopeLock Lock(&PublishedDrawArgsLock);
+	return AttributeSerial;
+}
+
+void FCSMeshResident::MarkContentChanged(bool bAttributesOnly)
+{
+	check(IsInRenderingThread());
+	FScopeLock Lock(&PublishedDrawArgsLock);
+	if (bAttributesOnly) ++AttributeSerial;
+	else ++ContentSerial;
 }
 
 void FCSMeshResident::DiscardDrawArgs()
@@ -582,6 +732,7 @@ void FCSMeshResident::DiscardDrawArgs()
 	}
 	FScopeLock Lock(&PublishedDrawArgsLock);
 	PublishedDrawArgs.Reset();
+	bPublishedDrawArgsCurrent = false;
 }
 
 bool FCSMeshResident::IsAllocated() const
@@ -688,12 +839,34 @@ void FCSMeshEditContext::RestoreStreamAccess()
 
 FRDGBufferRef FCSMeshEditContext::Find(ECSGpuStreamRole Role, uint8 Index) const
 {
-	for (int32 StreamIndex = 0; StreamIndex < Resident.Streams.Num(); ++StreamIndex)
+	// StreamBuffers is parallel to Resident.Streams, which no edit reshapes once its context exists (review G3-36: the set's
+	// own lookup rather than a second copy of it).
+	const int32 StreamIndex = Resident.FindStreamIndex(Role, Index);
+	return StreamBuffers.IsValidIndex(StreamIndex) ? StreamBuffers[StreamIndex] : nullptr;
+}
+
+bool FCSMeshEditContext::IsAttributeOnly() const
+{
+	if (!bDeclaredAttributeWrites || bDrawArgsChanged || bPublishedGeometry) return false;
+	// RDG marks a buffer produced as each pass that writes it is added (FRDGViewableResource::HasBeenProduced), the edit's own
+	// streams included: the resident buffers are registered once per graph, so an operator's own RegisterExternalBuffer of a
+	// stream returns the same buffer.
+	for (int32 StreamIndex = 0; StreamIndex < StreamBuffers.Num(); ++StreamIndex)
 	{
-		const FCSGpuStreamDesc& Desc = Resident.Streams[StreamIndex].Desc;
-		if (Desc.Role == Role && Desc.TexCoordIndex == Index) return StreamBuffers[StreamIndex];
+		const FRDGBufferRef Buffer = StreamBuffers[StreamIndex];
+		if (!Buffer || !Buffer->HasBeenProduced()) continue;
+		switch (Resident.Streams[StreamIndex].Desc.Role)
+		{
+		case ECSGpuStreamRole::Position:
+		case ECSGpuStreamRole::Index:
+		case ECSGpuStreamRole::IndirectArgs:
+		case ECSGpuStreamRole::MeshCounters:
+			return false;
+		default:
+			break;
+		}
 	}
-	return nullptr;
+	return true;
 }
 
 FRDGBufferRef FCSMeshEditContext::FindBySemantic(ECSGpuMeshSemantic Semantic) const
@@ -724,6 +897,7 @@ FBox FCSMeshEditContext::GetWorldBounds() const
 void FCSMeshEditContext::SetWorldBounds(const FBox& Bounds)
 {
 	if (!CSMesh_CanPublish(*this, TEXT("SetWorldBounds"))) return;
+	bPublishedGeometry = true;
 	if (Kind == EKind::OwnedGraphAsync)
 	{
 		Staged.WorldBounds = Bounds;
@@ -735,17 +909,42 @@ void FCSMeshEditContext::SetWorldBounds(const FBox& Bounds)
 void FCSMeshEditContext::InvalidateSections()
 {
 	if (!CSMesh_CanPublish(*this, TEXT("InvalidateSections"))) return;
+	bDrawArgsChanged = true;
 	if (Kind == EKind::OwnedGraphAsync)
 	{
 		Staged.bInvalidateSections = true;
+		// A table staged earlier in this edit described arg sets that are being rewritten after it.
+		Staged.Sections.Reset();
 		return;
 	}
 	Resident.Sections.Reset();
 }
 
+/** A section table no longer than the mesh's arg sets: section i draws from arg set i. */
+static bool CSMesh_SectionsFit(const FCSMeshResident& Resident, int32 NumSections)
+{
+	if (uint32(NumSections) <= Resident.NumIndirectDraws) return true;
+	UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Section table refused in an edit: %d sections against %u indirect arg sets."), NumSections, Resident.NumIndirectDraws);
+	return false;
+}
+
+void FCSMeshEditContext::SetSections(const TArray<FCSMeshSection>& InSections)
+{
+	if (!CSMesh_CanPublish(*this, TEXT("SetSections"))) return;
+	bPublishedGeometry = true;
+	// Checked against the arg sets where it is applied: on the game thread for an asynchronous edit.
+	if (Kind == EKind::OwnedGraphAsync)
+	{
+		Staged.Sections = InSections;
+		return;
+	}
+	if (CSMesh_SectionsFit(Resident, InSections.Num())) Resident.Sections = InSections;
+}
+
 void FCSMeshEditContext::SetKnownCounts(int32 VertexCount, int32 IndexCount)
 {
 	if (!CSMesh_CanPublish(*this, TEXT("SetKnownCounts"))) return;
+	bPublishedGeometry = true;
 	if (Kind == EKind::OwnedGraphAsync)
 	{
 		Staged.bSetKnownCounts = true;
@@ -766,6 +965,7 @@ void FCSMeshEditContext::FStagedPublish::ApplyTo(FCSMeshResident& InResident) co
 {
 	check(IsInGameThread());
 	if (bInvalidateSections) InResident.Sections.Reset();
+	if (Sections.IsSet() && CSMesh_SectionsFit(InResident, Sections->Num())) InResident.Sections = Sections.GetValue();
 	if (WorldBounds.IsSet()) InResident.WorldBounds = WorldBounds.GetValue();
 	if (!bSetKnownCounts) return;
 	InResident.KnownVertexCount = KnownVertexCount;
@@ -799,54 +999,190 @@ FCSMeshRenderThreadEdit::~FCSMeshRenderThreadEdit()
 // -----------------------------------------------------------------------------
 // Readback (D4): acts on a resident set, not on a scene proxy
 // -----------------------------------------------------------------------------
+//
+// One render command a readback (CityEditGpu M3, 2026-11-18): the copies, the wait for the GPU and
+// the reads go together, and one counted flush fences the game thread behind them. Render commands
+// run in order, so the flush that used to sit between recording the copy and reading it only made
+// the game thread wait twice, and a mesh readback (the counts, then the streams sized by them) four
+// times. ReadGraphSync is that render command for any graph a consumer records (2026-11-21: the bounds
+// reduction and the static-mesh point sampler were hand copies of it, two flushes each).
+
+namespace
+{
+/** Copies the first Bytes of Pooled into Readback in the graph being built, and puts the buffer back
+ *  in the access state its role is used in afterwards (读完必须放回常态访问状态，理由逐字见头文件
+ *  ReadUintBufferSync 那段注释). */
+void CSMesh_AddReadback(FRDGBuilder& GraphBuilder, FRHIGPUBufferReadback& Readback, const TRefCountPtr<FRDGPooledBuffer>& Pooled,
+	uint32 Bytes, ECSGpuStreamRole FinalAccessRole)
+{
+	FRDGBufferRef Buffer = GraphBuilder.RegisterExternalBuffer(Pooled);
+	AddEnqueueCopyPass(GraphBuilder, &Readback, Buffer, Bytes);
+	CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, Buffer, FinalAccessRole);
+}
+
+/** Whether a copy recorded and executed in this render command has landed with at least Bytes,
+ *  waiting for the GPU first when it has not. Render thread. */
+bool CSMesh_Landed(FRHICommandListImmediate& RHICmdList, FRHIGPUBufferReadback& Readback, uint32 Bytes)
+{
+	if (!Readback.IsReady()) RHICmdList.SubmitAndBlockUntilGPUIdle();
+	return Readback.IsReady() && Readback.GetGPUSizeBytes() >= uint64(Bytes);
+}
+
+/** One readback stream's bytes into the snapshot's arrays of its semantic, VertexCount / IndexCount of
+ *  them; the arrays are sized beforehand. */
+void CSMesh_DecodeStream(const FCSGpuStreamDesc& Desc, const void* Raw, uint32 VertexCount, uint32 IndexCount, FCSGpuMeshCPUData& OutMeshData)
+{
+	switch (Desc.CpuSemantic)
+	{
+	case ECSGpuMeshSemantic::Position:
+	{
+		const float* P = static_cast<const float*>(Raw);
+		for (uint32 v = 0; v < VertexCount; ++v)
+			OutMeshData.Positions[v] = FVector3f(P[v * 3 + 0], P[v * 3 + 1], P[v * 3 + 2]);
+		break;
+	}
+	case ECSGpuMeshSemantic::TangentBasis:
+	{
+		const uint32* T = static_cast<const uint32*>(Raw);
+		for (uint32 v = 0; v < VertexCount; ++v)
+		{
+			OutMeshData.Tangents[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 0]);
+			OutMeshData.Normals[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 1]);
+		}
+		break;
+	}
+	case ECSGpuMeshSemantic::TexCoord:
+	{
+		// 交错布局：每顶点 NumSets 组，第 s 组落到 TexCoordIndex + s 号通道。
+		// stride 必须按 NumSets 走而不是写死 2 —— 写死的话 N ≥ 2 时第 1 个顶点起
+		// 连 UV0 都读到别组的数据上，且不会报错。
+		const int32 NumSets = FMath::Max<int32>(int32(Desc.ElementsPerUnit) / 2, 1);
+		const float* UV = static_cast<const float*>(Raw);
+		for (int32 Set = 0; Set < NumSets; ++Set)
+		{
+			const int32 Channel = int32(Desc.TexCoordIndex) + Set;
+			if (Channel >= OutMeshData.NumTexCoordChannels) break;
+			TArray<FVector2f>& ChannelUVs = OutMeshData.TexCoordChannels[Channel];
+			if (ChannelUVs.Num() != int32(VertexCount)) ChannelUVs.SetNumUninitialized(VertexCount);
+			for (uint32 v = 0; v < VertexCount; ++v)
+			{
+				const uint32 Base = (v * uint32(NumSets) + uint32(Set)) * 2u;
+				ChannelUVs[v] = FVector2f(UV[Base + 0u], UV[Base + 1u]);
+			}
+		}
+		break;
+	}
+	case ECSGpuMeshSemantic::Color:
+	{
+		// The colour stream is packed BGRA (RoadBuilder.usf's documented layout,
+		// and what VET_Color expects); the CPU side wants float4 RGBA, which is
+		// what the MeshDescription vertex-instance colour attribute takes.
+		const uint32* C = static_cast<const uint32*>(Raw);
+		OutMeshData.Colors.SetNumUninitialized(VertexCount);
+		for (uint32 v = 0; v < VertexCount; ++v)
+		{
+			const uint32 Packed = C[v];
+			OutMeshData.Colors[v] = FVector4f(
+				float((Packed >> 16) & 0xffu) / 255.0f, // R
+				float((Packed >> 8) & 0xffu) / 255.0f,  // G
+				float((Packed >> 0) & 0xffu) / 255.0f,  // B
+				float((Packed >> 24) & 0xffu) / 255.0f); // A
+		}
+		break;
+	}
+	case ECSGpuMeshSemantic::Index:
+	{
+		const uint32* Idx = static_cast<const uint32*>(Raw);
+		for (uint32 k = 0; k < IndexCount; ++k)
+			OutMeshData.Indices[k] = Idx[k];
+		break;
+	}
+	case ECSGpuMeshSemantic::MaterialId:
+	{
+		const uint32 TriangleCount = IndexCount / 3u;
+		const uint32* Ids = static_cast<const uint32*>(Raw);
+		OutMeshData.TriangleMaterialSlots.SetNumUninitialized(TriangleCount);
+		for (uint32 t = 0; t < TriangleCount; ++t)
+		{
+			// CS_NO_MATERIAL_ID (~0u) and any other out-of-range id fall back to
+			// slot 0 rather than losing the triangle at MeshDescription assembly.
+			const uint32 Id = Ids[t];
+			OutMeshData.TriangleMaterialSlots[t] = (Id > uint32(MAX_int32)) ? 0 : int32(Id);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+}
 
 namespace CSMeshReadback
 {
+bool ReadGraphSync(const TCHAR* Name, TFunctionRef<void(FRDGBuilder& GraphBuilder, TArray<FGraphRead>& OutReads)> Record)
+{
+	if (!IsInGameThread()) return false;
+
+	bool bRead = false;
+	ENQUEUE_RENDER_COMMAND(CSMeshReadGraph)(
+		[Name, Record, &bRead](FRHICommandListImmediate& RHICmdList)
+		{
+			TArray<FGraphRead> Reads;
+			TArray<TUniquePtr<FRHIGPUBufferReadback>> Readbacks;
+			{
+				FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("%s", Name));
+				Record(GraphBuilder, Reads);
+				Readbacks.Reserve(Reads.Num());
+				for (const FGraphRead& Read : Reads)
+				{
+					Readbacks.Add(MakeUnique<FRHIGPUBufferReadback>(Name));
+					if (Read.Buffer && Read.Bytes > 0) AddEnqueueCopyPass(GraphBuilder, Readbacks.Last().Get(), Read.Buffer, Read.Bytes);
+				}
+				GraphBuilder.Execute();
+			}
+			if (Reads.IsEmpty()) return;
+			// Every copy landed whole before anything is read (one wait for the GPU covers them all).
+			for (int32 Index = 0; Index < Reads.Num(); ++Index)
+			{
+				const FGraphRead& Read = Reads[Index];
+				if (!Read.Buffer || Read.Bytes == 0 || !Read.Dest || !CSMesh_Landed(RHICmdList, *Readbacks[Index], Read.Bytes)) return;
+			}
+			for (int32 Index = 0; Index < Reads.Num(); ++Index)
+			{
+				const void* Raw = Readbacks[Index]->Lock(Reads[Index].Bytes);
+				if (!Raw) return;
+				FMemory::Memcpy(Reads[Index].Dest, Raw, Reads[Index].Bytes);
+				Readbacks[Index]->Unlock();
+			}
+			bRead = true;
+		});
+	// 诊断回读按设计就是阻塞的，但也要计数 —— 计数器要么数到每一次阻塞，要么就不能拿它当证据。
+	// （零阻塞的测量窗口里不该出现任何 Debug*Sync，真出现了就该报红。）
+	CSMesh_CountedFlush();
+	return bRead;
+}
+
 bool ReadUintBufferSync(const TRefCountPtr<FRDGPooledBuffer>& Buffer, uint32 NumUints,
 	ECSGpuStreamRole FinalAccessRole, TArray<uint32>& OutValues)
 {
 	OutValues.Reset();
 	if (!IsInGameThread() || !Buffer.IsValid() || NumUints == 0) return false;
 
-	const uint32 Bytes = NumUints * sizeof(uint32);
-	FRHIGPUBufferReadback* Readback = new FRHIGPUBufferReadback(TEXT("CSMesh.UintReadback"));
-	TRefCountPtr<FRDGPooledBuffer> Pooled = Buffer;
-	ENQUEUE_RENDER_COMMAND(CSMeshEnqueueUintReadback)(
-		[Pooled, Readback, Bytes, FinalAccessRole](FRHICommandListImmediate& RHICmdList)
-		{
-			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.ReadbackUints"));
-			FRDGBufferRef Ref = GraphBuilder.RegisterExternalBuffer(Pooled);
-			AddEnqueueCopyPass(GraphBuilder, Readback, Ref, Bytes);
-			// 读完必须放回常态访问状态，理由逐字见头文件那段注释。
-			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, Ref, FinalAccessRole);
-			GraphBuilder.Execute();
-		});
-	// 诊断回读按设计就是阻塞的，但也要计数 —— 计数器要么数到每一次阻塞，要么就不能拿它当证据。
-	// （零阻塞的测量窗口里不该出现任何 Debug*Sync，真出现了就该报红。）
-	CSMesh_CountedFlush();
-
-	bool bRead = false;
 	TArray<uint32> Values;
-	ENQUEUE_RENDER_COMMAND(CSMeshConsumeUintReadback)(
-		[Readback, Bytes, NumUints, &Values, &bRead](FRHICommandListImmediate& RHICmdList)
+	Values.SetNumUninitialized(int32(NumUints));
+	const bool bRead = ReadGraphSync(TEXT("CSMesh.ReadbackUints"),
+		[&Buffer, NumUints, FinalAccessRole, &Values](FRDGBuilder& GraphBuilder, TArray<FGraphRead>& OutReads)
 		{
-			if (!Readback->IsReady()) RHICmdList.SubmitAndBlockUntilGPUIdle();
-			if (Readback->IsReady() && Readback->GetGPUSizeBytes() >= uint64(Bytes))
-			{
-				if (const uint32* Data = static_cast<const uint32*>(Readback->Lock(Bytes)))
-				{
-					Values.Append(Data, int32(NumUints));
-					Readback->Unlock();
-					bRead = true;
-				}
-			}
-			delete Readback;
+			FRDGBufferRef Registered = GraphBuilder.RegisterExternalBuffer(Buffer);
+			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, Registered, FinalAccessRole);
+			FGraphRead& Read = OutReads.AddDefaulted_GetRef();
+			Read.Buffer = Registered;
+			Read.Bytes = NumUints * uint32(sizeof(uint32));
+			Read.Dest = Values.GetData();
 		});
-	CSMesh_CountedFlush();
-
 	if (!bRead)
 	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: uint buffer readback did not complete."));
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: the %s readback did not complete."), Buffer->GetName() ? Buffer->GetName() : TEXT("uint buffer"));
 		return false;
 	}
 	OutValues = MoveTemp(Values);
@@ -865,48 +1201,11 @@ bool ReadCountersSync(const FCSMeshResident& Resident, uint32& OutVertexCount, u
 		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: MeshCounters buffer is unavailable."));
 		return false;
 	}
-
-	FRHIGPUBufferReadback* CountersReadback = new FRHIGPUBufferReadback(TEXT("CSMesh.CountersReadback"));
-	TRefCountPtr<FRDGPooledBuffer> Pooled = Counters->Pooled;
-	ENQUEUE_RENDER_COMMAND(CSMeshEnqueueCounters)(
-		[Pooled, CountersReadback](FRHICommandListImmediate& RHICmdList)
-		{
-			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.ReadbackCounters"));
-			FRDGBufferRef CountersRDG = GraphBuilder.RegisterExternalBuffer(Pooled);
-			AddEnqueueCopyPass(GraphBuilder, CountersReadback, CountersRDG, sizeof(uint32) * 2u);
-			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, CountersRDG, ECSGpuStreamRole::MeshCounters);
-			GraphBuilder.Execute();
-		});
-	CSMesh_CountedFlush();
-
-	uint32 VertexCount = 0;
-	uint32 IndexCount = 0;
-	bool bRead = false;
-	ENQUEUE_RENDER_COMMAND(CSMeshConsumeCounters)(
-		[CountersReadback, &VertexCount, &IndexCount, &bRead](FRHICommandListImmediate& RHICmdList)
-		{
-			if (!CountersReadback->IsReady()) RHICmdList.SubmitAndBlockUntilGPUIdle();
-			if (CountersReadback->IsReady() && CountersReadback->GetGPUSizeBytes() >= sizeof(uint32) * 2u)
-			{
-				if (const uint32* Counts = static_cast<const uint32*>(CountersReadback->Lock(sizeof(uint32) * 2u)))
-				{
-					VertexCount = Counts[0];
-					IndexCount = Counts[1];
-					CountersReadback->Unlock();
-					bRead = true;
-				}
-			}
-			delete CountersReadback;
-		});
-	CSMesh_CountedFlush();
-
-	if (!bRead)
-	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: MeshCounters GPU readback did not complete."));
-		return false;
-	}
-	OutVertexCount = VertexCount;
-	OutIndexCount = IndexCount;
+	// The two uints, through the readback every buffer takes (it was a copy of it: 2026-10-24 review G3-05).
+	TArray<uint32> Counts;
+	if (!ReadUintBufferSync(Counters->Pooled, 2u, ECSGpuStreamRole::MeshCounters, Counts)) return false;
+	OutVertexCount = Counts[0];
+	OutIndexCount = Counts[1];
 	return true;
 }
 
@@ -923,33 +1222,19 @@ bool ReadbackResidentSync(const FCSMeshResident& Resident, FCSGpuMeshCPUData& Ou
 		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback rejected: the mesh has no GPU allocation."));
 		return false;
 	}
-
-	// --- 1) GPU-decided counts
-	uint32 VertexCount = 0;
-	uint32 IndexCount = 0;
-	if (!ReadCountersSync(Resident, VertexCount, IndexCount)) return false;
-
-	const uint32 VertexCapacity = FMath::Max(Resident.VertexCapacity, 1u);
-	const uint32 IndexCapacity = FMath::Max(Resident.IndexCapacity, 1u);
-	if (VertexCount < 3 || VertexCount > VertexCapacity)
+	const FCSMeshResident::FStream* Counters = Resident.FindStream(ECSGpuStreamRole::MeshCounters);
+	if (!Counters || !Counters->Pooled.IsValid())
 	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: vertex count %u invalid for capacity %u."), VertexCount, VertexCapacity);
-		return false;
-	}
-	if (IndexCount < 3 || IndexCount % 3u != 0 || IndexCount > IndexCapacity)
-	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: index count %u invalid for capacity %u."), IndexCount, IndexCapacity);
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: MeshCounters buffer is unavailable."));
 		return false;
 	}
 
-	// --- 2) one readback per mesh-readback stream. Descriptor and readback travel as a pair
-	//        here, so the two loops below cannot drift out of order.
+	// The mesh-readback streams, each with its descriptor: the copies and the decode walk this one list,
+	// so the two cannot drift out of order.
 	struct FReadStream
 	{
 		FCSGpuStreamDesc Desc;
 		TRefCountPtr<FRDGPooledBuffer> Pooled;
-		FRHIGPUBufferReadback* Readback = nullptr;
-		uint32 Bytes = 0;
 	};
 	TArray<FReadStream> ReadStreams;
 	for (const FCSMeshResident::FStream& Stream : Resident.Streams)
@@ -958,177 +1243,125 @@ bool ReadbackResidentSync(const FCSMeshResident& Resident, FCSGpuMeshCPUData& Ou
 		FReadStream& Read = ReadStreams.AddDefaulted_GetRef();
 		Read.Desc = Stream.Desc;
 		Read.Pooled = Stream.Pooled;
-		Read.Readback = new FRHIGPUBufferReadback(TEXT("CSMesh.StreamReadback"));
-		const uint32 Units = CSGpuMeshStreams::UnitsForCountSource(Stream.Desc.CountSource, VertexCount, IndexCount);
-		Read.Bytes = Units * Stream.Desc.ElementsPerUnit * Stream.Desc.BytesPerElement;
-	}
-	if (ReadStreams.Num() == 0)
-	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: the mesh exposes no readback streams."));
-		return false;
 	}
 
-	ENQUEUE_RENDER_COMMAND(CSMeshEnqueueStreams)(
-		[&ReadStreams](FRHICommandListImmediate& RHICmdList)
+	// What the render command came to, reported here in the order the checks go.
+	enum class EOutcome : uint8 { CountsUnread, BadVertexCount, BadIndexCount, NoStreams, StreamsUnread, Read };
+	EOutcome Outcome = EOutcome::CountsUnread;
+	uint32 VertexCount = 0;
+	uint32 IndexCount = 0;
+	const uint32 VertexCapacity = FMath::Max(Resident.VertexCapacity, 1u);
+	const uint32 IndexCapacity = FMath::Max(Resident.IndexCapacity, 1u);
+	ENQUEUE_RENDER_COMMAND(CSMeshReadbackResident)(
+		[CounterBuffer = Counters->Pooled, VertexCapacity, IndexCapacity, &ReadStreams, &Outcome, &VertexCount, &IndexCount, &OutMeshData](FRHICommandListImmediate& RHICmdList)
 		{
-			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.ReadbackData"));
-			for (const FReadStream& Read : ReadStreams)
+			// --- 1) GPU-decided counts
 			{
-				if (Read.Bytes == 0) continue;
-				FRDGBufferRef BufRDG = GraphBuilder.RegisterExternalBuffer(Read.Pooled);
-				AddEnqueueCopyPass(GraphBuilder, Read.Readback, BufRDG, Read.Bytes);
-				CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, BufRDG, Read.Desc.Role);
+				constexpr uint32 CountBytes = sizeof(uint32) * 2u;
+				FRHIGPUBufferReadback CountsReadback(TEXT("CSMesh.CountersReadback"));
+				{
+					FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.ReadbackCounters"));
+					CSMesh_AddReadback(GraphBuilder, CountsReadback, CounterBuffer, CountBytes, ECSGpuStreamRole::MeshCounters);
+					GraphBuilder.Execute();
+				}
+				const uint32* Counts = CSMesh_Landed(RHICmdList, CountsReadback, CountBytes) ? static_cast<const uint32*>(CountsReadback.Lock(CountBytes)) : nullptr;
+				if (!Counts) return;
+				VertexCount = Counts[0];
+				IndexCount = Counts[1];
+				CountsReadback.Unlock();
 			}
-			GraphBuilder.Execute();
-		});
-	CSMesh_CountedFlush();
-
-	// --- 3) lock each stream and fill the CPU snapshot by semantic
-	OutMeshData.Positions.SetNumUninitialized(VertexCount);
-	OutMeshData.Normals.SetNumUninitialized(VertexCount);
-	OutMeshData.Tangents.SetNumUninitialized(VertexCount);
-	OutMeshData.TexCoords().SetNumUninitialized(VertexCount);
-	OutMeshData.Indices.SetNumUninitialized(IndexCount);
-	{
-		// ⚠️ 一条 TexCoord 流可以**交错**承载多组 UV（ElementsPerUnit = 2 × 组数，见
-		// FStandardStreamOptions::NumTexCoordSets）。只取 TexCoordIndex 的最大值等于只认「第几条
-		// 流」，会把 N 组的那条流算成 1 组 —— 症状是回读 / SaveToStaticMesh 之后 UV1 起全丢，
-		// 而且下面的消费循环还会按 stride 2 走进别的组的数据里，连 UV0 一起错位，且无任何报错。
-		int32 HighestTexCoordIndex = 0;
-		for (const FReadStream& Read : ReadStreams)
-		{
-			if (Read.Desc.CpuSemantic != ECSGpuMeshSemantic::TexCoord) continue;
-			const int32 NumSets = FMath::Max<int32>(int32(Read.Desc.ElementsPerUnit) / 2, 1);
-			HighestTexCoordIndex = FMath::Max<int32>(
-				HighestTexCoordIndex, int32(Read.Desc.TexCoordIndex) + NumSets - 1);
-		}
-		OutMeshData.NumTexCoordChannels = FMath::Clamp(
-			HighestTexCoordIndex + 1, 1, FCSGpuMeshCPUData::MaxTexCoordChannels);
-		for (int32 Channel = 1; Channel < OutMeshData.NumTexCoordChannels; ++Channel)
-			OutMeshData.TexCoordChannels[Channel].SetNumZeroed(VertexCount);
-	}
-
-	bool bMeshRead = false;
-	ENQUEUE_RENDER_COMMAND(CSMeshConsumeStreams)(
-		[&ReadStreams, VertexCount, IndexCount, &OutMeshData, &bMeshRead](FRHICommandListImmediate& RHICmdList)
-		{
-			bool bAnyNotReady = false;
-			for (const FReadStream& Read : ReadStreams)
-				if (!Read.Readback->IsReady()) bAnyNotReady = true;
-			if (bAnyNotReady) RHICmdList.SubmitAndBlockUntilGPUIdle();
-
-			bool bAllReady = true;
-			for (const FReadStream& Read : ReadStreams)
-				if (!Read.Readback->IsReady() || Read.Readback->GetGPUSizeBytes() < Read.Bytes) { bAllReady = false; break; }
-
-			if (bAllReady)
+			if (VertexCount < 3 || VertexCount > VertexCapacity)
 			{
-				bool bLockedOk = true;
+				Outcome = EOutcome::BadVertexCount;
+				return;
+			}
+			if (IndexCount < 3 || IndexCount % 3u != 0 || IndexCount > IndexCapacity)
+			{
+				Outcome = EOutcome::BadIndexCount;
+				return;
+			}
+			if (ReadStreams.Num() == 0)
+			{
+				Outcome = EOutcome::NoStreams;
+				return;
+			}
+
+			// --- 2) one copy per mesh-readback stream, as far as the counts go, in one graph
+			Outcome = EOutcome::StreamsUnread;
+			TArray<TUniquePtr<FRHIGPUBufferReadback>> Readbacks;
+			TArray<uint32> Bytes;
+			{
+				FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSMesh.ReadbackData"));
 				for (const FReadStream& Read : ReadStreams)
 				{
-					if (!bLockedOk) break;
-					const void* Raw = Read.Readback->Lock(Read.Bytes);
-					if (!Raw) { bLockedOk = false; break; }
-
-					switch (Read.Desc.CpuSemantic)
-					{
-					case ECSGpuMeshSemantic::Position:
-					{
-						const float* P = static_cast<const float*>(Raw);
-						for (uint32 v = 0; v < VertexCount; ++v)
-							OutMeshData.Positions[v] = FVector3f(P[v * 3 + 0], P[v * 3 + 1], P[v * 3 + 2]);
-						break;
-					}
-					case ECSGpuMeshSemantic::TangentBasis:
-					{
-						const uint32* T = static_cast<const uint32*>(Raw);
-						for (uint32 v = 0; v < VertexCount; ++v)
-						{
-							OutMeshData.Tangents[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 0]);
-							OutMeshData.Normals[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 1]);
-						}
-						break;
-					}
-					case ECSGpuMeshSemantic::TexCoord:
-					{
-						// 交错布局：每顶点 NumSets 组，第 s 组落到 TexCoordIndex + s 号通道。
-						// stride 必须按 NumSets 走而不是写死 2 —— 写死的话 N ≥ 2 时第 1 个顶点起
-						// 连 UV0 都读到别组的数据上，且不会报错。
-						const int32 NumSets = FMath::Max<int32>(int32(Read.Desc.ElementsPerUnit) / 2, 1);
-						const float* UV = static_cast<const float*>(Raw);
-						for (int32 Set = 0; Set < NumSets; ++Set)
-						{
-							const int32 Channel = int32(Read.Desc.TexCoordIndex) + Set;
-							if (Channel >= OutMeshData.NumTexCoordChannels) break;
-							TArray<FVector2f>& ChannelUVs = OutMeshData.TexCoordChannels[Channel];
-							if (ChannelUVs.Num() != int32(VertexCount)) ChannelUVs.SetNumUninitialized(VertexCount);
-							for (uint32 v = 0; v < VertexCount; ++v)
-							{
-								const uint32 Base = (v * uint32(NumSets) + uint32(Set)) * 2u;
-								ChannelUVs[v] = FVector2f(UV[Base + 0u], UV[Base + 1u]);
-							}
-						}
-						break;
-					}
-					case ECSGpuMeshSemantic::Color:
-					{
-						// The colour stream is packed BGRA (RoadBuilder.usf's documented layout,
-						// and what VET_Color expects); the CPU side wants float4 RGBA, which is
-						// what the MeshDescription vertex-instance colour attribute takes.
-						const uint32* C = static_cast<const uint32*>(Raw);
-						OutMeshData.Colors.SetNumUninitialized(VertexCount);
-						for (uint32 v = 0; v < VertexCount; ++v)
-						{
-							const uint32 Packed = C[v];
-							OutMeshData.Colors[v] = FVector4f(
-								float((Packed >> 16) & 0xffu) / 255.0f, // R
-								float((Packed >> 8) & 0xffu) / 255.0f,  // G
-								float((Packed >> 0) & 0xffu) / 255.0f,  // B
-								float((Packed >> 24) & 0xffu) / 255.0f); // A
-						}
-						break;
-					}
-					case ECSGpuMeshSemantic::Index:
-					{
-						const uint32* Idx = static_cast<const uint32*>(Raw);
-						for (uint32 k = 0; k < IndexCount; ++k)
-							OutMeshData.Indices[k] = Idx[k];
-						break;
-					}
-					case ECSGpuMeshSemantic::MaterialId:
-					{
-						const uint32 TriangleCount = IndexCount / 3u;
-						const uint32* Ids = static_cast<const uint32*>(Raw);
-						OutMeshData.TriangleMaterialSlots.SetNumUninitialized(TriangleCount);
-						for (uint32 t = 0; t < TriangleCount; ++t)
-						{
-							// CS_NO_MATERIAL_ID (~0u) and any other out-of-range id fall back to
-							// slot 0 rather than losing the triangle at MeshDescription assembly.
-							const uint32 Id = Ids[t];
-							OutMeshData.TriangleMaterialSlots[t] = (Id > uint32(MAX_int32)) ? 0 : int32(Id);
-						}
-						break;
-					}
-					default:
-						break;
-					}
-					Read.Readback->Unlock();
+					const uint32 Units = CSGpuMeshStreams::UnitsForCountSource(Read.Desc.CountSource, VertexCount, IndexCount);
+					Bytes.Add(Units * Read.Desc.ElementsPerUnit * Read.Desc.BytesPerElement);
+					Readbacks.Add(MakeUnique<FRHIGPUBufferReadback>(TEXT("CSMesh.StreamReadback")));
+					if (Bytes.Last() > 0) CSMesh_AddReadback(GraphBuilder, *Readbacks.Last(), Read.Pooled, Bytes.Last(), Read.Desc.Role);
 				}
-				bMeshRead = bLockedOk;
+				GraphBuilder.Execute();
 			}
 
-			for (const FReadStream& Read : ReadStreams) delete Read.Readback;
+			// --- 3) the CPU snapshot, filled by semantic
+			OutMeshData.Positions.SetNumUninitialized(VertexCount);
+			OutMeshData.Normals.SetNumUninitialized(VertexCount);
+			OutMeshData.Tangents.SetNumUninitialized(VertexCount);
+			OutMeshData.TexCoords().SetNumUninitialized(VertexCount);
+			OutMeshData.Indices.SetNumUninitialized(IndexCount);
+			{
+				// ⚠️ 一条 TexCoord 流可以**交错**承载多组 UV（ElementsPerUnit = 2 × 组数，见
+				// FStandardStreamOptions::NumTexCoordSets）。只取 TexCoordIndex 的最大值等于只认「第几条
+				// 流」，会把 N 组的那条流算成 1 组 —— 症状是回读 / SaveToStaticMesh 之后 UV1 起全丢，
+				// 而且下面的消费循环还会按 stride 2 走进别的组的数据里，连 UV0 一起错位，且无任何报错。
+				int32 HighestTexCoordIndex = 0;
+				for (const FReadStream& Read : ReadStreams)
+				{
+					if (Read.Desc.CpuSemantic != ECSGpuMeshSemantic::TexCoord) continue;
+					const int32 NumSets = FMath::Max<int32>(int32(Read.Desc.ElementsPerUnit) / 2, 1);
+					HighestTexCoordIndex = FMath::Max<int32>(
+						HighestTexCoordIndex, int32(Read.Desc.TexCoordIndex) + NumSets - 1);
+				}
+				OutMeshData.NumTexCoordChannels = FMath::Clamp(
+					HighestTexCoordIndex + 1, 1, FCSGpuMeshCPUData::MaxTexCoordChannels);
+				for (int32 Channel = 1; Channel < OutMeshData.NumTexCoordChannels; ++Channel)
+					OutMeshData.TexCoordChannels[Channel].SetNumZeroed(VertexCount);
+			}
+			// Every copy landed whole before anything is read (one wait for the GPU covers them all).
+			for (int32 Index = 0; Index < ReadStreams.Num(); ++Index)
+				if (Bytes[Index] == 0 || !CSMesh_Landed(RHICmdList, *Readbacks[Index], Bytes[Index])) return;
+			for (int32 Index = 0; Index < ReadStreams.Num(); ++Index)
+			{
+				const void* Raw = Readbacks[Index]->Lock(Bytes[Index]);
+				if (!Raw) return;
+				CSMesh_DecodeStream(ReadStreams[Index].Desc, Raw, VertexCount, IndexCount, OutMeshData);
+				Readbacks[Index]->Unlock();
+			}
+			Outcome = EOutcome::Read;
 		});
 	CSMesh_CountedFlush();
 
-	if (!bMeshRead)
+	switch (Outcome)
 	{
-		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: stream copies did not complete for %u verts / %u indices."),
-			VertexCount, IndexCount);
-		OutMeshData.Reset();
-		return false;
+	case EOutcome::Read:
+		return OutMeshData.IsValid();
+	case EOutcome::CountsUnread:
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: MeshCounters GPU readback did not complete."));
+		break;
+	case EOutcome::BadVertexCount:
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: vertex count %u invalid for capacity %u."), VertexCount, VertexCapacity);
+		break;
+	case EOutcome::BadIndexCount:
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: index count %u invalid for capacity %u."), IndexCount, IndexCapacity);
+		break;
+	case EOutcome::NoStreams:
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: the mesh exposes no readback streams."));
+		break;
+	case EOutcome::StreamsUnread:
+		UE_LOG(LogCSMesh, Warning, TEXT("[CSMesh] Readback failed: stream copies did not complete for %u verts / %u indices."), VertexCount, IndexCount);
+		break;
 	}
-	return OutMeshData.IsValid();
+	OutMeshData.Reset();
+	return false;
 }
 }
 
@@ -1140,6 +1373,55 @@ UCSMesh::UCSMesh()
 {
 	Resident = MakeShared<FCSMeshResident, ESPMode::ThreadSafe>();
 	Resident->AddStandardTriangleStreams();
+}
+
+void UCSMesh::PostInitProperties()
+{
+	Super::PostInitProperties();
+	// Made inside a render component: made to be drawn there, and written before it is bound (CSMeshWrite lands a mesh, then
+	// binds it), so its mirror is read from the start rather than from the bind (CityEditGpu M4).
+	bDrawnByOuter = !HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) && Cast<UCSMeshRenderComponent>(GetOuter()) != nullptr;
+	ApplyDrawArgsMirror();
+}
+
+FCSMeshResident& UCSMesh::EnsureResident()
+{
+	if (!Resident.IsValid())
+	{
+		Resident = MakeShared<FCSMeshResident, ESPMode::ThreadSafe>();
+		Resident->SetDrawArgsMirrorWanted(IsDrawArgsMirrorRead());
+	}
+	return *Resident;
+}
+
+void UCSMesh::AddDrawArgsMirrorReader()
+{
+	const bool bWasRead = IsDrawArgsMirrorRead();
+	++DrawArgsMirrorReaders;
+	if (!bWasRead) ApplyDrawArgsMirror();
+}
+
+void UCSMesh::RemoveDrawArgsMirrorReader()
+{
+	if (DrawArgsMirrorReaders <= 0) return;
+	--DrawArgsMirrorReaders;
+	if (!IsDrawArgsMirrorRead()) ApplyDrawArgsMirror();
+}
+
+void UCSMesh::ApplyDrawArgsMirror()
+{
+	if (!Resident.IsValid()) return;
+	const bool bRead = IsDrawArgsMirrorRead();
+	Resident->SetDrawArgsMirrorWanted(bRead);
+	// Turned on over buffers whose args the edits so far did not copy back: the copy is asked for behind whatever is queued
+	// (an edit in flight included), and is nothing once it runs if the counts are current or a copy is on its way. Not for a
+	// mesh with nothing allocated: its allocation and first edit ask for their own.
+	if (!bRead || !(bAsyncEditInFlight || Resident->IsAllocated())) return;
+	ENQUEUE_RENDER_COMMAND(CSMeshDrawArgsMirrorRead)(
+		[ResidentRef = Resident](FRHICommandListImmediate& RHICmdList)
+		{
+			ResidentRef->RequestDrawArgsReadbackNow(RHICmdList);
+		});
 }
 
 void UCSMesh::BeginDestroy()
@@ -1304,6 +1586,16 @@ int64 UCSMesh::GetBlockingFlushCount()
 	return GCSMeshBlockingFlushCount.load(std::memory_order_relaxed);
 }
 
+bool UCSMesh::IsInsideCountedFlush()
+{
+	return GCSMeshCountedFlushDepth > 0;
+}
+
+int64 UCSMesh::GetHeldLandingCount()
+{
+	return GCSMeshHeldHopCount;
+}
+
 void UCSMesh::CountedBlockingFlush()
 {
 	// 计数器是 file-local static，别的 TU 够不着；这条是它们唯一的入口。
@@ -1362,7 +1654,7 @@ bool UCSMesh::AllocateAndEditAsync(int32 InVertexCapacity, int32 InIndexCapacity
 		return false;
 	}
 
-	if (!Resident.IsValid()) Resident = MakeShared<FCSMeshResident, ESPMode::ThreadSafe>();
+	EnsureResident();
 	if (Resident->Streams.Num() == 0) Resident->AddStandardTriangleStreams(Resident->NumIndirectDraws);
 
 	// The same rounding as AllocateSync.
@@ -1411,16 +1703,29 @@ void UCSMesh::EnqueueAsyncEdit(bool bAllocate, TFunction<void(FCSMeshEditContext
 			// before Generation moves and before anybody is told the mesh changed.
 			AsyncTask(ENamedThreads::GameThread, [ResidentRef, WeakThis, Staged, OnComplete = MoveTemp(OnComplete)]() mutable
 			{
-				Staged.ApplyTo(*ResidentRef);
-				++ResidentRef->Generation;
-
-				UCSMesh* Mesh = WeakThis.Get();
-				if (Mesh)
+				TUniqueFunction<void()> Land = [ResidentRef, WeakThis, Staged, OnComplete = MoveTemp(OnComplete)]() mutable
 				{
-					Mesh->bAsyncEditInFlight = false;
-					Mesh->OnMeshChanged.Broadcast(Mesh);
+					Staged.ApplyTo(*ResidentRef);
+					++ResidentRef->Generation;
+
+					UCSMesh* Mesh = WeakThis.Get();
+					if (Mesh)
+					{
+						Mesh->bAsyncEditInFlight = false;
+						Mesh->OnMeshChanged.Broadcast(Mesh);
+					}
+					if (OnComplete) OnComplete(Mesh != nullptr);
+				};
+				// Pumped by a counted flush: the render thread may still be running the synchronous command that flush fences, and
+				// that command rewrites bookkeeping this landing and its listeners read (Streams, Sections, the capacities). Held
+				// until a counted flush returns (CSMesh_RunHeldHops).
+				if (GCSMeshCountedFlushDepth > 0)
+				{
+					++GCSMeshHeldHopCount;
+					GCSMeshHeldHops.Add(MoveTemp(Land));
+					return;
 				}
-				if (OnComplete) OnComplete(Mesh != nullptr);
+				Land();
 			});
 		});
 }
@@ -1462,7 +1767,7 @@ bool UCSMesh::ConfirmGpuMemoryBudget(int64 RequestedBytes, const TCHAR* Operatio
 
 bool UCSMesh::AllocateSync(uint32 InVertexCapacity, uint32 InIndexCapacity)
 {
-	if (!Resident.IsValid()) Resident = MakeShared<FCSMeshResident, ESPMode::ThreadSafe>();
+	EnsureResident();
 	if (Resident->Streams.Num() == 0) Resident->AddStandardTriangleStreams(Resident->NumIndirectDraws);
 
 	const uint32 WantVertices = FMath::Max(InVertexCapacity, CSMesh_MinCapacity);
@@ -1595,14 +1900,14 @@ bool UCSMesh::ShrinkCapacitySync(int32 InVertexCapacity, int32 InIndexCapacity, 
 bool UCSMesh::SetStreamLayoutSync(const FCSMeshStreamLayout& Layout)
 {
 	if (!IsInGameThread()) return false;
-	if (!Resident.IsValid()) Resident = MakeShared<FCSMeshResident, ESPMode::ThreadSafe>();
+	EnsureResident();
 
 	const uint32 NumIndirectDraws = FMath::Max(Layout.NumIndirectDraws, 1u);
 
 	// Build and validate the whole declaration before touching the mesh: half an applied layout
 	// on an allocated mesh is a buffer set nothing can draw from.
 	TArray<FCSGpuStreamDesc> Descs;
-	CSMesh_BuildStandardDescs(Descs, NumIndirectDraws, Layout.NumTexCoordSets);
+	FCSMeshResident::BuildStandardStreamDescs(Descs, NumIndirectDraws, Layout.NumTexCoordSets);
 	for (const FCSGpuStreamDesc& Extra : Layout.ExtraStreams) if (!CSMesh_AppendUniqueStreamDesc(Descs, Extra)) return false;
 
 	// Re-declaring the same layout is how a consumer binds without having to know whether it is

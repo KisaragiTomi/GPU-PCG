@@ -127,7 +127,7 @@ bool CSHouse_OpeningLess(const FCSWallOpening& A, const FCSWallOpening& B)
 
 // --- 拖尺寸期的稳态化：把"随 FootprintSize 连续变化的量"吸成阶梯 -------------------------
 //
-// ⚠️ **实现已搬到 `CSShaperSteps::QuantizeUp` / `CSShaperSteps::ReserveCount`**（2026-08-31）：
+// ⚠️ **实现已搬到 `CSShaperSteps::QuantizeUp` / `UCSMesh::ReserveCount`**（2026-08-31）：
 // 地面那一侧的裙边摆件走的是同一条纪律，留在这个匿名命名空间里就必然被抄成第二份，
 // 而两份常数分叉的症状是"房子那边零阻塞、地面这边每帧一次"——两边的断言各自都绿。
 // 起因、可陈述的保证、三个常数的依据全部逐字搬过去了，本文件改成直接按全名调。
@@ -137,10 +137,7 @@ ACSHouseActor::ACSHouseActor()
 {
 	FlatRoofParapetComponent = CreateDefaultSubobject<UCSGpuInstancedMeshComponent>(TEXT("FlatRoofParapet"));
 	FlatRoofParapetComponent->SetupAttachment(RootComponent);
-	// 合批唤醒的兑现点（见 `RequestReevaluate`）。基类默认 `bCanEverTick = false`，这里自己打开；
-	// 平时关着、有欠账才开。编辑器里要真的 tick，还得配 `ShouldTickIfViewportsOnly`（同特征标记）。
-	PrimaryActorTick.bCanEverTick = true;
-	PrimaryActorTick.bStartWithTickEnabled = false;
+	// 合批唤醒的兑现点在父类（ACSGpuMeshActor）：可 tick、平时关着、有欠账才开。
 
 	PillarMeshComponent = CreateDefaultSubobject<UCSMeshRenderComponent>(TEXT("PillarMesh"));
 	PillarMeshComponent->SetupAttachment(RootComponent);
@@ -211,7 +208,7 @@ void ACSHouseActor::HandleAnyGroundRebuilt(ACSGroundActor* RebuiltGround, const 
 	// 类级广播：编辑器世界与 PIE 世界的地面都会来，只认自己世界的。
 	if (!IsValid(RebuiltGround) || RebuiltGround->GetWorld() != GetWorld()) return;
 	// 只标脏：解析地面、换订阅都在下一次 ReevaluateSite 里做，不在别人的广播途中改委托表。
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 void ACSHouseActor::HandleGroundChanged(ACSGroundActor* ChangedGround, const FBox& /*ChangedBounds*/)
@@ -222,7 +219,7 @@ void ACSHouseActor::HandleGroundChanged(ACSGroundActor* ChangedGround, const FBo
 	// 接缝（D7 09-16）：塑形物拖动 / 落笔途中的广播是未提交的 —— 房子照常落座，但跨房的接缝写入
 	// 等提交广播（松手 / 收笔 / 显式重建），否则拖一次塑形物就是每帧写邻居。
 	bInGroundDrag = IsValid(ChangedGround) && !ChangedGround->IsLastChangeCommitted();
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 // -----------------------------------------------------------------------------
@@ -439,8 +436,8 @@ void ACSHouseActor::RegisterFeatureMarker(const FGuid& MarkerId, const FCSHouseW
 		MarkerWindows.Insert(MoveTemp(Entry), Index);
 	}
 	// **合批**：gizmo 多选拖 N 个窗时，这里一帧会被叫 N 次（每个标记的 Tick 各一次），
-	// 而前 N−1 次的结果都会被后一次盖掉。见 `RequestReevaluate` 的注释。
-	RequestReevaluate();
+	// 而前 N−1 次的结果都会被后一次盖掉。见 `RequestUpdate` 的注释。
+	RequestUpdate();
 }
 
 void ACSHouseActor::UnregisterFeatureMarker(const FGuid& MarkerId)
@@ -448,7 +445,7 @@ void ACSHouseActor::UnregisterFeatureMarker(const FGuid& MarkerId)
 	const int32 Removed = MarkerWindows.RemoveAll(
 		[&MarkerId](const FCSMarkerWindow& Entry) { return Entry.MarkerId == MarkerId; });
 	// 合批：一次删多个窗（框选 + Delete）会一帧内连来 N 次，同 RegisterFeatureMarker。
-	if (Removed > 0) RequestReevaluate();
+	if (Removed > 0) RequestUpdate();
 }
 
 FCSOpeningSite ACSHouseActor::MakeOpeningSite() const
@@ -850,7 +847,7 @@ void ACSHouseActor::ResolvePierSpans()
 
 int32 ACSHouseActor::GetOpenDoorCount() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	int32 Count = 0;
 	for (const FCSWallOpening& O : CurrentOpenings) if (O.Type == ECSOpeningType::Door) ++Count;
 	return Count;
@@ -968,45 +965,37 @@ uint32 ACSHouseActor::ComputePillars(TArray<FVector>& OutPillarCenters, TArray<f
 	return CSHouse_Hash(H);
 }
 
-void ACSHouseActor::RequestReevaluate()
+bool ACSHouseActor::TickWork(float DeltaSeconds)
 {
-	// 只标脏。一帧里来多少次都只是同一个布尔，兑现只在 Tick 里发生一次（N vs N² 的账见头文件）。
-	bReevaluatePending = true;
-	if (!IsTemplate()) SetActorTickEnabled(true);
-}
-
-void ACSHouseActor::FlushPendingReevaluate() const
-{
-	if (!bReevaluatePending) return;
-	// `const_cast`：本函数做的是"把已经欠下的那一次重求值当场补上"，补完之后对外可见的状态
-	// 与"合批没生效、当场就跑了"逐位相同 —— 那正是 const 想保证的东西。而 getter 必须是
-	// const（`BlueprintPure` 要求），补票只能在这里做。
-	const_cast<ACSHouseActor*>(this)->ReevaluateSite();
-}
-
-void ACSHouseActor::Tick(float DeltaSeconds)
-{
-	Super::Tick(DeltaSeconds);
 	// 拖动兜底**自己兑现**（D7 09-16 晚）：松手事件没来就没人再叫醒这栋房，只在下次重求值里查超时等于永远不查。
 	// 超时 = 按松手处理：清标志、强制全量重建一次（同 `PostEditMove(true)`）、重求值里接缝照常提交。
 	if (bInGizmoDrag && FPlatformTime::Seconds() - GizmoDragTouchedAt > FMath::Max(GizmoDragIdleSeconds, 0.0f))
 	{
 		bInGizmoDrag = false;
 		bForceFullRebuild = true;
-		bReevaluatePending = true;
+		RequestUpdate();
 	}
-	// **先关再跑**：重建途中若又来了通知，`RequestReevaluate` 会把 tick 重新打开、留给下一帧。
-	// 顺序反过来，那次打开就被这一行关掉，新诉求要等到下一次别的唤醒才兑现。还在拖（等超时）就留着。
-	SetActorTickEnabled(bInGizmoDrag);
-	FlushPendingReevaluate();
+	// 还在拖（等超时）就留着 tick。
+	return bInGizmoDrag;
+}
+
+bool ACSHouseActor::IsUpdateRunning() const
+{
+	return bInReevaluate || Super::IsUpdateRunning();
+}
+
+void ACSHouseActor::GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const
+{
+	Super::GetFreezableComponents(OutComponents);
+	if (PillarMeshComponent) OutComponents.Add(PillarMeshComponent);
 }
 
 void ACSHouseActor::ReevaluateSite()
 {
 	if (bInReevaluate || IsTemplate() || !GetWorld()) return;
 	TGuardValue<bool> Guard(bInReevaluate, true);
-	// 欠账**在开头**清：重建途中新到的通知会重新置位，由下一次 Tick 兑现（见 bReevaluatePending）。
-	bReevaluatePending = false;
+	// 欠账**在开头**清：重建途中新到的通知会重新置位，由下一次 Tick 兑现（直接调本函数时也答掉那份欠账）。
+	ConsumeUpdateRequest();
 
 	ResolveGroundAndSubscribe();
 
@@ -1042,15 +1031,16 @@ void ACSHouseActor::ReevaluateSite()
 
 	const uint32 SeamCutHash = ComputeSeamCuts();
 	const uint32 BodyHash = CSHouse_Hash({ int32(ComputeDoors()), int32(SeamCutHash), int32(bBottomFace) });
-	// "网格在不在"不够：删除后撤销，复活的网格对象还在、显存却已被渲染组件还掉了（IsSlotMeshLive）。
-	ReconcileMeshSlot(BodySlot, BodyHash, PlacementHash, bForceFullRebuild || !IsSlotMeshLive(TinyGladeMesh),
+	// "网格在不在"不够：删除后撤销，复活的网格对象还在、显存却已被渲染组件还掉了（IsMeshDrawn 先查这个）。
+	// 冻结成 Nanite 的槽照样算"在"（IsMeshDrawn 的后半）：GPU 网格是组件主动还掉的，画面由烘焙结果顶着。
+	ReconcileMeshSlot(BodySlot, BodyHash, PlacementHash, bForceFullRebuild || !IsMeshDrawn(TinyGladeMeshComponent, TinyGladeMesh),
 		[this]() { RebuildBodyMesh(); }, [this]() { return ApplyBodyPlacement(); });
 
 	// ③ 柱（独立组件——纯地形变化只走到这，不碰房体）。
 	TArray<FVector> Centers;
 	TArray<float> Lengths;
 	const uint32 PillarHash = ComputePillars(Centers, Lengths);
-	ReconcileMeshSlot(PillarSlot, PillarHash, PlacementHash, bForceFullRebuild || (Centers.Num() > 0 && !IsSlotMeshLive(PillarMesh)),
+	ReconcileMeshSlot(PillarSlot, PillarHash, PlacementHash, bForceFullRebuild || (Centers.Num() > 0 && !IsMeshDrawn(PillarMeshComponent, PillarMesh)),
 		[&]() { RebuildPillarMesh(Centers, Lengths); }, [this]() { return ApplyPillarPlacement(); });
 	CurrentPillarCount = Centers.Num();
 
@@ -1942,7 +1932,7 @@ void ACSHouseActor::OnBodyEditComplete()
 
 bool ACSHouseActor::ApplyBodyPlacement()
 {
-	return ApplyMeshSlotPlacement(GetTinyGladeMesh(), BodySlot, GetBuildTransform(), [this]() { OnBodyEditComplete(); });
+	return ApplyMeshSlotPlacement(TinyGladeMeshComponent, GetTinyGladeMesh(), BodySlot, GetBuildTransform(), [this]() { OnBodyEditComplete(); });
 }
 
 namespace
@@ -1999,7 +1989,7 @@ void ACSHouseActor::EnsurePillarBrickComponent()
 	const int32 MaxPillars = FMath::CeilToInt(Perimeter / FMath::Max(PillarSpacing, 20.0f)) + Footprint.NumEdges();
 	const int32 MaxCourses = FMath::CeilToInt(500.0f / FMath::Max(PillarCourseHeight, 4.0f));
 	const uint32 MaxBricks = uint32(FMath::Clamp(
-		CSShaperSteps::ReserveCount(MaxPillars * MaxCourses), 64, 1 << 16));
+		UCSMesh::ReserveCount(MaxPillars * MaxCourses), 64, 1 << 16));
 	CSShaperSteps::ReserveCapacity(PillarGpuBuffers, MaxBricks);
 
 	// 交接包围盒：量化 + 只涨不缩（理由同门框砖那段 —— 拖尺寸时 1 cm 阈值会让每帧重走一次
@@ -2155,7 +2145,7 @@ void ACSHouseActor::OnPillarEditComplete()
 
 bool ACSHouseActor::ApplyPillarPlacement()
 {
-	return ApplyMeshSlotPlacement(PillarMesh, PillarSlot, GetBuildTransform(), [this]() { OnPillarEditComplete(); });
+	return ApplyMeshSlotPlacement(PillarMeshComponent, PillarMesh, PillarSlot, GetBuildTransform(), [this]() { OnPillarEditComplete(); });
 }
 
 // -----------------------------------------------------------------------------
@@ -2541,7 +2531,7 @@ void ACSHouseActor::ReceiveContactFrom(ACSHouseActor* From, TSharedPtr<FCSHouseC
 	Contacts.RemoveAll([From](const TSharedPtr<FCSHouseContact>& C) { return !C.IsValid() || C->Involves(From) || !C->IsAlive(); });
 	if (Contact.IsValid()) Contacts.Add(Contact);
 	// 只标脏。绝不在这里同步重求值 —— `From` 正在遍历它自己的表；也不调 `From` 的任何 getter（会 Flush）。
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 bool ACSHouseActor::HoldsContact(const FCSHouseContact* Contact) const
@@ -2571,7 +2561,7 @@ void ACSHouseActor::HandleRootTransformUpdated(USceneComponent* /*UpdatedCompone
 	// 所以脚本直设 transform 不需要显式的 CommitEdit()，也不需要 subsystem 的快扫。
 	// 落座 `SetActorZ` 是重求值自己改的：`bInReevaluate` 期间忽略，否则每次落座多提交一轮。
 	if (bInReevaluate || IsTemplate() || !GetWorld()) return;
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 uint32 ACSHouseActor::ComputeSeamCuts()
@@ -2665,7 +2655,7 @@ uint32 ACSHouseActor::BuildSeamBricks(TArray<CSHouseFrame::FElement>& InOutEleme
 
 TArray<FString> ACSHouseActor::AuditContacts() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	TArray<FString> Problems;
 	TSet<FGuid> Seen;
 	for (const TSharedPtr<FCSHouseContact>& C : Contacts)
@@ -2709,7 +2699,6 @@ TArray<FString> ACSHouseActor::AuditContacts() const
 
 uint32 ACSHouseActor::BuildCornerPierBricks(TArray<CSHouseFrame::FElement>& InOutElements, int32& InOutBrickCount)
 {
-	CurrentCornerPierCount = 0;
 	if (!bFrameEnabled || !FrameBrickMesh) return 0;
 	bool bAny = false;
 	for (const float TopZ : CornerPierTopZ) bAny |= TopZ > UE_KINDA_SMALL_NUMBER;
@@ -2746,7 +2735,6 @@ uint32 ACSHouseActor::BuildCornerPierBricks(TArray<CSHouseFrame::FElement>& InOu
 		const int32 Added = CSHouseFrame::AppendCornerPier(Point, Outward, BaseZ, BaseZ + TopZ,
 			Seed, Corner, Params, InOutElements, Cursor);
 		if (Added <= 0) continue;
-		++CurrentCornerPierCount;
 		InOutBrickCount += Added;
 		// 哈希只记标量：角序号、砖数、柱心、墩顶。逐砖位置是它们的纯函数。
 		H.Append({ Corner, Added, CSHouse_Q(Point.X, 1), CSHouse_Q(Point.Y, 1), CSHouse_Q(TopZ, 1) });
@@ -3023,7 +3011,7 @@ uint32 ACSHouseActor::BuildTrimBricks(TArray<CSHouseFrame::FElement>& InOutEleme
 
 bool ACSHouseActor::IsSeamDrawable(FString& OutReason) const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutReason = GetSeamUndrawableReason();
 	if (!OutReason.IsEmpty())
 	{
@@ -3037,7 +3025,7 @@ bool ACSHouseActor::IsSeamDrawable(FString& OutReason) const
 
 FString ACSHouseActor::GetSeamUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	// 逐环检查渲染那一侧 —— 交点数 / 砖数 / 裁剪段数三条数值断言对这些一个字都说不了。
 	if (!bSeamEnabled) return TEXT("bSeamEnabled 关着");
 	if (Contacts.IsEmpty()) return TEXT("这栋房没有任何接触（触发条件是 footprint 真重叠，不是靠得近；或任一端关了开关）");
@@ -3098,7 +3086,7 @@ FString ACSHouseActor::GetSeamUndrawableReason() const
 
 bool ACSHouseActor::IsWindowDrawable(FString& OutReason) const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutReason = GetWindowUndrawableReason();
 	if (!OutReason.IsEmpty())
 	{
@@ -3112,7 +3100,7 @@ bool ACSHouseActor::IsWindowDrawable(FString& OutReason) const
 
 FString ACSHouseActor::GetWindowUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	// 逐环检查渲染那一侧 —— readback 断言对这些一个字都说不了（同 IsVineDrawable / IsDecorDrawable）。
 	if (!bWindowsEnabled) return TEXT("bWindowsEnabled 关着");
 	if (Windows.IsEmpty()) return TEXT("Windows 列表是空的（窗只从这份显式列表来）");
@@ -3240,13 +3228,13 @@ CSShaperSteps::EHandoverResult ACSHouseActor::EnsureVineComponents()
 		const FCSHouseFootprint Footprint = GetFootprint();
 		const double Perimeter = Footprint.GetPerimeter();
 		const int32 MaxStrands = FMath::CeilToInt(Perimeter / FMath::Max(VineStrandSpacing, 20.0f)) + Footprint.NumEdges();
-		// ⚠️ **必须再走一次 `CSShaperSteps::ReserveCount` 的台阶**，不能把这个数直接喂给 ReserveCapacity。
+		// ⚠️ **必须再走一次 `UCSMesh::ReserveCount` 的台阶**，不能把这个数直接喂给 ReserveCapacity。
 		// 上限本身是 FootprintSize 的**连续函数**（周长 / 间距），而 ReserveCapacity 只对齐到 64 ——
 		// 拖尺寸时每涨过一根藤的间距就重新分配一次，实测每次 **5 次阻塞刷新**，一段拖动累计 21 次。
 		// 这与门框砖包围盒那条是同一个失败模式（"值连续变 ⇒ 资源每帧重来"），解法也同一个：
 		// 留 50% 余量 + 对齐到 4096。代价是显存多留一点（一行 80 B，4096 行 = 320 KB）。
 		const uint32 MaxRecords = uint32(FMath::Clamp(
-			CSShaperSteps::ReserveCount(MaxStrands * FMath::Clamp(VineMaxSegments, 1, 128)), 64, 1 << 16));
+			UCSMesh::ReserveCount(MaxStrands * FMath::Clamp(VineMaxSegments, 1, 128)), 64, 1 << 16));
 
 		// 交接包围盒：量化 + 只涨不缩，理由与门框砖那段逐字相同（拖尺寸时 1 cm 阈值会让
 		// 每帧都重走一次阻塞的 SetInstanceSourceGPU）。藤爬满整面墙，所以取整个 footprint。
@@ -3350,7 +3338,7 @@ void ACSHouseActor::RebuildVine()
 
 bool ACSHouseActor::IsVineDrawable(FString& OutReason) const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutReason = GetVineUndrawableReason();
 	if (!OutReason.IsEmpty())
 	{
@@ -3383,7 +3371,7 @@ bool ACSHouseActor::IsVineSuppressedByGroundGap() const
 
 FString ACSHouseActor::GetVineUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	FString OutReason;
 	// 逐环检查渲染那一侧 —— readback 断言对这些一个字都说不了（见头文件里那段教训）。
 	if (!bVineEnabled) { OutReason = TEXT("bVineEnabled 关着"); return OutReason; }
@@ -3604,13 +3592,13 @@ CSShaperSteps::EHandoverResult ACSHouseActor::EnsureRoofTileComponent()
 	}
 
 	// 容量按**配置上限**一次付清，之后永不扩容（零阻塞纪律）。
-	// ⚠️ **必须再走一次 `CSShaperSteps::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
+	// ⚠️ **必须再走一次 `UCSMesh::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
 	// 上限是 FootprintSize 的**连续函数**（边长 / 间距），而 ReserveCapacity 只对齐到 64 ——
 	// 拖尺寸时每涨过一列就重新分配一次。藤蔓那轮正是漏了这一步，实测一段拖动 21 次阻塞刷新。
 	const CSHouseTile::FParams Params = MakeRoofTileParams();
 	const FCSRoofDesc Roof = GetRoofDesc();
 	const int32 Bound = CSHouseTile::MaxTilesBound(Roof, Params);
-	const uint32 MaxRecords = uint32(FMath::Clamp(CSShaperSteps::ReserveCount(Bound), 64, 1 << 16));
+	const uint32 MaxRecords = uint32(FMath::Clamp(UCSMesh::ReserveCount(Bound), 64, 1 << 16));
 	CSShaperSteps::ReserveCapacity(RoofTileGpuBuffers, MaxRecords);
 
 	// 交接包围盒：量化 + 只涨不缩，理由与门框砖 / 藤 / 摆件那三段逐字相同（1 cm 阈值会让
@@ -3757,7 +3745,7 @@ void ACSHouseActor::RebuildRoofTiles()
 FString ACSHouseActor::GetRoofTileUndrawableReason() const
 {
 	if (IsFlatRoof()) return TEXT("露台形态不铺瓦");
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	// 逐环检查渲染那一侧 —— readback 断言对这些一个字都说不了（见头文件里那段教训）。
 	if (!bRoofTilesEnabled) return TEXT("bRoofTilesEnabled 关着");
 	if (!RoofTileMesh) return TEXT("没有 RoofTileMesh");
@@ -4117,7 +4105,7 @@ void ACSHouseActor::RebuildDoorLeaves()
 
 FString ACSHouseActor::GetDoorLeafUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	// 逐环检查渲染那一侧（同 `GetRoofFinialUndrawableReason`）——"洞开了"证明不了"门扇画出来了"。
 	if (!bDoorLeafEnabled) return TEXT("bDoorLeafEnabled 关着");
 	if (DoorLeafMeshes.IsEmpty()) return TEXT("DoorLeafMeshes 是空的（留空 = 有意不长门扇）");
@@ -4148,7 +4136,7 @@ FString ACSHouseActor::GetDoorLeafUndrawableReason() const
 
 FString ACSHouseActor::GetRoofFinialUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	// 逐环检查渲染那一侧 —— readback 断言对这些一个字都说不了（同 `GetRoofTileUndrawableReason`）。
 	if (!RoofFinialMesh) return TEXT("没有 RoofFinialMesh");
 	if (CurrentRoofFinialCount <= 0) return TEXT("一根尖顶都没立起来");
@@ -4249,12 +4237,12 @@ CSShaperSteps::EHandoverResult ACSHouseActor::EnsureDecorComponents()
 	if (!bDecorBaseMeshReady) return CSShaperSteps::EHandoverResult::UpToDate;
 
 	// 容量按**配置上限**一次付清，之后永不扩容（零阻塞纪律）。
-	// ⚠️ **必须再走一次 `CSShaperSteps::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
+	// ⚠️ **必须再走一次 `UCSMesh::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
 	// 上限是 FootprintSize 的**连续函数**（周长 / 间距），而 ReserveCapacity 只对齐到 64 ——
 	// 拖尺寸时每涨过一个间距就重新分配一次。藤蔓那轮正是漏了这一步，实测一段拖动 21 次阻塞刷新。
 	const CSHouseDecor::FParams Params = MakeDecorParams();
 	const int32 Bound = CSHouseDecor::MaxRecordsBound(GetFootprint(), RoofOverhang, PierWidth, Params);
-	const uint32 MaxRecords = uint32(FMath::Clamp(CSShaperSteps::ReserveCount(Bound), 64, 1 << 16));
+	const uint32 MaxRecords = uint32(FMath::Clamp(UCSMesh::ReserveCount(Bound), 64, 1 << 16));
 	CSShaperSteps::ReserveCapacity(DecorGpuBuffers, MaxRecords);
 
 	// 交接包围盒：量化 + 只涨不缩，理由与门框砖 / 藤蔓那两段逐字相同（1 cm 阈值会让拖尺寸时
@@ -4380,7 +4368,7 @@ void ACSHouseActor::RebuildDecor()
 
 bool ACSHouseActor::IsDecorDrawable(FString& OutReason) const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutReason = GetDecorUndrawableReason();
 	if (!OutReason.IsEmpty())
 	{
@@ -4397,7 +4385,7 @@ bool ACSHouseActor::IsDecorDrawable(FString& OutReason) const
 
 FString ACSHouseActor::GetDecorUndrawableReason() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	FString OutReason;
 	// 逐环检查渲染那一侧 —— readback 断言对这些一个字都说不了（见头文件里那段教训）。
 	if (!bDecorEnabled) { OutReason = TEXT("bDecorEnabled 关着"); return OutReason; }
@@ -4450,31 +4438,31 @@ int32 CSHouse_ReadGpuInstanceCount(const UCSGpuInstancedMeshComponent* Component
 
 int32 ACSHouseActor::DebugReadFrameBrickCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return CSHouse_ReadGpuInstanceCount(FrameComponent);
 }
 
 int32 ACSHouseActor::DebugReadVineBranchCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return CSHouse_ReadGpuInstanceCount(VineBranchComponent);
 }
 
 int32 ACSHouseActor::DebugReadVineLeafCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return CSHouse_ReadGpuInstanceCount(VineLeafComponent);
 }
 
 int32 ACSHouseActor::DebugReadVineFlowerCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return CSHouse_ReadGpuInstanceCount(VineFlowerComponent);
 }
 
 int32 ACSHouseActor::DebugReadDecorInstanceCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	int32 Total = 0;
 	for (const TObjectPtr<UCSGpuInstancedMeshComponent>& Component : DecorComponents)
 	{
@@ -4489,13 +4477,13 @@ int32 ACSHouseActor::DebugReadDecorInstanceCountGpuSync() const
 
 FString ACSHouseActor::DebugGetGpuAssetMismatchSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return Super::DebugGetGpuAssetMismatchSync();
 }
 
 void ACSHouseActor::GetInstancedFamilies(TArray<FCSInstancedFamily>& OutFamilies) const
 {
-	// ⚠️ 不许在这里补票（FlushPendingReevaluate）：族表必须无副作用，补票放在诊断入口里（见上）。
+	// ⚠️ 不许在这里补票（FlushPendingUpdate）：族表必须无副作用，补票放在诊断入口里（见上）。
 	// 门框砖 + 接缝砖 + 角石 + 包边 + 砖层共用这一个组件。
 	OutFamilies.Add({ FrameComponent, TEXT("门框砖"), TEXT("FrameBricks"), CurrentFrameBrickCount > 0 });
 	OutFamilies.Add({ VineBranchComponent, TEXT("藤枝"), TEXT("VineBranch"), CurrentVineSegmentCount > 0 });
@@ -4535,7 +4523,7 @@ bool ACSHouseActor::DebugBakeFrameBricksSync(const FString& AssetPath, int32& Ou
 	int32& OutVertexInstances, int32& OutUVChannels, int32& OutDistinctBakedRandoms,
 	int32& OutGpuInstanceCount, bool& bOutRandomsMatchGpu)
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutTriangles = 0;
 	OutVertexInstances = 0;
 	OutUVChannels = 0;
@@ -4599,13 +4587,13 @@ bool ACSHouseActor::DebugBakeFrameBricksSync(const FString& AssetPath, int32& Ou
 
 int32 ACSHouseActor::SaveInstancedToStaticMeshes(const FString& BakeFolder, bool bSaveAssets)
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return Super::SaveInstancedToStaticMeshes(BakeFolder, bSaveAssets);
 }
 
 UStaticMesh* ACSHouseActor::DebugBakeVineBranchesSync(const FString& AssetPath)
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	if (!IsValid(VineBranchComponent)) return nullptr;
 	return VineBranchComponent->SaveToStaticMesh(
 		GetActorTransform(), AssetPath, /*bReplaceExistingAsset*/ true, /*bSaveAsset*/ false);

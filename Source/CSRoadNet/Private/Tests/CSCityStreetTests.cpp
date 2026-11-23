@@ -6,7 +6,7 @@
 #include "CSCityLayout.h"
 #include "CSCityStreetActor.h"
 #include "CSGpuInstancedMeshComponent.h"
-#include "CSRoadMeshWrite.h"
+#include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -18,7 +18,7 @@ namespace
 // How many modules the street draws (its writes landed first).
 int32 CSCityStreetTests_Modules(const ACSCityStreetActor* Street)
 {
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	int32 Count = 0;
 	for (const UCSGpuInstancedMeshComponent* Component : Street->Facade) if (Component && Component->HasInstanceSourceGPU()) Count += Component->DebugReadDrawnInstanceCountSync();
 	return Count;
@@ -125,7 +125,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	Street->Street->SetSplinePoints({ FVector(0.0, 0.0, 0.0), FVector(12000.0, 0.0, 1200.0) }, ESplineCoordinateSpace::World);
 	Street->Rebuild();
 	TestTrue(TEXT("slope: buildings"), Street->NumBuildings >= 5);
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	int32 Rows = 0;
 	int32 Tilted = 0;
 	float Lowest = TNumericLimits<float>::Max();

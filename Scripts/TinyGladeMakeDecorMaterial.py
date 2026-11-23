@@ -192,14 +192,7 @@ DECOR_PROPS = (
     ("DecorWallFootMeshes", wallfoot),
     ("DecorRoofMeshes", roof),
     ("DecorMaterial", decor_mat),
-    # 默认值的依据都写在 `CSHouseActor.h` / `CSHouseDecor.h` 的字段注释里；这里只烘进资产。
-    ("DecorWallFootSpacing", 150.0),
-    ("DecorEaveSpacing", 220.0),
-    ("DecorMinSpacing", 90.0),
-    ("DecorRoadReject", 0.3),
-    ("DecorScale", 0.5),
-    ("DecorScaleJitter", 0.16),
-    ("DecorSeed", 7),
+    # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。
 )
 
 bp = unreal.EditorAssetLibrary.load_asset("%s/BP_TinyGladeHouse" % PKG)

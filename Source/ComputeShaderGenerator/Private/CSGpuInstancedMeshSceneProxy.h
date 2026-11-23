@@ -12,7 +12,7 @@ class UCSGpuInstancedMeshComponent;
 
 /**
  * 实例路的 CSV 统计分类（定义在 CSGpuInstancedMeshSceneProxy.cpp）。只在 `CsvProfile` 采集期间有开销，
- * 是 InstanceCullingOptimization.md §4.1 那份基线的 CPU 侧口径：
+ * 是 CSGpuInstancedMeshComponent.h 那份基线的 CPU 侧口径：
  *   CullSetupMs       渲染线程给全部经典代理建剔除图花的毫秒（每个 view family 累加）
  *   CullProxies       这一帧参加剔除的经典代理数（累加）
  *   CullDispatchRows  InstanceCull 派发覆盖的源行数之和（= 各代理的容量，不是活跃数）
@@ -126,7 +126,7 @@ void CSGpuInstancedAddPackPointsPass(
  *
  * It owns no buffers. The component's UCSMesh holds the base mesh (all LODs concatenated into one
  * vertex + one index buffer), the per-LOD indirect args and the seven aux streams; this proxy
- * adopts that set through FCSGpuMeshSceneProxy::SetExternalStreams and, every frame, runs the
+ * borrows that set through the base (FCSGpuMeshSceneProxy's constructor) and, every frame, runs the
  * cluster/instance cull + LOD selection passes of CSGpuInstancedMesh.usf, which compact the visible
  * instances into per-LOD regions and fill one DrawIndexedIndirect arg set per material section of
  * each LOD (all sections of a LOD share that LOD's region; each draws its own index run with its
@@ -136,8 +136,8 @@ void CSGpuInstancedAddPackPointsPass(
  * through FCSMeshRenderSceneProxy, and this path exists precisely because the instance transform has
  * to be manual-fetched by SV_InstanceID out of compute-written buffers — see
  * FCSGpuInstancedMeshVertexFactory. Retention and the vertex factory are separable concerns, and the
- * base's external-streams mode is what separates them: RegisterStreams()/BuildGeometry() are never
- * called in that mode, but CreateVertexFactory() and OnStreamsAllocated() still are.
+ * base keeps them apart: it only adopts the borrowed streams, and still lets a leaf choose the vertex
+ * factory (CreateVertexFactory) and hand it SRVs of its own (OnStreamsAllocated).
  *
  * The per-frame work has to happen inside the renderer's own graph and before the base pass, so
  * a shared FSceneViewExtension drives it; the proxy registers itself for the duration of its
@@ -174,11 +174,6 @@ public:
 
 protected:
 	//~ FCSGpuMeshSceneProxy interface
-	// Never called: the base skips both hooks in external-streams mode, where the buffers already
-	// exist and already hold geometry. They stay pure-virtual on the base because every
-	// proxy-owning leaf still needs them.
-	virtual void RegisterStreams() override {}
-	virtual void BuildGeometry(FRHICommandListBase& RHICmdList) override {}
 	virtual TUniquePtr<FLocalVertexFactory> CreateVertexFactory(ERHIFeatureLevel::Type InFeatureLevel, const char* InDebugName) const override;
 	virtual void OnStreamsAllocated(FRHICommandListBase& RHICmdList) override;
 	/** No BLAS: the resident streams hold the source mesh once and the instance transforms live in
@@ -189,11 +184,9 @@ protected:
 	virtual void GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const override;
 
 private:
-	/** The buffer set this proxy borrows, held as the shared reference so either teardown order is
-	 *  safe. The base holds the same object (SetExternalStreams) and derives its vertex-factory
-	 *  bindings from it; RunCulling needs it directly, because an edit is declared over the resident
-	 *  set rather than over a list of buffers somebody remembered to enumerate. */
-	FCSMeshResidentRef Resident;
+	// The buffer set this proxy borrows is the base's Resident: RunCulling edits it directly, because
+	// an edit is declared over the resident set rather than over a list of buffers somebody remembered
+	// to enumerate.
 
 	/** Resident.AllocationGeneration at the moment this proxy adopted the buffers. The set can be
 	 *  reallocated while a proxy is live (a capacity change, a stream resize), and the proxy then

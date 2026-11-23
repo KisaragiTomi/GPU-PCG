@@ -30,6 +30,15 @@ bool UCSCityAttachmentProfile::ValidateData(FString& Error) const
 		if (Anchor.Label.IsNone() || Labels.Contains(Anchor.Label)) return Fail(TEXT("Anchor labels must be nonempty and unique within the profile."));
 		if (Anchor.InterfaceType.IsNone() || Anchor.MaxConnections < 1) return Fail(TEXT("An anchor needs an interface and a positive connection capacity."));
 		if (!IsRigidFrame(Anchor.LocalFrame)) return Fail(TEXT("Anchor frames must be finite, with normalized rotation and unit scale."));
+		if (Anchor.ContactVertices.IsEmpty() != Anchor.ContactTriangles.IsEmpty()) return Fail(TEXT("Contact vertices and triangles must both be present or both empty."));
+		for (const FVector2D& P : Anchor.ContactVertices) if (P.ContainsNaN()) return Fail(TEXT("Contact vertices must be finite."));
+		for (const FIntVector& T : Anchor.ContactTriangles)
+		{
+			if (!Anchor.ContactVertices.IsValidIndex(T.X) || !Anchor.ContactVertices.IsValidIndex(T.Y) || !Anchor.ContactVertices.IsValidIndex(T.Z)) return Fail(TEXT("Contact triangle index out of range."));
+			const FVector2D A = Anchor.ContactVertices[T.Y] - Anchor.ContactVertices[T.X];
+			const FVector2D B = Anchor.ContactVertices[T.Z] - Anchor.ContactVertices[T.X];
+			if (A.X * B.Y - A.Y * B.X <= 1.e-8) return Fail(TEXT("Contact triangle must be nondegenerate and face anchor +X."));
+		}
 		switch (Anchor.Role)
 		{
 		case ECSCityAttachmentAnchorRole::SurfaceMount:
@@ -41,6 +50,11 @@ bool UCSCityAttachmentProfile::ValidateData(FString& Error) const
 		Ids.Add(Anchor.AnchorId);
 		Labels.Add(Anchor.Label);
 	}
+	const FCSCityAttachmentPlacement& P = Placement;
+	if (!FMath::IsFinite(P.PreferredHeight) || !FMath::IsFinite(P.HeightSpread) || !FMath::IsFinite(P.MinHeight) || !FMath::IsFinite(P.MaxHeight) || !FMath::IsFinite(P.Clearance)) return Fail(TEXT("Placement numbers must be finite."));
+	if (P.HeightSpread < 0.0f || P.MinHeight < 0.0f || P.MaxHeight < 0.0f || P.Clearance < 0.0f) return Fail(TEXT("Placement spread, heights and clearance cannot be negative."));
+	if (P.MaxHeight > 0.0f && P.MaxHeight < P.MinHeight) return Fail(TEXT("Placement MaxHeight is below MinHeight."));
+	if (P.Support == this) return Fail(TEXT("A piece cannot be its own support."));
 	return true;
 }
 

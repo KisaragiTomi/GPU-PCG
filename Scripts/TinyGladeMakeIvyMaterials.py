@@ -523,18 +523,7 @@ VINE_PROPS = (
     ("VineLeafMaterial", leaf_mat),
     ("VineFlowerMesh", flower_mesh),
     ("VineFlowerMaterial", flower_mat),
-    ("VineSeason", unreal.CSVineSeason.SUMMER),
-    # 默认值的依据都写在 `CSHouseActor.h` 的字段注释里；这里只把它们烘进资产。
-    ("VineStrandSpacing", 90.0),
-    ("VineSegmentLength", 26.0),
-    ("VineMaxSegments", 22),
-    ("VineBloat", 1.15),
-    ("VineThickness", 9.0),
-    ("VineLeafSize", 26.0),
-    ("VineLeafChance", 0.72),
-    ("VineFlowerChance", 0.10),
-    ("VineFlowerSize", 22.0),
-    ("VineJumpChance", 0.5),
+    # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。季节（VineSeason）也一样。
 )
 
 bp = unreal.EditorAssetLibrary.load_asset("%s/BP_TinyGladeHouse" % PKG)

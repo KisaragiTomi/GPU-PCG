@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """核对 Tiny Glade 原件碎裂图案 `rocky_terrain_shell.glb`，并画出接线文档用的预览图。
 
-这是 `Docs/TinyGlade/RockShell_Pattern.md` 里每一个实测数字的**来源**：改了那份文档的表，
+这是 `Docs/TinyGlade/index.md` 里每一个实测数字的**来源**：改了那份文档的表，
 先重跑本脚本；本脚本报什么就写什么。它**只读** GLB，不写任何游戏资产。
 
 原件出处：`D:/MyProject/Tiny Glade/extract/rocky_terrain2glb.py` 从
@@ -38,7 +38,7 @@ TOP_Y_M = 3.12          # 顶圈的 y（米，已 ×65）；底圈是 0。只有
 TILE_HALF_M = 68.25     # tile 半跨（米）
 GROUND_SPAN_M = 128.0   # 本项目地面跨度（NumCells 256 × CellSize 50 cm）
 
-# 文档 `Docs/TinyGlade/Ground_Shaper.md`「烘焙资产」表里的数字，用来逐项对照
+# 文档 `Docs/TinyGlade/index.md`「烘焙资产」表里的数字，用来逐项对照
 EXPECTED = {
     "vertices": 148794,
     "triangles": 49598,
@@ -334,7 +334,7 @@ def verify(sh: Shell, glb: Glb) -> None:
         "bottom_ring_verts": sh.n - top_verts,
         "corner_verts": corner_verts,
     }
-    out("\n[计数 vs Docs/TinyGlade/Ground_Shaper.md「烘焙资产」表]")
+    out("\n[计数 vs Docs/TinyGlade/index.md「烘焙资产」表]")
     for key, want in EXPECTED.items():
         mark = "OK " if got[key] == want else "!! "
         out(f"  {mark}{key:20} {got[key]:>8}   文档 {want:>8}")

@@ -1,5 +1,7 @@
-// Bridge-support layout in the road network's metre space (Y up). Shared by the UE
-// adapter and the standalone regression tests; no terrain or renderer dependencies.
+// Bridge-support layout in the road network's metre space (Y up). Used by the network's
+// preview (CSRoadNetworkPreview.cpp) and checked on its own by the automation test
+// PCGPlugins.CSRoadNet.Bridge.Placement (Tests/CSRoadTrafficTests.cpp); no terrain or
+// renderer dependencies.
 #pragma once
 
 #include <algorithm>

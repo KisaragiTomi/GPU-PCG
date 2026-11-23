@@ -1,0 +1,275 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1272" width="1400" height="1272">
+<title>城市编辑各阶段耗时：最早实测到现在</title>
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+.bg{fill:#fcfcfb}
+.h{font-size:22px;font-weight:bold;fill:#0b0b0b}
+.sub{font-size:13px;fill:#52514e}
+.pt{font-size:16px;font-weight:bold;fill:#0b0b0b}
+.t{font-size:13.5px;font-weight:bold;fill:#0b0b0b}
+.n{font-size:11.5px;fill:#898781}
+.ax{font-size:11.5px;fill:#898781}
+.foot{font-size:12px;fill:#52514e}
+.vnow{font-size:12.5px;font-weight:bold;fill:#0b0b0b;paint-order:stroke;stroke:#fcfcfb;stroke-width:4px;stroke-linejoin:round}
+.vbefore{font-size:12px;fill:#52514e;paint-order:stroke;stroke:#fcfcfb;stroke-width:4px;stroke-linejoin:round}
+.ffast{font-size:13px;font-weight:bold;fill:#0b0b0b}
+.fslow{font-size:13px;font-weight:bold;fill:#52514e}
+.grid{stroke:#e1e0d9;stroke-width:1}
+.grid2{stroke:#efeee9;stroke-width:1}
+.budget{stroke:#c3c2b7;stroke-width:1.5}
+.base{stroke:#c3c2b7;stroke-width:1}
+.rule{stroke:#efeee9;stroke-width:1}
+.conn{stroke:#c3c2b7;stroke-width:1.5}
+.arrow{fill:#c3c2b7}
+.now{fill:#2a78d6}
+.before{fill:#fcfcfb;stroke:#898781;stroke-width:2}
+@media (prefers-color-scheme: dark){
+.bg{fill:#1a1a19}
+.h,.pt,.t,.ffast{fill:#f0efec}
+.sub,.foot,.fslow{fill:#c3c2b7}
+.vnow{fill:#f0efec;stroke:#1a1a19}
+.vbefore{fill:#c3c2b7;stroke:#1a1a19}
+.grid{stroke:#2c2c2a}
+.grid2,.rule{stroke:#242423}
+.base{stroke:#383835}
+.budget,.conn{stroke:#5d5c57}
+.arrow{fill:#5d5c57}
+.now{fill:#3987e5}
+.before{fill:#1a1a19}
+}
+</style>
+<rect class="bg" width="1400" height="1272"/>
+<text class="h" x="40" y="44">城市编辑各阶段耗时：最早一次实测 → 现在（2026-11-17 → 11-22）</text>
+<text class="sub" x="40" y="70">每行是一次编辑里的一个阶段。横轴是对数毫秒，各行同一把尺；两条竖线是一帧的预算。范围 = 多轮、多笔里的最小到最大。</text>
+<rect class="before" x="40" y="86" width="22" height="10" rx="5"/><text class="sub" x="70" y="95">最早一次实测（空心灰）</text>
+<rect class="now" x="250" y="86" width="22" height="10" rx="5"/><text class="sub" x="280" y="95">现在，最近一次实测（实心蓝）</text>
+<text class="sub" x="510" y="95">右列：比最早快或慢几倍（按范围的几何中点）</text>
+<text class="pt" x="40" y="140">① 拖路（L_RoadTierMini，每 4 帧一轮）</text>
+<text class="ax" x="440.0" y="170" text-anchor="middle">0.03</text>
+<text class="ax" x="538.0" y="170" text-anchor="middle">0.1</text>
+<text class="ax" x="627.5" y="170" text-anchor="middle">0.3</text>
+<text class="ax" x="725.5" y="170" text-anchor="middle">1</text>
+<text class="ax" x="815.0" y="170" text-anchor="middle">3</text>
+<text class="ax" x="913.0" y="170" text-anchor="middle">10</text>
+<text class="ax" x="1002.5" y="170" text-anchor="middle">30</text>
+<text class="ax" x="1100.5" y="170" text-anchor="middle">100</text>
+<text class="ax" x="1190.0" y="170" text-anchor="middle">300 ms</text>
+<text class="ax" x="1268" y="170" text-anchor="middle">比最早</text>
+<line class="grid" x1="538.0" y1="180" x2="538.0" y2="572"/>
+<line class="grid" x1="725.5" y1="180" x2="725.5" y2="572"/>
+<line class="grid" x1="913.0" y1="180" x2="913.0" y2="572"/>
+<line class="grid" x1="1100.5" y1="180" x2="1100.5" y2="572"/>
+<line class="grid2" x1="627.5" y1="180" x2="627.5" y2="572"/>
+<line class="grid2" x1="815.0" y1="180" x2="815.0" y2="572"/>
+<line class="grid2" x1="1002.5" y1="180" x2="1002.5" y2="572"/>
+<line class="budget" x1="954.8" y1="180" x2="954.8" y2="572"/>
+<line class="budget" x1="1011.0" y1="180" x2="1011.0" y2="572"/>
+<line class="base" x1="440" y1="180" x2="440" y2="572"/>
+<g><title>每轮游戏线程合计：11-19 34.3 ms → 11-22 3.75–4.67 ms（快 8×）。楼宇上 GPU（第四轮），子集、贴花上 GPU（第五轮）</title>
+<text class="t" x="40" y="202.0">每轮游戏线程合计</text>
+<text class="n" x="40" y="220.0">11-19 → 11-22　楼宇上 GPU（第四轮），子集、贴花上 GPU（第五轮）</text>
+<line class="conn" x1="854.0" y1="208.0" x2="1005.4" y2="208.0"/>
+<path class="arrow" d="M854.0 208.0 l7 -4 v8 z"/>
+<rect class="before" x="1008.4" y="203.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="833.2" y="203.0" width="17.9" height="10" rx="5"/>
+<text class="vnow" x="825.2" y="212.5" text-anchor="end">3.75–4.67 ms</text>
+<text class="vbefore" x="1026.4" y="212.5">34.3 ms</text>
+<text class="ffast" x="1228" y="212.5">快 8×</text>
+</g>
+<line class="rule" x1="40" y1="236.0" x2="1360" y2="236.0"/>
+<g><title>其中楼宇布局：11-19 20–27 ms → 11-20 0.5–1.3 ms（快 29×）。C1：底稿常驻 GPU，只推导编辑附近的地块</title>
+<text class="t" x="40" y="258.0">其中楼宇布局</text>
+<text class="n" x="40" y="276.0">11-19 → 11-20　C1：底稿常驻 GPU，只推导编辑附近的地块</text>
+<line class="conn" x1="749.9" y1="264.0" x2="966.5" y2="264.0"/>
+<path class="arrow" d="M749.9 264.0 l7 -4 v8 z"/>
+<rect class="before" x="969.5" y="259.0" width="24.4" height="10" rx="5"/>
+<rect class="now" x="669.1" y="259.0" width="77.8" height="10" rx="5"/>
+<text class="vnow" x="661.1" y="268.5" text-anchor="end">0.5–1.3 ms</text>
+<text class="vbefore" x="1001.9" y="268.5">20–27 ms</text>
+<text class="ffast" x="1228" y="268.5">快 29×</text>
+</g>
+<line class="rule" x1="40" y1="292.0" x2="1360" y2="292.0"/>
+<g><title>判脏那一个 tick：11-20 3.7–4.1 ms → 11-20 夜 2.3–2.4 ms（快 1.7×）。B1 指纹上 GPU，B2 子集从常驻池里选</title>
+<text class="t" x="40" y="314.0">判脏那一个 tick</text>
+<text class="n" x="40" y="332.0">11-20 → 11-20 夜　B1 指纹上 GPU，B2 子集从常驻池里选</text>
+<line class="conn" x1="803.1" y1="320.0" x2="828.3" y2="320.0"/>
+<path class="arrow" d="M803.1 320.0 l7 -4 v8 z"/>
+<rect class="before" x="831.3" y="315.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="790.1" y="315.0" width="10.0" height="10" rx="5"/>
+<text class="vnow" x="782.1" y="324.5" text-anchor="end">2.3–2.4 ms</text>
+<text class="vbefore" x="849.3" y="324.5">3.7–4.1 ms</text>
+<text class="ffast" x="1228" y="324.5">快 1.7×</text>
+</g>
+<line class="rule" x1="40" y1="348.0" x2="1360" y2="348.0"/>
+<g><title>写路面 tile 那一个 tick：11-20 4.5–5.5 ms → 11-22 0.94–1.11 ms（快 5×）。B2 每个 tile 只传实例表，B3 贴花在 GPU 上写</title>
+<text class="t" x="40" y="370.0">写路面 tile 那一个 tick</text>
+<text class="n" x="40" y="388.0">11-20 → 11-22　B2 每个 tile 只传实例表，B3 贴花在 GPU 上写</text>
+<line class="conn" x1="737.0" y1="376.0" x2="845.0" y2="376.0"/>
+<path class="arrow" d="M737.0 376.0 l7 -4 v8 z"/>
+<rect class="before" x="848.0" y="371.0" width="16.3" height="10" rx="5"/>
+<rect class="now" x="720.5" y="371.0" width="13.5" height="10" rx="5"/>
+<text class="vnow" x="712.5" y="380.5" text-anchor="end">0.94–1.11 ms</text>
+<text class="vbefore" x="872.4" y="380.5">4.5–5.5 ms</text>
+<text class="ffast" x="1228" y="380.5">快 5×</text>
+</g>
+<line class="rule" x1="40" y1="404.0" x2="1360" y2="404.0"/>
+<g><title>贴花贴合（GPU）：11-20 6.2–6.7 ms → 11-20 夜 1.17–1.23 ms（快 5×）。B3：一张图里贴合、选列、写入</title>
+<text class="t" x="40" y="426.0">贴花贴合（GPU）</text>
+<text class="n" x="40" y="444.0">11-20 → 11-20 夜　B3：一张图里贴合、选列、写入</text>
+<line class="conn" x1="748.4" y1="432.0" x2="869.3" y2="432.0"/>
+<path class="arrow" d="M748.4 432.0 l7 -4 v8 z"/>
+<rect class="before" x="872.3" y="427.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="735.4" y="427.0" width="10.0" height="10" rx="5"/>
+<text class="vnow" x="727.4" y="436.5" text-anchor="end">1.17–1.23 ms</text>
+<text class="vbefore" x="890.3" y="436.5">6.2–6.7 ms</text>
+<text class="ffast" x="1228" y="436.5">快 5×</text>
+</g>
+<line class="rule" x1="40" y1="460.0" x2="1360" y2="460.0"/>
+<g><title>每 4 帧那一次 GPU 长帧：11-19 78–86 ms → 11-22 6.8–7.7 ms（快 11×）。B8 路口细分一轮只做一次，贴花上 GPU</title>
+<text class="t" x="40" y="482.0">每 4 帧那一次 GPU 长帧</text>
+<text class="n" x="40" y="500.0">11-19 → 11-22　B8 路口细分一轮只做一次，贴花上 GPU</text>
+<line class="conn" x1="894.8" y1="488.0" x2="1076.3" y2="488.0"/>
+<path class="arrow" d="M894.8 488.0 l7 -4 v8 z"/>
+<rect class="before" x="1079.3" y="483.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="881.6" y="483.0" width="10.1" height="10" rx="5"/>
+<text class="vnow" x="873.6" y="492.5" text-anchor="end">6.8–7.7 ms</text>
+<text class="vbefore" x="1097.3" y="492.5">78–86 ms</text>
+<text class="ffast" x="1228" y="492.5">快 11×</text>
+</g>
+<line class="rule" x1="40" y1="516.0" x2="1360" y2="516.0"/>
+<g><title>拖动中最长的一帧：11-19 约 100 ms → 11-20 夜 11.6–13.1 ms（快 8×）</title>
+<text class="t" x="40" y="538.0">拖动中最长的一帧</text>
+<text class="n" x="40" y="556.0">11-19 → 11-20 夜</text>
+<line class="conn" x1="938.1" y1="544.0" x2="1092.5" y2="544.0"/>
+<path class="arrow" d="M938.1 544.0 l7 -4 v8 z"/>
+<rect class="before" x="1095.5" y="539.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="925.1" y="539.0" width="10.0" height="10" rx="5"/>
+<text class="vnow" x="917.1" y="548.5" text-anchor="end">11.6–13.1 ms</text>
+<text class="vbefore" x="1113.5" y="548.5">约 100 ms</text>
+<text class="ffast" x="1228" y="548.5">快 8×</text>
+</g>
+<text class="ax" x="902.8" y="590" text-anchor="middle">16.7 ms（60 fps 一帧）</text>
+<text class="ax" x="1057.0" y="590" text-anchor="middle">33.3 ms（30 fps）</text>
+<text class="pt" x="40" y="640">② 涂台地（L_NCCornerTest，每笔）</text>
+<text class="ax" x="440.0" y="670" text-anchor="middle">0.03</text>
+<text class="ax" x="538.0" y="670" text-anchor="middle">0.1</text>
+<text class="ax" x="627.5" y="670" text-anchor="middle">0.3</text>
+<text class="ax" x="725.5" y="670" text-anchor="middle">1</text>
+<text class="ax" x="815.0" y="670" text-anchor="middle">3</text>
+<text class="ax" x="913.0" y="670" text-anchor="middle">10</text>
+<text class="ax" x="1002.5" y="670" text-anchor="middle">30</text>
+<text class="ax" x="1100.5" y="670" text-anchor="middle">100</text>
+<text class="ax" x="1190.0" y="670" text-anchor="middle">300 ms</text>
+<text class="ax" x="1268" y="670" text-anchor="middle">比最早</text>
+<line class="grid" x1="538.0" y1="680" x2="538.0" y2="1128"/>
+<line class="grid" x1="725.5" y1="680" x2="725.5" y2="1128"/>
+<line class="grid" x1="913.0" y1="680" x2="913.0" y2="1128"/>
+<line class="grid" x1="1100.5" y1="680" x2="1100.5" y2="1128"/>
+<line class="grid2" x1="627.5" y1="680" x2="627.5" y2="1128"/>
+<line class="grid2" x1="815.0" y1="680" x2="815.0" y2="1128"/>
+<line class="grid2" x1="1002.5" y1="680" x2="1002.5" y2="1128"/>
+<line class="budget" x1="954.8" y1="680" x2="954.8" y2="1128"/>
+<line class="budget" x1="1011.0" y1="680" x2="1011.0" y2="1128"/>
+<line class="base" x1="440" y1="680" x2="440" y2="1128"/>
+<g><title>拖笔刷时每一帧：11-17 63 ms → 11-19 0.04–0.13 ms（快约 870×）。G1 笔刷直接写 GPU 页，G4 地图由 GPU 画</title>
+<text class="t" x="40" y="702.0">拖笔刷时每一帧</text>
+<text class="n" x="40" y="720.0">11-17 → 11-19　G1 笔刷直接写 GPU 页，G4 地图由 GPU 画</text>
+<line class="conn" x1="562.4" y1="708.0" x2="1054.9" y2="708.0"/>
+<path class="arrow" d="M562.4 708.0 l7 -4 v8 z"/>
+<rect class="before" x="1057.9" y="703.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="463.4" y="703.0" width="96.0" height="10" rx="5"/>
+<text class="vnow" x="463.4" y="698.0">0.04–0.13 ms</text>
+<text class="vbefore" x="1075.9" y="712.5">63 ms</text>
+<text class="ffast" x="1228" y="712.5">快约 870×</text>
+</g>
+<line class="rule" x1="40" y1="736.0" x2="1360" y2="736.0"/>
+<g><title>收笔那一帧：11-17 33 ms → 11-19 8.6–10.4 ms（快 3×）。拷格子、整图矢量化挪出收笔帧</title>
+<text class="t" x="40" y="758.0">收笔那一帧</text>
+<text class="n" x="40" y="776.0">11-17 → 11-19　拷格子、整图矢量化挪出收笔帧</text>
+<line class="conn" x1="919.2" y1="764.0" x2="1002.3" y2="764.0"/>
+<path class="arrow" d="M919.2 764.0 l7 -4 v8 z"/>
+<rect class="before" x="1005.3" y="759.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="900.8" y="759.0" width="15.5" height="10" rx="5"/>
+<text class="vnow" x="892.8" y="768.5" text-anchor="end">8.6–10.4 ms</text>
+<text class="vbefore" x="1023.3" y="768.5">33 ms</text>
+<text class="ffast" x="1228" y="768.5">快 3×</text>
+</g>
+<line class="rule" x1="40" y1="792.0" x2="1360" y2="792.0"/>
+<g><title>地面判脏（收笔后）：11-17 31 ms → 11-19 0.26–0.36 ms（快约 100×）。G3：GPU 上比指纹，只读回脏 tile 列表</title>
+<text class="t" x="40" y="814.0">地面判脏（收笔后）</text>
+<text class="n" x="40" y="832.0">11-17 → 11-19　G3：GPU 上比指纹，只读回脏 tile 列表</text>
+<line class="conn" x1="645.3" y1="820.0" x2="997.2" y2="820.0"/>
+<path class="arrow" d="M645.3 820.0 l7 -4 v8 z"/>
+<rect class="before" x="1000.2" y="815.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="615.8" y="815.0" width="26.5" height="10" rx="5"/>
+<text class="vnow" x="607.8" y="824.5" text-anchor="end">0.26–0.36 ms</text>
+<text class="vbefore" x="1018.2" y="824.5">31 ms</text>
+<text class="ffast" x="1228" y="824.5">快约 100×</text>
+</g>
+<line class="rule" x1="40" y1="848.0" x2="1360" y2="848.0"/>
+<g><title>算台地轮廓·游戏线程：11-19 67–81 ms → 11-22 0.14–0.19 ms（快约 450×）。B4：按 tile 算，11-22 起交给 GPU</title>
+<text class="t" x="40" y="870.0">算台地轮廓·游戏线程</text>
+<text class="n" x="40" y="888.0">11-19 → 11-22　B4：按 tile 算，11-22 起交给 GPU</text>
+<line class="conn" x1="593.3" y1="876.0" x2="1064.9" y2="876.0"/>
+<path class="arrow" d="M593.3 876.0 l7 -4 v8 z"/>
+<rect class="before" x="1067.9" y="871.0" width="15.5" height="10" rx="5"/>
+<rect class="now" x="565.4" y="871.0" width="24.9" height="10" rx="5"/>
+<text class="vnow" x="557.4" y="880.5" text-anchor="end">0.14–0.19 ms</text>
+<text class="vbefore" x="1091.4" y="880.5">67–81 ms</text>
+<text class="ffast" x="1228" y="880.5">快约 450×</text>
+</g>
+<line class="rule" x1="40" y1="904.0" x2="1360" y2="904.0"/>
+<g><title>算台地轮廓·GPU：11-20 夜 41–47 ms → 11-22 7.9–8.7 ms（快 5×）。第六轮：FitSplit、Cut 改成多线程</title>
+<text class="t" x="40" y="926.0">算台地轮廓·GPU</text>
+<text class="n" x="40" y="944.0">11-20 夜 → 11-22　第六轮：FitSplit、Cut 改成多线程</text>
+<line class="conn" x1="905.8" y1="932.0" x2="1024.9" y2="932.0"/>
+<path class="arrow" d="M905.8 932.0 l7 -4 v8 z"/>
+<rect class="before" x="1027.9" y="927.0" width="11.1" height="10" rx="5"/>
+<rect class="now" x="892.8" y="927.0" width="10.0" height="10" rx="5"/>
+<text class="vnow" x="884.8" y="936.5" text-anchor="end">7.9–8.7 ms</text>
+<text class="vbefore" x="1047.1" y="936.5">41–47 ms</text>
+<text class="ffast" x="1228" y="936.5">快 5×</text>
+</g>
+<line class="rule" x1="40" y1="960.0" x2="1360" y2="960.0"/>
+<g><title>地面台地边更新：11-20 夜 0.29 ms → 11-22 0.06–0.15 ms（快 3×）。G6：只换变了的台地 tile 的边</title>
+<text class="t" x="40" y="982.0">地面台地边更新</text>
+<text class="n" x="40" y="1000.0">11-20 夜 → 11-22　G6：只换变了的台地 tile 的边</text>
+<line class="conn" x1="574.1" y1="988.0" x2="616.7" y2="988.0"/>
+<path class="arrow" d="M574.1 988.0 l7 -4 v8 z"/>
+<rect class="before" x="619.7" y="983.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="496.4" y="983.0" width="74.6" height="10" rx="5"/>
+<text class="vnow" x="496.4" y="978.0">0.06–0.15 ms</text>
+<text class="vbefore" x="637.7" y="992.5">0.29 ms</text>
+<text class="ffast" x="1228" y="992.5">快 3×</text>
+</g>
+<line class="rule" x1="40" y1="1016.0" x2="1360" y2="1016.0"/>
+<g><title>一笔期间最长的一帧：11-17 ≥ 63 ms → 11-22 25.2 ms（快 2×）。同一时段 CPU 路径是 35.6 ms</title>
+<text class="t" x="40" y="1038.0">一笔期间最长的一帧</text>
+<text class="n" x="40" y="1056.0">11-17 → 11-22　同一时段 CPU 路径是 35.6 ms</text>
+<line class="conn" x1="996.3" y1="1044.0" x2="1054.9" y2="1044.0"/>
+<path class="arrow" d="M996.3 1044.0 l7 -4 v8 z"/>
+<rect class="before" x="1057.9" y="1039.0" width="10.0" height="10" rx="5"/>
+<rect class="now" x="983.3" y="1039.0" width="10.0" height="10" rx="5"/>
+<text class="vnow" x="975.3" y="1048.5" text-anchor="end">25.2 ms</text>
+<text class="vbefore" x="1075.9" y="1048.5">≥ 63 ms</text>
+<text class="ffast" x="1228" y="1048.5">快 2×</text>
+</g>
+<line class="rule" x1="40" y1="1072.0" x2="1360" y2="1072.0"/>
+<g><title>收笔到出地面网格：11-17 62–72 ms → 11-22 75–105 ms（慢 1.3×）。原来一两帧同步做完，现在几帧流水（见注）</title>
+<text class="t" x="40" y="1094.0">收笔到出地面网格</text>
+<text class="n" x="40" y="1112.0">11-17 → 11-22　原来一两帧同步做完，现在几帧流水（见注）</text>
+<line class="conn" x1="1076.8" y1="1100.0" x2="1074.1" y2="1100.0"/>
+<path class="arrow" d="M1074.1 1100.0 l-7 -4 v8 z"/>
+<rect class="before" x="1061.6" y="1095.0" width="12.2" height="10" rx="5"/>
+<rect class="now" x="1077.1" y="1095.0" width="27.4" height="10" rx="5"/>
+<text class="vbefore" x="1053.6" y="1104.5" text-anchor="end">62–72 ms</text>
+<text class="vnow" x="1112.5" y="1104.5">75–105 ms</text>
+<text class="fslow" x="1228" y="1104.5">慢 1.3×</text>
+</g>
+<text class="ax" x="902.8" y="1146" text-anchor="middle">16.7 ms（60 fps 一帧）</text>
+<text class="ax" x="1057.0" y="1146" text-anchor="middle">33.3 ms（30 fps）</text>
+<text class="foot" x="40" y="1170">· 地面要重写的 tile：涂一笔从 39 个降到 3–5 个（11-18 → 11-20）；拖路每轮扫的地面 tile 从 45 个降到 17–19 个（11-21 → 11-22）。</text>
+<text class="foot" x="40" y="1192">· 11-19 那次拖路时机器上还跑着另一个工程的批量导入，没改的代码也慢 25–30%，所以拖路第一列偏高；GPU 那几行不受影响。</text>
+<text class="foot" x="40" y="1214">· 收笔到出地面网格反而慢了：原来在收笔那一两帧里同步做完（那一帧 33 ms，拖笔时每帧 63 ms）；现在读回 → 判脏 → 写 → 落地分几帧流水，每帧都在 30 fps 预算内，但要 5–6 帧。</text>
+<text class="foot" x="40" y="1236">· 台地轮廓 11-22 起默认在 GPU 上算（CSCity.TerraceTilesGpu 1），CPU 版留作对照和兜底。数据：Saved/CityEditGpu_Wave3–6/Measure/，计划第 5 节。</text>
+</svg>

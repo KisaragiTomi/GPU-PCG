@@ -94,6 +94,9 @@ public:
 	virtual bool SupportsPositionOnlyStream() const override { return false; }
 	virtual bool SupportsPositionAndNormalOnlyStream() const override { return false; }
 
+	/** The materials' custom data stride (InstanceVF.NumCustomDataFloats); 0: CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS. Must be called before InitResource(). */
+	void SetInstanceCustomDataFloats(uint32 InFloats) { InstanceCustomDataFloats = InFloats; }
+
 	FRHIShaderResourceView* GetInstanceOriginSRV() const { return InstanceOriginSRV; }
 	FRHIShaderResourceView* GetInstanceTransformSRV() const { return InstanceTransformSRV; }
 	FRHIShaderResourceView* GetInstanceLightmapSRV() const { return InstanceLightmapSRV; }
@@ -105,6 +108,7 @@ private:
 	FRHIShaderResourceView* InstanceTransformSRV = nullptr;
 	FRHIShaderResourceView* InstanceLightmapSRV = nullptr;
 	FRHIShaderResourceView* InstanceCustomDataSRV = nullptr;
+	uint32 InstanceCustomDataFloats = 0;
 
 	TUniformBufferRef<FInstancedStaticMeshVertexFactoryUniformShaderParameters> InstanceUniformBuffer;
 };
@@ -154,7 +158,7 @@ private:
 };
 
 /**
- * 「可见源行号」版的实例顶点工厂（InstanceCullingOptimization.md §5，2026-10-02）。
+ * 「可见源行号」版的实例顶点工厂（CSGpuInstancedMeshComponent.h，2026-10-02）。
  *
  * 上面那个工厂画的是剔除 pass **抄出来**的可见属性：每个可见槽 3 + 1 + 1 个 float4 加 custom data，88 字节，
  * 每级 LOD 各预留一整份容量。这个工厂画的是**源行本身**：剔除只往可见槽里写一个 4 字节的源行号，
@@ -189,10 +193,12 @@ public:
 	 * Must be called before InitResource().
 	 */
 	void SetIndexedInstanceStreams(FRHIShaderResourceView* InRowsSRV, FRHIShaderResourceView* InVisibleIndicesSRV,
-		FRHIShaderResourceView* InCustomDataSRV, bool bSourceCustomData)
+		FRHIShaderResourceView* InCustomDataSRV, bool bSourceCustomData, uint32 InCustomDataFloats = 0)
 	{
 		// 基类拿这四条建 InstanceVF；前三条在这份着色器里没人读（见类注释）。
 		SetInstanceStreams(InRowsSRV, InRowsSRV, InRowsSRV, InCustomDataSRV);
+		// The producer's custom data floats a row (0: the default; FCSGpuInstanceSourceGPU::CustomDataFloats); the row of zeros is always the default.
+		SetInstanceCustomDataFloats(bSourceCustomData ? InCustomDataFloats : 0u);
 		InstanceRowsSRV = InRowsSRV;
 		VisibleIndicesSRV = InVisibleIndicesSRV;
 		CustomDataIndexMask = bSourceCustomData ? MAX_uint32 : 0u;

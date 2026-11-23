@@ -71,9 +71,9 @@ const TCHAR* ACSWallActor::DefaultBrickMeshPath = TEXT("/PCGPlugins/HouseTest/Ti
 
 ACSWallActor::ACSWallActor()
 {
-	// 合批唤醒的兑现点：平时关着，有欠账才开（同房子 / 楼梯）。
-	PrimaryActorTick.bCanEverTick = true;
-	PrimaryActorTick.bStartWithTickEnabled = false;
+	// 合批唤醒的兑现点在父类（ACSGpuMeshActor）：平时关着，有欠账才开。非实时视口 / Slate 拖动节流会整段跳过 actor tick：
+	// 有欠账时另挂一次性的核心 ticker 兜底（同楼梯）。
+	bUpdateWithoutActorTick = true;
 
 	// 默认一条 L 形的墙（照 TG 参考截图：一段直墙、一个直角、再一段）。点全是 Linear —— 拐角是硬的，
 	// 拐角外侧出一根角石；想要弯墙把点改成 Curve 即可。
@@ -124,37 +124,14 @@ ACSWallActor::ACSWallActor()
 // 合批：本帧标脏、下一帧重建（与房子同一条裁决）
 // -----------------------------------------------------------------------------
 
-void ACSWallActor::RequestReevaluate()
+bool ACSWallActor::AcceptsUpdates() const
 {
-	if (bSubscriptionsDisabled || IsTemplate() || !GetWorld()) return;
-	bReevaluatePending = true;
-	SetActorTickEnabled(true);
-#if WITH_EDITOR
-	// 非实时视口 / Slate 拖动节流会整段跳过 actor tick：挂一次性的核心 ticker 兜底（同楼梯）。
-	if (!GetWorld()->IsGameWorld() && !EditorRebuildTicker.IsValid())
-	{
-		EditorRebuildTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this](float)
-		{
-			EditorRebuildTicker.Reset();
-			FlushPendingReevaluate();
-			return false;
-		}));
-	}
-#endif
+	return !bSubscriptionsDisabled && !IsTemplate() && GetWorld();
 }
 
-void ACSWallActor::FlushPendingReevaluate() const
+bool ACSWallActor::IsUpdateRunning() const
 {
-	// const_cast：补上的是"已经欠下的那一次"，补完后对外可见的状态与当场就跑逐位相同（同房子）。
-	if (bReevaluatePending && !bInReevaluate) const_cast<ACSWallActor*>(this)->ReevaluateSite();
-}
-
-void ACSWallActor::Tick(float DeltaSeconds)
-{
-	Super::Tick(DeltaSeconds);
-	// **先关再跑**：重建途中又来的通知会把 tick 重新打开、留给下一帧。
-	SetActorTickEnabled(false);
-	FlushPendingReevaluate();
+	return bInReevaluate || Super::IsUpdateRunning();
 }
 
 void ACSWallActor::SubscribeChanges()
@@ -169,18 +146,15 @@ void ACSWallActor::SubscribeChanges()
 	ObservedSpline = Spline;
 	if (!Spline) return;
 PRAGMA_DISABLE_EXPERIMENTAL_WARNINGS
-	SplineChangedHandle = Spline->GetOnSplineChanged().AddUObject(this, &ACSWallActor::RequestReevaluate);
-	SplineUpdatedHandle = Spline->GetOnSplineUpdated().AddUObject(this, &ACSWallActor::RequestReevaluate);
+	SplineChangedHandle = Spline->GetOnSplineChanged().AddUObject(this, &ACSWallActor::RequestUpdate);
+	SplineUpdatedHandle = Spline->GetOnSplineUpdated().AddUObject(this, &ACSWallActor::RequestUpdate);
 PRAGMA_ENABLE_EXPERIMENTAL_WARNINGS
 	SplineTransformChangedHandle = Spline->TransformUpdated.AddUObject(this, &ACSWallActor::HandleComponentTransformChanged);
 }
 
 void ACSWallActor::UnsubscribeChanges()
 {
-#if WITH_EDITOR
-	FTSTicker::RemoveTicker(EditorRebuildTicker);
-	EditorRebuildTicker.Reset();
-#endif
+	// The update ticker goes with the parent's EndPlay / Destroyed (ACSGpuMeshActor), after this.
 	UnsubscribeSplineChanges();
 	if (USceneComponent* Root = GetRootComponent(); Root && RootTransformChangedHandle.IsValid()) Root->TransformUpdated.Remove(RootTransformChangedHandle);
 	RootTransformChangedHandle.Reset();
@@ -204,7 +178,7 @@ PRAGMA_ENABLE_EXPERIMENTAL_WARNINGS
 
 void ACSWallActor::HandleComponentTransformChanged(USceneComponent* /*Component*/, EUpdateTransformFlags /*Flags*/, ETeleportType /*Teleport*/)
 {
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 // -----------------------------------------------------------------------------
@@ -245,13 +219,13 @@ void ACSWallActor::UnsubscribeGround()
 void ACSWallActor::HandleGroundChanged(ACSGroundActor* /*ChangedGround*/, const FBox& /*ChangedBounds*/)
 {
 	// 不过滤变更盒：无效唤醒由各产物的哈希短路吸收（同房子 v1 直推）。
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 void ACSWallActor::HandleAnyGroundRebuilt(ACSGroundActor* RebuiltGround, const FBox& /*ChangedBounds*/)
 {
 	// 类级广播：编辑器世界与 PIE 世界的地面都会来，只认自己世界的；只标脏，不在别人的广播途中改委托表。
-	if (IsValid(RebuiltGround) && RebuiltGround->GetWorld() == GetWorld()) RequestReevaluate();
+	if (IsValid(RebuiltGround) && RebuiltGround->GetWorld() == GetWorld()) RequestUpdate();
 }
 
 bool ACSWallActor::SampleGround(const FVector2D& WorldXY, float& OutZ) const
@@ -402,7 +376,7 @@ void ACSWallActor::RebuildWall()
 bool ACSWallActor::GetWallPath(FCSWallPath& OutPath, FCSWallSkins& OutSkins, FTransform& OutWorld) const
 {
 	// 样条墙的路径就是上一次重建用的那一份（世界空间：样条 + 贴地之后）。
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	OutPath = BuiltPath;
 	OutSkins = BuiltSkins;
 	OutWorld = FTransform::Identity;
@@ -414,7 +388,7 @@ void ACSWallActor::ReevaluateSite()
 	if (bInReevaluate || bSubscriptionsDisabled || IsTemplate() || !GetWorld()) return;
 	TGuardValue<bool> Guard(bInReevaluate, true);
 	// 欠账在开头清：重建途中新到的通知重新置位，由下一次 Tick 兑现。
-	bReevaluatePending = false;
+	ConsumeUpdateRequest();
 
 	SubscribeChanges();
 	ResolveGroundAndSubscribe();
@@ -439,7 +413,6 @@ void ACSWallActor::ReevaluateSite()
 	RebuildVine();
 
 	bForceFullRebuild = false;
-	++RebuildCount;
 }
 
 // -----------------------------------------------------------------------------
@@ -464,8 +437,8 @@ void ACSWallActor::RebuildBody()
 			CSWallActor_Q(BuiltPath.BaseZ[Index], 0.5), CSWallActor_Q(BuiltPath.TopZ[Index], 0.5) });
 	}
 	const uint32 NewHash = CSWallActor_Hash(H);
-	// "网格对象在不在"不够：删除后撤销，复活的网格对象还在、显存却已被组件还掉了（同房子 IsSlotMeshLive）。
-	if (!bForceFullRebuild && NewHash == BodyHash && IsSlotMeshLive(TinyGladeMesh)) return;
+	// "网格对象在不在"不够：删除后撤销，复活的网格对象还在、显存却已被组件还掉了（同房子，IsMeshDrawn）。
+	if (!bForceFullRebuild && NewHash == BodyHash && IsMeshDrawn(TinyGladeMeshComponent, TinyGladeMesh)) return;
 	BodyHash = NewHash;
 
 	// 墙体与房子同一个 `CSWall::BuildBody`（同一个面板规划器），出面方式取 `Continuous`：沿墙连续 UV、贴地、弯墙平滑。
@@ -677,7 +650,7 @@ CSShaperSteps::EHandoverResult ACSWallActor::EnsureVineComponents()
 		const double FaceLength = 2.0 * (BuiltSkins.Length + WallThickness);
 		const int32 MaxStrands = FMath::CeilToInt32(FaceLength / FMath::Max(double(V.StrandSpacing), 20.0)) + 2;
 		OutMaxRecords = uint32(FMath::Clamp(
-			CSShaperSteps::ReserveCount(MaxStrands * FMath::Clamp(V.MaxSegments, 1, 128)), 64, 1 << 16));
+			UCSMesh::ReserveCount(MaxStrands * FMath::Clamp(V.MaxSegments, 1, 128)), 64, 1 << 16));
 
 		// 交接包围盒：组件空间的保守盒，200 cm 台阶（只涨不缩由基类的 MergeHandoverBounds 负责）⇒ 拖样条时不每帧重交。
 		const double Reach = FMath::Max(V.LeafSize, V.FlowerSize) + V.StandOff + WallThickness;
@@ -782,19 +755,19 @@ void ACSWallActor::RebuildVine()
 
 int32 ACSWallActor::DebugReadBrickCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return IsValid(BrickComponent) ? BrickComponent->DebugReadDrawnInstanceCountSync() : 0;
 }
 
 int32 ACSWallActor::DebugReadVineLeafCountGpuSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return IsValid(VineLeafComponent) ? VineLeafComponent->DebugReadDrawnInstanceCountSync() : 0;
 }
 
 FString ACSWallActor::DebugGetGpuAssetMismatchSync() const
 {
-	FlushPendingReevaluate();
+	FlushPendingUpdate();
 	return Super::DebugGetGpuAssetMismatchSync();
 }
 
@@ -832,7 +805,7 @@ void ACSWallActor::PostRegisterAllComponents()
 	if (IsTemplate() || !GetWorld()) return;
 	bSubscriptionsDisabled = false;
 	SubscribeChanges();
-	RequestReevaluate();
+	RequestUpdate();
 }
 
 void ACSWallActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -858,8 +831,8 @@ void ACSWallActor::PostEditMove(bool bFinished)
 {
 	Super::PostEditMove(bFinished);
 	// 样条可视化器每次拖控制点 / 切线都发 PostEditMove(false)：跟手走合批，松手当场补齐（同楼梯）。
-	RequestReevaluate();
-	if (bFinished) FlushPendingReevaluate();
+	RequestUpdate();
+	if (bFinished) FlushPendingUpdate();
 }
 
 void ACSWallActor::PostEditUndo()

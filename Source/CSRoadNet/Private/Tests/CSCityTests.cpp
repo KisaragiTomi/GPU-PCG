@@ -13,7 +13,7 @@
 #include "CSGpuInstancedNaniteComponent.h"
 #include "CSMesh.h"
 #include "CSMeshRenderComponent.h"
-#include "CSRoadMeshWrite.h"
+#include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadSplineNetwork.h"
@@ -66,7 +66,7 @@ bool CSCityTests_SameLots(const TArray<CSCity::FLot>& A, const TArray<CSCity::FL
 TMap<FString, uint32> CSCityTests_BuildingSerials(ACSRoadNetworkActor* Network)
 {
 	// Writes still on their way count once landed.
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	TMap<FString, uint32> Out;
 	for (const UCSGpuInstancedMeshComponent* Component : CSRoadTest::Built<UCSGpuInstancedMeshComponent>(Network))
 	{
@@ -277,17 +277,14 @@ CSCity::FFacadeKitShape CSCityTests_Kit()
 	Kit.Bounds[int32(EFacadeSlot::Parapet)] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 0.0, 110.0));
 	Kit.Bounds[int32(EFacadeSlot::Roof)] = FBox(FVector(0.0, 0.0, -20.0), FVector(300.0, 300.0, 0.0));
 	Kit.Bounds[int32(EFacadeSlot::CornerInner)] = FBox(FVector(0.0, 0.0, 0.0), FVector(100.0, 100.0, 400.0));
-	Kit.Corner = 40.0;
-	Kit.CornerDepth = 40.0;
+	// A corner 40 cm along the sides and into the building: the passes take it from the piece's box.
 	Kit.Bounds[int32(EFacadeSlot::Corner)] = FBox(FVector(0.0, -40.0, 0.0), FVector(40.0, 0.0, 400.0));
 	return Kit;
 }
 
-// The kit's corner: its piece's size and the numbers that go with it.
+// The kit's corner: its piece's size, which is the corner's width and depth.
 void CSCityTests_SetCorner(CSCity::FFacadeKitShape& Kit, double Size)
 {
-	Kit.Corner = Size;
-	Kit.CornerDepth = Size;
 	Kit.Bounds[int32(CSCity::EFacadeSlot::Corner)] = FBox(FVector(0.0, -Size, 0.0), FVector(Size, 0.0, 400.0));
 }
 
@@ -366,7 +363,6 @@ bool FCSCityFacadeLayoutTest::RunTest(const FString& Parameters)
 	CSCity::FFacadeKitShape Bare = Kit;
 	Bare.bHas[int32(CSCity::EFacadeSlot::Corner)] = false;
 	Bare.bHas[int32(CSCity::EFacadeSlot::Parapet)] = false;
-	Bare.Corner = 0.0;
 	Bare.Parapet = 0.0;
 	const CSCity::FFacadeLayout NoCorners = CSCity::LayoutFacade(Bare, Building);
 	TestTrue(TEXT("no corners: the bays run corner to corner"), NoCorners.FacadeCells == 36u && NoCorners.Corners == 0u && NoCorners.Parapets == 0u);
@@ -863,7 +859,7 @@ bool FCSCityFacadePlinthTest::RunTest(const FString& Parameters)
 // (half of it or more), each face on its own; a face it will not have stays flush, whatever was drawn; massing set by hand is left
 // alone. A corner takes the style on at least half of the cells round it, or the kit's own if the kit has no such piece, and the
 // walls beside it give it their bays; a style set on the building wins. Painting tells whatever stands there, and only that is
-// written again. Nothing painted takes nothing on the GPU, and a page only its 256 bytes.
+// written again. Nothing painted takes nothing on the GPU, and a page or two only the pool's first slots.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeFieldTest, "PCGPlugins.CSRoadNet.City.FacadeField",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -898,7 +894,9 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	// Each face on its own.
 	Paint(-900.0, 500.0, 900.0, 700.0, ECSCityOverhangField::Always);
 	TestEqual(TEXT("over the front: the front"), Faces(Building), 1u);
-	TestTrue(TEXT("a page or two on the GPU"), Field->GpuBytes() > 0 && Field->GpuBytes() <= 16 * 256 + 16 * 4);
+	// CityEditGpu G1: the pages live in the field's pool (CSCityFieldGpu.h), three layers of 256 bytes a slot, which makes room for 16 more
+	// when it grows.
+	TestTrue(TEXT("a page or two on the GPU"), Field->GpuBytes() > 0 && Field->GpuBytes() <= (2 + 16) * 3 * 256 + 16 * 4);
 	Field->ClearField();
 	TestEqual(TEXT("cleared: none"), Faces(Building), 0u);
 	Paint(800.0, -500.0, 1000.0, 500.0, ECSCityOverhangField::Always);
@@ -947,8 +945,6 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	const int32 RoundSlot = FacadeCornerSlot(ECSCityCornerStyle::Round, EFacadeCornerPiece::Corner);
 	Kit.bHas[RoundSlot] = true;
 	Kit.Bounds[RoundSlot] = FBox(FVector(0.0, -300.0, 0.0), FVector(300.0, 0.0, 400.0));
-	Kit.StyleCorner[int32(ECSCityCornerStyle::Round) - 1] = 300.0;
-	Kit.StyleDepth[int32(ECSCityCornerStyle::Round) - 1] = 300.0;
 	const uint32 Storeys = 6u;
 	const FFacadeLayout Plain = LayoutFacade(Kit, Building, Field->GpuField());
 	TestEqual(TEXT("no style painted: the kit's corners"), Plain.Corners, 4u * (Storeys + 1u));
@@ -983,17 +979,161 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	Street->StreetWidth = 10.0f;
 	Street->Street->SetSplinePoints({ FVector(0.0, 0.0, 0.0), FVector(12000.0, 0.0, 0.0) }, ESplineCoordinateSpace::World);
 	Street->Rebuild();
-	CSRoad::LandMeshWrites();
-	auto Lines = [&Street](const TCHAR* What) { int32 Count = 0; for (const FString& Line : Street->Plots) Count += Line.Contains(What) ? 1 : 0; return Count; };
+	CSMeshWrite::LandMeshWrites();
+	// What the GPU draws of its buildings, read back when asked (the writes do not read it back: CityEditGpu A7).
+	auto Lines = [&Street](const TCHAR* What)
+	{
+		Street->DescribeMassing();
+		int32 Count = 0;
+		for (const FString& Line : Street->Plots) Count += Line.Contains(What) ? 1 : 0;
+		return Count;
+	};
 	TestTrue(TEXT("street: buildings"), Street->NumBuildings >= 5);
 	TestEqual(TEXT("street: no overhangs drawn"), Lines(TEXT("overhang")), 0);
 	TestFalse(TEXT("street: unchanged, nothing written"), Street->UpdateFromNetwork({}, 0.0));
+	const int32 Writes = Street->WritesForTest();
 	Field->SetOverhangInBox(FVector2D(-2000.0, -5000.0), FVector2D(14000.0, 8000.0), ECSCityOverhangField::Always);
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
+	TestEqual(TEXT("street: painted over, written again"), Street->WritesForTest(), Writes + 1);
 	TestEqual(TEXT("street: painted over, all of them stand out"), Lines(TEXT("overhang")), Street->NumBuildings);
 	Field->ClearField();
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
+	TestEqual(TEXT("street: cleared, written again"), Street->WritesForTest(), Writes + 2);
 	TestEqual(TEXT("street: cleared, none again"), Lines(TEXT("overhang")), 0);
+	return true;
+}
+
+namespace
+{
+// Whether two lists of boxes hold the same boxes, in whatever order the GPU wrote them.
+bool CSCityTests_SameBoxes(const TArray<FBox>& A, const TArray<FBox>& B)
+{
+	if (A.Num() != B.Num()) return false;
+	TArray<bool> Taken;
+	Taken.SetNumZeroed(B.Num());
+	for (const FBox& Box : A)
+	{
+		int32 Found = INDEX_NONE;
+		for (int32 K = 0; K < B.Num() && Found == INDEX_NONE; K++) if (!Taken[K] && Box.Min.Equals(B[K].Min, 0.01) && Box.Max.Equals(B[K].Max, 0.01)) Found = K;
+		if (Found == INDEX_NONE) return false;
+		Taken[Found] = true;
+	}
+	return true;
+}
+
+// How far a box reaches out along X and along Y from the building's middle, and how far in it starts.
+FVector2D CSCityTests_Reach(const FBox& Box)
+{
+	return FVector2D(FMath::Max(FMath::Abs(Box.Min.X), FMath::Abs(Box.Max.X)), FMath::Max(FMath::Abs(Box.Min.Y), FMath::Abs(Box.Max.Y)));
+}
+
+FVector2D CSCityTests_Start(const FBox& Box)
+{
+	return FVector2D(FMath::Min(FMath::Abs(Box.Min.X), FMath::Abs(Box.Max.X)), FMath::Min(FMath::Abs(Box.Min.Y), FMath::Abs(Box.Max.Y)));
+}
+}
+
+// Standing out of the walls by the components' own depth (UCSCityFacadeKit::bPlacedByOrigin). A kit whose column and parapet reach out
+// past their mesh's origin (a column 70 cm square, 40 of it inside and 30 out; a parapet 40 out in front of a 40 cm back), placed by
+// that origin: every column piece (a storey at a time, on top and underneath) stands 30 out of both walls, its inside where a flush
+// 40 cm one's is, and every parapet 40 out of the wall, its back where it was; the walls, the plinth and the roof where the flush kit
+// has them. The same meshes fitted by their boxes stand flush, the column taking 70 cm of the walls. An inner corner is left as it is.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeByOriginTest, "PCGPlugins.CSRoadNet.City.FacadeByOrigin",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityFacadeByOriginTest::RunTest(const FString& Parameters)
+{
+	using namespace CSCity;
+	const int32 Corner = int32(EFacadeSlot::Corner);
+	const int32 Parapet = int32(EFacadeSlot::Parapet);
+	const int32 Plinth = int32(EFacadeSlot::Plinth);
+	const int32 Roof = int32(EFacadeSlot::Roof);
+	const int32 Inner = int32(EFacadeSlot::CornerInner);
+	FFacadeKitShape Flush = CSCityTests_Kit();
+	Flush.bHas[Plinth] = true;
+	Flush.Bounds[Plinth] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 100.0));
+	Flush.PlinthSink = 50.0;
+	FFacadeKitShape Out = Flush;
+	Out.bPlacedByOrigin = true;
+	Out.Bounds[Corner] = FBox(FVector(-30.0, -40.0, 0.0), FVector(40.0, 30.0, 400.0));
+	Out.Bounds[Parapet] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 40.0, 110.0));
+	// 18 x 12 m, front +Y, three storeys.
+	FFacadeBuilding Building;
+	Building.Block.Front = FVector2D(0.0, 1.0);
+	Building.Block.Width = 1800.0;
+	Building.Block.Depth = 1200.0;
+	Building.Block.Height = 1200.0;
+	Building.Seed = 11;
+	Building.Shape = ECSCityMassShape::Box;
+	Building.Stack = ECSCityMassStack::None;
+	// A piece along a wall: its outside By in front of the outline, Thickness behind it.
+	auto OutOfWall = [](const FBox& Box, double By, double Thickness)
+	{
+		const FVector Size = Box.GetSize();
+		const FVector2D Reach = CSCityTests_Reach(Box);
+		const bool bAlongX = Size.X > Size.Y;
+		return bAlongX ? FMath::IsNearlyEqual(Reach.Y, 600.0 + By, 0.1) && FMath::IsNearlyEqual(Size.Y, Thickness + By, 0.1) : FMath::IsNearlyEqual(Reach.X, 900.0 + By, 0.1) && FMath::IsNearlyEqual(Size.X, Thickness + By, 0.1);
+	};
+
+	const FFacadeLayout Before = LayoutFacade(Flush, Building);
+	const FFacadeLayout Placed = LayoutFacade(Out, Building);
+	TestTrue(TEXT("the kit: columns, parapets and plinths"), Before.Counts[Corner] == 4u * 5u && Before.Counts[Parapet] > 0u && Before.Counts[Plinth] > 0u);
+	TestTrue(TEXT("by the origin: as many of each"), Placed.Counts[Corner] == Before.Counts[Corner] && Placed.Counts[Parapet] == Before.Counts[Parapet] && Placed.Counts[Plinth] == Before.Counts[Plinth]);
+	int32 WrongColumns = 0;
+	for (const FBox& Box : Placed.Boxes[Corner]) WrongColumns += CSCityTests_Reach(Box).Equals(FVector2D(930.0, 630.0), 0.1) && CSCityTests_Start(Box).Equals(FVector2D(860.0, 560.0), 0.1) ? 0 : 1;
+	TestEqual(TEXT("by the origin: every column piece 30 out of both walls, 40 inside"), WrongColumns, 0);
+	int32 WrongParapets = 0;
+	for (const FBox& Box : Placed.Boxes[Parapet]) WrongParapets += OutOfWall(Box, 40.0, 40.0) ? 0 : 1;
+	TestEqual(TEXT("by the origin: every parapet 40 out of the wall, its back where it was"), WrongParapets, 0);
+	TestTrue(TEXT("by the origin: the walls where the flush kit has them"), CSCityTests_SameBoxes(CSCityTests_Cells(Before), CSCityTests_Cells(Placed)));
+	TestTrue(TEXT("by the origin: the plinth and the roof too"), CSCityTests_SameBoxes(Before.Boxes[Plinth], Placed.Boxes[Plinth]) && CSCityTests_SameBoxes(Before.Boxes[Roof], Placed.Boxes[Roof]));
+
+	// The same meshes fitted by their boxes: flush, the column 70 cm into the walls.
+	FFacadeKitShape Fitted = Out;
+	Fitted.bPlacedByOrigin = false;
+	const FFacadeLayout Boxed = LayoutFacade(Fitted, Building);
+	int32 OutOfLine = 0;
+	for (const FBox& Box : Boxed.Boxes[Corner]) OutOfLine += CSCityTests_Reach(Box).Equals(FVector2D(900.0, 600.0), 0.1) && CSCityTests_Start(Box).Equals(FVector2D(830.0, 530.0), 0.1) ? 0 : 1;
+	for (const FBox& Box : Boxed.Boxes[Parapet]) OutOfLine += OutOfWall(Box, 0.0, 80.0) ? 0 : 1;
+	TestEqual(TEXT("fitted by their boxes: flush, the column 70 into the walls"), OutOfLine, 0);
+
+	// An L's inner corner piece is not placed by its origin: where it was.
+	FFacadeBuilding L = Building;
+	L.Shape = ECSCityMassShape::L;
+	const FFacadeLayout FlushL = LayoutFacade(Flush, L);
+	const FFacadeLayout PlacedL = LayoutFacade(Out, L);
+	TestTrue(TEXT("L: inner corners where they were"), FlushL.Counts[Inner] > 0u && CSCityTests_SameBoxes(FlushL.Boxes[Inner], PlacedL.Boxes[Inner]));
+
+	// A setback flush with the sides (three bays deep: the upper tier steps back from the front only, a row): where the lower tier's
+	// side parapet stops, the upper tier's front corners stand, their columns 30 out of the side. The parapet goes on under each, so
+	// that every column standing out of the walls stands on a parapet or on the column under it, none in the air.
+	FFacadeBuilding Stepped = Building;
+	Stepped.Block.Depth = 900.0;
+	Stepped.Block.Height = 2400.0;
+	Stepped.Stack = ECSCityMassStack::Setback;
+	const FFacadeLayout Steps = LayoutFacade(Out, Stepped);
+	TestEqual(TEXT("setback: two tiers"), Steps.Massing.Tiers.Num(), 2);
+	int32 OnTop = 0;
+	int32 Hanging = 0;
+	for (const FBox& Column : Steps.Boxes[Corner])
+	{
+		// Above the ground, and standing out past the lower tier's sides.
+		if (Column.Min.Z < 1.0 || (Column.Max.X <= 900.5 && Column.Min.X >= -900.5)) continue;
+		bool bHeld = false;
+		for (const FBox& Below : Steps.Boxes[Corner]) bHeld |= FMath::IsNearlyEqual(Below.Max.Z, Column.Min.Z, 0.5) && FVector2D(Below.Min).Equals(FVector2D(Column.Min), 0.5) && FVector2D(Below.Max).Equals(FVector2D(Column.Max), 0.5);
+		if (!bHeld)
+		{
+			// Its part outside the side, under it a parapet's.
+			const double X0 = Column.Max.X > 900.5 ? 900.0 : Column.Min.X;
+			const double X1 = Column.Max.X > 900.5 ? Column.Max.X : -900.0;
+			for (const FBox& Run : Steps.Boxes[Parapet]) bHeld |= FMath::IsNearlyEqual(Run.Min.Z, Column.Min.Z, 0.5) && Run.Min.X <= X0 + 0.1 && Run.Max.X >= X1 - 0.1 && Run.Min.Y <= Column.Min.Y + 0.1 && Run.Max.Y >= Column.Max.Y - 0.1;
+			OnTop += bHeld ? 1 : 0;
+		}
+		Hanging += bHeld ? 0 : 1;
+	}
+	AddInfo(FString::Printf(TEXT("setback: %d upper columns on the lower parapet"), OnTop));
+	TestEqual(TEXT("setback: the upper tier's front columns on the lower tier's parapet"), OnTop, 2);
+	TestEqual(TEXT("setback: no column standing out hangs in the air"), Hanging, 0);
 	return true;
 }
 
@@ -1091,7 +1231,7 @@ bool FCSCityInstancedTileTest::RunTest(const FString& Parameters)
 	const CSCity::FFacadeKitShape Shape = CSCity::KitShape(*Kit);
 	Network->BuildingMeshes.Reset();
 	Network->WriteBuildingTileForTest(Tile, Lots);
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	Again = CSRoadTest::Built<UCSGpuInstancedMeshComponent>(Network);
 	int32 Slots = 0;
 	for (const bool bHas : Shape.bHas) Slots += bHas ? 1 : 0;
@@ -1152,6 +1292,125 @@ bool FCSCityInstancedTileTest::RunTest(const FString& Parameters)
 	Again = CSRoadTest::Built<UCSGpuInstancedMeshComponent>(Network);
 	TestTrue(TEXT("meshes again: the kit's components gone"), Again.Num() == 1 && Again[0]->BaseMesh == First);
 	TestEqual(TEXT("meshes again: every plot on the one mesh"), CSCityTests_Instances(Network).Num(), Lots.Num());
+	return true;
+}
+
+// A building tile of the default kit written again with its outermost building moved 50 cm in (CityEditGpu A10, CSCityFacade.h): every
+// slot's component keeps its buffers, its capacity, its box and (on the Nanite path) its stand-in's proxy, while what it draws moved. The
+// boxes lie on the 16 m grid and hold every module's culling sphere's middle; the capacities are steps (32, 48, 64, 96, ...) with room for
+// the count, a quarter more when made. With another street's buildings in the tile too, the capacities grow on the steps.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityStableFacadeWritesTest, "PCGPlugins.CSRoadNet.City.StableFacadeWrites",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("editor world"), World)) return false;
+	if (!TestNotNull(TEXT("the default kit (Scripts/CS2Road/MakeFacadeKit.py)"), UCSCityFacadeKit::Default())) return false;
+	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
+	if (!TestNotNull(TEXT("network actor"), Network)) return false;
+	Network->bBuildOnLoad = false;
+	CSCity::FLotSettings Settings;
+	const TArray<CSCity::FRoadLine> Streets = { CSCityTests_Street(1, FVector(0.0, 0.0, 0.0), FVector(16000.0, 0.0, 0.0), 400.0) };
+	TArray<CSCity::FLot> Lots = CSCity::LayoutLots(Streets, Streets, {}, Settings);
+	if (!TestTrue(TEXT("plots laid out"), Lots.Num() >= 8)) return false;
+	const FIntPoint Tile(0, 0);
+
+	struct FHeld
+	{
+		const UCSGpuInstancedMeshComponent* Component = nullptr;
+		const FRDGPooledBuffer* Rows = nullptr;
+		uint32 Capacity = 0;
+		FBox Bounds = FBox(ForceInit);
+		const FPrimitiveSceneProxy* StandIn = nullptr;
+		int32 Drawn = 0;
+		TArray<FVector4f> Instances;
+	};
+	auto Held = [Network]()
+	{
+		CSMeshWrite::LandMeshWrites();
+		FlushRenderingCommands();
+		TArray<FHeld> Out;
+		for (const UCSGpuInstancedMeshComponent* Component : CSRoadTest::Built<UCSGpuInstancedMeshComponent>(Network))
+		{
+			if (!Component->HasInstanceSourceGPU()) continue;
+			const FCSGpuInstanceSourceGPU& Source = Component->GetInstanceSourceGPU();
+			FHeld& One = Out.AddDefaulted_GetRef();
+			One.Component = Component;
+			One.Rows = Source.PackedInstances.GetReference();
+			One.Capacity = Source.Capacity;
+			One.Bounds = Source.LocalBounds;
+			One.StandIn = Component->GetNaniteComponent() ? Component->GetNaniteComponent()->GetSceneProxy() : nullptr;
+			One.Drawn = Component->DebugReadDrawnInstanceCountSync();
+			Component->DebugReadInstanceRowsSync(One.Instances);
+		}
+		Out.Sort([](const FHeld& A, const FHeld& B) { return A.Component < B.Component; });
+		return Out;
+	};
+	auto IsStep = [](uint32 Capacity)
+	{
+		for (uint32 Step = 32; Step <= Capacity; Step = (Step & (Step - 1)) == 0 ? Step + Step / 2 : Step / 3 * 4) if (Step == Capacity) return true;
+		return false;
+	};
+	auto OnGrid = [](double Value) { const double Steps = Value / 1600.0; return FMath::IsNearlyEqual(Steps, FMath::RoundToDouble(Steps), 1e-6); };
+	// The boxes on the grid and holding every module's sphere, the capacities on the steps with room for the count (a quarter more: bMade).
+	auto Check = [this, &IsStep, &OnGrid](const FString& Case, const TArray<FHeld>& State, bool bMade)
+	{
+		int32 Outside = 0;
+		int32 OffGrid = 0;
+		int32 OffStep = 0;
+		for (const FHeld& One : State)
+		{
+			const int32 Live = FMath::Min(One.Drawn, One.Instances.Num() / CS_GPU_INSTANCED_ROW_FLOAT4S);
+			for (int32 Instance = 0; Instance < Live; Instance++)
+			{
+				const FVector4f& Sphere = One.Instances[Instance * CS_GPU_INSTANCED_ROW_FLOAT4S + 4];
+				Outside += One.Bounds.IsInsideOrOn(FVector(Sphere.X, Sphere.Y, Sphere.Z)) ? 0 : 1;
+			}
+			for (const double Value : { One.Bounds.Min.X, One.Bounds.Min.Y, One.Bounds.Min.Z, One.Bounds.Max.X, One.Bounds.Max.Y, One.Bounds.Max.Z }) OffGrid += OnGrid(Value) ? 0 : 1;
+			OffStep += IsStep(One.Capacity) && One.Capacity >= uint32(One.Drawn) && (!bMade || One.Capacity >= uint32(One.Drawn + One.Drawn / 4)) ? 0 : 1;
+		}
+		TestTrue(Case + TEXT(": components written"), State.Num() > 0);
+		TestEqual(Case + TEXT(": modules outside their component's box"), Outside, 0);
+		TestEqual(Case + TEXT(": box sides off the 16 m grid"), OffGrid, 0);
+		TestEqual(Case + TEXT(": capacities off the steps or short of the count"), OffStep, 0);
+	};
+
+	Network->WriteBuildingTileForTest(Tile, Lots);
+	const TArray<FHeld> Before = Held();
+	Check(TEXT("written"), Before, true);
+
+	// The outermost building (the one reaching furthest along the street) moved 50 cm back in: what the write fills shrinks a little.
+	auto Reach = [](const CSCity::FLot& Lot) { double Most = TNumericLimits<double>::Lowest(); for (const FVector2D& Corner : Lot.Corners) Most = FMath::Max(Most, Corner.X); return Most; };
+	int32 Edge = 0;
+	for (int32 Index = 1; Index < Lots.Num(); Index++) if (Reach(Lots[Index]) > Reach(Lots[Edge])) Edge = Index;
+	for (FVector2D& Corner : Lots[Edge].Corners) Corner.X -= 50.0;
+	Lots[Edge].Centre.X -= 50.0;
+	Network->WriteBuildingTileForTest(Tile, Lots);
+	const TArray<FHeld> After = Held();
+	Check(TEXT("moved in"), After, false);
+	bool bSame = After.Num() == Before.Num();
+	int32 Moved = 0;
+	for (int32 Index = 0; bSame && Index < After.Num(); Index++)
+	{
+		const FHeld& A = Before[Index];
+		const FHeld& B = After[Index];
+		bSame &= A.Component == B.Component && A.Rows == B.Rows && A.Capacity == B.Capacity && A.Bounds.Equals(B.Bounds, 0.0) && A.Drawn == B.Drawn && A.StandIn == B.StandIn;
+		Moved += A.Instances != B.Instances ? 1 : 0;
+	}
+	TestTrue(TEXT("moved in: every slot keeps its component, buffers, capacity, box and stand-in proxy"), bSame);
+	TestTrue(TEXT("moved in: what they draw moved"), Moved > 0);
+
+	// Another street's buildings in the tile too: the capacities grow, on the steps.
+	TArray<CSCity::FLot> More = Lots;
+	const TArray<CSCity::FRoadLine> Second = { CSCityTests_Street(2, FVector(0.0, 9000.0, 0.0), FVector(16000.0, 9000.0, 0.0), 400.0) };
+	More.Append(CSCity::LayoutLots(Second, Second, {}, Settings));
+	Network->WriteBuildingTileForTest(Tile, More);
+	const TArray<FHeld> Grown = Held();
+	Check(TEXT("more buildings"), Grown, false);
+	int32 Larger = 0;
+	for (const FHeld& One : Grown) for (const FHeld& Was : Before) Larger += One.Component == Was.Component && One.Capacity > Was.Capacity ? 1 : 0;
+	TestTrue(TEXT("more buildings: some capacities grew"), Larger > 0);
 	return true;
 }
 
@@ -1728,7 +1987,7 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	TestTrue(TEXT("built: roads"), Network->NumRoads > 0);
 	TestTrue(TEXT("built: batch buildings"), Network->NumBuildings > 0);
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	int32 SpecialModules = 0;
 	for (const UCSGpuInstancedMeshComponent* Component : Special->Facade) if (Component && Component->HasInstanceSourceGPU()) SpecialModules += Component->DebugReadDrawnInstanceCountSync();
 	TestTrue(TEXT("built: the special building's modules"), SpecialModules > 0);
@@ -1795,10 +2054,104 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The batch buildings laid out again only near what an edit changed, on a turned network in small
-// tiles: a main road drawn over the alleys, one of its points moved, the special building moved, the
-// main road deleted. After each edit the buildings change and equal those of a layout from scratch;
-// moving the special building writes only some of the building tiles.
+// The batch buildings' inputs on a turned network in small tiles, CityEditGpu C1's scheme one (CSCityLotsGpu.h: the base laid out once,
+// the plots near an edit derived again on the GPU): one of 32 roads' middle point moved and moved back, the road moved off across tile
+// boundaries, renamed, a segment added and taken away, the road deleted. Each edit refreshes only the inputs it changed and puts on the GPU
+// only the roads that came or went; the point moved changes the buildings along the road, moved back gives the first ones back, and once the
+// road has left them its plots stay as the base has them (none go with it, none grow where it went). A layout setting changed, or the
+// network moved, lays the base out again: the buildings are then those of a layout from scratch.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingInputDeltaTest, "PCGPlugins.CSRoadNet.City.BuildingInputDelta",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityBuildingInputDeltaTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!TestTrue(TEXT("road library loaded"), Lib.bLoaded)) return false;
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>(FVector(1200.0, -2000.0, 0.0), FRotator(0.0, 13.0, 0.0));
+	Network->MinFreeVideoMemory = 0;
+	Network->bLocalUpdate = true;
+	Network->bBakeNanite = false;
+	Network->bBatchBuildings = true;
+	Network->bBuildGround = false;
+	Network->MaxTilesPerBatch = 0;
+	Network->TileSize = 64.0f;
+	Network->BuildingMeshes = { CSCityTests_NaniteCube(TEXT("SM_CSCityDeltaHouse")) };
+	TArray<ACSRoadSplineActor*> Drawn;
+	for (int32 I = 0; I < 32; I++)
+	{
+		ACSRoadSplineActor* Road = World->SpawnActor<ACSRoadSplineActor>();
+		Road->AttachToActor(Network, FAttachmentTransformRules::KeepRelativeTransform);
+		Road->Spline->Prefab = TEXT("Small Road");
+		const double Y = I * 40000.0;
+		Road->Spline->SetSplinePoints({ FVector(0.0, Y, 0.0), FVector(4000.0, Y, 0.0), FVector(8000.0, Y, 0.0) }, ESplineCoordinateSpace::Local);
+		Drawn.Add(Road);
+	}
+	auto Places = [&]()
+	{
+		TArray<FVector> Out;
+		for (const FCSCityTests_Instance& Instance : CSCityTests_Instances(Network)) Out.Add(Instance.Transform.GetTranslation());
+		Out.Sort([](const FVector& A, const FVector& B) { return A.X != B.X ? A.X < B.X : A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z; });
+		return Out;
+	};
+	// CityEditGpu wave 4 L: what an edit is to come to (CSCityLotsGpu.h): the buildings changed; the first ones (as the base has them); those of a
+	// base laid out again, as from scratch.
+	enum class EExpect : uint8 { Changed, First, Scratch };
+	TArray<FVector> First;
+	auto Check = [&](const FString& Case, EExpect Expect)
+	{
+		Network->Rebuild();
+		TestEqual(Case + TEXT(": build error"), Network->LastError, FString());
+		const FIntVector Counts = Network->BuildingInputCountsForTest();
+		if (Expect != EExpect::Scratch)
+		{
+			TestTrue(Case + TEXT(": only changed inputs refreshed"), Counts.Y < Counts.X / 4);
+			TestTrue(Case + TEXT(": only nearby inputs selected"), Counts.Z < Counts.X / 4);
+			TestEqual(Case + TEXT(": the base not laid out again"), Network->LotBasesForTest(), 1);
+		}
+		const TArray<FVector> Local = Places();
+		if (Expect == EExpect::Changed) TestTrue(Case + TEXT(": the buildings changed"), Local != First);
+		if (Expect == EExpect::First) TestTrue(Case + TEXT(": the first buildings, as the base has them"), Local == First);
+		if (Expect == EExpect::Scratch)
+		{
+			Network->bBatchBuildings = false;
+			Network->Rebuild();
+			Network->bBatchBuildings = true;
+			Network->Rebuild();
+			TestTrue(Case + TEXT(": equals a layout from scratch"), Local == Places());
+		}
+		AddInfo(FString::Printf(TEXT("%s: refreshed %d, selected %d of %d inputs, %d plots derived again"), *Case, Counts.Y, Counts.Z, Counts.X, Network->LotsDerivedForTest()));
+	};
+	Network->Rebuild();
+	TestTrue(TEXT("initial buildings exist"), Network->NumBuildings > 0);
+	First = Places();
+	Network->Rebuild();
+	TestEqual(TEXT("unchanged: no curve refreshed"), Network->BuildingInputCountsForTest().Y, 0);
+	TestEqual(TEXT("unchanged: no input selected"), Network->BuildingInputCountsForTest().Z, 0);
+	TestEqual(TEXT("unchanged: no tile laid out"), Network->BuildingTilesLaidOut, 0);
+	TestTrue(TEXT("unchanged: the same buildings"), Places() == First);
+	USplineComponent* Spline = Drawn[0]->Spline;
+	Spline->SetLocationAtSplinePoint(1, FVector(4000.0, 1800.0, 0.0), ESplineCoordinateSpace::Local);
+	Check(TEXT("middle point moved"), EExpect::Changed);
+	Spline->SetLocationAtSplinePoint(1, FVector(4000.0, 0.0, 0.0), ESplineCoordinateSpace::Local);
+	Check(TEXT("point restored"), EExpect::First);
+	Drawn[0]->SetActorRelativeLocation(FVector(18000.0, 0.0, 0.0));
+	Check(TEXT("crossed tile boundaries"), EExpect::First);
+	Drawn[0]->Rename(TEXT("CSCityDeltaRenamedRoad"), nullptr, REN_DontCreateRedirectors);
+	Check(TEXT("source identity changed with identical geometry"), EExpect::First);
+	Spline->AddSplinePoint(FVector(12000.0, 1500.0, 0.0), ESplineCoordinateSpace::Local);
+	Check(TEXT("segment added"), EExpect::First);
+	Spline->RemoveSplinePoint(1);
+	Check(TEXT("segment removed"), EExpect::First);
+	Drawn[0]->Destroy();
+	Check(TEXT("source removed"), EExpect::First);
+	Network->Lots.Setback += 1.0f;
+	Check(TEXT("layout setting changed"), EExpect::Scratch);
+	Network->SetActorLocation(FVector(5000.0, 6000.0, 0.0));
+	Check(TEXT("network moved"), EExpect::Scratch);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLocalUpdateTest, "PCGPlugins.CSRoadNet.City.LocalUpdate",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1833,17 +2186,11 @@ bool FCSCityLocalUpdateTest::RunTest(const FString& Parameters)
 		Vertices.Sort([](const FVector3f& A, const FVector3f& B) { return A.X != B.X ? A.X < B.X : A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z; });
 		return Vertices;
 	};
-	// Every building laid out from scratch: what the local layout must come out as.
-	auto Scratch = [&]()
-	{
-		Network->bBatchBuildings = false;
-		Network->Rebuild();
-		Network->bBatchBuildings = true;
-		Network->Rebuild();
-		return Sorted();
-	};
 	TArray<FVector3f> Current = Sorted();
+	const TArray<FVector3f> First = Current;
 	TestTrue(TEXT("built: batch buildings"), Current.Num() > 0);
+	// CityEditGpu wave 4 L (scheme one, CSCityLotsGpu.h): a new road takes no plots of its own; the base's plots it crosses are cut, the rest stay
+	// as they are, and nothing is laid out on the CPU. Taken away, the base's plots are back.
 	auto Check = [&](const FString& Case)
 	{
 		CSRoadTest::TickBuild(Network);
@@ -1853,11 +2200,32 @@ bool FCSCityLocalUpdateTest::RunTest(const FString& Parameters)
 		const int32 Tiles = CSCityTests_BuildingSerials(Network).Num();
 		const TArray<FVector3f> Local = Sorted();
 		TestTrue(Case + TEXT(": the buildings changed"), Local != Current);
-		TestTrue(Case + TEXT(": tiles laid out"), LaidOut > 0);
-		TestTrue(Case + TEXT(": the same buildings as a layout from scratch"), Local == Scratch());
-		AddInfo(FString::Printf(TEXT("%s: %d tiles laid out, %d of %d building tiles written"), *Case, LaidOut, Written, Tiles));
+		TestTrue(Case + TEXT(": tiles derived again"), LaidOut > 0);
+		TestEqual(Case + TEXT(": the base laid out once"), Network->LotBasesForTest(), 1);
+		AddInfo(FString::Printf(TEXT("%s: %d tiles derived again, %d of %d building tiles written"), *Case, LaidOut, Written, Tiles));
 		Current = Local;
 		return Written < Tiles;
+	};
+	// Every plot keeps half the main road's setback from its edge: what the GPU cut them to (a centimetre or two of the network's own curve).
+	auto ClearOfMain = [&](const FString& Case, const ACSRoadSplineActor* Main)
+	{
+		const double Keep = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Medium Road")) * 0.5 + double(Network->Lots.Setback) * 50.0 - 10.0;
+		TArray<FVector2D> Line;
+		const double Length = Main->Spline->GetSplineLength();
+		for (double Along = 0.0; Along < Length + 50.0; Along += 50.0) Line.Add(FVector2D(Main->Spline->GetLocationAtDistanceAlongSpline(FMath::Min(Along, Length), ESplineCoordinateSpace::World)));
+		int32 Near = 0;
+		for (const CSCity::FLot& Lot : Network->LotsForTest())
+		{
+			for (int32 I = 0; I + 1 < Line.Num(); I++)
+			{
+				bool bNear = CSCity::SegmentHits(Lot.Corners, Line[I], Line[I + 1]);
+				for (const FVector2D& Corner : Lot.Corners) bNear = bNear || FVector2D::Distance(Corner, FMath::ClosestPointOnSegment2D(Corner, Line[I], Line[I + 1])) < Keep;
+				if (!bNear) continue;
+				if (Near++ < 3) AddError(FString::Printf(TEXT("%s: plot %llx at %s within %.0f cm of the main road"), *Case, Lot.Id, *Lot.Centre.ToString(), Keep));
+				break;
+			}
+		}
+		TestEqual(Case + TEXT(": plots on the main road"), Near, 0);
 	};
 
 	ACSRoadSplineActor* Main = World->SpawnActor<ACSRoadSplineActor>();
@@ -1865,13 +2233,16 @@ bool FCSCityLocalUpdateTest::RunTest(const FString& Parameters)
 	Main->Spline->Prefab = TEXT("Medium Road");
 	Main->Spline->SetSplinePoints({ FVector(-16000.0, 3000.0, 0.0), FVector(-9000.0, 7000.0, 0.0), FVector(-3000.0, 11000.0, 0.0) }, ESplineCoordinateSpace::Local);
 	Check(TEXT("main road drawn"));
+	ClearOfMain(TEXT("main road drawn"), Main);
 	Main->Spline->SetLocationAtSplinePoint(1, FVector(-9500.0, 5500.0, 0.0), ESplineCoordinateSpace::Local);
 	Check(TEXT("main road point moved"));
+	ClearOfMain(TEXT("main road point moved"), Main);
+	Main->Destroy();
+	Check(TEXT("main road deleted"));
+	TestTrue(TEXT("main road deleted: the first buildings, as the base has them"), Current == First);
 	Special->SetActorLocation(FVector(6000.0, -3000.0, 0.0));
 	Special->Rebuild();
 	TestTrue(TEXT("special building moved: only some building tiles written"), Check(TEXT("special building moved")));
-	Main->Destroy();
-	Check(TEXT("main road deleted"));
 	return true;
 }
 

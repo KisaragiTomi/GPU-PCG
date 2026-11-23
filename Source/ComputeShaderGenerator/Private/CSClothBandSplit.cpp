@@ -331,11 +331,14 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	const float InvPeriod = 1.0f / FMath::Max(Settings.BoundaryNoisePeriod, 0.1f);
 	TArray<int32> NodeBand;
 	NodeBand.SetNumUninitialized(NumNodes);
+	TArray<float> NodeBandValue;   // (dist + 噪声) / 带宽：整数部分是条带号，小数部分是带内横向坐标（0 = 离起点近的那条边界）
+	NodeBandValue.SetNumUninitialized(NumNodes);
 	for (int32 Node = 0; Node < NumNodes; ++Node)
 	{
 		const float Noise = Settings.BoundaryNoise > 0.0f
 			? Settings.BoundaryNoise * FMath::PerlinNoise3D(FVector(NodePos[Node]) * InvPeriod + NoiseOffset) : 0.0f;
-		NodeBand[Node] = FMath::FloorToInt32((Dist[Node] + Noise) / Width);
+		NodeBandValue[Node] = (Dist[Node] + Noise) / Width;
+		NodeBand[Node] = FMath::FloorToInt32(NodeBandValue[Node]);
 	}
 	TArray<int32> FaceBand;
 	FaceBand.SetNumUninitialized(NumTriangles);
@@ -444,6 +447,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	TMap<uint64, int32> UnitOf;
 	UnitOf.Reserve(NumNodes + NumNodes / 4);
 	TArray<int32> UnitNode;
+	TArray<int32> UnitBand;
 	TArray<FIntVector> UnitTriangles;
 	UnitTriangles.SetNumUninitialized(NumTriangles);
 	auto UnitKey = [MinBand](int32 Node, int32 Band) { return (uint64(uint32(Node)) << 32) | uint64(uint32(Band - MinBand)); };
@@ -458,6 +462,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 			else
 			{
 				Units[K] = UnitNode.Add(Corners[K]);
+				UnitBand.Add(FaceBand[Tri]);
 				UnitOf.Add(Key, Units[K]);
 			}
 		}
@@ -491,13 +496,15 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	}
 
 	// 每块做两次「最远点」扫描（kalou_createcurveuv 的近似）：u = 到一端的距离 / 到两端的距离之和；
-	// Houdini 把 curvev < 0.5 的那一半的放开速度取反，条带两半往相反方向甩。
+	// Houdini 把 curvev < 0.5 的那一半的放开速度取反，条带两半往相反方向甩。u 本身留着做沿条带的坐标（收回时先拽哪一端）。
 	TArray<float> UnitSign;
 	UnitSign.Init(1.0f, NumUnits);
+	TArray<float> UnitU;
+	UnitU.Init(0.5f, NumUnits);
+	FCSClothSplitGraph UnitGraph;
+	UnitGraph.Build(NumUnits, UnitTriangles,
+		[&Smoothed, &UnitNode](int32 A, int32 B) { return FVector3f::Dist(Smoothed[UnitNode[A]], Smoothed[UnitNode[B]]); });
 	{
-		FCSClothSplitGraph UnitGraph;
-		UnitGraph.Build(NumUnits, UnitTriangles,
-			[&Smoothed, &UnitNode](int32 A, int32 B) { return FVector3f::Dist(Smoothed[UnitNode[A]], Smoothed[UnitNode[B]]); });
 		TArray<float> Sweep;
 		Sweep.Init(CSClothSplit_Unreached, NumUnits);
 		TArray<float> FromA;
@@ -527,7 +534,8 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 		for (int32 Unit = 0; Unit < NumUnits; ++Unit)
 		{
 			const float Total = FromA[Unit] + FromB[Unit];
-			UnitSign[Unit] = (Total > 1e-6f && FromA[Unit] / Total < 0.5f) ? -1.0f : 1.0f;
+			if (Total > 1e-6f) UnitU[Unit] = FromA[Unit] / Total;
+			UnitSign[Unit] = (Total > 1e-6f && UnitU[Unit] < 0.5f) ? -1.0f : 1.0f;
 		}
 	}
 
@@ -596,11 +604,356 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	const bool bSlots = Source.TriangleMaterialSlots.Num() == NumSourceTriangles;
 	FCSClothVertexBinding& Binding = OutResult.Binding;
 
+	// 两截（bSplitHalves）：每个三角按三个角的放开正负号多数归一截（0 = 负、1 = 正）；切口上的节点按两截各出一个顶点，
+	// 焊接键不同、焊不回去，同一个 (源顶点, 条带) 的两截顶点记成一对胶。
+	TArray<uint8> TriHalf;
+	TriHalf.Init(0, NumTriangles);
+	if (Settings.bSplitHalves)
+	{
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			const float Sum = UnitSign[UnitTriangles[Tri].X] + UnitSign[UnitTriangles[Tri].Y] + UnitSign[UnitTriangles[Tri].Z];
+			TriHalf[Tri] = Sum < 0.0f ? 0 : 1;
+		}
+	}
+
+	// 闭合的环先开的那条切口改斜（RingCutSpan，用户 2026-11-12「每个环形布料切口改斜并且切口横跨三分之一的周长」）。
+	// 逐块按输出后同一条规则（切口单元 = 两截三角都挂着的单元，同一块里节点相同或相邻的聚成一簇；半边块 = 同一截里三角连着的
+	// 单元；簇按大小做 Kruskal，加之前两截已经连通的那簇让块绕成环）找出这块里唯一会绕成环的那条切口。从它往两边量沿环的距离
+	// d（单元图上的 Dijkstra），σ = 所在那一截的正负号 × d，t = 带内横向坐标，L = 2 × 这一块里离切口最远的 d（环长）：
+	// 窗口里的单元按 σ > (t − 0.5)·Span·L 重新判正负、三角按三个角的多数归截 —— 新的分界从 t = 0 处的 σ = −Span·L/2 斜到
+	// t = 1 处的 +Span·L/2，窗口外怎么判都落回原来那截，另一条切口不动。斜口离这块的其他切口至少留三条边；改完再按同一条
+	// 规则验一遍，这块要是不再恰好有一条绕成环的切口、或者绕成环的不是斜的那条，就退回直切（小环、带孔的块）。
+	TArray<uint8> UnitSlantZone;   // 1 = 在某条斜切口的范围里：输出后的 Kruskal 把带这些单元的切口排到最后，先断的就是它
+	UnitSlantZone.Init(0, NumUnits);
+	const float RingCutSpan = FMath::Clamp(Settings.RingCutSpan, 0.0f, 0.9f);
+	int32 NumSlantedCuts = 0;
+	int32 NumStraightRings = 0;
+	int32 NumIslandTrianglesFlipped = 0;
+	if (Settings.bSplitHalves && RingCutSpan > 0.0f)
+	{
+		auto UniteRoots = [](TArray<int32>& Parents, int32 A, int32 B)
+		{
+			A = CSClothSplit_FindRoot(Parents, A);
+			B = CSClothSplit_FindRoot(Parents, B);
+			if (A == B) return false;
+			Parents[FMath::Max(A, B)] = FMath::Min(A, B);
+			return true;
+		};
+		auto FindIn = [](TMap<int32, int32>& Parents, int32 X)
+		{
+			int32 Root = X;
+			while (Parents[Root] != Root) Root = Parents[Root];
+			while (Parents[X] != Root)
+			{
+				const int32 Next = Parents[X];
+				Parents[X] = Root;
+				X = Next;
+			}
+			return Root;
+		};
+		auto UniteIn = [&FindIn](TMap<int32, int32>& Parents, int32 A, int32 B)
+		{
+			A = FindIn(Parents, A);
+			B = FindIn(Parents, B);
+			if (A == B) return;
+			Parents[FMath::Max(A, B)] = FMath::Min(A, B);
+		};
+
+		// 一块的切口簇与其中会绕成环的那几簇（按处理顺序：斜切口范围里的簇排最后，其余从小到大）。
+		struct FSeamCluster
+		{
+			TArray<int32> Units;
+			bool bZone = false;
+		};
+		auto FindRingSeams = [&](const TArray<int32>& Tris, TArray<FSeamCluster>& OutClusters, TArray<int32>& OutClosing)
+		{
+			OutClusters.Reset();
+			OutClosing.Reset();
+			TMap<int32, uint8> Halves;
+			for (const int32 Tri : Tris)
+			{
+				const FIntVector& T = UnitTriangles[Tri];
+				const uint8 Bit = uint8(1 << TriHalf[Tri]);
+				Halves.FindOrAdd(T.X) |= Bit;
+				Halves.FindOrAdd(T.Y) |= Bit;
+				Halves.FindOrAdd(T.Z) |= Bit;
+			}
+			TArray<int32> SeamList;
+			TMultiMap<int32, int32> SeamAtNode;
+			TMap<int32, int32> SeamParents;
+			for (const TPair<int32, uint8>& Unit : Halves)
+			{
+				if (Unit.Value != 3) continue;
+				SeamList.Add(Unit.Key);
+				SeamAtNode.Add(UnitNode[Unit.Key], Unit.Key);
+				SeamParents.Add(Unit.Key, Unit.Key);
+			}
+			TArray<int32> Near;
+			for (const int32 Unit : SeamList)
+			{
+				const int32 Node = UnitNode[Unit];
+				Near.Reset();
+				SeamAtNode.MultiFind(Node, Near);
+				for (int32 Edge = Graph.Offsets[Node]; Edge < Graph.Offsets[Node + 1]; ++Edge) SeamAtNode.MultiFind(Graph.Neighbors[Edge], Near);
+				for (const int32 Other : Near)
+				{
+					if (UnitPiece[Other] == UnitPiece[Unit]) UniteIn(SeamParents, Unit, Other);
+				}
+			}
+			TMap<int32, int32> ClusterOfRoot;
+			for (const int32 Unit : SeamList)
+			{
+				const int32 Root = FindIn(SeamParents, Unit);
+				int32 Index;
+				if (const int32* Found = ClusterOfRoot.Find(Root)) Index = *Found;
+				else
+				{
+					Index = OutClusters.AddDefaulted();
+					ClusterOfRoot.Add(Root, Index);
+				}
+				OutClusters[Index].Units.Add(Unit);
+				if (UnitSlantZone[Unit]) OutClusters[Index].bZone = true;
+			}
+			TMap<int32, int32> HalfParents;
+			for (const TPair<int32, uint8>& Unit : Halves)
+			{
+				for (int32 Half = 0; Half < 2; ++Half)
+				{
+					if (Unit.Value & (1 << Half)) HalfParents.Add(Unit.Key * 2 + Half, Unit.Key * 2 + Half);
+				}
+			}
+			for (const int32 Tri : Tris)
+			{
+				const FIntVector& T = UnitTriangles[Tri];
+				const int32 Half = TriHalf[Tri];
+				UniteIn(HalfParents, T.X * 2 + Half, T.Y * 2 + Half);
+				UniteIn(HalfParents, T.X * 2 + Half, T.Z * 2 + Half);
+			}
+			TArray<int32> Order;
+			for (int32 Index = 0; Index < OutClusters.Num(); ++Index) Order.Add(Index);
+			Order.Sort([&OutClusters](int32 A, int32 B)
+			{
+				if (OutClusters[A].bZone != OutClusters[B].bZone) return OutClusters[B].bZone;
+				const int32 SizeA = OutClusters[A].Units.Num();
+				const int32 SizeB = OutClusters[B].Units.Num();
+				return SizeA != SizeB ? SizeA < SizeB : OutClusters[A].Units[0] < OutClusters[B].Units[0];
+			});
+			for (const int32 Index : Order)
+			{
+				bool bCloses = false;
+				for (const int32 Unit : OutClusters[Index].Units)
+				{
+					if (FindIn(HalfParents, Unit * 2 + 0) == FindIn(HalfParents, Unit * 2 + 1)) { bCloses = true; break; }
+				}
+				for (const int32 Unit : OutClusters[Index].Units) UniteIn(HalfParents, Unit * 2 + 0, Unit * 2 + 1);
+				if (bCloses) OutClosing.Add(Index);
+			}
+		};
+
+		TArray<uint8> UnitHalves;   // bit 0 = 挂着第 0 截的三角，bit 1 = 第 1 截（改斜之前）
+		UnitHalves.Init(0, NumUnits);
+		TArray<TArray<int32>> PieceTriangles;
+		PieceTriangles.SetNum(PieceFirstUnit.Num());
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			const FIntVector& T = UnitTriangles[Tri];
+			const uint8 Bit = uint8(1 << TriHalf[Tri]);
+			UnitHalves[T.X] |= Bit;
+			UnitHalves[T.Y] |= Bit;
+			UnitHalves[T.Z] |= Bit;
+			PieceTriangles[UnitPiece[T.X]].Add(Tri);
+		}
+
+		// 带内横向坐标 t：0 = 离起点近的那条边界、1 = 远的那条。取到两条边界（与前后条带共用的节点）的距离之比，
+		// 边界上恰好是 0 / 1、跟着带噪声的边界弯。直接用 (dist + 噪声) / 带宽 的小数部分时，最低一排节点可能落在
+		// 0.3、最高一排是被夹到 1 的下一条带，斜线两头被截掉一截（2026-11-12 实测只跨 32–91°，目标 120°）。
+		TArray<int32> NodeMinBand;
+		NodeMinBand.Init(MAX_int32, NumNodes);
+		TArray<int32> NodeMaxBand;
+		NodeMaxBand.Init(MIN_int32, NumNodes);
+		for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+		{
+			NodeMinBand[UnitNode[Unit]] = FMath::Min(NodeMinBand[UnitNode[Unit]], UnitBand[Unit]);
+			NodeMaxBand[UnitNode[Unit]] = FMath::Max(NodeMaxBand[UnitNode[Unit]], UnitBand[Unit]);
+		}
+		TArray<int32> LowerUnits;
+		TArray<int32> UpperUnits;
+		TArray<uint8> PieceSides;   // bit 0 = 这一块挨着前一条带，bit 1 = 挨着后一条带
+		PieceSides.Init(0, PieceFirstUnit.Num());
+		for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+		{
+			const int32 Node = UnitNode[Unit];
+			if (NodeMinBand[Node] < UnitBand[Unit])
+			{
+				LowerUnits.Add(Unit);
+				PieceSides[UnitPiece[Unit]] |= 1;
+			}
+			if (NodeMaxBand[Node] > UnitBand[Unit])
+			{
+				UpperUnits.Add(Unit);
+				PieceSides[UnitPiece[Unit]] |= 2;
+			}
+		}
+		// 网格的开放边界补上缺的那一侧（圆筒最上、最下那条带只有一侧挨着别的条带）：只挨着前一条带的，边界是远的那侧；
+		// 只挨着后一条带的，是近的那侧；两侧都挨或都不挨时按小数部分归。不能一律按小数部分 —— 最后一条带往往不满一个
+		// 带宽，底边的小数部分不到 0.5，会和近侧边界一起算成 0，斜线被压扁、在中间碰到底边（2026-11-12 实测）。
+		for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+		{
+			const int32 Node = UnitNode[Unit];
+			if (!OnBorder[Node] || NodeMinBand[Node] < UnitBand[Unit] || NodeMaxBand[Node] > UnitBand[Unit]) continue;
+			const uint8 Sides = PieceSides[UnitPiece[Unit]];
+			const bool bUpper = Sides == 1 ? true : Sides == 2 ? false : NodeBandValue[Node] - float(UnitBand[Unit]) >= 0.5f;
+			(bUpper ? UpperUnits : LowerUnits).Add(Unit);
+		}
+		TArray<float> ToLower;
+		ToLower.Init(CSClothSplit_Unreached, NumUnits);
+		TArray<float> ToUpper;
+		ToUpper.Init(CSClothSplit_Unreached, NumUnits);
+		{
+			TArray<int32> Reached;
+			CSClothSplit_Dijkstra(UnitGraph, LowerUnits, CSClothSplit_Unreached, ToLower, nullptr, Reached);
+			Reached.Reset();
+			CSClothSplit_Dijkstra(UnitGraph, UpperUnits, CSClothSplit_Unreached, ToUpper, nullptr, Reached);
+		}
+		TArray<float> UnitT;
+		UnitT.SetNumUninitialized(NumUnits);
+		for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+		{
+			const float Low = ToLower[Unit];
+			const float High = ToUpper[Unit];
+			UnitT[Unit] = (Low != CSClothSplit_Unreached && High != CSClothSplit_Unreached && Low + High > 1e-6f)
+				? Low / (Low + High)
+				: FMath::Clamp(NodeBandValue[UnitNode[Unit]] - float(UnitBand[Unit]), 0.0f, 1.0f);
+		}
+		double EdgeSum = 0.0;
+		for (const float Length : UnitGraph.Lengths) EdgeSum += Length;
+		const float MeanEdge = UnitGraph.Lengths.Num() > 0 ? float(EdgeSum / UnitGraph.Lengths.Num()) : 1.0f;
+
+		TArray<float> Along;
+		Along.Init(CSClothSplit_Unreached, NumUnits);
+		TArray<int32> Visited;
+		TArray<FSeamCluster> Clusters;
+		TArray<int32> Closing;
+		TArray<uint8> SavedHalves;
+		for (int32 Piece = 0; Piece < PieceTriangles.Num(); ++Piece)
+		{
+			const TArray<int32>& RingTriangles = PieceTriangles[Piece];
+			FindRingSeams(RingTriangles, Clusters, Closing);
+			if (Closing.Num() != 1) continue;   // 开口的条带一条都没有；带孔的块不止一条，不斜
+			const int32 RingCluster = Closing[0];
+			const TArray<int32> RingUnits = Clusters[RingCluster].Units;
+			Visited.Reset();
+			CSClothSplit_Dijkstra(UnitGraph, RingUnits, CSClothSplit_Unreached, Along, nullptr, Visited);
+			float Farthest = 0.0f;
+			for (const int32 Unit : Visited) Farthest = FMath::Max(Farthest, Along[Unit]);
+			float NearestOther = CSClothSplit_Unreached;
+			for (int32 Index = 0; Index < Clusters.Num(); ++Index)
+			{
+				if (Index == RingCluster) continue;
+				for (const int32 Unit : Clusters[Index].Units) NearestOther = FMath::Min(NearestOther, Along[Unit]);
+			}
+			// 环长 L：另一条切口在环的对面（两条都是 u = 0.5 的等值线），L ≈ 2 × 到它的距离；没有另一条时退回
+			// 2 × 离切口最远的点 —— 块上带着一坨（肩、胯处的条带）时最远点不在环上，L 会大出一截，切口跨到七成多（2026-11-12 实测）。
+			const float RingLength = 2.0f * (NearestOther != CSClothSplit_Unreached ? NearestOther : Farthest);
+			float Span = RingCutSpan * RingLength;
+			if (NearestOther != CSClothSplit_Unreached) Span = FMath::Min(Span, 2.0f * (NearestOther - 3.0f * MeanEdge));
+			if (Span < 3.0f * MeanEdge)
+			{
+				++NumStraightRings;
+				for (const int32 Unit : Visited) Along[Unit] = CSClothSplit_Unreached;
+				continue;
+			}
+
+			// 逐单元判正负（切口单元两截都挂、σ = 0），再像原来那样按三个角的多数归截：同一个四边形的两个三角
+			// 用的是同一批角，分界沿零等值线走成一条干净的阶梯；按三角重心判时两个三角的 t 不同、阈值不同，
+			// 沿斜线交替成棋盘格，切口碎成好几段（2026-11-12 实测 9 个环只有 3 个开得了口）。
+			SavedHalves.Reset();
+			for (const int32 Tri : RingTriangles) SavedHalves.Add(TriHalf[Tri]);
+			const float Window = 0.5f * Span + 2.0f * MeanEdge;
+			for (const int32 Unit : Visited)
+			{
+				if (Along[Unit] > Window) continue;
+				UnitSlantZone[Unit] = 1;
+				const float Side = UnitHalves[Unit] == 2 ? 1.0f : UnitHalves[Unit] == 1 ? -1.0f : 0.0f;
+				UnitSign[Unit] = Side * Along[Unit] > (UnitT[Unit] - 0.5f) * Span ? 1.0f : -1.0f;
+			}
+			for (const int32 Tri : RingTriangles)
+			{
+				const FIntVector& T = UnitTriangles[Tri];
+				if (Along[T.X] > Window || Along[T.Y] > Window || Along[T.Z] > Window) continue;
+				TriHalf[Tri] = UnitSign[T.X] + UnitSign[T.Y] + UnitSign[T.Z] < 0.0f ? 0 : 1;
+			}
+
+			// 各单元的 t 不完全齐，阶梯拐角处偶尔剩下一两个归错截的孤立三角：它们的胶会并进斜切口那一簇，让整簇看起来是在
+			// 「连新块」而不是「绕成环」，环就开不了口。同截、共单元的三角连成块，每截只留最大的一块，其余全在斜切口范围里的
+			// 小块翻到另一截。
+			TArray<int32> TriParent;
+			TriParent.SetNumUninitialized(RingTriangles.Num());
+			for (int32 Index = 0; Index < RingTriangles.Num(); ++Index) TriParent[Index] = Index;
+			TMap<int32, int32> FirstAtUnit;   // 单元 × 2 + 截 → 第一个碰到的三角（RingTriangles 里的下标）
+			for (int32 Index = 0; Index < RingTriangles.Num(); ++Index)
+			{
+				const FIntVector& T = UnitTriangles[RingTriangles[Index]];
+				const int32 Half = TriHalf[RingTriangles[Index]];
+				for (const int32 Unit : { T.X, T.Y, T.Z })
+				{
+					if (const int32* First = FirstAtUnit.Find(Unit * 2 + Half)) UniteRoots(TriParent, Index, *First);
+					else FirstAtUnit.Add(Unit * 2 + Half, Index);
+				}
+			}
+			TMap<int32, int32> ComponentSize;
+			for (int32 Index = 0; Index < RingTriangles.Num(); ++Index) ++ComponentSize.FindOrAdd(CSClothSplit_FindRoot(TriParent, Index));
+			int32 Largest[2] = { INDEX_NONE, INDEX_NONE };
+			for (const TPair<int32, int32>& Component : ComponentSize)
+			{
+				const int32 Half = TriHalf[RingTriangles[Component.Key]];
+				if (Largest[Half] == INDEX_NONE || Component.Value > ComponentSize[Largest[Half]]) Largest[Half] = Component.Key;
+			}
+			TMap<int32, bool> InZone;   // 小块是不是整个都在斜切口范围里
+			for (int32 Index = 0; Index < RingTriangles.Num(); ++Index)
+			{
+				const int32 Root = CSClothSplit_FindRoot(TriParent, Index);
+				const FIntVector& T = UnitTriangles[RingTriangles[Index]];
+				const bool bInside = Along[T.X] <= Window && Along[T.Y] <= Window && Along[T.Z] <= Window;
+				bool& bAll = InZone.FindOrAdd(Root, true);
+				bAll = bAll && bInside;
+			}
+			int32 Flipped = 0;
+			for (int32 Index = 0; Index < RingTriangles.Num(); ++Index)
+			{
+				const int32 Root = CSClothSplit_FindRoot(TriParent, Index);
+				const int32 Tri = RingTriangles[Index];
+				if (Root == Largest[TriHalf[Tri]] || !InZone[Root]) continue;
+				TriHalf[Tri] = TriHalf[Tri] ? 0 : 1;
+				++Flipped;
+			}
+
+			// 改完验一遍：这块要恰好有一条绕成环的切口，而且就是斜的那条；否则退回直切。
+			FindRingSeams(RingTriangles, Clusters, Closing);
+			if (Closing.Num() == 1 && Clusters[Closing[0]].bZone)
+			{
+				++NumSlantedCuts;
+				NumIslandTrianglesFlipped += Flipped;
+			}
+			else
+			{
+				for (int32 Index = 0; Index < RingTriangles.Num(); ++Index) TriHalf[RingTriangles[Index]] = SavedHalves[Index];
+				for (const int32 Unit : Visited) UnitSlantZone[Unit] = 0;
+				++NumStraightRings;
+			}
+			for (const int32 Unit : Visited) Along[Unit] = CSClothSplit_Unreached;
+		}
+	}
+	TMap<uint64, FIntPoint> HalfOutputs;   // (源顶点, 条带) → 两截各自的输出顶点（没有为 INDEX_NONE）
+	TMap<uint64, FIntPoint> HalfNodeUnit;  // 同一个键 → (节点, 单元)：把胶聚成一条条切口用
+
 	TMap<uint64, int32> OutputOf;
 	OutputOf.Reserve(NumVertices + NumVertices / 4);
-	auto Emit = [&](int32 SourceVertex, int32 Node, int32 Unit, int32 Band)
+	auto Emit = [&](int32 SourceVertex, int32 Node, int32 Unit, int32 Band, int32 Half)
 	{
-		const uint64 Key = (uint64(uint32(SourceVertex)) << 32) | uint64(uint32(Band - MinBand));
+		const uint64 Pair = (uint64(uint32(SourceVertex)) << 32) | uint64(uint32(Band - MinBand));
+		const uint64 Key = (uint64(uint32(SourceVertex)) << 32) | (uint64(uint32(Band - MinBand)) << 1) | uint64(Half);
 		if (const int32* Found = OutputOf.Find(Key)) return *Found;
 		const int32 Index = Mesh.Positions.Add(Smoothed[Node]);
 		Mesh.Normals.Add(bNormals ? Source.Normals[SourceVertex] : NodeNormal[Node]);
@@ -613,7 +966,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 		}
 		if (bColors) Mesh.Colors.Add(Source.Colors[SourceVertex]);
 
-		Binding.WeldKeys.Add(uint32(Band - MinBand));
+		Binding.WeldKeys.Add(Settings.bSplitHalves ? uint32(Band - MinBand) * 2u + uint32(Half) : uint32(Band - MinBand));
 		if (NodeAnchor[Node].X == INDEX_NONE)
 		{
 			Binding.AnchorSources.Add(FIntVector(SourceVertex, INDEX_NONE, INDEX_NONE));
@@ -624,11 +977,21 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 			Binding.AnchorSources.Add(NodeAnchor[Node]);
 			Binding.AnchorWeights.Add(NodeAnchorWeight[Node]);
 		}
-		Binding.AnchorParams.Add(FVector4f((NodePos[Node].Z - MinZ) * InvHeight, NodeRandom[Node], UnitSign[Unit], 0.0f));
+		const float Sign = Settings.bSplitHalves ? (Half != 0 ? 1.0f : -1.0f) : UnitSign[Unit];
+		Binding.AnchorParams.Add(FVector4f((NodePos[Node].Z - MinZ) * InvHeight, NodeRandom[Node], Sign, 0.0f));
 		Binding.SwirlDirs.Add(Swirl[Node]);
+		// 沿条带的坐标 S（先存不带号的，等这一段的上下游定了再打包）：两截各自从外端 0 走到切口 1；不切两截时就是整段的 u。
+		const float U = UnitU[Unit];
+		Binding.StripCoords.Add(Settings.bSplitHalves ? 1.0f - FMath::Abs(2.0f * U - 1.0f) : U);
 		OutResult.Distance.Add(Dist[Node]);
-		OutResult.PieceIds.Add(UnitPiece[Unit]);
+		OutResult.PieceIds.Add(Settings.bSplitHalves ? UnitPiece[Unit] * 2 + Half : UnitPiece[Unit]);
 		OutputOf.Add(Key, Index);
+		if (Settings.bSplitHalves)
+		{
+			FIntPoint& Halves = HalfOutputs.FindOrAdd(Pair, FIntPoint(INDEX_NONE, INDEX_NONE));
+			(Half != 0 ? Halves.Y : Halves.X) = Index;
+			HalfNodeUnit.FindOrAdd(Pair, FIntPoint(Node, Unit));
+		}
 		return Index;
 	};
 
@@ -640,9 +1003,129 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 		const int32 Units[3] = { UnitTriangles[Tri].X, UnitTriangles[Tri].Y, UnitTriangles[Tri].Z };
 		for (int32 K = 0; K < 3; ++K)
 		{
-			Mesh.Indices.Add(uint32(Emit(int32(Source.Indices[SourceTri * 3 + K]), Corners[K], Units[K], FaceBand[Tri])));
+			Mesh.Indices.Add(uint32(Emit(int32(Source.Indices[SourceTri * 3 + K]), Corners[K], Units[K], FaceBand[Tri], TriHalf[Tri])));
 		}
 		Mesh.TriangleMaterialSlots.Add(bSlots ? Source.TriangleMaterialSlots[SourceTri] : 0);
+	}
+	TArray<int32> GlueNode;
+	TArray<int32> GlueUnit;
+	for (const TPair<uint64, FIntPoint>& Halves : HalfOutputs)
+	{
+		if (Halves.Value.X == INDEX_NONE || Halves.Value.Y == INDEX_NONE) continue;
+		const FIntPoint NodeUnit = HalfNodeUnit.FindChecked(Halves.Key);
+		Binding.GluePairs.Add(Halves.Value);
+		GlueNode.Add(NodeUnit.X);
+		GlueUnit.Add(NodeUnit.Y);
+	}
+
+	// 每个闭合的圈留一个口（用户 2026-11-11「扩散到最大值后断开，每一个圈都需要有一个断口」）。
+	// 切口 = 同一块里节点相同或相邻的胶；半边块 = 同一截里靠三角连着的单元。把切口当成连半边块的边，按胶对数从少到多做 Kruskal：
+	// 能连上两个还没连通的半边块的切口留着（照旧按 GlueBreakTimeRange 断），只有会绕成环的切口标成先断（GlueEarly）。
+	// 闭合的圈切两截后两条切口连的是同一对半边块，后处理的那条先断（上面改斜过的排在最后；没改斜时是胶多的那条），
+	// 圈从此是开口的、不再像橡皮筋一样往回收；开口的条带（含被边界噪声掐断的圈、带孤岛的条带）切口成树，一条都不先断。
+	if (Binding.GluePairs.Num() > 0)
+	{
+		const int32 NumGlue = Binding.GluePairs.Num();
+		auto Unite = [](TArray<int32>& Parents, int32 A, int32 B)
+		{
+			A = CSClothSplit_FindRoot(Parents, A);
+			B = CSClothSplit_FindRoot(Parents, B);
+			if (A == B) return false;
+			Parents[FMath::Max(A, B)] = FMath::Min(A, B);
+			return true;
+		};
+
+		TMultiMap<int32, int32> GlueOfNode;
+		for (int32 G = 0; G < NumGlue; ++G) GlueOfNode.Add(GlueNode[G], G);
+		TArray<int32> SeamParent;
+		SeamParent.SetNumUninitialized(NumGlue);
+		for (int32 G = 0; G < NumGlue; ++G) SeamParent[G] = G;
+		TArray<int32> Near;
+		for (int32 G = 0; G < NumGlue; ++G)
+		{
+			const int32 Node = GlueNode[G];
+			Near.Reset();
+			GlueOfNode.MultiFind(Node, Near);
+			for (int32 Edge = Graph.Offsets[Node]; Edge < Graph.Offsets[Node + 1]; ++Edge) GlueOfNode.MultiFind(Graph.Neighbors[Edge], Near);
+			for (const int32 Other : Near)
+			{
+				if (UnitPiece[GlueUnit[Other]] == UnitPiece[GlueUnit[G]]) Unite(SeamParent, G, Other);
+			}
+		}
+		TMap<int32, TArray<int32>> SeamGlue;   // 切口根 → 它的胶
+		for (int32 G = 0; G < NumGlue; ++G) SeamGlue.FindOrAdd(CSClothSplit_FindRoot(SeamParent, G)).Add(G);
+		TArray<int32> Seams;
+		SeamGlue.GenerateKeyArray(Seams);
+		TSet<int32> SlantedSeams;   // 上面改斜的切口：排到最后，环上先断的一定是它
+		for (const TPair<int32, TArray<int32>>& Seam : SeamGlue)
+		{
+			for (const int32 G : Seam.Value)
+			{
+				if (UnitSlantZone[GlueUnit[G]]) { SlantedSeams.Add(Seam.Key); break; }
+			}
+		}
+		Seams.Sort([&SeamGlue, &SlantedSeams](int32 A, int32 B)
+		{
+			const bool bSlantA = SlantedSeams.Contains(A);
+			const bool bSlantB = SlantedSeams.Contains(B);
+			if (bSlantA != bSlantB) return bSlantB;
+			const int32 SizeA = SeamGlue[A].Num();
+			const int32 SizeB = SeamGlue[B].Num();
+			return SizeA != SizeB ? SizeA < SizeB : A < B;
+		});
+
+		TArray<int32> HalfParent;   // (单元, 截) → 半边块
+		HalfParent.SetNumUninitialized(NumUnits * 2);
+		for (int32 Index = 0; Index < NumUnits * 2; ++Index) HalfParent[Index] = Index;
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			const int32 Half = TriHalf[Tri];
+			Unite(HalfParent, UnitTriangles[Tri].X * 2 + Half, UnitTriangles[Tri].Y * 2 + Half);
+			Unite(HalfParent, UnitTriangles[Tri].X * 2 + Half, UnitTriangles[Tri].Z * 2 + Half);
+		}
+		Binding.GlueEarly.SetNumZeroed(NumGlue);
+		for (const int32 Seam : Seams)
+		{
+			// 按加这一簇之前的状态判：它某一对胶的两截已经连通 ⇒ 这一簇让块绕成环，先断。同一簇里还连着别的小块时
+			// （斜切口旁没清干净的孤岛）也先断，否则这个环就开不了口。
+			bool bCloses = false;
+			for (const int32 G : SeamGlue[Seam])
+			{
+				if (CSClothSplit_FindRoot(HalfParent, GlueUnit[G] * 2 + 0) == CSClothSplit_FindRoot(HalfParent, GlueUnit[G] * 2 + 1)) { bCloses = true; break; }
+			}
+			for (const int32 G : SeamGlue[Seam]) Unite(HalfParent, GlueUnit[G] * 2 + 0, GlueUnit[G] * 2 + 1);
+			if (!bCloses) continue;
+			for (const int32 G : SeamGlue[Seam]) Binding.GlueEarly[G] = 1;
+			++OutResult.NumRingOpenings;
+		}
+	}
+
+	// 每一段（PieceIds）的上下游：从外端（S 最小的顶点）指向另一端（S 最大的顶点）的弦与这一段旋流方向之和同向 ⇒ 旋流从外端
+	// 流向另一端、外端在上游，打包成正号。沿着半圈条带的切向加起来正好平行于这条弦，所以弦就够判断了。
+	{
+		struct FSegment
+		{
+			FVector3f SwirlSum = FVector3f::ZeroVector;
+			float MinS = TNumericLimits<float>::Max();
+			float MaxS = TNumericLimits<float>::Lowest();
+			FVector3f AtMin = FVector3f::ZeroVector;
+			FVector3f AtMax = FVector3f::ZeroVector;
+		};
+		TMap<int32, FSegment> Segments;
+		for (int32 Vertex = 0; Vertex < Binding.StripCoords.Num(); ++Vertex)
+		{
+			FSegment& Segment = Segments.FindOrAdd(OutResult.PieceIds[Vertex]);
+			const float S = Binding.StripCoords[Vertex];
+			Segment.SwirlSum += Binding.SwirlDirs[Vertex];
+			if (S < Segment.MinS) { Segment.MinS = S; Segment.AtMin = Mesh.Positions[Vertex]; }
+			if (S > Segment.MaxS) { Segment.MaxS = S; Segment.AtMax = Mesh.Positions[Vertex]; }
+		}
+		for (int32 Vertex = 0; Vertex < Binding.StripCoords.Num(); ++Vertex)
+		{
+			const FSegment& Segment = Segments.FindChecked(OutResult.PieceIds[Vertex]);
+			const bool bOuterUpstream = FVector3f::DotProduct(Segment.AtMax - Segment.AtMin, Segment.SwirlSum) >= 0.0f;
+			Binding.StripCoords[Vertex] = (1.0f + FMath::Clamp(Binding.StripCoords[Vertex], 0.0f, 1.0f)) * (bOuterUpstream ? 1.0f : -1.0f);
+		}
 	}
 
 	// 背面：同一批位置、法线取反、副切线符号跟着翻（UV 没变，世界里的副切线不动），绕序反过来；绑定原样复制，
@@ -676,6 +1159,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 			const FVector3f AnchorWeight = Binding.AnchorWeights[Vertex];
 			const FVector4f AnchorParams = Binding.AnchorParams[Vertex];
 			const FVector3f SwirlDir = Binding.SwirlDirs[Vertex];
+			const float StripCoord = Binding.StripCoords[Vertex];
 			const float Distance = OutResult.Distance[Vertex];
 			const int32 Piece = OutResult.PieceIds[Vertex];
 			Binding.WeldKeys.Add(WeldKey);
@@ -683,6 +1167,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 			Binding.AnchorWeights.Add(AnchorWeight);
 			Binding.AnchorParams.Add(AnchorParams);
 			Binding.SwirlDirs.Add(SwirlDir);
+			Binding.StripCoords.Add(StripCoord);
 			OutResult.Distance.Add(Distance);
 			OutResult.PieceIds.Add(Piece);
 		}
@@ -700,10 +1185,11 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	}
 
 	OutResult.NumBands = MaxBand - MinBand + 1;
-	OutResult.NumPieces = PieceFirstUnit.Num();
+	OutResult.NumPieces = Settings.bSplitHalves ? TSet<int32>(OutResult.PieceIds).Num() : PieceFirstUnit.Num();
 	OutResult.NumSeedVertices = Seeds.Num();
-	UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] %d source vertices -> %d bands, %d pieces, %d output vertices (%d seed vertices, %d smoothed)."),
-		NumVertices, OutResult.NumBands, OutResult.NumPieces, Mesh.Positions.Num(), OutResult.NumSeedVertices, OutResult.NumSmoothedVertices);
+	UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] %d source vertices -> %d bands, %d pieces (%d closed rings open early: %d along a slanted cut, %d kept straight; %d stray triangles moved to the other half), %d output vertices (%d seed vertices, %d smoothed)."),
+		NumVertices, OutResult.NumBands, OutResult.NumPieces, OutResult.NumRingOpenings, NumSlantedCuts, NumStraightRings, NumIslandTrianglesFlipped, Mesh.Positions.Num(),
+		OutResult.NumSeedVertices, OutResult.NumSmoothedVertices);
 	return true;
 }
 

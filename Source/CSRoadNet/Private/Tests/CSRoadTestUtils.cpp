@@ -3,7 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "CSGpuInstancedMeshComponent.h"
-#include "CSRoadMeshWrite.h"
+#include "CSMeshWrite.h"
 #include "CSRoadNet.h"
 #include "CSRoadNetworkActor.h"
 #include "Engine/StaticMesh.h"
@@ -28,7 +28,7 @@ void TickBuild(ACSRoadNetworkActor* Network)
 		Network->Tick(0.0f);
 	}
 	// The meshes it wrote without waiting, landed and drawn.
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 }
 
 TArray<FVector3f> InstanceCorners(const UCSGpuInstancedMeshComponent* Component)
@@ -65,7 +65,7 @@ TArray<FVector3f> InstanceCorners(const UCSGpuInstancedMeshComponent* Component)
 TArray<FVector3f> BuildingCorners(const ACSRoadNetworkActor* Network)
 {
 	// Facade writes still on their way, landed.
-	CSRoad::LandMeshWrites();
+	CSMeshWrite::LandMeshWrites();
 	TArray<FVector3f> Out;
 	for (const UCSGpuInstancedMeshComponent* Component : Built<UCSGpuInstancedMeshComponent>(Network)) if (Component->GetName().StartsWith(TEXT("BuildingTile"))) Out.Append(InstanceCorners(Component));
 	return Out;

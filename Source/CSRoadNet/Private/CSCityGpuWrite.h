@@ -1,6 +1,6 @@
 // What the city's GPU writers share (CSCityFacade.h, CSCityGround.h): the city's field as the passes read it, the instance buffers
 // one owner writes, and a write on its way: its counts come back without waiting, then it writes that many, then it lands on the
-// game thread. Nothing here waits for the render thread or the GPU (CSRoad::LandMeshWrites does, for tests).
+// game thread. Nothing here waits for the render thread or the GPU (CSMeshWrite::LandMeshWrites does, for tests).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -18,15 +18,18 @@ class USceneComponent;
 
 namespace CSCity
 {
-inline constexpr int32 MaxGpuWriteSlots = 33;
+// The facade's 37 module slots (with the pipes' 4) and 16 attachment meshes (CSCityFacade.h, CSCity::FacadeAllSlots).
+inline constexpr int32 MaxGpuWriteSlots = 53;
 
-// The GPU copy of a field: only the render thread looks inside once it is uploaded.
+// The GPU copy of a field: only the render thread looks inside once it is uploaded. Its cells and building styles, which the passes
+// read; its heights never go up (the ground takes its height from the terraces, and the heights only bias a fill of the height map).
 class FFacadeFieldGpu
 {
 public:
 	TRefCountPtr<FRDGPooledBuffer> Table;
 	TRefCountPtr<FRDGPooledBuffer> Pages;
-	TRefCountPtr<FRDGPooledBuffer> Heights;
+	// The building styles, laid out as the pages (none when no page has one).
+	TRefCountPtr<FRDGPooledBuffer> Styles;
 	FIntPoint FirstPage = FIntPoint::ZeroValue;
 	FIntPoint TableSize = FIntPoint::ZeroValue;
 };
@@ -36,10 +39,10 @@ struct FFieldBinding
 {
 	FRDGBufferSRVRef Table = nullptr;
 	FRDGBufferSRVRef Pages = nullptr;
-	FRDGBufferSRVRef Heights = nullptr;
+	FRDGBufferSRVRef Styles = nullptr;
 	FIntVector4 Box = FIntVector4(0, 0, 0, 0);
 	uint32 On = 0;
-	uint32 HeightsOn = 0;
+	uint32 StylesOn = 0;
 };
 FFieldBinding BindField(FRDGBuilder& GraphBuilder, const FFacadeFieldGpu* Field);
 
@@ -59,6 +62,10 @@ public:
 	std::atomic<uint32> Latest { 0 };
 	// Game thread only: writes on their way.
 	int32 InFlight = 0;
+	// A write in banks (a facade write with style kits, CSCityFacade.h; a ground props write's sets, CSCityGroundPropsWrite.cpp): each
+	// bank after the first writes into slots of its own, made on the game thread when the write starts; only the render thread looks
+	// inside them. Latest and InFlight stay this one's.
+	TArray<TSharedPtr<FFacadeGpu>> Banks;
 };
 
 // A slot's buffers grown to take Count modules (a quarter more, so that a building or two more does not grow them again) or, with
@@ -79,7 +86,7 @@ struct FGpuWrite
 	// 0: on its way, 1: landed, 2: superseded or could not be read.
 	std::atomic<int32> State { 0 };
 };
-// Watched until it lands; counted by CSRoad::MeshWritesInFlight, and CSRoad::LandMeshWrites brings it on.
+// Watched until it lands; counted by CSMeshWrite::MeshWritesInFlight, and CSMeshWrite::LandMeshWrites brings it on.
 void AddGpuWrite(const TSharedRef<FGpuWrite>& Write);
 
 // A slot's component after a write: made if it has modules and none yet, given the buffers that landed, or destroyed with none.

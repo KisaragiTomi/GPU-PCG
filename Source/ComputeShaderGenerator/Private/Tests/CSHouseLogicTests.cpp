@@ -39,7 +39,7 @@
 // TinyGladeHouse 的判定纯函数用例：不碰 RHI / world，只钉数学 ——
 // 屋面求值器（四坡，唯一真源，瓦/梁/落窗谓词都调它）、边缘分割、离地收窄。
 //
-// 计划纪律（Plan_House.md 阶段计划）：门洞区间、接触段、柱布点、openings 排布
+// 计划纪律（Docs/TinyGlade/index.md 阶段计划）：门洞区间、接触段、柱布点、openings 排布
 // 这类判定全部做成无 GPU 依赖的纯函数 + automation 测试。
 // -----------------------------------------------------------------------------
 
@@ -6665,7 +6665,7 @@ bool FCSHouseContactScriptedMoveTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("a contact exists before the move"), Before)) return false;
 
 	P.A->SetActorLocation(FVector(40.0, 0.0, 0.0));
-	TestTrue(TEXT("SetActorLocation marks A pending through TransformUpdated"), P.A->IsReevaluatePending());
+	TestTrue(TEXT("SetActorLocation marks A pending through TransformUpdated"), P.A->IsUpdatePending());
 	TestEqual(TEXT("A commits on its next evaluation and still holds one contact"), P.A->GetContactCount(), 1);
 	TestTrue(TEXT("B was written a new object"), CSHouseTest_FirstContact(P.B) != Before && P.B->GetContactCount() == 1);
 	TestTrue(TEXT("both ends hold the new object"), CSHouseTest_FirstContact(P.A) == CSHouseTest_FirstContact(P.B));
@@ -6699,7 +6699,7 @@ bool FCSHouseContactCommitOnlyTest::RunTest(const FString& Parameters)
 	for (int32 Frame = 0; Frame < 3; ++Frame) P.A->PushEdge(1, 10.0f, /*bFinished=*/false);   // 东墙外推，拖动中
 	TestTrue(TEXT("A is in gizmo drag"), P.A->IsInGizmoDrag());
 	TestTrue(TEXT("A's own seam is frozen while dragging"), CSHouseTest_SameCuts(ACutsBefore, P.A->DebugGetSeamCuts()));
-	TestTrue(TEXT("B is not written during the drag"), CSHouseTest_FirstContact(P.B) == P0 && !P.B->IsReevaluatePending());
+	TestTrue(TEXT("B is not written during the drag"), CSHouseTest_FirstContact(P.B) == P0 && !P.B->IsUpdatePending());
 	TestEqual(TEXT("the audit exempts the drag"), P.A->AuditContacts().Num(), 0);
 
 	P.A->PushEdge(1, 0.0f, /*bFinished=*/true);
@@ -6956,7 +6956,7 @@ bool FCSHouseContactStackedPostsTest::RunTest(const FString& Parameters)
 		for (int32 Round = 0; Round < 8; ++Round)
 		{
 			bool bPending = false;
-			for (const ACSHouseActor* House : Houses) bPending |= House->IsReevaluatePending();
+			for (const ACSHouseActor* House : Houses) bPending |= House->IsUpdatePending();
 			if (!bPending) return true;
 			for (const ACSHouseActor* House : Houses) House->GetContactCount();
 		}

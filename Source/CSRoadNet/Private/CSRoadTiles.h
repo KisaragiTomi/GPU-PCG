@@ -5,31 +5,87 @@
 // A rebuild finds what to draw again without building the whole graph. A road's compositions and GPU
 // geometry depend only on the roads within two rings of it, a ring being a node in common (checked
 // bit for bit on Palmsland: Subgraph.Reach). So a road that came, went or asks for something
-// else can change only the output of the roads within two rings of it; those are built again, in a
-// sub-graph holding two rings more, and compared with what they came out as last time. Every tile
-// holding a road at a node of a road whose output changed is drawn again, from a sub-graph holding its
-// roads, the roads at their nodes and two rings more: all of those come out as in a build of the whole
-// network.
+// else can change only the output of the roads within two rings of it (the affected roads), and only
+// the tiles of the roads within a ring of those, and of the roads that went, can change (Candidates).
+// Their roads are built again, in a sub-graph holding three rings more, and the GPU compares, tile by
+// tile, what the roads at their roads' nodes come out as with the last time (CityEditGpu B1:
+// CSRoadTileFingerprint.h). Every tile holding a road at a node of a road whose output changed, came
+// or went is drawn again, from a sub-graph holding its roads, the roads at their nodes and two rings
+// more: all of those come out as in a build of the whole network.
 //
 // A build may write only some of the tiles to rebuild (a batch): the others stay pending, rebuilt
 // by a later build whatever its comparison finds, since the roads they hold are already committed.
+//
+// Rules (CityEditGpu wave 5 S, 2026-11-20; what is implemented):
+//  - A road's cell is the one its middle lies in with the cells' edges taken half a metre below where they lie (CSRoadTiles_EdgeMargin): a
+//    road drawn along an edge belongs to the cell on its positive side however an edit's conversion wobbles its curve, up to half a metre.
+//    Before, floor() of the middle decided it, and any wobble below the edge flipped it. L_RoadTierMini's Alley y0 lies on the edge z = 0 of
+//    its 64 m cells, and ClipAlleys ends both of its parts round C Crossing on one point of C's centre line: the foot on C of the alley's
+//    sample nearest the crossing (64 samples a run). C upright, that point is on the alley's line; C dragged, it is off it by up to half a
+//    sample's spacing times the sine of C's tilt, either way as the samples fall: 0.3 mm after the first 25 cm, about 1 cm after 7.5 m
+//    (a run of ~34 m on a 230 m road), and the parts' middles move by up to 0.7 of that. So every few rounds of dragging C all of Alley y0's parts went to
+//    the row north of the edge and back, and the tiles (0, 0) and (2, 0), which hold nothing else, were emptied and filled again: their
+//    components destroyed and made anew ("RoadTile_0_1 .. 0_3", "RoadTile_2_1 .. 2_3" in the 11-18 and 11-20 measurements are each one
+//    tile made three times, the engine numbering its name's row anew, CSTiledMeshSet.h; the tile count went 19, 17, 19 as they did). It was
+//    never the dragged road's middle crossing a border. A road drawn half a metre below an edge would flip as one on the edge did; a crossing
+//    far from square widens the wobble (a 45 degree one: up to ~0.2 m, at the widest roads ~0.4 m).
+//  - A tile an edit's build leaves without roads keeps its component (and its bake's) while edits go on, drawing nothing: its GPU mesh, bake
+//    and decals let go (UCSMeshRenderComponent::ReleaseContent), its key in FTileState::Parked. A road dragged back over the border draws in
+//    it again, into a GPU mesh made on the render thread as for any tile coming out of a bake; one dragged on over it draws in the next tile's
+//    component, kept too. ACSRoadNetworkActor::ReleaseOldTiles lets the empty ones go once edits settle (no build on or asked for, none for
+//    0.3 s, as the preview waits). A build of everything, or one that waits (Rebuild), removes them. NumTiles counts the tiles that draw.
+//    Test Tiles.BorderDrag.
 #pragma once
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Design and measurements (LocalUpdateSystem_Plan.md and Docs/CS2RoadsGpu.md, folded in here and deleted on 2026-11-12):
+//  - The user's rulings (2026-10-25): the alley layout is generated once and never again (ACSCityAlleyRegion stores it as
+//    Tier = Alley splines); main roads only cut and join alleys (ClipAlleys, derived at every build with CS2's own T and
+//    cross junctions, alley splines untouched); reserved plots are left before generation; updates go tile by tile. Traffic
+//    preview and bridge piers need the whole lane graph: they keep their old look while editing and are rebuilt for the whole
+//    network 0.3 s after the edits stop (user, 10-28).
+//  - Roads and nodes carry no ids: snapshot ids become indices on load and owners were removed (10-29), so an edit does not
+//    renumber the rest. A batch writes at most MaxTilesPerBatch tiles (default 16; buildings have their own cap); an edit
+//    writes only the tiles it and earlier edits dirtied, the backlog follows a batch a frame, nearest the camera first.
+//  - Detection sub-graph = the candidate tiles' roads + 3 rings, which after an edit serves the drawing too; drawing sub-graph =
+//    the batch's roads, the roads at their nodes and 2 rings more. Tiles drawn from them equal a whole-network build road for
+//    road (tests Tiles.Actor, Tiles.Subgraph).
+//  - Tick never waits for the GPU (test Tiles.NoWait counts blocking flushes): the build is a task (FCSRoadNetworkActor_
+//    TileJob) whose GPU round trips poll a copy once a frame; tile meshes go through CSMeshWrite::WriteMeshAsync. Rebuild() (button,
+//    Python, tests) still waits.
+//  - Palmsland as splines (5,667 roads, 771 tiles of 256 m, 10-28/29): whole build 1.2-1.5 s; tiles from scratch 15-25 s over
+//    53 frames; moving one spline point 5 m 57-66 ms (two road tiles, one building tile); nothing changed 58-78 ms. Before
+//    sub-graphs one point cost ~240 ms and, with the GPU busy elsewhere, up to 0.9 s.
+//  - Why batches: D3D12's upload heap is recycled ~20 frames late and RDG's pooled buffers ~30; writing every tile in one
+//    frame (each re-uploading the whole geometry) ran Palmsland out of video memory (10-27).
+//  - Since 2026-11-12 the tiles themselves are a UCSTiledMeshSet of ComputeShaderGenerator (CSTiledMeshSet.h: what
+//    happens when TileSize changes, the budget's count) of UCSMeshRenderComponents (each draws its mesh as a GPU mesh or
+//    frozen into Nanite, and decides which); this file keeps what is the roads' own: which roads a tile holds and which
+//    tiles an edit dirties.
+//  - Left: drawing all dirty tiles in one set of RDG graphs; converting only the edited splines (done on 10-30 as
+//    FSplineNetworkCache, verify with bVerifyIncremental); a road very long dirties every tile it crosses; no conflict report
+//    when a main road covers a reserved plot. (One upload of the composition meshes for all tiles: done 11-20, CityEditGpu B2,
+//    CSRoadGpuMesh.h.)
+// ---------------------------------------------------------------------------------------------------------------------
+
+#include "CSCityGpuDirty.h"
 #include "CSRoadGpuMesh.h"
 
 namespace CSRoad
 {
+struct FSplineNetworkDiff;
+struct FSavedNetwork;
 // One road as the tiles see it, taken from its spec and nodes alone.
 struct FTileRoad
 {
 	// What was asked for: prefab, curve, data and both nodes' data (a repeat gets its own key).
 	uint64 Key = 0;
-	// What came out (edge and node geometry, compositions), from the last build that computed it.
-	uint64 Output = 0;
 	FIntPoint Tile = FIntPoint::ZeroValue;
 	// Its nodes, by position.
 	uint64 StartNode = 0;
 	uint64 EndNode = 0;
+	int32 SavedStart = INDEX_NONE;
+	int32 SavedEnd = INDEX_NONE;
 };
 
 // A network's roads in spec order, and which of them meet: a node in common.
@@ -37,37 +93,56 @@ class FTileNetwork
 {
 public:
 	TArray<FTileRoad> Roads;
+	// This build's changes, only when the previous index was patched in place.
+	bool bIncremental = false;
+	int32 KeysBuilt = 0;
+	TArray<int32> ChangedRoads;
+	TArray<FTileRoad> PreviousRoads;
 
 	void Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize);
+	bool Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize, const FSplineNetworkDiff& Diff);
+	bool ContainsKey(uint64 Key) const { return ByKey.Contains(Key); }
+	TArray<int32> InTiles(const TSet<FIntPoint>& Tiles) const;
+	const TArray<int32>* InTile(const FIntPoint& Tile) const { return AtTile.Find(Tile); }
+	const TArray<int32>* At(uint64 Node) const { return AtNode.Find(Node); }
+	void AllTiles(TSet<FIntPoint>& Out) const;
 	// The roads within Rings rings of Roads and of the given nodes (a road at one of those nodes is one
 	// ring from them), Roads included; in spec order.
 	TArray<int32> Around(const TArray<int32>& From, const TSet<uint64>& Nodes, int32 Rings) const;
 
 private:
 	TMap<uint64, TArray<int32>> AtNode;
+	TMap<int32, TArray<int32>> AtSavedNode;
+	TMap<FIntPoint, TArray<int32>> AtTile;
+	TMap<uint64, int32> ByKey;
+	double Cell = 0.0;
+	bool bRepeatedKeys = false;
+	void Index(int32 Road);
+	void Unindex(int32 Road);
 };
-
-// What a road (its index in Graph) came out as: edge and node geometry, compositions.
-uint64 TileOutput(const FGraph& Graph, const FGpuGeometryResult& Geometry, int32 Road, uint64 Key);
-
-// Whether tile A is written before tile B of the same standing: the one nearer Focus first (the camera, in
-// tiles of the same frame; null: none), then by row and column.
-inline bool TileBefore(const FIntPoint& A, const FIntPoint& B, const FVector2D* Focus)
-{
-	if (Focus)
-	{
-		const double DistanceA = FVector2D::DistSquared(FVector2D(A.X + 0.5, A.Y + 0.5), *Focus);
-		const double DistanceB = FVector2D::DistSquared(FVector2D(B.X + 0.5, B.Y + 0.5), *Focus);
-		if (DistanceA != DistanceB) return DistanceA < DistanceB;
-	}
-	return A.Y != B.Y ? A.Y < B.Y : A.X < B.X;
-}
 
 class FTileState
 {
 public:
 	// Kept between builds: the meshes of compositions FAssets has made.
 	FCompositionMeshCache Compositions;
+	// CityEditGpu B1 (CSRoadTileFingerprint.h): each tile's last fingerprint on the GPU, a slot a tile, one lane; and the tiles given a slot
+	// whose fingerprint was never stored (the build that scanned them dropped before it committed), compared as fresh.
+	CSCity::FGpuDirtyTable Fingerprints { 1, TEXT("CSRoad.TileFingerprints") };
+	TSet<FIntPoint> Unstored;
+	// CityEditGpu B1, tests: what the last build in tiles did: the tiles it had the GPU look at, those the list the GPU sent back named
+	// changed (sorted), the GPU round trips it waited for, and the ticks it waited.
+	int32 LastScanned = 0;
+	TArray<FIntPoint> LastFound;
+	int32 LastRoundTrips = 0;
+	int32 LastWaitTicks = 0;
+	// CityEditGpu wave 5 S: the tiles an edit's build left without roads whose components the network keeps, drawing nothing, until edits settle
+	// (ACSRoadNetworkActor::ReleaseOldTiles); one that gets roads again draws in the component it had.
+	TSet<FIntPoint> Parked;
+
+	// The index moves into a job, then back after commit; no full-array copy on a drag.
+	void Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const FSplineNetworkDiff* Diff, double TileSize, FTileNetwork& Out);
+	void KeepNetwork(FTileNetwork&& Network, const TSharedPtr<const FSavedNetwork>& Snapshot);
 
 	// Signature: whatever else the meshes are made from (tile size, transform, materials, settings);
 	// when it differs from the last build's, everything is rebuilt.
@@ -77,24 +152,32 @@ public:
 	TArray<int32> Affected(const FTileNetwork& Network) const;
 	// The tiles of the roads that went.
 	TSet<FIntPoint> TilesGone(const FTileNetwork& Network) const;
+	// The tiles whose meshes may differ from the last build's, which the GPU compares (CityEditGpu B1): those of the roads within a ring of
+	// Affected (a tile is drawn from its roads and the roads at their nodes), and those of the roads that went. By row, then column.
+	TArray<FIntPoint> Candidates(const FTileNetwork& Network, const TArray<int32>& Affected) const;
 	// The tiles to rebuild, each with the roads drawn in it (spec order; an empty list removes the tile):
-	// the tiles of the roads at a node of a road whose output changed, came or went, and of the roads
-	// that went (fresh); then those left pending, the ones an edit dirtied first. Each part in TileBefore's
-	// order. Outputs: what the affected roads come out as now. bEverything: every tile, Existing (the
-	// tiles drawn now) included, and none counts as an edit's. OutEdited: how many of the first are an
+	// Changed, the tiles the GPU found a road at their roads' nodes came out different in, came or went
+	// (CSRoadTileFingerprint.h), and the tiles of the roads that went (fresh); then those left pending, the
+	// ones an edit dirtied first. Each part in FCSTileGrid::Before's order. bEverything: every tile, Existing
+	// (the tiles drawn now) included, and none counts as an edit's. OutEdited: how many of the first are an
 	// edit's, this one's or an earlier one's; OutFresh: how many are this one's.
-	TMap<FIntPoint, TArray<int32>> Dirty(const FTileNetwork& Network, const TArray<int32>& Affected, const TArray<uint64>& Outputs, bool bEverything, const TArray<FIntPoint>& Existing,
+	TMap<FIntPoint, TArray<int32>> Dirty(const FTileNetwork& Network, const TSet<FIntPoint>& Changed, bool bEverything, const TArray<FIntPoint>& Existing,
 		int32& OutEdited, int32& OutFresh, const FVector2D* Focus = nullptr) const;
-	// The network as built (the affected roads' outputs as given, the others' as before); of the dirty
-	// tiles, Written were rebuilt and the others stay pending, the first NumEdited of them still an edit's.
-	void Commit(const FTileNetwork& Network, const TArray<int32>& Affected, const TArray<uint64>& Outputs, uint64 Signature, const TMap<FIntPoint, TArray<int32>>& Dirty, int32 NumEdited,
-		const TArray<FIntPoint>& Written);
-	// The next build rebuilds everything.
+	// The network as built; of the dirty tiles, Written were rebuilt and the others stay pending, the first
+	// NumEdited of them still an edit's. (The fingerprints the GPU found go into its table with CommitTileScan.)
+	void Commit(const FTileNetwork& Network, uint64 Signature, const TMap<FIntPoint, TArray<int32>>& Dirty, int32 NumEdited, const TArray<FIntPoint>& Written);
+	// The next build rebuilds everything, the fingerprints forgotten.
 	void Reset();
+	// CityEditGpu B1: every tile's fingerprint forgotten (a build of everything): each is compared as fresh.
+	void ForgetFingerprints();
 	int32 NumPending() const { return Pending.Num(); }
+	// Whether a tile was left for a later build.
+	bool IsPending(const FIntPoint& Tile) const { return Pending.Contains(Tile); }
 
 private:
-	// By key, with their outputs.
+	FTileNetwork Indexed;
+	TWeakPtr<const FSavedNetwork> IndexedSnapshot;
+	// The roads as last committed, by key (what they came out as is the GPU's: Fingerprints).
 	TMap<uint64, FTileRoad> Last;
 	TSet<FIntPoint> Pending;
 	// Of the pending tiles, those an edit dirtied: they go before the rest.

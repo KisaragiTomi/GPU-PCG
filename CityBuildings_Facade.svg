@@ -1,0 +1,470 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1506" width="1400" height="1506">
+<title>立面系统：楼的盒子怎样变成墙面模块</title>
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+.cd{font-family:Consolas,"Cascadia Mono","SF Mono",monospace;font-size:11.5px;fill:#6b6a65}
+.bg{fill:#fcfcfb}
+.h{font-size:22px;font-weight:bold;fill:#0b0b0b}
+.sub{font-size:13px;fill:#52514e}
+.pt{font-size:15px;font-weight:bold;fill:#0b0b0b}
+.nt{font-size:13.5px;font-weight:bold;fill:#0b0b0b}
+.nd{font-size:12.5px;fill:#3d3c39}
+.ndb{font-size:12.5px;font-weight:bold;fill:#0f766e}
+.cl{font-size:12px;fill:#3d3c39}
+.ll{font-size:12px;fill:#0b0b0b}
+.num{font-size:13px;font-weight:bold;fill:#0f766e}
+.lg{font-size:12.5px;fill:#52514e}
+.foot{font-size:12px;fill:#6b6a65}
+.box{fill:#fcfcfb;stroke:#c3c2b7;stroke-width:1.2}
+.n-data{fill:#ffffff;stroke:#c3c2b7;stroke-width:1.2}
+.n-cpu{fill:#efeee9;stroke:#a9a8a1;stroke-width:1.2}
+.n-gpu{fill:url(#gpu-kernel-dot-bg);stroke:#0d9488;stroke-width:1.2}
+.n-rb{fill:url(#gpu-readback-dot-bg);stroke:#7c3aed;stroke-width:1.2}
+.n-buf{fill:url(#retained-pooled-stripe-bg);stroke:#d97706;stroke-width:1.2}
+.lane-gpu{fill:#effaf7;stroke:#99d5cb;stroke-width:1;stroke-dasharray:6 4}
+.ar{stroke:#6b6a65;stroke-width:1.6;fill:none}
+.ar-h{fill:#6b6a65}
+.ld{stroke:#898781;stroke-width:1;fill:none}
+.cell-wall{fill:#e7e5df;stroke:#a9a8a1;stroke-width:1}
+.cell-win{fill:#dbeafe;stroke:#7aa7d9;stroke-width:1}
+.cell-door{fill:#fde68a;stroke:#d97706;stroke-width:1}
+.cell-corner{fill:#cbc9c0;stroke:#8f8e88;stroke-width:1}
+.cell-parapet{fill:#b9b7ad;stroke:#8f8e88;stroke-width:1}
+.cell-plinth{fill:#a9a8a1;stroke:#8f8e88;stroke-width:1}
+.cell-plat{fill:#d6d3ca;stroke:#8f8e88;stroke-width:1}
+.mt0{fill:#e7e5df;stroke:#a9a8a1;stroke-width:0.8}
+.mtx{fill:none;stroke:#d6d5cf;stroke-width:0.8;stroke-dasharray:2 2}
+.mt1{fill:#5eead4;fill-opacity:0.55;stroke:#0d9488;stroke-width:0.8}
+.mt1e{fill:none;stroke:#0d9488;stroke-width:1}
+@media (prefers-color-scheme: dark){
+.bg{fill:#1a1a19}
+.h,.pt,.nt,.ll{fill:#f0efec}
+.sub,.lg{fill:#c3c2b7}
+.nd,.cl{fill:#d6d5cf}
+.ndb,.num{fill:#5eead4}
+.cd,.foot{fill:#a3a29c}
+.box{fill:#1a1a19;stroke:#4a4944}
+.n-data{fill:#20201e;stroke:#5d5c57}
+.n-cpu{fill:#262624;stroke:#6b6a65}
+.n-gpu{stroke:#2dd4bf}
+.n-rb{stroke:#a78bfa}
+.n-buf{stroke:#f59e0b}
+.lane-gpu{fill:#152523;stroke:#2f5e57}
+.ar{stroke:#a3a29c}
+.ar-h{fill:#a3a29c}
+.ld{stroke:#6b6a65}
+.cell-wall{fill:#3a3936;stroke:#6b6a65}
+.cell-win{fill:#1e3a5f;stroke:#4f7db3}
+.cell-door{fill:#5c4310;stroke:#d97706}
+.cell-corner{fill:#4a4944;stroke:#6b6a65}
+.cell-parapet{fill:#55544e;stroke:#7a7973}
+.cell-plinth{fill:#5d5c57;stroke:#7a7973}
+.cell-plat{fill:#46453f;stroke:#6b6a65}
+.mt0{fill:#3a3936;stroke:#6b6a65}
+.mtx{stroke:#3a3936}
+.pgt-b{fill:#123a36}
+.pgt-d{fill:#2dd4bf;opacity:.331169}
+.pgv-b{fill:#2a2140}
+.pgv-d{fill:#a78bfa;opacity:.274194}
+.pga-b{fill:#3a2a10}
+.pga-d{fill:#f59e0b;opacity:.272727}
+}
+</style>
+<defs>
+<pattern id="gpu-kernel-dot-bg" patternUnits="userSpaceOnUse" width="12" height="12">
+  <rect class="pgt-b" width="12" height="12" fill="#ccfbf1"/>
+  <circle class="pgt-d" cx="3" cy="3" r="1.25" fill="#0d9488" opacity="0.267016"/>
+  <circle class="pgt-d" cx="9" cy="9" r="1.25" fill="#0d9488" opacity="0.267016"/>
+</pattern>
+<pattern id="gpu-readback-dot-bg" patternUnits="userSpaceOnUse" width="12" height="12">
+  <rect class="pgv-b" width="12" height="12" fill="#ede9fe"/>
+  <circle class="pgv-d" cx="3" cy="3" r="1.25" fill="#7c3aed" opacity="0.291429"/>
+  <circle class="pgv-d" cx="9" cy="9" r="1.25" fill="#7c3aed" opacity="0.291429"/>
+</pattern>
+<pattern id="retained-pooled-stripe-bg" patternUnits="userSpaceOnUse" width="10" height="10">
+  <rect class="pga-b" width="10" height="10" fill="#fef3c7"/>
+  <rect class="pga-d" y="1" width="10" height="2" fill="#d97706" opacity="0.264249"/>
+  <rect class="pga-d" y="6" width="10" height="1.5" fill="#d97706" opacity="0.264249"/>
+</pattern>
+</defs>
+<rect class="bg" width="1400" height="1506"/>
+<text class="h" x="40" y="46">立面系统：楼的盒子怎样变成墙面模块</text>
+<text class="sub" x="40" y="72">CSCityFacade.h / .cpp、CSCityFacade.usf。一次写入在每个套件 bank 上各跑两张图，中间只回读计数，游戏线程不等。</text>
+<text class="pt" x="40" y="114">① 谁交来楼</text>
+<rect class="n-data" x="40.0" y="126" width="273.3333333333333" height="70" rx="8"/>
+<text class="nt" x="54.0" y="152">路网的批量楼 tile</text>
+<text class="cd" x="54.0" y="172">WriteBuildingTile</text>
+<text class="nd" x="54.0" y="189">地块的楼 + 悬空体量</text>
+<rect class="n-data" x="333.3333333333333" y="126" width="273.3333333333333" height="70" rx="8"/>
+<text class="nt" x="347.3333333333333" y="152">沿街楼带</text>
+<text class="cd" x="347.3333333333333" y="172">ACSCityStreetActor</text>
+<text class="nd" x="347.3333333333333" y="189">楼 + 悬空体量</text>
+<rect class="n-data" x="626.6666666666666" y="126" width="273.3333333333333" height="70" rx="8"/>
+<text class="nt" x="640.6666666666666" y="152">手放楼</text>
+<text class="cd" x="640.6666666666666" y="172">ACSCityBuildingActor</text>
+<text class="nd" x="640.6666666666666" y="189">一栋，手设的优先</text>
+<path class="ar" d="M470.0,196 L470.0,222"/>
+<path class="ar-h" d="M465.0,221 L475.0,221 L470.0,230 Z"/>
+<text class="pt" x="40" y="246">② 一次写入读什么</text>
+<rect class="n-data" x="40" y="258" width="300" height="150" rx="8"/>
+<text class="nt" x="54" y="282">每栋楼一个 FFacadeBuilding</text>
+<text class="nd" x="54" y="304">盒子：底、朝向、宽、深、高（取整层）</text>
+<text class="nd" x="54" y="322">种子，门在正面的位置（DoorAt）</text>
+<text class="nd" x="54" y="340">手设的体量 / 悬挑 / 转角风格</text>
+<text class="nd" x="54" y="358">脚下的地面落差、正面到路的空地</text>
+<text class="nd" x="54" y="376">悬空体量：bAirborne、从第几层起</text>
+<rect class="n-data" x="360" y="258" width="300" height="150" rx="8"/>
+<text class="nt" x="374" y="282">立面套件 → kit 表（缓存）</text>
+<text class="cd" x="648" y="282" text-anchor="end">FindKitTables</text>
+<text class="nd" x="374" y="304">37 个模块槽的网格和盒子</text>
+<text class="nd" x="374" y="322">开间、层高、底层高、女儿墙高</text>
+<text class="nd" x="374" y="340">开窗率：正面 / 侧面 / 背面 / 底层</text>
+<text class="nd" x="374" y="358">足迹形状权重，退台 / 裙楼 / 悬挑几率</text>
+<text class="nd" x="374" y="376">附属件表、管道参数</text>
+<rect class="n-data" x="680" y="258" width="220" height="150" rx="8"/>
+<text class="nt" x="694" y="282">属性场（GPU 副本）</text>
+<text class="nd" x="694" y="304">每格 4 m，笔刷画的：</text>
+<text class="nd" x="694" y="322">悬挑：从不 / 总是</text>
+<text class="nd" x="694" y="340">转角风格（3 位）</text>
+<text class="nd" x="694" y="358">楼风格：选哪套 kit</text>
+<path class="ar" d="M470.0,408 L470.0,434"/>
+<path class="ar-h" d="M465.0,433 L475.0,433 L470.0,442 Z"/>
+<text class="pt" x="40" y="458">③ 游戏线程：WriteFacade</text>
+<rect class="n-cpu" x="40" y="470" width="860" height="100" rx="8"/>
+<text class="nt" x="54" y="494">每个 bank 一个 FFacadeJob，排进渲染线程就返回</text>
+<text class="cd" x="888" y="494" text-anchor="end">CSCityFacade.cpp</text>
+<text class="nd" x="54" y="516">默认 kit，加上属性场点名的每个风格 kit，各一个 bank；同一批楼交给每个 bank，各留投给自己的那些。</text>
+<text class="nd" x="54" y="534">楼打包成每栋 3 行 float4 + 1 行 uint4，一个开间一个线程；组件的包围盒按 16 m 取整，差不多就沿用。</text>
+<text class="nd" x="54" y="552">写入序号 +1：还在路上的旧写入落地前就作废。</text>
+<path class="ar" d="M470.0,570 L470.0,596"/>
+<path class="ar-h" d="M465.0,595 L475.0,595 L470.0,604 Z"/>
+<text class="pt" x="40" y="620">④ 渲染线程 / GPU：计数图</text>
+<rect class="lane-gpu" x="40" y="632" width="860" height="262" rx="10"/>
+<rect class="n-gpu" x="56" y="648" width="262" height="196" rx="8"/>
+<text class="nt" x="70" y="672">画体量（一线程一栋）</text>
+<text class="nd" x="70" y="694">足迹：盒 / L / U / T</text>
+<text class="nd" x="70" y="712">叠法：退台、裙楼 + 塔、悬挑</text>
+<text class="nd" x="70" y="730">读属性场：哪面挑出、转角风格</text>
+<text class="nd" x="70" y="748">四面墙每 4 m 采样，投风格票；</text>
+<text class="nd" x="70" y="766">不属于本 bank 的楼：0 层</text>
+<text class="cd" x="70" y="832">FacadeMassCS</text>
+<rect class="n-gpu" x="334" y="648" width="282" height="196" rx="8"/>
+<text class="nt" x="348" y="672">走开间（一线程一个开间）</text>
+<text class="nd" x="348" y="694">从下到上逐层，这个开间上的：</text>
+<text class="nd" x="348" y="712">墙格：墙 / 窗 / 门 / 底层墙 / 底层窗</text>
+<text class="nd" x="348" y="730">转角柱、女儿墙、屋顶或檐底</text>
+<text class="nd" x="348" y="748">柱子、底座、平台与台阶</text>
+<text class="nd" x="348" y="766">墙的第一格算整面墙的管道</text>
+<text class="cd" x="348" y="832">FacadeCellCS（计数）</text>
+<text class="ndb" x="348" y="784">→ 只数每个槽要多少个</text>
+<rect class="n-gpu" x="632" y="648" width="252" height="196" rx="8"/>
+<text class="nt" x="646" y="672">试附属件</text>
+<text class="nd" x="646" y="694">每个模块的可放置区域上，</text>
+<text class="nd" x="646" y="712">按面积 × 密度试放附属件</text>
+<text class="nd" x="646" y="730">（空调、招牌…）</text>
+<text class="nd" x="646" y="748">按权重抽件，按偏好的高度</text>
+<text class="nd" x="646" y="766">→ 每栋楼的候选区间</text>
+<text class="cd" x="646" y="832">FacadeAttachCS（计数）+ Scan</text>
+<text class="nd" x="56" y="878">回读：53 个槽各多少个 + 附属件试了多少个（要体量的调用方另加每栋 4 行体量）</text>
+<path class="ar" d="M470.0,894 L470.0,914"/>
+<path class="ar-h" d="M465.0,913 L475.0,913 L470.0,922 Z"/>
+<rect class="n-rb" x="40" y="924" width="860" height="84" rx="8"/>
+<text class="nt" x="54" y="948">⑤ 计数回读：不等，城市写入泵每帧看一眼（FGpuWrite::Look）</text>
+<text class="nd" x="54" y="970">回来时序号已经过期 → 这次作废，什么也不写。</text>
+<text class="nd" x="54" y="988">否则每个槽按台阶扩容：32、48、64、96、128…；数量在容量的 ¼ 到 1 之间就不换缓冲。</text>
+<path class="ar" d="M470.0,1008 L470.0,1034"/>
+<path class="ar-h" d="M465.0,1033 L475.0,1033 L470.0,1042 Z"/>
+<text class="pt" x="40" y="1058">⑥ 渲染线程 / GPU：写入图</text>
+<rect class="lane-gpu" x="40" y="1070" width="860" height="196" rx="10"/>
+<rect class="n-gpu" x="56" y="1086" width="200" height="150" rx="8"/>
+<text class="nt" x="70" y="1110">再画一遍体量</text>
+<text class="nd" x="70" y="1132">体量不留缓冲，</text>
+<text class="nd" x="70" y="1150">两张图各算一次</text>
+<text class="cd" x="70" y="1224">FacadeMassCS</text>
+<rect class="n-gpu" x="272" y="1086" width="268" height="150" rx="8"/>
+<text class="nt" x="286" y="1110">写模块实例</text>
+<text class="nd" x="286" y="1132">和计数同一套逻辑，</text>
+<text class="nd" x="286" y="1150">这次把实例行写进槽缓冲</text>
+<text class="nd" x="286" y="1168">UAV 上限 16：一次最多 5 个槽，</text>
+<text class="nd" x="286" y="1186">37 个槽分几次 dispatch</text>
+<text class="cd" x="286" y="1224">FacadeCellCS（写入）</text>
+<rect class="n-gpu" x="556" y="1086" width="328" height="150" rx="8"/>
+<text class="nt" x="570" y="1110">附属件：贴合、互斥、写入</text>
+<text class="nd" x="570" y="1132">贴合：整个足迹落在允许它的区域上，</text>
+<text class="nd" x="570" y="1150">避开自己的别的翼和别的楼、管道</text>
+<text class="nd" x="570" y="1168">互斥：随机优先级跑 8 轮，碰到先定的</text>
+<text class="nd" x="570" y="1186">就丢，最后一轮丢掉还没定的</text>
+<text class="nd" x="570" y="1204">写入：留下的进网格槽，一次 5 个</text>
+<text class="cd" x="570" y="1224">FacadeAttachCS → ResolveCS ×8 → WriteCS</text>
+<path class="ar" d="M245,1266 L245,1294"/>
+<path class="ar-h" d="M240,1293 L250,1293 L245,1302 Z"/>
+<path class="ar" d="M695,1266 L695,1294"/>
+<path class="ar-h" d="M690,1293 L700,1293 L695,1302 Z"/>
+<rect class="n-buf" x="40" y="1302" width="410" height="118" rx="8"/>
+<text class="nt" x="54" y="1326">槽缓冲（FFacadeGpu，渲染线程持有）</text>
+<text class="nd" x="54" y="1348">每个 bank 53 个槽，各一份实例行 + 计数器</text>
+<text class="nd" x="54" y="1366">37 个模块槽 + 16 个附属件网格槽</text>
+<text class="nd" x="54" y="1384">空槽不建缓冲</text>
+<rect class="n-cpu" x="470" y="1302" width="430" height="118" rx="8"/>
+<text class="nt" x="484" y="1326">⑦ 游戏线程：落地（LandSlot）</text>
+<text class="nd" x="484" y="1348">有模块的槽一个 UCSGpuInstancedMeshComponent</text>
+<text class="nd" x="484" y="1366">空槽的组件销毁；新写入落地前旧的一直画着</text>
+<text class="nd" x="484" y="1384">写回来差不多：组件留着缓冲和渲染状态</text>
+<path class="ar" d="M450,1361 L462,1361"/>
+<path class="ar-h" d="M461,1356 L461,1366 L470,1361 Z"/>
+<text class="pt" x="930" y="114">一面墙怎样切成格子（正面）</text>
+<rect class="box" x="930" y="130" width="430" height="380" rx="10"/>
+<rect class="cell-win" x="970" y="186" width="50" height="44" rx="0"/>
+<text class="cl" x="995.0" y="213.0" text-anchor="middle">窗</text>
+<rect class="cell-wall" x="1020" y="186" width="50" height="44" rx="0"/>
+<text class="cl" x="1045.0" y="213.0" text-anchor="middle">墙</text>
+<rect class="cell-win" x="1070" y="186" width="50" height="44" rx="0"/>
+<text class="cl" x="1095.0" y="213.0" text-anchor="middle">窗</text>
+<rect class="cell-win" x="1120" y="186" width="50" height="44" rx="0"/>
+<text class="cl" x="1145.0" y="213.0" text-anchor="middle">窗</text>
+<rect class="cell-wall" x="1170" y="186" width="50" height="44" rx="0"/>
+<text class="cl" x="1195.0" y="213.0" text-anchor="middle">墙</text>
+<rect class="cell-win" x="970" y="230" width="50" height="44" rx="0"/>
+<text class="cl" x="995.0" y="257.0" text-anchor="middle">窗</text>
+<rect class="cell-win" x="1020" y="230" width="50" height="44" rx="0"/>
+<text class="cl" x="1045.0" y="257.0" text-anchor="middle">窗</text>
+<rect class="cell-wall" x="1070" y="230" width="50" height="44" rx="0"/>
+<text class="cl" x="1095.0" y="257.0" text-anchor="middle">墙</text>
+<rect class="cell-win" x="1120" y="230" width="50" height="44" rx="0"/>
+<text class="cl" x="1145.0" y="257.0" text-anchor="middle">窗</text>
+<rect class="cell-win" x="1170" y="230" width="50" height="44" rx="0"/>
+<text class="cl" x="1195.0" y="257.0" text-anchor="middle">窗</text>
+<rect class="cell-wall" x="970" y="274" width="50" height="44" rx="0"/>
+<text class="cl" x="995.0" y="301.0" text-anchor="middle">墙</text>
+<rect class="cell-win" x="1020" y="274" width="50" height="44" rx="0"/>
+<text class="cl" x="1045.0" y="301.0" text-anchor="middle">窗</text>
+<rect class="cell-win" x="1070" y="274" width="50" height="44" rx="0"/>
+<text class="cl" x="1095.0" y="301.0" text-anchor="middle">窗</text>
+<rect class="cell-wall" x="1120" y="274" width="50" height="44" rx="0"/>
+<text class="cl" x="1145.0" y="301.0" text-anchor="middle">墙</text>
+<rect class="cell-win" x="1170" y="274" width="50" height="44" rx="0"/>
+<text class="cl" x="1195.0" y="301.0" text-anchor="middle">窗</text>
+<rect class="cell-win" x="970" y="318" width="50" height="54" rx="0"/>
+<text class="cl" x="995.0" y="350.0" text-anchor="middle">底窗</text>
+<rect class="cell-wall" x="1020" y="318" width="50" height="54" rx="0"/>
+<text class="cl" x="1045.0" y="350.0" text-anchor="middle">底墙</text>
+<rect class="cell-door" x="1070" y="318" width="50" height="54" rx="0"/>
+<text class="cl" x="1095.0" y="350.0" text-anchor="middle">门</text>
+<rect class="cell-win" x="1120" y="318" width="50" height="54" rx="0"/>
+<text class="cl" x="1145.0" y="350.0" text-anchor="middle">底窗</text>
+<rect class="cell-win" x="1170" y="318" width="50" height="54" rx="0"/>
+<text class="cl" x="1195.0" y="350.0" text-anchor="middle">底窗</text>
+<rect class="cell-corner" x="958" y="186" width="12" height="186" rx="0"/>
+<rect class="cell-corner" x="1220" y="186" width="12" height="186" rx="0"/>
+<rect class="cell-parapet" x="958" y="170" width="274" height="16" rx="0"/>
+<rect class="cell-plinth" x="958" y="372" width="274" height="12" rx="0"/>
+<rect class="cell-plat" x="948" y="384" width="294" height="9" rx="0"/>
+<rect class="cell-plat" x="1078" y="393" width="34" height="5" rx="0"/>
+<rect class="cell-plat" x="1078" y="398" width="34" height="5" rx="0"/>
+<rect class="cell-plat" x="1078" y="403" width="34" height="5" rx="0"/>
+<path class="ld" d="M1234,178.0 L1246,178.0"/>
+<text class="ll" x="1248" y="182.0">女儿墙</text>
+<path class="ld" d="M1234,210.0 L1246,210.0"/>
+<text class="ll" x="1248" y="214.0">转角柱</text>
+<path class="ld" d="M1234,258.0 L1246,258.0"/>
+<text class="ll" x="1248" y="262.0">窗 / 墙</text>
+<path class="ld" d="M1234,339.0 L1246,339.0"/>
+<text class="ll" x="1248" y="343.0">底层窗 / 墙</text>
+<path class="ld" d="M1234,378 L1246,378"/>
+<text class="ll" x="1248" y="382">底座</text>
+<path class="ld" d="M1234,398 L1246,398"/>
+<text class="ll" x="1248" y="402">平台 / 台阶</text>
+<text class="nd" x="948" y="430">一个开间一个线程，从下到上逐层，每层在这面墙上一格。</text>
+<text class="nd" x="948" y="450">挑窗还是墙按开窗率抽（正面、侧面、背面各有一个）；</text>
+<text class="nd" x="948" y="470">门在底层，按 DoorAt；屋顶或檐底在开间顶上，图里看不到。</text>
+<text class="nd" x="948" y="490">开间和层高是 kit 的，模块按格子拉伸。</text>
+<text class="pt" x="930" y="550">体量：开间网格上的几层（tier）</text>
+<rect class="box" x="930" y="566" width="430" height="208" rx="10"/>
+<rect class="mt0" x="952" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="963" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="974" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="985" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="996" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1007" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="952" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="963" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="974" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="985" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="996" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1007" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="952" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="963" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="974" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="985" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="996" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1007" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="952" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="963" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="974" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="985" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="996" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1007" y="633" width="11" height="11" rx="0"/>
+<text class="cl" x="985" y="664" text-anchor="middle">盒</text>
+<rect class="mt0" x="1054" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1065" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1076" y="600" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1087" y="600" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1098" y="600" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1109" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1054" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1065" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1076" y="611" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1087" y="611" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1098" y="611" width="11" height="11" rx="0"/>
+<rect class="mtx" x="1109" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1054" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1065" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1076" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1087" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1098" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1109" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1054" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1065" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1076" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1087" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1098" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1109" y="633" width="11" height="11" rx="0"/>
+<text class="cl" x="1087" y="664" text-anchor="middle">L 形</text>
+<rect class="mt0" x="1156" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1167" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1178" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1189" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1200" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1211" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1156" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1167" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1178" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1189" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1200" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1211" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1156" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1167" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1178" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1189" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1200" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1211" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1156" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1167" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1178" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1189" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1200" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1211" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1167" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1178" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1189" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1200" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1167" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1178" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1189" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1200" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1167" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1178" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1189" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1200" y="633" width="11" height="11" rx="0"/>
+<text class="cl" x="1189" y="664" text-anchor="middle">退台</text>
+<rect class="mt0" x="1258" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1269" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1280" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1291" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1302" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1313" y="600" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1258" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1269" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1280" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1291" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1302" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1313" y="611" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1258" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1269" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1280" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1291" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1302" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1313" y="622" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1258" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1269" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1280" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1291" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1302" y="633" width="11" height="11" rx="0"/>
+<rect class="mt0" x="1313" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1258" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1269" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1280" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1291" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1302" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1313" y="600" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1258" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1269" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1280" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1291" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1302" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1313" y="611" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1258" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1269" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1280" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1291" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1302" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1313" y="622" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1258" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1269" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1280" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1291" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1302" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1e" x="1313" y="633" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1258" y="644" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1269" y="644" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1280" y="644" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1291" y="644" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1302" y="644" width="11" height="11" rx="0"/>
+<rect class="mt1" x="1313" y="644" width="11" height="11" rx="0"/>
+<text class="cl" x="1291" y="674" text-anchor="middle">悬挑</text>
+<rect class="mt0" x="952" y="676" width="12" height="12" rx="0"/>
+<text class="nd" x="970" y="686">底层的 tier：留下的开间</text>
+<rect class="mt1" x="952" y="698" width="12" height="12" rx="0"/>
+<text class="nd" x="970" y="708">上面的 tier：退台只留一部分，悬挑比底座多出一排</text>
+<text class="nd" x="952" y="732">每个 tier 留一块开间矩形，至多 3 个 tier；整栋再挖掉</text>
+<text class="nd" x="952" y="750">至多两块（L / U / T）。属性场能让某面一定挑出或一定不挑。</text>
+<text class="pt" x="930" y="814">每个 bank 53 个槽</text>
+<rect class="box" x="930" y="830" width="430" height="166" rx="10"/>
+<text class="num" x="970" y="856" text-anchor="end">17</text>
+<text class="nd" x="982" y="856">基本模块：墙、窗、门、转角、女儿墙、屋顶、内转角、</text>
+<text class="nd" x="982" y="878">底层墙、底层窗、屋顶转角、女儿墙转角、檐底、柱、</text>
+<text class="nd" x="982" y="900">底座、底座转角、平台、台阶</text>
+<text class="num" x="970" y="922" text-anchor="end">16</text>
+<text class="nd" x="982" y="922">转角风格 4 种 × 4 件：转角、屋顶、女儿墙、底座</text>
+<text class="num" x="970" y="944" text-anchor="end">4</text>
+<text class="nd" x="982" y="944">管件：直管、弯头、三通、管卡</text>
+<text class="num" x="970" y="966" text-anchor="end">16</text>
+<text class="nd" x="982" y="966">附属件网格：空调、招牌…（按套件的附属件表）</text>
+<text class="ndb" x="982" y="990">前三项共 37 个模块槽（FacadeSlots）</text>
+<rect class="box" x="930" y="1022" width="430" height="124" rx="8"/>
+<text class="nt" x="944" y="1046">悬空体量（bAirborne）也走这里</text>
+<text class="nd" x="944" y="1068">C2 只定盒子放在哪；长什么样由立面画：</text>
+<text class="nd" x="944" y="1086">从套件第 AirStorey 层的层线起，层高一路一样；</text>
+<text class="nd" x="944" y="1104">没有底层、门、底座、平台；底面整块铺檐底。</text>
+<text class="nd" x="944" y="1122">风格照样按自己四面墙投票。</text>
+<rect class="box" x="930" y="1172" width="430" height="178" rx="8"/>
+<text class="nt" x="944" y="1196">风格怎样分 bank，什么时候重写</text>
+<text class="nd" x="944" y="1218">每栋楼沿四面墙每 4 m 采样属性场的楼风格，取票数</text>
+<text class="nd" x="944" y="1236">最多的那套 kit（没刷的格子算默认 kit，平票取小号）。</text>
+<text class="nd" x="944" y="1254">每套 kit 一个 bank、一组 53 个组件；投给别的 kit 的楼</text>
+<text class="nd" x="944" y="1272">在这个 bank 里是 0 层，墙上只会有一套 kit。</text>
+<text class="nd" x="944" y="1290">什么时候重写由调用方定：路网的 tile 看 GPU 指纹；</text>
+<text class="nd" x="944" y="1308">楼带比签名（楼、属性场格子、kit 表）；手放楼在改了自己</text>
+<text class="nd" x="944" y="1326">或脚下的属性场格子、台地、小路时重写。</text>
+<rect class="n-cpu" x="40" y="1441" width="26" height="16" rx="4"/>
+<text class="lg" x="74" y="1454">游戏线程</text>
+<rect class="n-gpu" x="170" y="1441" width="26" height="16" rx="4"/>
+<text class="lg" x="204" y="1454">GPU 计算 pass</text>
+<rect class="n-rb" x="398" y="1441" width="26" height="16" rx="4"/>
+<text class="lg" x="432" y="1454">回读</text>
+<rect class="n-buf" x="500" y="1441" width="26" height="16" rx="4"/>
+<text class="lg" x="534" y="1454">常驻的 GPU 缓冲</text>
+<rect class="n-data" x="714" y="1441" width="26" height="16" rx="4"/>
+<text class="lg" x="748" y="1454">输入的数据</text>
+<text class="foot" x="40" y="1484">源码：Source/CSRoadNet/Private/CSCityFacade.h（规则在开头）、CSCityFacade.cpp、CSCityFacadeAttach.cpp；Shaders/Private/CSRoad/CSCityFacade.usf。</text>
+</svg>

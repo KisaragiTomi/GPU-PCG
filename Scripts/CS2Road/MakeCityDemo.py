@@ -3,7 +3,7 @@
 
   UnrealEditor-Cmd.exe <project> -ExecutePythonScript=<this file> -unattended -RenderOffscreen
 
-The order LocalUpdateSystem_Plan.md lays down: two special buildings (ACSCityBuildingActor, convex
+The order CSRoadTiles.h lays down: two special buildings (ACSCityBuildingActor, convex
 outlines pushed up) are placed first and reserve their plots; an ACSCityAlleyRegion lays its alleys
 out around them (Generate), once; a Medium Road avenue then runs across the alleys, which are cut
 back under it and join it; the network fills the plots along every road with batch buildings. The

@@ -1,0 +1,173 @@
+// The ground's inputs kept on the GPU (CityEditGpu G2; CSCityGroundResident.h): a tile's slice of one kind's set packed into the rows the
+// ground's passes read (CSCityGroundQuery.ush's GroundSurfaces, GroundBorders, GroundLots, GroundTerraceEdges, GroundPaths, as
+// CSCityGround_Inputs lays them out on the CPU), a thread an entry. The values are moved as bits, never worked on: what moves with the tile
+// (x and y relative to its middle) was worked out in double and rounded on the CPU, a value for each column and each row of tiles the element
+// reaches, so the rows are bit for bit those the CPU would pack.
+
+#include "/Engine/Public/Platform.ush"
+
+// As CSCity::EGroundInput.
+#define INPUT_SURFACES 0u
+#define INPUT_BORDERS 1u
+#define INPUT_LOTS 2u
+#define INPUT_TERRACE_EDGES 3u
+#define INPUT_PATHS 4u
+
+// Each entry its own parameters (the C++ sets GROUND_RESIDENT_PATCH for a set's update: 1 the records and values, 2 the index).
+#if !GROUND_RESIDENT_PATCH
+
+// A record an element (1 + its constants, uint4s): its header (the first column and row of tiles it reaches, as int; where its columns' values
+// start, where its rows', both absolute), then its constants, then the columns' and rows' values (x or y relative to the middle of that column or
+// row of tiles, a float each of its points, as bits); a segment's rows a column after them (CityEditGpu wave 6 G6, the index pass's: never
+// moved here). Each owner's elements in a block of their own (CityEditGpu G3, wave 6 G6).
+StructuredBuffer<uint4> InputData;
+StructuredBuffer<uint> InputEntries;     // the index: where each element's record is, the elements of each tile in the order the CPU's gathering
+                                         // took them (CityEditGpu G3: an offset, no longer the element's number times its stride)
+RWStructuredBuffer<uint4> InputOut;      // the rows, as float bits
+int4 InputTile;                          // the tile's key xy (ground tiles), 0, 0
+uint InputFirst;                         // its slice of the index
+uint InputCount;
+uint InputKind;
+
+[numthreads(64, 1, 1)]
+void GroundResidentPackCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= InputCount) return;
+	const uint Record = InputEntries[InputFirst + I];
+	const uint4 Head = InputData[Record];
+	const uint4 C0 = InputData[Record + 1u];
+	const uint4 Col = InputData[Head.z + uint(InputTile.x - asint(Head.x))];
+	const uint4 Row = InputData[Head.w + uint(InputTile.y - asint(Head.y))];
+	if (InputKind == INPUT_SURFACES)
+	{
+		// A quad: each corner's x, y relative to the tile's middle, its height, 0.
+		InputOut[I * 4u] = uint4(Col.x, Row.x, C0.x, 0u);
+		InputOut[I * 4u + 1u] = uint4(Col.y, Row.y, C0.y, 0u);
+		InputOut[I * 4u + 2u] = uint4(Col.z, Row.z, C0.z, 0u);
+		InputOut[I * 4u + 3u] = uint4(Col.w, Row.w, C0.w, 0u);
+		return;
+	}
+	if (InputKind == INPUT_BORDERS)
+	{
+		// A piece of outer edge: its ends, as the quads' corners.
+		InputOut[I * 2u] = uint4(Col.x, Row.x, C0.x, 0u);
+		InputOut[I * 2u + 1u] = uint4(Col.y, Row.y, C0.y, 0u);
+		return;
+	}
+	if (InputKind == INPUT_LOTS)
+	{
+		// A plot: its middle, its front's way; its half width and half depth.
+		InputOut[I * 2u] = uint4(Col.x, Row.x, C0.x, C0.y);
+		InputOut[I * 2u + 1u] = uint4(C0.z, C0.w, 0u, 0u);
+		return;
+	}
+	if (InputKind == INPUT_TERRACE_EDGES)
+	{
+		// An edge: its ends; the ways of the edges before and after it; the tops either side of it.
+		InputOut[I * 3u] = uint4(Col.x, Row.x, Col.y, Row.y);
+		InputOut[I * 3u + 1u] = C0;
+		InputOut[I * 3u + 2u] = InputData[Record + 2u];
+		return;
+	}
+	// A piece of path: its ends; its half width.
+	InputOut[I * 2u] = uint4(Col.x, Row.x, Col.y, Row.y);
+	InputOut[I * 2u + 1u] = C0;
+}
+
+#elif GROUND_RESIDENT_PATCH == 1
+
+// A set kept by owner (CityEditGpu G3, wave 6 G6; CSCityGroundResident.h): what an update changed of its records and values, written where it
+// goes, a thread a word. Only places no copy of the set still held reads are written (an owner's new block).
+StructuredBuffer<uint> PatchOffsets;
+StructuredBuffer<uint4> PatchValues;
+RWStructuredBuffer<uint4> PatchData;
+uint PatchCount;
+
+[numthreads(64, 1, 1)]
+void GroundResidentPatchCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x >= PatchCount) return;
+	PatchData[PatchOffsets[DispatchThreadId.x]] = PatchValues[DispatchThreadId.x];
+}
+
+#else
+
+// CityEditGpu wave 6 G6: a set's index written by the GPU (CSCityGroundResident.h): a thread group a work item, an owner's share of a tile the
+// update touched. Its elements are looked at in their order 64 at a time: each thread whether its element reaches the tile (count), the group's
+// sum of those before it (prefix), and its record's offset written there in the tile's run (scatter). An owner's block starts with its elements'
+// descriptors, a uint4 each: its record, how many columns and rows of tiles its values cover from the record's first column and row, and its
+// flags (INDEX_SEGMENT: within its columns, only the rows given a column after its rows' values reach it: an outline edge's, by the CPU's test of
+// its segment against each tile's box). The CPU gave each work item its place in the run and how many it takes (the owners of a tile in the
+// order of their keys), so the tile's entries come out in the order the CPU's gathering takes them.
+StructuredBuffer<uint4> IndexData;
+StructuredBuffer<uint4> IndexWork;       // 2 a work item: (the owner's block, how many elements it has, where in the index its entries go, how many),
+                                         // (the tile's key x, y as int, 0, 0)
+RWStructuredBuffer<uint> IndexEntries;
+uint IndexWorkCount;
+uint IndexGroupsX;                       // groups a row of the dispatch
+
+#define INDEX_THREADS 64u
+#define INDEX_SEGMENT 1u
+// How many times 64 elements an owner is looked at, at the most (an owner of more is cut off there: the CPU never makes one; the run is then
+// short of entries, which City.GroundTileIndexGpu would show).
+#define INDEX_MAX_ROUNDS 16384u
+
+groupshared uint GsIndexIn[INDEX_THREADS];
+groupshared uint GsIndexWritten;
+
+// Whether the element a descriptor tells of reaches the tile Key.
+bool IndexReaches(uint4 Desc, int2 Key)
+{
+	const uint4 Head = IndexData[Desc.x];
+	const int X = Key.x - asint(Head.x);
+	const int Y = Key.y - asint(Head.y);
+	if (X < 0 || Y < 0 || uint(X) >= Desc.y || uint(Y) >= Desc.z) return false;
+	if ((Desc.w & INDEX_SEGMENT) == 0u) return true;
+	// A segment's rows in that column: the first and the last (as int).
+	const uint4 Rows = IndexData[Head.w + Desc.z + uint(X)];
+	return Key.y >= asint(Rows.x) && Key.y <= asint(Rows.y);
+}
+
+[numthreads(64, 1, 1)]
+void GroundResidentIndexCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	// The same for the whole group.
+	const uint W = GroupId.y * IndexGroupsX + GroupId.x;
+	if (W >= IndexWorkCount) return;
+	const uint4 Work = IndexWork[W * 2u];
+	const int2 Key = asint(IndexWork[W * 2u + 1u].xy);
+	const uint Rounds = min((Work.y + INDEX_THREADS - 1u) / INDEX_THREADS, INDEX_MAX_ROUNDS);
+	if (Thread == 0u) GsIndexWritten = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	[loop] for (uint Round = 0u; Round < Rounds; Round++)
+	{
+		const uint I = Round * INDEX_THREADS + Thread;
+		uint Record = 0u;
+		bool bIn = false;
+		if (I < Work.y)
+		{
+			const uint4 Desc = IndexData[Work.x + I];
+			Record = Desc.x;
+			bIn = IndexReaches(Desc, Key);
+		}
+		GsIndexIn[Thread] = bIn ? 1u : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		uint Before = 0u;
+		uint Total = 0u;
+		for (uint T = 0u; T < INDEX_THREADS; T++)
+		{
+			const uint In = GsIndexIn[T];
+			Before += T < Thread ? In : 0u;
+			Total += In;
+		}
+		const uint At = GsIndexWritten + Before;
+		// Never past the run the CPU gave (a count that disagreed is the test's to find).
+		if (bIn && At < Work.w) IndexEntries[Work.z + At] = Record;
+		GroupMemoryBarrierWithGroupSync();
+		if (Thread == 0u) GsIndexWritten += Total;
+		GroupMemoryBarrierWithGroupSync();
+	}
+}
+
+#endif

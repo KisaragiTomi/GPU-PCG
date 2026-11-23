@@ -170,7 +170,7 @@ struct COMPUTESHADERGENERATOR_API FCSWallVineSettings
 };
 
 /**
- * **墙的基类** —— 「房子变成墙」第 4 步（2026-09-22「统一房子和墙的逻辑」），计划见 `Docs/TinyGlade/Plan_Wall.md`。
+ * **墙的基类** —— 「房子变成墙」第 4 步（2026-09-22「统一房子和墙的逻辑」），计划见 `Docs/TinyGlade/index.md`。
  *
  * TG 里实体只有墙，"建筑"是"围合的墙 + 屋顶"。这一层是两种墙共同的部分：
  *
@@ -216,7 +216,7 @@ protected:
 	 * 且 `bVineBaseMeshReady` 为假（调用方据此早退）。
 	 *
 	 * `Budget` 在快照就绪之后才调（那时组件一定在）：给出三个调色板的常驻记录容量与交接包围盒（组件空间）。
-	 * ⚠️ 容量必须是配置量的台阶函数（`CSShaperSteps::ReserveCount`），包围盒必须量化 + 只涨不缩 —— 两者都是"值连续变 ⇒
+	 * ⚠️ 容量必须是配置量的台阶函数（`UCSMesh::ReserveCount`），包围盒必须量化 + 只涨不缩 —— 两者都是"值连续变 ⇒
 	 * 资源每帧重来"那一类阻塞的解法，理由见房子 `EnsureVineComponents` 原来的注释（现在在各家的 `Budget` 里）。
 	 */
 	CSShaperSteps::EHandoverResult EnsureVineRig(const FCSWallVineSettings& V,

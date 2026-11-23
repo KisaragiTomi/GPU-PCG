@@ -1,6 +1,7 @@
 #include "CSRoadSplineActor.h"
 
 #include "CSRoadNetworkActor.h"
+#include "CSRoadSplineVisualization.h"
 
 void UCSRoadSplineMetadata::InsertPoint(int32 Index, float t, bool bClosedLoop)
 {
@@ -77,6 +78,10 @@ UCSRoadSplineComponent::UCSRoadSplineComponent(const FObjectInitializer& ObjectI
 	: Super(ObjectInitializer)
 {
 	RoadMetadata = CreateDefaultSubobject<UCSRoadSplineMetadata>(TEXT("RoadMetadata"));
+	bWantsOnUpdateTransform = true;
+#if WITH_EDITORONLY_DATA
+	bAlwaysAllowTranslucentSelect = true;
+#endif
 }
 
 USplineMetadata* UCSRoadSplineComponent::GetSplinePointsMetadata()
@@ -92,6 +97,10 @@ const USplineMetadata* UCSRoadSplineComponent::GetSplinePointsMetadata() const
 void UCSRoadSplineComponent::UpdateSpline()
 {
 	Super::UpdateSpline();
+#if WITH_EDITOR
+	// Snap spheres remain visible even when the optional centre curve is hidden.
+	MarkRenderStateDirty();
+#endif
 	if (!IsTemplate()) NotifyNetwork();
 }
 
@@ -101,11 +110,57 @@ void UCSRoadSplineComponent::PostLoad()
 	if (RoadMetadata) RoadMetadata->Fixup(GetNumberOfSplinePoints(), this);
 }
 
+void UCSRoadSplineComponent::OnRegister()
+{
+	Super::OnRegister();
+	if (!IsTemplate()) NotifyNetwork();
+}
+
+void UCSRoadSplineComponent::PostRename(UObject* OldOuter, const FName OldName)
+{
+	Super::PostRename(OldOuter, OldName);
+	if (IsRegistered() && !IsTemplate()) NotifyNetwork();
+}
+
+void UCSRoadSplineComponent::OnUnregister()
+{
+	ForgetNetwork();
+	Super::OnUnregister();
+}
+
+void UCSRoadSplineComponent::OnUpdateTransform(EUpdateTransformFlags UpdateTransformFlags, ETeleportType Teleport)
+{
+	Super::OnUpdateTransform(UpdateTransformFlags, Teleport);
+	if (IsRegistered() && !IsTemplate()) NotifyNetwork();
+}
+
+void UCSRoadSplineComponent::OnAttachmentChanged()
+{
+	Super::OnAttachmentChanged();
+	if (IsRegistered() && !IsTemplate()) NotifyNetwork();
+}
+
 #if WITH_EDITOR
+FPrimitiveSceneProxy* UCSRoadSplineComponent::CreateSceneProxy()
+{
+	return CSRoadSplineUI::CreateSceneProxy(this);
+}
+
+void UCSRoadSplineComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials) const
+{
+	CSRoadSplineUI::GetUsedMaterials(OutMaterials);
+}
+
+FBoxSphereBounds UCSRoadSplineComponent::CalcBounds(const FTransform& LocalToWorld) const
+{
+	return CSRoadSplineUI::CalcBounds(this, LocalToWorld);
+}
+
 void UCSRoadSplineComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
 	if (RoadMetadata) RoadMetadata->Fixup(GetNumberOfSplinePoints(), this);
+	MarkRenderStateDirty();
 	NotifyNetwork();
 }
 
@@ -123,8 +178,20 @@ ACSRoadNetworkActor* UCSRoadSplineComponent::FindNetwork() const
 
 void UCSRoadSplineComponent::NotifyNetwork() const
 {
+	if (IsTemplate()) return;
 	Revision++;
-	if (ACSRoadNetworkActor* Network = FindNetwork()) Network->RequestRebuild();
+	ACSRoadNetworkActor* Network = FindNetwork();
+	if (ACSRoadNetworkActor* Before = NotifiedNetwork.Get()) if (Before != Network) Before->SplineChanged(this, true);
+	NotifiedNetwork = Network;
+	if (Network) Network->SplineChanged(this);
+}
+
+void UCSRoadSplineComponent::ForgetNetwork() const
+{
+	ACSRoadNetworkActor* Network = FindNetwork();
+	if (ACSRoadNetworkActor* Before = NotifiedNetwork.Get()) if (Before != Network) Before->SplineChanged(this, true);
+	if (Network) Network->SplineChanged(this, true);
+	NotifiedNetwork.Reset();
 }
 
 TArray<FString> UCSRoadSplineComponent::GetRoadPrefabOptions() const
@@ -149,8 +216,14 @@ void ACSRoadSplineActor::OnConstruction(const FTransform& Transform)
 
 void ACSRoadSplineActor::Destroyed()
 {
-	if (Spline) Spline->NotifyNetwork();
+	if (Spline) Spline->ForgetNetwork();
 	Super::Destroyed();
+}
+
+void ACSRoadSplineActor::PostRename(UObject* OldOuter, const FName OldName)
+{
+	Super::PostRename(OldOuter, OldName);
+	if (Spline) Spline->NotifyNetwork();
 }
 
 #if WITH_EDITOR

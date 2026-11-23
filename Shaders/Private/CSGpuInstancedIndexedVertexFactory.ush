@@ -3,7 +3,7 @@
 //
 // 引擎 /Engine/Private/LocalVertexFactory.ush 的打补丁副本，FCSGpuInstancedIndexedVertexFactory 用。
 // 改动只有标着 [PCGPlugins] 的几处：实例属性经剔除 pass 压出来的**可见源行号**直接从源实例行里取
-// （InstanceCullingOptimization.md §5），其余逐字与引擎相同。
+// （CSGpuInstancedMeshComponent.h），其余逐字与引擎相同。
 //
 // SourceEngineVersion: 5.7.4
 // SourceSHA1: 8491328766920feb59f1f37c8f4376f2ea82409c

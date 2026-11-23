@@ -1,0 +1,92 @@
+// What the city's plot passes share (CSCityLots.usf, CSCityAirLots.usf): the terms their fingerprints sum, and the field's facade cells as
+// a tile's fingerprint reads them. Sums only, so that the order the threads add in never shows.
+#pragma once
+
+// As ACSCityFieldActor::CellCm.
+#define LOTS_FIELD_CELL 400.0
+// What a term is of.
+#define LOTS_SALT_ROAD 1u
+#define LOTS_SALT_RESERVED 2u
+#define LOTS_SALT_PIECE 3u
+#define LOTS_SALT_CELL 4u
+#define LOTS_SALT_SEED 5u
+#define LOTS_SALT_ID 6u
+#define LOTS_SALT_AIR 7u
+
+// As CSCityGroundFingerprint.usf.
+uint LotsHash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+uint2 LotsMix(uint2 H, uint V)
+{
+	return uint2(LotsHash(H.x ^ V) + 0x9E3779B9u, LotsHash((H.y + V) * 0x85EBCA6Bu) ^ 0xC2B2AE35u);
+}
+
+uint2 LotsStart(uint Salt)
+{
+	return LotsMix(uint2(0x243F6A88u, 0x13198A2Eu), Salt);
+}
+
+uint2 LotsMix4(uint2 H, uint4 V)
+{
+	return LotsMix(LotsMix(LotsMix(LotsMix(H, V.x), V.y), V.z), V.w);
+}
+
+// The field's copy (CSCityGpuWrite.h), as CSCityGroundFingerprint.usf reads it: a pass that reads it defines LOTS_FIELD_READS to 1 first.
+#if LOTS_FIELD_READS
+
+StructuredBuffer<uint> LotsFieldTable;
+StructuredBuffer<uint> LotsFieldPages;
+StructuredBuffer<uint> LotsFieldStyles;
+int4 LotsFieldBox;
+uint LotsFieldOn;
+uint LotsFieldStylesOn;
+int2 LotsOriginFieldCell;                      // the frame's origin in field cells
+
+int LotsFieldIndex(int X, int Y)
+{
+	if (LotsFieldOn == 0u) return -1;
+	const int PageX = (X >> 4) - LotsFieldBox.x;
+	const int PageY = (Y >> 4) - LotsFieldBox.y;
+	if (PageX < 0 || PageY < 0 || PageX >= LotsFieldBox.z || PageY >= LotsFieldBox.w) return -1;
+	const uint Entry = LotsFieldTable[uint(PageY * LotsFieldBox.z + PageX)];
+	if (Entry == 0u) return -1;
+	return int((Entry - 1u) * 256u + uint((Y & 15) * 16 + (X & 15)));
+}
+
+uint LotsFieldByte(StructuredBuffer<uint> Bytes, int Index)
+{
+	return (Bytes[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
+}
+
+// The facade cells (overhang, corner, building style) a building over the box Min..Max (frame cm) may read: its box and a cell round it (what
+// HashBox took), each set cell a term.
+uint2 LotsFieldTerms(float2 Min, float2 Max)
+{
+	uint2 Field = uint2(0u, 0u);
+	if (LotsFieldOn == 0u) return Field;
+	const int2 First = LotsOriginFieldCell + int2(floor((Min - LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	const int2 Last = LotsOriginFieldCell + int2(floor((Max + LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++)
+		{
+			const int Index = LotsFieldIndex(X, Y);
+			if (Index < 0) continue;
+			const uint Bits = LotsFieldByte(LotsFieldPages, Index) & 0x1Fu;
+			const uint Style = LotsFieldStylesOn != 0u ? LotsFieldByte(LotsFieldStyles, Index) : 0u;
+			if ((Bits | Style) == 0u) continue;
+			Field += LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_CELL), uint(X)), uint(Y)), Bits | (Style << 8u));
+		}
+	}
+	return Field;
+}
+
+#endif

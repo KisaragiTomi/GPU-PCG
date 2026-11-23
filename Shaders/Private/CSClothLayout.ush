@@ -1,4 +1,4 @@
-// GPU 布料的 C++ 与 .usf 共用布局常量（CSClothSim.usf ↔ CSClothSim*.cpp，计划见 Docs/GpuClothSim_Plan.md）。
+// GPU 布料的 C++ 与 .usf 共用布局常量（CSClothSim.usf ↔ CSClothSim*.cpp，计划见 CSClothSim.h）。
 //
 // 规矩同 CSGpuSharedLayout.ush：只许有 #define 与注释，字面量不带类型后缀；着色器按
 // "/Plugin/PCGPlugins/Shaders/Private/CSClothLayout.ush" include，C++ 按 "CSClothLayout.ush"（Build.cs 把本目录加进了 include 路径）。
@@ -12,8 +12,12 @@
 
 // 法线定点累加器的比例：单位长度 = CS_CLOTH_FIXED_SCALE 个计数（float 原子加平台性不一，所以用 int 累加）。
 // 每个角贡献「单位面法线 × 内角」，分量 ≤ π；int32 的上限 2^31 / 2^14 = 131072，所以一个粒子挂上万个三角也不溢出。
-// 约束本身不走累加器：上过色的 Gauss-Seidel 直接改写位置（见 CSClothSim.usf 的 SolveColorCS）。
+// 默认的上色 Gauss-Seidel 不走累加器，直接改写位置（见 CSClothSim.usf 的 SolveColorCS）。
 #define CS_CLOTH_FIXED_SCALE 16384
+
+// Jacobi 位移累加器的比例：1 cm = 2^20 个计数（分辨率约 1e-6 cm）。一个粒子挂十几条约束、每条每端的修正被
+// MaxCorrection（≤ 100 cm）截断，和 ≤ 2048 cm 时 int32 不溢出。
+#define CS_CLOTH_DELTA_FIXED_SCALE 1048576
 
 // 粒子钉组号的"自由"值。钉住的粒子 InvMass = 0，按所在钉组的变换做运动学跟随。
 #define CS_CLOTH_FREE_PARTICLE 0xFFFFFFFF
@@ -22,6 +26,10 @@
 #define CS_CLOTH_CONSTRAINT_STRETCH 0
 #define CS_CLOTH_CONSTRAINT_BEND    1
 #define CS_CLOTH_CONSTRAINT_TETHER  2
+// 胶：把切成两截的条带在切口上粘住（绳长 0），放开后到这一条带的断开时刻就不再起作用。
+// 它的 RestLength 位存的不是长度，是断开时刻在 [GlueBreakMin, GlueBreakMax] 里的比例 [0, 1)；负数 = 闭合的圈上先断的
+// 那条切口，在 GlueRingOpenTime 断。
+#define CS_CLOTH_CONSTRAINT_GLUE    3
 
 // 每个碰撞体 4 个 float4：[0..1] 上一帧的形状、[2..3] 本帧的形状，substep 之间线性插值。
 // 一个形状两个 float4：球 = (球心, 半径)(_, _, _, 类型)；胶囊 = (端点 A, 半径)(端点 B, 类型)；
@@ -37,8 +45,17 @@
 // 状态 buffer 的 uint 数：[0] = 本帧写回时遇到的非有限粒子数（这些角点不写回，保留上一帧的值），其余保留。
 #define CS_CLOTH_STATUS_UINTS 4
 
-// 带锚点的布（AnimationFallSplit 的移植，Docs/HoudiniFallSplit_Port.md）一帧所处的阶段：
+// 带锚点的布（AnimationFallSplit 的移植，CSClothBandSplit.h）一帧所处的阶段：
 // 放开前粒子硬跟着锚点走；放开那一帧的第一个 substep 给初速度；之后是按曲线变化的软绳 + 场。
 #define CS_CLOTH_RELEASE_FOLLOW 0
 #define CS_CLOTH_RELEASE_KICK   1
 #define CS_CLOTH_RELEASE_FREE   2
+
+// 收回段先拽条带的哪一端（ECSClothReturnTowEnd 的值，C++ 与 shader 同一份）：旋流上游的那端 / 外端 / 另一端（切口）。
+#define CS_CLOTH_TOW_SWIRL_UPSTREAM 0
+#define CS_CLOTH_TOW_OUTER          1
+#define CS_CLOTH_TOW_CUT            2
+
+// 每一块收回进度的形状（ECSClothReturnEase 的值）：smoothstep / 1 − (1 − x)³。
+#define CS_CLOTH_EASE_SMOOTHSTEP    0
+#define CS_CLOTH_EASE_OUT           1

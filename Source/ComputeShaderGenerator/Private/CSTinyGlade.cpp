@@ -2,7 +2,6 @@
 
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuMeshTypes.h"
-#include "CSGroundShaperSteps.h"   // ReserveCount —— 容量台阶与房体 / 柱原来那两份同一个口径
 #include "CSMesh.h"
 #include "CSMeshOps.h"
 #include "CSMeshRenderComponent.h"
@@ -13,8 +12,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogTinyGlade, Log, All);
 
 ACSTinyGlade::ACSTinyGlade()
 {
-	PrimaryActorTick.bCanEverTick = false;
-
+	// 父类可 tick、平时关着：标脏或有槽等着冻结时才开（ACSGpuMeshActor）。
 	USceneComponent* Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	SetRootComponent(Root);
 
@@ -79,6 +77,8 @@ void ACSTinyGlade::BindMeshSlotMaterials(UCSMeshRenderComponent* Component, UCSM
 	if (Mesh && (bDrawChanged || bSlotsChanged)) Mesh->NotifyMaterialsChanged();
 	// 没有网格就没有广播可发，而组件代理在构造时就把材质抄走了 —— 光写属性看不出变化。
 	else if (bDrawChanged) Component->MarkRenderStateDirty();
+	// 冻结态画的是烘焙结果：它不听网格的广播（GPU 网格已经还掉），材质直接换到它身上。
+	if (Component->IsFrozen()) Component->SetFrozenMaterials(Materials);
 }
 
 UCSMesh* ACSTinyGlade::EnsureSlotMesh(UCSMeshRenderComponent* Component, TObjectPtr<UCSMesh>& Mesh)
@@ -92,6 +92,17 @@ bool ACSTinyGlade::IsSlotMeshLive(const UCSMesh* Mesh)
 {
 	const FCSMeshResident* Resident = Mesh ? Mesh->GetResidentPtr() : nullptr;
 	return Resident && Resident->IsAllocated();
+}
+
+bool ACSTinyGlade::RunUpdate()
+{
+	ReevaluateSite();
+	return true;
+}
+
+void ACSTinyGlade::GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const
+{
+	if (TinyGladeMeshComponent) OutComponents.Add(TinyGladeMeshComponent);
 }
 
 void ACSTinyGlade::SubmitMeshSlotAsync(UCSMeshRenderComponent* Component, TObjectPtr<UCSMesh>& Mesh, FCSMeshSlotState& Slot,
@@ -123,7 +134,7 @@ void ACSTinyGlade::SubmitMeshSlotAsync(UCSMeshRenderComponent* Component, TObjec
 	// 两条同步扩容都带早退，稳态下一次 enqueue 都没有；且必须在异步编辑**之前** ——
 	// 在途时发起的同步路径虽然 FIFO 有序、结果正确，但会一直阻塞到两者都跑完，
 	// 等于把省下的 flush 又还回去。
-	// 按 CSShaperSteps::ReserveCount 预留而不是按精确数要：拖尺寸时顶点数是 FootprintSize 的连续函数，
+	// 按 UCSMesh::ReserveCount 预留而不是按精确数要：拖尺寸时顶点数是 FootprintSize 的连续函数，
 	// 精确要就等于每一帧重新分配 + 拷贝一整份网格（EnsureCapacitySync 只涨不缩，但"涨"本身
 	// 就是一次阻塞刷新）。多要的容量不画任何东西 —— 画多少由计数器决定，这正是这套 GPU 网格
 	// 的设计前提。
@@ -133,7 +144,7 @@ void ACSTinyGlade::SubmitMeshSlotAsync(UCSMeshRenderComponent* Component, TObjec
 	// 取整，无条件要 `ReserveCount(精确数)` 会在精确数越过"现容量 / 1.5"时就重分配，留出的 50% 余量只剩一半可用。
 	if (Target->GetVertexCapacity() < int32(Payload.VertexCount) || Target->GetIndexCapacity() < int32(Payload.IndexCount))
 	{
-		Target->EnsureCapacitySync(CSShaperSteps::ReserveCount(Payload.VertexCount), CSShaperSteps::ReserveCount(Payload.IndexCount));
+		Target->EnsureCapacitySync(UCSMesh::ReserveCount(Payload.VertexCount), UCSMesh::ReserveCount(Payload.IndexCount));
 	}
 	if (bSort) Target->EnsureIndirectDrawCapacitySync(NumSlots);
 	Component->SetGpuMesh(Target);
@@ -172,10 +183,20 @@ void ACSTinyGlade::SubmitMeshSlotAsync(UCSMeshRenderComponent* Component, TObjec
 		UCSMeshOps::CopyFromMeshSnapshot(Target, *Snapshot);
 		if (bSort) UCSMeshOps::BuildMaterialSections(Target);
 	}
+	// 刚写了一份 GPU 网格：开着冻结的话，得有人 tick 才冻结得了。
+	WakeForFreeze();
 }
 
-bool ACSTinyGlade::ApplyMeshSlotPlacement(UCSMesh* Mesh, FCSMeshSlotState& Slot, const FTransform& NewWorld, TFunction<void()> OnSettled)
+bool ACSTinyGlade::ApplyMeshSlotPlacement(UCSMeshRenderComponent* Component, UCSMesh* Mesh, FCSMeshSlotState& Slot, const FTransform& NewWorld, TFunction<void()> OnSettled)
 {
+	// 冻结态：GPU 网格已经还掉，没有顶点可搬。组件画着的烘焙结果烘在写入时的世界空间里，把它整体挪过去，当场到位。
+	if (Component && Component->IsFrozen())
+	{
+		const FTransform FrozenDelta = Slot.BuiltAt.Inverse() * NewWorld;
+		if (!FrozenDelta.Equals(FTransform::Identity, 1.0e-4)) Component->MoveFrozen(FrozenDelta);
+		Slot.BuiltAt = NewWorld;
+		return true;
+	}
 	if (!Mesh) return false;
 
 	// 常驻流是世界空间、渲染组件用绝对变换 ⇒ SetActorLocation 不会带动已生成的几何，
@@ -198,6 +219,7 @@ bool ACSTinyGlade::ApplyMeshSlotPlacement(UCSMesh* Mesh, FCSMeshSlotState& Slot,
 	if (!bAccepted) return false;
 
 	Slot.BuiltAt = NewWorld;
+	WakeForFreeze();
 	return true;
 }
 
@@ -279,6 +301,8 @@ void ACSTinyGlade::OnConstruction(const FTransform& Transform)
 	// AActor::PostEditChangeProperty / PostEditMove 里重跑构造脚本）。原生类的逐帧拖动**不**重跑
 	// （AActor::bRunConstructionScriptOnDrag 默认关），那条由派生类自己的 PostEditMove 兜。
 	ReevaluateSite();
+	// 冻结开关刚打开时没有任何写入来叫醒：这里补一次。
+	WakeForFreeze();
 }
 
 void ACSTinyGlade::EndPlay(const EEndPlayReason::Type EndPlayReason)

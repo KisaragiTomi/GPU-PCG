@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Night City facade kits for the GPU facade generation (CSCityFacadeKit.h) and a level to look at them, in the Night
-City content folder (NightCity_BuildingKit.md section 4.4):
+City content folder (the kit's measured modules: CSCityFacadeKit.h's rulings, originally NightCity_BuildingKit.md section 4.4):
 
   /Game/BuildingGenerator/Cyberpunk2077/Tests/FacadeKit/DA_FacadeKit_CharterHillA   wbr_cha_building_a parts
   /Game/BuildingGenerator/Cyberpunk2077/Tests/FacadeKit/DA_FacadeKit_CharterHillB   wbr_cha_building_b walls and cornice

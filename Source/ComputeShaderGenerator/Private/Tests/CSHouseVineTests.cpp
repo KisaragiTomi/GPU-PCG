@@ -4,7 +4,6 @@
 
 #include "CSGpuMeshTypes.h"
 #include "CSGroundActor.h"      // (18) 脚下有没有地面
-#include "CSGroundShaperSteps.h"  // (17) CSShaperSteps::CapacityStep —— 管子容量的台阶
 #include "CSHouseActor.h"
 #include "CSHouseProfile.h"
 #include "CSHouseVine.h"
@@ -446,7 +445,7 @@ bool FCSHouseVineRootEscapesHolesTest::RunTest(const FString& Parameters)
 	//     倾角镜像（一次折 131.8° 的"折断"式急拐），藤不再靠在 20 cm 窄道里来回弹跳攒段数。
 	//     下面那条"平均爬到多高"是配套的判据 —— 段数掉了 6.5 个百分点，而**高度不掉**
 	//     （288 vs 无洞对照 288），所以掉的是"皱"不是"覆盖"。改动与标定表见
-	//     `Docs/TinyGlade/Vine_ObstacleTurning.md` 与 `FParams::MaxTurn`。
+	//     `Docs/TinyGlade/index.md` 与 `FParams::MaxTurn`。
 	//   · 第一档的同一场景在解析上**不可能**超过 13% —— 它的规则是"藤脚在洞里就整根不长"，
 	//     而自由墙脚只有 13%。所以 0.45 既在实测之下有余量，又远在第一档之上，不会两头都松。
 	const float Kept = float(Holed.Branch.Num()) / FMath::Max(float(Clear.Branch.Num()), 1.0f);
@@ -652,7 +651,7 @@ bool FCSHouseVineCapacityBoundTest::RunTest(const FString& Parameters)
 	const double Perimeter = 2.0 * (FootprintX + FootprintY);
 	const int32 MaxStrands = FMath::CeilToInt(Perimeter / FMath::Max(Params.StrandSpacing, 20.0f)) + 4;
 	// 解析上限（未量化）。`ACSHouseActor::EnsureVineComponents` 再把它过一遍
-	// `CSShaperSteps::ReserveCount`（×1.5 对齐 4096）才交给 ReserveCapacity —— 那一步是为了
+	// `UCSMesh::ReserveCount`（×1.5 对齐 4096）才交给 ReserveCapacity —— 那一步是为了
 	// **拖尺寸时不重新分配**（上限是周长的连续函数），与这里要钉的"上限真的是上限"是两回事。
 	const int32 Bound = MaxStrands * FMath::Clamp(Params.MaxSegments, 1, 128);
 
@@ -962,7 +961,7 @@ bool FCSHouseVineNoVineWhenAirborneTest::RunTest(const FString& Parameters)
 //
 // 反编译对照：TG 的 `ivy_grower` 里一次镜像/归零都没有，方向来自
 // `IvyDirectionProposer::get_direction`（位置的连续函数，两层 FastNoise / 2.8 m 波长 /
-// 0.21 m 步长）。详见 `Docs/TinyGlade/Vine_ObstacleTurning.md`。
+// 0.21 m 步长）。详见 `Docs/TinyGlade/index.md`。
 // -----------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
@@ -1068,7 +1067,7 @@ bool FCSHouseVineTurnRateTest::RunTest(const FString& Parameters)
 	// ⓐ **反向门**：把预算放到 2 × MaxLean 以上（= 旧代码那句镜像的全部权限），同一场景
 	//    量出来的折角必须**超过**默认上界。破了它就说明这个场景本来就没有大转向的需求，
 	//    上面那条"没有一对折过 40.1°"是恒真的空话。
-	//    （旧代码在同型场景里量出 100.4°，见 `Docs/TinyGlade/Vine_ObstacleTurning.md`。）
+	//    （旧代码在同型场景里量出 100.4°，见 `Docs/TinyGlade/index.md`。）
 	{
 		CSHouseVine::FParams Loose = CSVineTest_MakeParams();
 		Loose.MaxTurn = Loose.MaxLean * 2.0f + 0.1f;
@@ -1183,7 +1182,7 @@ bool FCSHouseVineTubeRegrowthZeroFlushTest::RunTest(const FString& Parameters)
 	// 构建**完成回调**会按需缩容。它若按精确数缩，上面按台阶要足的余量建完就没了，下面那条"零阻塞"必红 ——
 	// 09-14 第一版修复正是这么栽的（容量 4096 建完被缩回精确的 2496）。顶点容量只可能来自台阶，所以必是台阶的整数倍。
 	TestEqual(TEXT("第一根管子建完之后顶点容量仍停在台阶上（完成回调没有缩回精确数）"),
-		VertexCapacity % CSShaperSteps::CapacityStep, 0);
+		VertexCapacity % UCSMesh::CapacityStep, 0);
 
 	// ② 第二根更长：**零阻塞、零重分配**。
 	const int64 FlushesBefore = UCSMesh::GetBlockingFlushCount();
@@ -1256,7 +1255,7 @@ bool FCSHouseVineNeedsGroundUnderneathTest::RunTest(const FString& Parameters)
 	// 默认地面 64×64 格 × 50 cm，从原点铺到 (3200, 3200)；这栋房子等下会落在它正中。
 	ACSHouseActor* Early = World->SpawnActor<ACSHouseActor>(FVector(1600.0, 1600.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("先于地面出现的房子"), Early)) return false;
-	Early->FlushPendingReevaluate();
+	Early->FlushPendingUpdate();
 	TestTrue(TEXT("场景里没有地面：零藤是合法状态"), Early->IsVineSuppressedByGroundGap());
 
 	// ② 地面后出现：它的全量重建要叫醒这栋还没拿到地面指针的房子，否则藤永远秃着。
@@ -1265,15 +1264,15 @@ bool FCSHouseVineNeedsGroundUnderneathTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("Ground actor"), Ground)) return false;
 	Ground->StairMesh = nullptr;   // 本用例只看高度场，石阶那条路不参与
 	Ground->RebuildGroundMesh();
-	TestTrue(TEXT("地面重建叫醒了还没找到地面的房子"), Early->IsReevaluatePending() || Early->GetReevaluateCount() > ReevaluatesBefore);
-	Early->FlushPendingReevaluate();
+	TestTrue(TEXT("地面重建叫醒了还没找到地面的房子"), Early->IsUpdatePending() || Early->GetReevaluateCount() > ReevaluatesBefore);
+	Early->FlushPendingUpdate();
 	TestTrue(TEXT("房子确实重求值过"), Early->GetReevaluateCount() > ReevaluatesBefore);
 	TestFalse(TEXT("地面就在脚下：藤回来了"), Early->IsVineSuppressedByGroundGap());
 
 	// ③ 有地面，但房子在地面范围外：`SampleHeight` 会在这里垫一块假想平地，必须不被它骗。
 	ACSHouseActor* OffGround = World->SpawnActor<ACSHouseActor>(FVector(20000.0, 20000.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("地面范围外的房子"), OffGround)) return false;
-	OffGround->FlushPendingReevaluate();
+	OffGround->FlushPendingUpdate();
 	TestTrue(TEXT("地面范围外：脚下什么都没有，零藤"), OffGround->IsVineSuppressedByGroundGap());
 	return true;
 }

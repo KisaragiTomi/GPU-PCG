@@ -6,6 +6,51 @@
 
 namespace CSRoad
 {
+TArray<FSplineLanePort> BuildSplineLanePorts(FAssets& Assets, const FSplineRoad& Road, bool bLeftHandTraffic)
+{
+	TArray<FSplineLanePort> Ports;
+	const int32 Count = Road.Points.Num();
+	if (Road.bClosed || Count < 2 || Road.Arrive.Num() != Count || Road.Leave.Num() != Count || !Assets.HasRoad(Road.Prefab)) return Ports;
+	CompositionFlags Flags = Road.Upgrade;
+	const NetGeometryData Geometry = Assets.Geometry(Road.Prefab);
+	if (((Geometry.m_Flags & GeometryFlags_IsLefthanded) != 0) != bLeftHandTraffic)
+	{
+		if ((Geometry.m_Flags & GeometryFlags_InvertCompositionHandedness) != 0) Flags.m_General |= CompositionFlags_General_Invert;
+		if ((Geometry.m_Flags & GeometryFlags_FlipCompositionHandedness) != 0) Flags.m_General |= CompositionFlags_General_Flip;
+	}
+	const FComposition& Composition = Assets.Compose(Road.Prefab, Flags);
+	constexpr uint Selected = LaneFlags_Road | LaneFlags_Master | LaneFlags_Parking | LaneFlags_Utility | LaneFlags_BicyclesOnly | LaneFlags_Virtual;
+	for (const int32 Point : { 0, Count - 1 })
+	{
+		const bool bEnd = Point != 0;
+		FVector3d Forward = bEnd ? Road.Arrive[Point] : Road.Leave[Point];
+		if (Road.Linear.IsValidIndex(bEnd ? Point - 1 : 0) && Road.Linear[bEnd ? Point - 1 : 0]) Forward = bEnd ? Road.Points[Point] - Road.Points[Point - 1] : Road.Points[1] - Road.Points[0];
+		Forward.Y = 0.0;
+		if (!Forward.Normalize())
+		{
+			Forward = bEnd ? Road.Points[Point] - Road.Points[Point - 1] : Road.Points[1] - Road.Points[0];
+			Forward.Y = 0.0;
+			if (!Forward.Normalize()) continue;
+		}
+		// MathUtils.Right / MU_Right: +lane x is to the right of the spline in Unity's xz plane.
+		const FVector3d Right(Forward.Z, 0.0, -Forward.X);
+		for (const NetCompositionLane& Lane : Composition.Lanes)
+		{
+			if ((Lane.m_Flags & Selected) != LaneFlags_Road) continue;
+			const bool bIncoming = bEnd != ((Lane.m_Flags & LaneFlags_Invert) != 0);
+			const bool bTwoWay = (Lane.m_Flags & LaneFlags_Twoway) != 0;
+			FSplineLanePort& Port = Ports.AddDefaulted_GetRef();
+			Port.Point = Point;
+			Port.Lane = Lane.m_Index;
+			Port.Position = Road.Points[Point] + Right * Lane.m_Position.x + FVector3d(0.0, Lane.m_Position.y, 0.0);
+			Port.Outward = bEnd ? Forward : -Forward;
+			Port.bIncoming = (bIncoming || bTwoWay) && (Lane.m_Flags & LaneFlags_DisconnectedEnd) == 0;
+			Port.bOutgoing = (!bIncoming || bTwoWay) && (Lane.m_Flags & LaneFlags_DisconnectedStart) == 0;
+		}
+	}
+	return Ports;
+}
+
 namespace
 {
 // Splines are worked on in double: a fixed spline's points and tangents, read back as they were
@@ -243,6 +288,9 @@ struct FCSRoadSplineNetwork_Point
 	bool bFixed = false;
 	// Its curve end follows the node: an adjusted spline's point with no node offset.
 	bool bFree = false;
+	// A lane port joined another road while their centreline anchors stayed apart.
+	bool bLaneConnected = false;
+	double Width = 0.0;
 };
 
 struct FCSRoadSplineNetwork_Node
@@ -263,6 +311,9 @@ struct FCSRoadSplineNetwork_Piece
 {
 	FCSRoadSplineNetwork_Curve Curve;
 	int32 Spline = 0;
+	int32 Segment = INDEX_NONE;
+	double From = 0.0;
+	double To = 1.0;
 	int32 Start = 0;
 	int32 End = 0;
 	bool bStartFree = false;
@@ -771,6 +822,7 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 			return false;
 		}
 		FirstPoint.Add(Points.Num());
+		const double Width = Assets.Compose(Road.Prefab, Road.Upgrade).Data.m_Width;
 		for (int32 I = 0; I < Road.Points.Num(); I++)
 		{
 			const FSplinePointData& Data = DataAt(S, I);
@@ -782,6 +834,7 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 			// adjusted spline's would, on a fixed (converted) alley too.
 			Point.bFixed = !Road.bAdjust && !Data.bJoin;
 			Point.bFree = (Road.bAdjust && Data.NodeOffset.IsZero()) || Data.bJoin;
+			Point.Width = Width;
 		}
 	}
 
@@ -830,7 +883,74 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 		}
 	}
 
-	// Nodes: at a fixed point's position if the node has one, else at its first point's. Data comes
+	// Match driving lanes at open ends as well as centreline points. A two-lane road has two ports
+	// per end: either can meet a one-lane road without moving the authored centreline anchors.
+	// Candidate ports, rather than road widths, are searched at Snap distance. Each physical port
+	// takes its closest compatible partner; two incoming ends or parallel starts cannot connect.
+	{
+		TArray<FSplineLanePort> Ports;
+		TArray<int32> PortPoint;
+		for (int32 S = 0; S < Splines.Num(); S++)
+		{
+			for (const FSplineLanePort& Port : BuildSplineLanePorts(Assets, *Splines[S], Settings.bLeftHandTraffic))
+			{
+				PortPoint.Add(FirstPoint[S] + Port.Point);
+				Ports.Add(Port);
+			}
+		}
+		struct FCandidate { int32 A; int32 B; double Distance; };
+		TArray<FCandidate> Candidates;
+		TMap<FIntVector, TArray<int32>> Cells;
+		for (int32 I = 0; I < Ports.Num(); I++)
+		{
+			const FSplineLanePort& A = Ports[I];
+			const FVector3d Scaled = A.Position / Snap;
+			const FIntVector Cell(FMath::FloorToInt32(Scaled.X), FMath::FloorToInt32(Scaled.Y), FMath::FloorToInt32(Scaled.Z));
+			for (int32 X = -1; X <= 1; X++) for (int32 Y = -1; Y <= 1; Y++) for (int32 Z = -1; Z <= 1; Z++)
+			{
+				const TArray<int32>* Near = Cells.Find(Cell + FIntVector(X, Y, Z));
+				if (!Near) continue;
+				for (const int32 J : *Near)
+				{
+					const FSplineLanePort& B = Ports[J];
+					const FCSRoadSplineNetwork_Point& PA = Points[PortPoint[I]];
+					const FCSRoadSplineNetwork_Point& PB = Points[PortPoint[J]];
+					if (PA.Spline == PB.Spline || (PA.bFixed && PB.bFixed) || A.Outward.Dot(B.Outward) > 0.5) continue;
+					if (!(A.bIncoming && B.bOutgoing) && !(B.bIncoming && A.bOutgoing)) continue;
+					if (FMath::Abs(A.Position.Y - B.Position.Y) > Settings.JunctionHeight) continue;
+					const double Distance = FVector3d::DistSquared(A.Position, B.Position);
+					if (Distance <= Snap * Snap) Candidates.Add({ J, I, Distance });
+				}
+			}
+			Cells.FindOrAdd(Cell).Add(I);
+		}
+		Candidates.Sort([](const FCandidate& A, const FCandidate& B)
+		{
+			if (A.Distance != B.Distance) return A.Distance < B.Distance;
+			return A.A != B.A ? A.A < B.A : A.B < B.B;
+		});
+		TBitArray<> Used(false, Ports.Num());
+		for (const FCandidate& Pair : Candidates)
+		{
+			if (Used[Pair.A] || Used[Pair.B]) continue;
+			Used[Pair.A] = true;
+			Used[Pair.B] = true;
+			const int32 A = PortPoint[Pair.A];
+			const int32 B = PortPoint[Pair.B];
+			const int32 RootA = Find(A);
+			const int32 RootB = Find(B);
+			if (RootA == RootB) continue;
+			Parent[FMath::Max(RootA, RootB)] = FMath::Min(RootA, RootB);
+			Points[A].bLaneConnected = Points[B].bLaneConnected = true;
+			OutStats.Junctions++;
+		}
+	}
+	TBitArray<> LaneRoots(false, Points.Num());
+	for (int32 I = 0; I < Points.Num(); I++) if (Points[I].bLaneConnected) LaneRoots[Find(I)] = true;
+	for (int32 I = 0; I < Points.Num(); I++) if (LaneRoots[Find(I)]) Points[I].bFree = false;
+
+	// Nodes: at a fixed point's position if the node has one, else at its first point's. Lane joins
+	// use the wider road's centre; their curve ends stay at their individual anchors. Data comes
 	// from the first point that sets it, upgrades from all of them.
 	TArray<FCSRoadSplineNetwork_Node>& Nodes = Out.Nodes;
 	TArray<int32> NodeOfPoint;
@@ -840,6 +960,7 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 		NodeOfRoot.Reserve(Points.Num());
 		TArray<int32> FirstSpline;
 		TArray<bool> bFixedPosition;
+		TArray<double> NodeWidth;
 		for (int32 I = 0; I < Points.Num(); I++)
 		{
 			const int32 Root = Find(I);
@@ -851,6 +972,7 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 				Nodes[NodeIndex].Position = Points[I].NodePosition;
 				FirstSpline.Add(Points[I].Spline);
 				bFixedPosition.Add(false);
+				NodeWidth.Add(Points[I].Width);
 			}
 			NodeOfPoint[I] = NodeIndex;
 			FCSRoadSplineNetwork_Node& Node = Nodes[NodeIndex];
@@ -860,6 +982,8 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 				Node.Position = Points[I].NodePosition;
 				bFixedPosition[NodeIndex] = true;
 			}
+			else if (LaneRoots[Root] && !bFixedPosition[NodeIndex] && Points[I].Width > NodeWidth[NodeIndex]) Node.Position = Points[I].NodePosition;
+			NodeWidth[NodeIndex] = FMath::Max(NodeWidth[NodeIndex], Points[I].Width);
 			if (Node.Prefab.IsEmpty()) Node.Prefab = Data.NodePrefab;
 			if (!Node.bElevation && Data.bNodeElevation)
 			{
@@ -893,6 +1017,7 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 			const int32 PointJ = FirstPoint[S] + J;
 			FCSRoadSplineNetwork_Piece Piece;
 			Piece.Spline = S;
+			Piece.Segment = I;
 			Piece.Start = NodeOfPoint[PointI];
 			Piece.End = NodeOfPoint[PointJ];
 			if (Piece.Start == Piece.End)
@@ -1035,6 +1160,8 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 			if (ToNode == FromNode || To <= From) continue;
 			FCSRoadSplineNetwork_Piece Part = Whole;
 			Part.Curve = Whole.Curve.Cut(From, To);
+			Part.From = FMath::Lerp(Whole.From, Whole.To, From);
+			Part.To = FMath::Lerp(Whole.From, Whole.To, To);
 			Part.Start = FromNode;
 			Part.End = ToNode;
 			Part.bStartFree = FromNode == Whole.Start ? Whole.bStartFree : true;
@@ -1102,6 +1229,8 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 					Curve.B = Curve.A + ((Head.Curve.B - Head.Curve.A) / Share).GetClampedToMaxSize(Total);
 					Curve.C = Curve.D + ((Tail.Curve.C - Tail.Curve.D) / (1.0 - Share)).GetClampedToMaxSize(Total);
 					Head.Curve = Curve;
+					// A merge spanning source segments needs structural reconciliation.
+					Head.Segment = INDEX_NONE;
 					Head.End = Tail.End;
 					Head.bEndFree = Tail.bEndFree;
 					if (!Head.bElevation && Tail.bElevation)
@@ -1162,6 +1291,9 @@ bool CSRoadSplineNetwork_Convert(FAssets& Assets, const TArray<const FSplineRoad
 struct FCSRoadSplineNetwork_EdgeRecord
 {
 	FCSRoadSplineNetwork_Curve Curve;
+	// Local provenance, not processing order: used to keep slots while a source segment moves.
+	int32 Segment = INDEX_NONE;
+	double From = 0.0;
 	bool bElevation = false;
 	float2 Elevation;
 	// What it comes out as, its nodes as indices of node records.
@@ -1235,11 +1367,16 @@ FBox2d CSRoadSplineNetwork_Box(const FCSRoadSplineNetwork_Curve& Curve)
 // and the records of their nodes, made the first time an edge reaches them. The geometry jobs break ties
 // and sum in edge order, so the same roads give the same network whatever order the splines come in;
 // Graph.Build numbers entities in the order the edges reach them.
-void CSRoadSplineNetwork_Records(FAssets& Assets, const FCSRoadSplineNetwork_Converted& In, const FSavedTerrain* Terrain, TArray<FCSRoadSplineNetwork_EdgeRecord>& OutEdges,
-	TArray<FCSRoadSplineNetwork_NodeRecord>& OutNodes)
+void CSRoadSplineNetwork_Records(FAssets& Assets, const FCSRoadSplineNetwork_Converted& In, const FSavedTerrain* Terrain, bool bOnGround,
+	TArray<FCSRoadSplineNetwork_EdgeRecord>& OutEdges, TArray<FCSRoadSplineNetwork_NodeRecord>& OutNodes)
 {
 	const TArray<FCSRoadSplineNetwork_Node>& Nodes = In.Nodes;
-	auto Ground = [Terrain](const FVector3d& Point) { return Terrain ? static_cast<double>(Terrain->Sample(CSRoadSplineNetwork_Float(Point))) : 0.0; };
+	// On ground made under the roads, every road stands on it.
+	auto Ground = [Terrain, bOnGround](const FVector3d& Point)
+	{
+		if (bOnGround) return Point.Y;
+		return Terrain ? static_cast<double>(Terrain->Sample(CSRoadSplineNetwork_Float(Point))) : 0.0;
+	};
 	TArray<FBox2d> PartBoxes;
 	PartBoxes.Init(FBox2d(ForceInit), In.Pieces.Num());
 	for (const FCSRoadSplineNetwork_Piece& Piece : In.Pieces) if (Piece.bAlive) PartBoxes[Piece.Origin] += CSRoadSplineNetwork_Box(Piece.Curve);
@@ -1251,6 +1388,9 @@ void CSRoadSplineNetwork_Records(FAssets& Assets, const FCSRoadSplineNetwork_Con
 		const FSplineRoad& Spline = *In.Splines[Piece.Spline];
 		FCSRoadSplineNetwork_EdgeRecord& Edge = OutEdges.AddDefaulted_GetRef();
 		Edge.Curve = Piece.Curve;
+		// Clipped alley parts have their own point arrays, so their segment indices are not source identities.
+		Edge.Segment = In.Parts.ContainsByPredicate([&Spline](const FSplineRoad& Part) { return &Part == &Spline; }) ? INDEX_NONE : Piece.Segment;
+		Edge.From = Piece.From;
 		Edge.bElevation = Piece.bElevation;
 		Edge.Elevation = Piece.Elevation;
 		Edge.PartBox = PartBoxes[Piece.Origin];
@@ -1377,7 +1517,7 @@ bool CSRoadSplineNetwork_SameRoad(const FRoadSpec& A, const FRoadSpec& B, bool b
 bool CSRoadSplineNetwork_SameEdge(const FCSRoadSplineNetwork_EdgeRecord& A, const TArray<FCSRoadSplineNetwork_NodeRecord>& NodesA, const FCSRoadSplineNetwork_EdgeRecord& B,
 	const TArray<FCSRoadSplineNetwork_NodeRecord>& NodesB)
 {
-	if (!CSRoadSplineNetwork_SameBits(A.Curve, B.Curve) || A.bElevation != B.bElevation || !CSRoadSplineNetwork_SameBits(A.Elevation, B.Elevation) || !CSRoadSplineNetwork_SameRoad(A.Spec, B.Spec, false)) return false;
+	if (A.Spec.Spline != B.Spec.Spline || !CSRoadSplineNetwork_SameBits(A.Curve, B.Curve) || A.bElevation != B.bElevation || !CSRoadSplineNetwork_SameBits(A.Elevation, B.Elevation) || !CSRoadSplineNetwork_SameRoad(A.Spec, B.Spec, false)) return false;
 	for (const bool bStart : { true, false })
 	{
 		const FCSRoadSplineNetwork_NodeRecord& NodeA = NodesA[bStart ? A.Spec.SourceStart : A.Spec.SourceEnd];
@@ -1385,6 +1525,13 @@ bool CSRoadSplineNetwork_SameEdge(const FCSRoadSplineNetwork_EdgeRecord& A, cons
 		if (!CSRoadSplineNetwork_SameBits(NodeA.Position, NodeB.Position) || NodeA.Ordinal != NodeB.Ordinal || !CSRoadSplineNetwork_SameNode(NodeA.Node, NodeB.Node)) return false;
 	}
 	return true;
+}
+
+uint32 CSRoadSplineNetwork_EdgeHash(const FCSRoadSplineNetwork_EdgeRecord& Edge)
+{
+	uint32 Hash = ::GetTypeHash(Edge.Spec.Spline);
+	for (const FVector3d& Point : { Edge.Curve.A, Edge.Curve.B, Edge.Curve.C, Edge.Curve.D }) Hash = HashCombineFast(Hash, GetTypeHash(Point));
+	return Hash;
 }
 
 // Values that differ between two snapshot forms, the first described in OutFirst.
@@ -1434,7 +1581,7 @@ bool CSRoadSplineNetwork_SamePoint(const FSplineRoad& A, const FSplineRoad& B, i
 
 bool CSRoadSplineNetwork_SameSpline(const FSplineRoad& A, const FSplineRoad& B)
 {
-	if (!CSRoadSplineNetwork_SameShape(A, B)) return false;
+	if (A.bPlots != B.bPlots || !CSRoadSplineNetwork_SameShape(A, B)) return false;
 	for (int32 I = 0; I < A.Points.Num(); I++) if (!CSRoadSplineNetwork_SamePoint(A, B, I)) return false;
 	return true;
 }
@@ -1442,7 +1589,7 @@ bool CSRoadSplineNetwork_SameSpline(const FSplineRoad& A, const FSplineRoad& B)
 bool CSRoadSplineNetwork_SameSettings(const FSplineNetworkSettings& A, const FSplineNetworkSettings& B)
 {
 	return A.MaxEdgeLength == B.MaxEdgeLength && A.MaxEdgeTurn == B.MaxEdgeTurn && A.MinEdgeLength == B.MinEdgeLength && A.SnapDistance == B.SnapDistance
-		&& A.JunctionHeight == B.JunctionHeight && A.AlleyClearance == B.AlleyClearance;
+		&& A.JunctionHeight == B.JunctionHeight && A.bLeftHandTraffic == B.bLeftHandTraffic && A.AlleyClearance == B.AlleyClearance && A.bOnGround == B.bOnGround;
 }
 
 // A spline's segments in the ground plane, each with its control points and its ends' nodes (the points
@@ -1477,7 +1624,7 @@ void CSRoadSplineNetwork_Boxes(const FSplineRoad& Road, TArray<FBox2d>& OutSegme
 
 double CSRoadSplineNetwork_HalfWidth(FAssets& Assets, const FSplineRoad& Road)
 {
-	return Assets.HasRoad(Road.Prefab) ? double(Assets.Geometry(Road.Prefab).m_DefaultWidth) * 0.5 : 0.0;
+	return Assets.HasRoad(Road.Prefab) ? FMath::Max(double(Assets.Geometry(Road.Prefab).m_DefaultWidth), double(Assets.Compose(Road.Prefab, Road.Upgrade).Data.m_Width)) * 0.5 : 0.0;
 }
 
 // Boxes in the ground plane, and the box of them all.
@@ -1514,6 +1661,81 @@ struct FCSRoadSplineNetwork_Region
 		if (!Box.bIsValid) return true;
 		for (const FBox2d& Mine : Boxes) if (Mine.Min.X <= Box.Min.X && Mine.Min.Y <= Box.Min.Y && Box.Max.X <= Mine.Max.X && Box.Max.Y <= Mine.Max.Y) return true;
 		return false;
+	}
+};
+
+// Persistent broad phase for source splines or cached edge slots. Oversized boxes use an overflow set instead
+// of allocating an unbounded grid; oversized queries conservatively visit all indexed ids.
+struct FCSRoadSplineNetwork_Spatial
+{
+	TMap<FIntPoint, TSet<uint64>> Cells;
+	TMap<uint64, TArray<FIntPoint>> ById;
+	TSet<uint64> Overflow;
+
+	static bool Range(const FBox2d& Box, FIntPoint& Min, FIntPoint& Max)
+	{
+		if (!Box.bIsValid) return false;
+		const FVector2d Low(FMath::FloorToDouble(Box.Min.X / 128.0), FMath::FloorToDouble(Box.Min.Y / 128.0));
+		const FVector2d High(FMath::FloorToDouble(Box.Max.X / 128.0), FMath::FloorToDouble(Box.Max.Y / 128.0));
+		if (!FMath::IsFinite(Low.X) || !FMath::IsFinite(Low.Y) || !FMath::IsFinite(High.X) || !FMath::IsFinite(High.Y)) return false;
+		if (Low.X <= MIN_int32 || Low.Y <= MIN_int32 || High.X >= MAX_int32 || High.Y >= MAX_int32) return false;
+		if ((High.X - Low.X + 1.0) * (High.Y - Low.Y + 1.0) > 4096.0) return false;
+		Min = FIntPoint(int32(Low.X), int32(Low.Y));
+		Max = FIntPoint(int32(High.X), int32(High.Y));
+		return true;
+	}
+
+	void Remove(uint64 Id)
+	{
+		if (const TArray<FIntPoint>* Keys = ById.Find(Id))
+		{
+			for (const FIntPoint& Key : *Keys)
+			{
+				TSet<uint64>& Bucket = Cells.FindChecked(Key);
+				Bucket.Remove(Id);
+				if (Bucket.IsEmpty()) Cells.Remove(Key);
+			}
+			ById.Remove(Id);
+		}
+		Overflow.Remove(Id);
+	}
+
+	void Update(uint64 Id, const FBox2d& Box)
+	{
+		FIntPoint Min, Max;
+		if (!Range(Box, Min, Max))
+		{
+			if (Overflow.Contains(Id)) return;
+			Remove(Id);
+			Overflow.Add(Id);
+			return;
+		}
+		// Exact boxes live in the records. Moving within the same cells needs no bucket edits.
+		if (const TArray<FIntPoint>* Keys = ById.Find(Id)) if (Keys->Num() > 0 && (*Keys)[0] == Min && Keys->Last() == Max) return;
+		Remove(Id);
+		TArray<FIntPoint>& Keys = ById.Add(Id);
+		for (int32 X = Min.X; X <= Max.X; X++) for (int32 Y = Min.Y; Y <= Max.Y; Y++)
+		{
+			const FIntPoint Key(X, Y);
+			Keys.Add(Key);
+			Cells.FindOrAdd(Key).Add(Id);
+		}
+	}
+
+	TSet<uint64> Query(const FCSRoadSplineNetwork_Region& Region) const
+	{
+		TSet<uint64> Result = Overflow;
+		for (const FBox2d& Box : Region.Boxes)
+		{
+			FIntPoint Min, Max;
+			if (!Range(Box, Min, Max))
+			{
+				for (const auto& Pair : ById) Result.Add(Pair.Key);
+				return Result;
+			}
+			for (int32 X = Min.X; X <= Max.X; X++) for (int32 Y = Min.Y; Y <= Max.Y; Y++) if (const TSet<uint64>* Bucket = Cells.Find(FIntPoint(X, Y))) Result.Append(*Bucket);
+		}
+		return Result;
 	}
 };
 
@@ -1569,23 +1791,23 @@ FCSRoadSplineNetwork_Changes CSRoadSplineNetwork_Changes(const TArray<FCSRoadSpl
 		if (bCame) Out.CameEdges.Add(J++);
 	}
 	TMap<FCSRoadSplineNetwork_NodeKey, int32> Before;
-	TBitArray<> Seen(false, LastNodes.Num());
+	TSet<int32> Seen;
 	for (const int32 E : Gone)
 	{
 		for (const int32 Node : { LastEdges[E].Spec.SourceStart, LastEdges[E].Spec.SourceEnd })
 		{
-			if (Seen[Node] || LastShared(Node)) continue;
-			Seen[Node] = true;
+			if (Seen.Contains(Node) || LastShared(Node)) continue;
+			Seen.Add(Node);
 			Before.Add(CSRoadSplineNetwork_Key(LastNodes[Node]), Node);
 		}
 	}
-	Seen.Init(false, Nodes.Num());
+	Seen.Reset();
 	for (const int32 E : Come)
 	{
 		for (const int32 Node : { Edges[E].Spec.SourceStart, Edges[E].Spec.SourceEnd })
 		{
-			if (Seen[Node] || Shared(Node)) continue;
-			Seen[Node] = true;
+			if (Seen.Contains(Node) || Shared(Node)) continue;
+			Seen.Add(Node);
 			int32 Last = INDEX_NONE;
 			if (Before.RemoveAndCopyValue(CSRoadSplineNetwork_Key(Nodes[Node]), Last) && CSRoadSplineNetwork_SameNode(LastNodes[Last].Node, Nodes[Node].Node)) continue;
 			if (Last != INDEX_NONE) Out.GoneNodes.Add(Last);
@@ -1621,15 +1843,53 @@ struct FSplineNetworkCache::FState
 	struct FSpline
 	{
 		FSplineRoad Road;
+		int32 InputIndex = INDEX_NONE;
 		// In the ground plane: each segment with its ends' nodes, and all of them.
 		TArray<FBox2d> Segments;
 		FBox2d Box = FBox2d(ForceInit);
 	};
 	TMap<uint64, FSpline> Splines;
-	// The snapshot form as records, the edges in their order; each node record's index in the output.
+	FCSRoadSplineNetwork_Spatial Spatial;
+	// Records in persistent slots (or content order for the legacy array API); node slots map to output.
 	TArray<FCSRoadSplineNetwork_EdgeRecord> Edges;
 	TArray<FCSRoadSplineNetwork_NodeRecord> Nodes;
 	TArray<int32> NodeOutput;
+	bool bStableSlots = false;
+	TMultiMap<uint32, int32> EdgesByShape;
+	TMap<FCSRoadSplineNetwork_NodeKey, int32> NodesByPosition;
+	TArray<int32> NodeReferences;
+	FCSRoadSplineNetwork_Spatial EdgeSpatial;
+	TArray<TArray<int32>> EdgesAtNode;
+
+	void IndexSlots()
+	{
+		EdgesByShape.Reset();
+		NodesByPosition.Reset();
+		EdgeSpatial = FCSRoadSplineNetwork_Spatial();
+		EdgesAtNode.Reset();
+		EdgesAtNode.SetNum(Nodes.Num());
+		NodeReferences.Init(0, Nodes.Num());
+		for (int32 N = 0; N < Nodes.Num(); N++) NodesByPosition.Add(CSRoadSplineNetwork_Key(Nodes[N]), N);
+		for (int32 E = 0; E < Edges.Num(); E++)
+		{
+			EdgesByShape.Add(CSRoadSplineNetwork_EdgeHash(Edges[E]), E);
+			EdgeSpatial.Update(uint64(E), Edges[E].PartBox);
+			EdgesAtNode[Edges[E].Spec.SourceStart].Add(E);
+			EdgesAtNode[Edges[E].Spec.SourceEnd].Add(E);
+			NodeReferences[Edges[E].Spec.SourceStart]++;
+			NodeReferences[Edges[E].Spec.SourceEnd]++;
+		}
+	}
+
+	bool HoldsKept(const FCSRoadSplineNetwork_EdgeRecord& Edge, const TArray<FCSRoadSplineNetwork_NodeRecord>& OtherNodes, const FCSRoadSplineNetwork_Region& Near) const
+	{
+		for (auto It = EdgesByShape.CreateConstKeyIterator(CSRoadSplineNetwork_EdgeHash(Edge)); It; ++It)
+		{
+			const FCSRoadSplineNetwork_EdgeRecord& Old = Edges[It.Value()];
+			if (!Near.Touches(Old.PartBox) && CSRoadSplineNetwork_SameEdge(Old, Nodes, Edge, OtherNodes)) return true;
+		}
+		return false;
+	}
 };
 
 FSplineNetworkCache::FSplineNetworkCache() = default;
@@ -1640,6 +1900,11 @@ void FSplineNetworkCache::Reset()
 {
 	Diff = FSplineNetworkDiff();
 	State.Reset();
+	CurrentOutput.Reset();
+	SpareOutput.Reset();
+	OutputRoadChanges.Reset();
+	OutputNodeChanges.Reset();
+	bSpareDelta = false;
 }
 
 namespace
@@ -1654,7 +1919,7 @@ bool CSRoadSplineNetwork_Whole(FAssets& Assets, const TArray<FSplineRoad>& Drawn
 	FCSRoadSplineNetwork_Converted Converted;
 	if (!CSRoadSplineNetwork_Convert(Assets, All, Settings, Converted, OutStats, OutError)) return false;
 	const double Start = FPlatformTime::Seconds();
-	CSRoadSplineNetwork_Records(Assets, Converted, Terrain, OutEdges, OutNodes);
+	CSRoadSplineNetwork_Records(Assets, Converted, Terrain, Settings.bOnGround, OutEdges, OutNodes);
 	OutStats.OutputMs = (FPlatformTime::Seconds() - Start) * 1000.0;
 	return true;
 }
@@ -1683,7 +1948,9 @@ TUniquePtr<FSplineNetworkCache::FState> CSRoadSplineNetwork_State(FAssets& Asset
 		}
 		FSplineNetworkCache::FState::FSpline& Spline = State->Splines.Add(Road.Id);
 		Spline.Road = Road;
+		Spline.InputIndex = int32(&Road - Drawn.GetData());
 		CSRoadSplineNetwork_Boxes(Road, Spline.Segments, Spline.Box);
+		State->Spatial.Update(Road.Id, Spline.Box);
 		State->HalfWidth = FMath::Max(State->HalfWidth, CSRoadSplineNetwork_HalfWidth(Assets, Road));
 	}
 	return State;
@@ -1697,6 +1964,108 @@ enum class ECSRoadSplineNetwork_Around : uint8
 	Whole,
 };
 
+// Match the local graph before mutating anything. Equal counts alone are insufficient: every source
+// edge and both endpoints must admit a bijection, and shared boundary nodes keep their old slots.
+bool CSRoadSplineNetwork_PatchSlots(FSplineNetworkCache& Cache, const TArray<int32>& Replaced, const TArray<int32>& Made,
+	TArray<FCSRoadSplineNetwork_EdgeRecord>& NewEdges, const TArray<FCSRoadSplineNetwork_NodeRecord>& NewNodes, const TArray<int32>& SharedWith,
+	const FCSRoadSplineNetwork_Changes& Changes, TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& Stats)
+{
+	FSplineNetworkCache::FState& State = *Cache.State;
+	if (!State.bStableSlots || Replaced.Num() != Made.Num() || OutRoads.Num() != State.Edges.Num() || OutNodes.Num() != State.Nodes.Num()) return false;
+	TArray<int32> EdgeOf;
+	EdgeOf.Init(INDEX_NONE, NewEdges.Num());
+	TArray<int32> NodeOf = SharedWith;
+	TMap<int32, int32> NewOfOldNode;
+	TSet<int32> UsedEdges;
+	for (const int32 E : Made) for (const int32 N : { NewEdges[E].Spec.SourceStart, NewEdges[E].Spec.SourceEnd }) if (NodeOf[N] != INDEX_NONE) NewOfOldNode.Add(NodeOf[N], N);
+	auto BindNode = [&](int32 N, int32 Old)
+	{
+		if (NodeOf[N] != INDEX_NONE && NodeOf[N] != Old) return false;
+		if (const int32* Known = NewOfOldNode.Find(Old)) if (*Known != N) return false;
+		NodeOf[N] = Old;
+		NewOfOldNode.Add(Old, N);
+		return true;
+	};
+	auto BindEdge = [&](int32 E, int32 Old)
+	{
+		if (!BindNode(NewEdges[E].Spec.SourceStart, State.Edges[Old].Spec.SourceStart) || !BindNode(NewEdges[E].Spec.SourceEnd, State.Edges[Old].Spec.SourceEnd)) return false;
+		EdgeOf[E] = Old;
+		UsedEdges.Add(Old);
+		return true;
+	};
+	// Keep exactly unchanged local records first, including clipped or merged pieces without provenance.
+	for (const int32 E : Made)
+	{
+		for (const int32 Old : Replaced)
+		{
+			if (UsedEdges.Contains(Old) || !CSRoadSplineNetwork_SameEdge(State.Edges[Old], State.Nodes, NewEdges[E], NewNodes)) continue;
+			if (!BindEdge(E, Old)) return false;
+			break;
+		}
+	}
+	TArray<int32> OldMoved;
+	TArray<int32> NewMoved;
+	for (const int32 E : Replaced) if (!UsedEdges.Contains(E)) OldMoved.Add(E);
+	for (const int32 E : Made) if (EdgeOf[E] == INDEX_NONE) NewMoved.Add(E);
+	auto ProvenanceBefore = [](const FCSRoadSplineNetwork_EdgeRecord& A, const FCSRoadSplineNetwork_EdgeRecord& B)
+	{
+		if (A.Spec.Spline != B.Spec.Spline) return A.Spec.Spline < B.Spec.Spline;
+		if (A.Segment != B.Segment) return A.Segment < B.Segment;
+		return A.From < B.From;
+	};
+	OldMoved.Sort([&](int32 A, int32 B) { return ProvenanceBefore(State.Edges[A], State.Edges[B]); });
+	NewMoved.Sort([&](int32 A, int32 B) { return ProvenanceBefore(NewEdges[A], NewEdges[B]); });
+	for (int32 I = 0; I < OldMoved.Num(); I++)
+	{
+		const FCSRoadSplineNetwork_EdgeRecord& A = State.Edges[OldMoved[I]];
+		const FCSRoadSplineNetwork_EdgeRecord& B = NewEdges[NewMoved[I]];
+		if (A.Spec.Spline == 0 || A.Spec.Spline != B.Spec.Spline || A.Segment == INDEX_NONE || A.Segment != B.Segment || !BindEdge(NewMoved[I], OldMoved[I])) return false;
+	}
+	// No writes before all correspondence checks passed. Remove old keys together so swapping two
+	// positions cannot remove a key just installed by the other node.
+	for (const auto& Pair : NewOfOldNode) State.NodesByPosition.Remove(CSRoadSplineNetwork_Key(State.Nodes[Pair.Key]));
+	FSplineNetworkDiff& Diff = Cache.Diff;
+	for (const int32 Position : Changes.GoneEdges) Diff.RemovedRoads.Add(Replaced[Position]);
+	for (const int32 Position : Changes.CameEdges) Diff.AddedRoads.Add(EdgeOf[Made[Position]]);
+	for (const int32 N : Changes.GoneNodes) Diff.RemovedNodes.Add(State.NodeOutput[N]);
+	for (const int32 N : Changes.CameNodes) Diff.AddedNodes.Add(State.NodeOutput[NodeOf[N]]);
+	for (const auto& Pair : NewOfOldNode)
+	{
+		State.Nodes[Pair.Key] = NewNodes[Pair.Value];
+		State.NodesByPosition.Add(CSRoadSplineNetwork_Key(State.Nodes[Pair.Key]), Pair.Key);
+	}
+	for (const int32 E : Made)
+	{
+		const int32 Slot = EdgeOf[E];
+		State.EdgesByShape.RemoveSingle(CSRoadSplineNetwork_EdgeHash(State.Edges[Slot]), Slot);
+		FCSRoadSplineNetwork_EdgeRecord& Record = NewEdges[E];
+		const bool bMovedBox = State.Edges[Slot].PartBox != Record.PartBox;
+		Record.Spec.SourceStart = NodeOf[Record.Spec.SourceStart];
+		Record.Spec.SourceEnd = NodeOf[Record.Spec.SourceEnd];
+		State.Edges[Slot] = MoveTemp(Record);
+		State.EdgesByShape.Add(CSRoadSplineNetwork_EdgeHash(State.Edges[Slot]), Slot);
+		// Endpoint slots are unchanged by BindEdge, so adjacency and reference counts stay valid.
+		// PartBox may change even when this edge's curve did not: its source piece includes siblings.
+		if (bMovedBox) State.EdgeSpatial.Update(uint64(Slot), State.Edges[Slot].PartBox);
+	}
+	for (const int32 E : Diff.AddedRoads)
+	{
+		FRoadSpec& Road = OutRoads[E];
+		Road = State.Edges[E].Spec;
+		Road.SourceStart = State.NodeOutput[Road.SourceStart];
+		Road.SourceEnd = State.NodeOutput[Road.SourceEnd];
+	}
+	for (const int32 N : Changes.CameNodes) OutNodes[State.NodeOutput[NodeOf[N]]] = NewNodes[N].Node;
+	Diff.AddedRoads.Sort();
+	Diff.RemovedRoads.Sort();
+	Diff.AddedNodes.Sort();
+	Diff.RemovedNodes.Sort();
+	Stats.bPatchedSlots = true;
+	Stats.WrittenRoads = Diff.AddedRoads.Num();
+	Stats.WrittenNodes = Diff.AddedNodes.Num();
+	return true;
+}
+
 // The network from the cache's last build, converting only the splines around those that changed. A change
 // reaches as far as a point snaps, a road ends on another or an alley gives way to a main road (Reach), and
 // along a road over the whole piece its edges are split from. The edges of the pieces within Reach of the
@@ -1705,7 +2074,7 @@ enum class ECSRoadSplineNetwork_Around : uint8
 // edges meeting them (a node in common) must come out as before, else the change reaches farther. Either
 // way the round is made again.
 ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cache, FAssets& Assets, const TArray<FSplineRoad>& Drawn, const FSplineNetworkSettings& Settings,
-	const FSavedTerrain* Terrain, TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError)
+	const FSavedTerrain* Terrain, TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError, const FSplineInputDelta* InputDelta)
 {
 	using EStep = ECSRoadSplineNetwork_Around;
 	using FSpline = FSplineNetworkCache::FState::FSpline;
@@ -1721,12 +2090,33 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 
 	// What changed: splines added, gone, or saying anything else; of a spline with the same settings and
 	// number of points, only the segments at the points that changed.
-	TMap<uint64, const FSplineRoad*> Current;
-	Current.Reserve(Drawn.Num());
-	for (const FSplineRoad& Road : Drawn)
+	bool bUseDelta = InputDelta != nullptr;
+	if (InputDelta)
 	{
-		if (Road.Id == 0 || Current.Contains(Road.Id)) return EStep::Whole;
-		Current.Add(Road.Id, &Road);
+		int32 Expected = State.Splines.Num();
+		for (const uint64 Id : InputDelta->Removed) if (State.Splines.Contains(Id)) Expected--;
+		for (const auto& Pair : InputDelta->Updated)
+		{
+			if (Pair.Key == 0 || !Drawn.IsValidIndex(Pair.Value) || Drawn[Pair.Value].Id != Pair.Key || InputDelta->Removed.Contains(Pair.Key)) bUseDelta = false;
+			if (!State.Splines.Contains(Pair.Key)) Expected++;
+		}
+		if (Expected != Drawn.Num()) bUseDelta = false;
+	}
+	OutStats.bInputDelta = bUseDelta;
+	TMap<uint64, const FSplineRoad*> Current;
+	if (bUseDelta)
+	{
+		Current.Reserve(InputDelta->Updated.Num());
+		for (const auto& Pair : InputDelta->Updated) Current.Add(Pair.Key, &Drawn[Pair.Value]);
+	}
+	else
+	{
+		Current.Reserve(Drawn.Num());
+		for (const FSplineRoad& Road : Drawn)
+		{
+			if (Road.Id == 0 || Current.Contains(Road.Id)) return EStep::Whole;
+			Current.Add(Road.Id, &Road);
+		}
 	}
 	FCSRoadSplineNetwork_Region Change;
 	TMap<uint64, FSpline> Fresh;
@@ -1734,9 +2124,13 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 	for (const TPair<uint64, const FSplineRoad*>& Pair : Current)
 	{
 		const FSplineRoad& Road = *Pair.Value;
-		const FSpline* Old = State.Splines.Find(Pair.Key);
+		FSpline* Old = State.Splines.Find(Pair.Key);
+		const int32 InputIndex = int32(Pair.Value - Drawn.GetData());
+		if (Old) Old->InputIndex = InputIndex;
+		OutStats.ComparedSplines++;
 		if (Old && CSRoadSplineNetwork_SameSpline(Old->Road, Road)) continue;
 		FSpline& New = Fresh.Add(Pair.Key);
+		New.InputIndex = InputIndex;
 		CSRoadSplineNetwork_Boxes(Road, New.Segments, New.Box);
 		HalfWidth = FMath::Max(HalfWidth, CSRoadSplineNetwork_HalfWidth(Assets, Road));
 		if (Old && CSRoadSplineNetwork_SameShape(Old->Road, Road) && Old->Segments.Num() == New.Segments.Num())
@@ -1758,24 +2152,28 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 		if (Old) for (const FBox2d& Box : Old->Segments) Change.Add(Box);
 	}
 	TArray<uint64> GoneSplines;
-	for (const TPair<uint64, FSpline>& Pair : State.Splines)
-	{
-		if (Current.Contains(Pair.Key)) continue;
-		GoneSplines.Add(Pair.Key);
-		for (const FBox2d& Box : Pair.Value.Segments) Change.Add(Box);
-	}
+	if (bUseDelta) for (const uint64 Id : InputDelta->Removed) if (State.Splines.Contains(Id)) GoneSplines.Add(Id);
+	if (!bUseDelta) for (const auto& Pair : State.Splines) if (!Current.Contains(Pair.Key)) GoneSplines.Add(Pair.Key);
+	for (const uint64 Id : GoneSplines) for (const FBox2d& Box : State.Splines.FindChecked(Id).Segments) Change.Add(Box);
+	const TSet<uint64> RemovedIds(GoneSplines);
 	OutStats.Changed = Fresh.Num() + GoneSplines.Num();
 	OutStats.DiffMs = Lap();
 	if (OutStats.Changed == 0)
 	{
 		OutStats.bWhole = false;
 		Cache.Diff.bValid = true;
+		Cache.Diff.bSplineChangesValid = true;
+		if (State.bStableSlots)
+		{
+			OutStats.bPatchedSlots = true;
+			return EStep::Built;
+		}
 		TArray<int32> NodeOutput;
 		return CSRoadSplineNetwork_Assemble(State.Edges, State.Nodes, OutNodes, OutRoads, NodeOutput, OutError) ? EStep::Built : EStep::Failed;
 	}
 	if (Change.Boxes.Num() == 0) return EStep::Whole;
 
-	const double Reach = FMath::Max(Settings.SnapDistance * 4.0, HalfWidth * 2.0 + Settings.AlleyClearance + 2.0) + 1.0;
+	const double Reach = FMath::Max(Settings.SnapDistance * 4.0, HalfWidth * 2.0 + FMath::Max(Settings.AlleyClearance + 2.0, Settings.SnapDistance)) + 1.0;
 	// The splines within Reach of these boxes are converted: an edge whose piece lies within one of them is
 	// converted together with all it meets.
 	FCSRoadSplineNetwork_Region Covered;
@@ -1786,38 +2184,72 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 		// The last build's edges made again, those meeting them, and the others.
 		TArray<int32> Replaced;
 		TArray<int32> Kept;
-		TBitArray<> ReplacedNode(false, State.Nodes.Num());
-		for (int32 E = 0; E < State.Edges.Num(); E++)
-		{
-			const FCSRoadSplineNetwork_EdgeRecord& Edge = State.Edges[E];
-			if (!Near.Touches(Edge.PartBox))
-			{
-				Kept.Add(E);
-				continue;
-			}
-			Replaced.Add(E);
-			ReplacedNode[Edge.Spec.SourceStart] = true;
-			ReplacedNode[Edge.Spec.SourceEnd] = true;
-		}
+		TSet<int32> ReplacedSlots;
 		TArray<int32> OldRing;
-		for (const int32 E : Kept) if (ReplacedNode[State.Edges[E].Spec.SourceStart] || ReplacedNode[State.Edges[E].Spec.SourceEnd]) OldRing.Add(E);
+		if (State.bStableSlots)
+		{
+			const TSet<uint64> Candidates = State.EdgeSpatial.Query(Near);
+			OutStats.QueriedEdges += Candidates.Num();
+			TSet<int32> ReplacedNodes;
+			for (const uint64 Id : Candidates)
+			{
+				const int32 E = int32(Id);
+				const FCSRoadSplineNetwork_EdgeRecord& Edge = State.Edges[E];
+				if (!Near.Touches(Edge.PartBox)) continue;
+				Replaced.Add(E);
+				ReplacedSlots.Add(E);
+				ReplacedNodes.Add(Edge.Spec.SourceStart);
+				ReplacedNodes.Add(Edge.Spec.SourceEnd);
+			}
+			TSet<int32> Boundary;
+			for (const int32 N : ReplacedNodes) for (const int32 E : State.EdgesAtNode[N]) if (!ReplacedSlots.Contains(E)) Boundary.Add(E);
+			OldRing = Boundary.Array();
+			OldRing.Sort();
+			Replaced.Sort([&State](int32 A, int32 B) { return CSRoadSplineNetwork_RecordBefore(State.Edges[A], State.Edges[B]); });
+		}
+		else
+		{
+			TBitArray<> ReplacedNode(false, State.Nodes.Num());
+			OutStats.QueriedEdges += State.Edges.Num();
+			for (int32 E = 0; E < State.Edges.Num(); E++)
+			{
+				const FCSRoadSplineNetwork_EdgeRecord& Edge = State.Edges[E];
+				if (!Near.Touches(Edge.PartBox))
+				{
+					Kept.Add(E);
+					continue;
+				}
+				Replaced.Add(E);
+				ReplacedNode[Edge.Spec.SourceStart] = true;
+				ReplacedNode[Edge.Spec.SourceEnd] = true;
+			}
+			for (const int32 E : Kept) if (ReplacedNode[State.Edges[E].Spec.SourceStart] || ReplacedNode[State.Edges[E].Spec.SourceEnd]) OldRing.Add(E);
+		}
+		OutStats.BoundaryEdges += OldRing.Num();
 		for (const FBox2d& Box : Change.Grown(Reach * 2.0).Boxes) Covered.Add(Box);
 		for (const int32 E : Replaced) Covered.Add(State.Edges[E].PartBox);
 		for (const int32 E : OldRing) Covered.Add(State.Edges[E].PartBox);
 		const FCSRoadSplineNetwork_Region Context = Covered.Grown(Reach);
 		TArray<const FSplineRoad*> Taken;
-		for (const FSplineRoad& Road : Drawn)
+		TSet<uint64> Nearby = State.Spatial.Query(Context);
+		// The index still describes the last successful build; fresh boxes can be anywhere.
+		for (const auto& Pair : Fresh) Nearby.Add(Pair.Key);
+		for (const uint64 Id : Nearby)
 		{
-			const FSpline* Boxes = Fresh.Find(Road.Id);
-			if (!Boxes) Boxes = State.Splines.Find(Road.Id);
+			if (RemovedIds.Contains(Id)) continue;
+			OutStats.QueriedSplines++;
+			const FSpline* Boxes = Fresh.Find(Id);
+			if (!Boxes) Boxes = State.Splines.Find(Id);
 			if (!Boxes || !Context.Touches(Boxes->Box)) continue;
 			for (const FBox2d& Box : Boxes->Segments)
 			{
 				if (!Context.Touches(Box)) continue;
-				Taken.Add(&Road);
+				if (!Drawn.IsValidIndex(Boxes->InputIndex) || Drawn[Boxes->InputIndex].Id != Id) return EStep::Whole;
+				Taken.Add(&Drawn[Boxes->InputIndex]);
 				break;
 			}
 		}
+		Taken.Sort([](const FSplineRoad& A, const FSplineRoad& B) { return &A < &B; });
 		// Past half the network, converting it all is no dearer.
 		if (Taken.Num() * 2 > Drawn.Num()) return EStep::Whole;
 		OutStats.DiffMs += Lap();
@@ -1827,7 +2259,7 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 		(void)Lap();
 		TArray<FCSRoadSplineNetwork_EdgeRecord> NewEdges;
 		TArray<FCSRoadSplineNetwork_NodeRecord> NewNodes;
-		CSRoadSplineNetwork_Records(Assets, Converted, Terrain, NewEdges, NewNodes);
+		CSRoadSplineNetwork_Records(Assets, Converted, Terrain, Settings.bOnGround, NewEdges, NewNodes);
 		RoundStats.OutputMs = Lap();
 		CSRoadSplineNetwork_AddTimes(OutStats, RoundStats);
 
@@ -1860,7 +2292,8 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 		for (const int32 E : Rest)
 		{
 			const FCSRoadSplineNetwork_EdgeRecord& Edge = NewEdges[E];
-			if ((!MadeNode[Edge.Spec.SourceStart] && !MadeNode[Edge.Spec.SourceEnd]) || CSRoadSplineNetwork_Holds(State.Edges, State.Nodes, Kept, Edge, NewNodes)) continue;
+			if (!MadeNode[Edge.Spec.SourceStart] && !MadeNode[Edge.Spec.SourceEnd]) continue;
+			if (State.bStableSlots ? State.HoldsKept(Edge, NewNodes, Near) : CSRoadSplineNetwork_Holds(State.Edges, State.Nodes, Kept, Edge, NewNodes)) continue;
 			if (Covered.Contains(Edge.PartBox))
 			{
 				Change.Add(Edge.PartBox);
@@ -1879,25 +2312,33 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 			bReached = true;
 		}
 		// A node the made edges share with the kept ones must be the same in both.
-		TBitArray<> KeptNode(false, State.Nodes.Num());
+		TBitArray<> KeptNode;
 		TMap<FCSRoadSplineNetwork_NodeKey, int32> KeptNodes;
-		for (const int32 E : Kept)
+		TMap<int32, int32> RemovedReferences;
+		// All cached nodes are live. Only endpoints of replaced edges can lose their last reference.
+		if (State.bStableSlots) for (const int32 E : Replaced) for (const int32 N : { State.Edges[E].Spec.SourceStart, State.Edges[E].Spec.SourceEnd }) RemovedReferences.FindOrAdd(N)++;
+		else
 		{
-			const FCSRoadSplineNetwork_EdgeRecord& Edge = State.Edges[E];
-			const bool bNear = Covered.Touches(Edge.PartBox);
-			for (const int32 Node : { Edge.Spec.SourceStart, Edge.Spec.SourceEnd })
+			KeptNode.Init(false, State.Nodes.Num());
+			for (const int32 E : Kept)
 			{
-				KeptNode[Node] = true;
-				if (bNear) KeptNodes.Add(CSRoadSplineNetwork_Key(State.Nodes[Node]), Node);
+				const FCSRoadSplineNetwork_EdgeRecord& Edge = State.Edges[E];
+				const bool bNear = Covered.Touches(Edge.PartBox);
+				for (const int32 Node : { Edge.Spec.SourceStart, Edge.Spec.SourceEnd })
+				{
+					KeptNode[Node] = true;
+					if (bNear) KeptNodes.Add(CSRoadSplineNetwork_Key(State.Nodes[Node]), Node);
+				}
 			}
 		}
+		auto IsKeptNode = [&](int32 Node) { return State.bStableSlots ? State.NodeReferences[Node] > RemovedReferences.FindRef(Node) : bool(KeptNode[Node]); };
 		TArray<int32> SharedWith;
 		SharedWith.Init(INDEX_NONE, NewNodes.Num());
 		for (TConstSetBitIterator<> It(MadeNode); It; ++It)
 		{
 			const FCSRoadSplineNetwork_NodeRecord& Record = NewNodes[It.GetIndex()];
-			const int32* Known = KeptNodes.Find(CSRoadSplineNetwork_Key(Record));
-			if (!Known) continue;
+			const int32* Known = State.bStableSlots ? State.NodesByPosition.Find(CSRoadSplineNetwork_Key(Record)) : KeptNodes.Find(CSRoadSplineNetwork_Key(Record));
+			if (!Known || !IsKeptNode(*Known)) continue;
 			if (CSRoadSplineNetwork_SameNode(State.Nodes[*Known].Node, Record.Node)) SharedWith[It.GetIndex()] = *Known;
 			else
 			{
@@ -1912,66 +2353,91 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 		}
 
 		// What changed, before the records move.
-		const FCSRoadSplineNetwork_Changes Changes = CSRoadSplineNetwork_Changes(State.Edges, State.Nodes, Replaced, [&KeptNode](int32 Node) { return bool(KeptNode[Node]); }, NewEdges,
+		const FCSRoadSplineNetwork_Changes Changes = CSRoadSplineNetwork_Changes(State.Edges, State.Nodes, Replaced, IsKeptNode, NewEdges,
 			NewNodes, Made, [&SharedWith](int32 Node) { return SharedWith[Node] != INDEX_NONE; });
-
-		// The kept edges and the made ones, both in the order of content: merged, a kept edge first where two
-		// tie. The kept nodes go first.
-		TArray<FCSRoadSplineNetwork_NodeRecord> Nodes;
-		Nodes.Reserve(State.Nodes.Num());
-		TArray<int32> OldNode;
-		OldNode.Init(INDEX_NONE, State.Nodes.Num());
-		for (TConstSetBitIterator<> It(KeptNode); It; ++It) OldNode[It.GetIndex()] = Nodes.Add(MoveTemp(State.Nodes[It.GetIndex()]));
-		TArray<int32> NewNode;
-		NewNode.Init(INDEX_NONE, NewNodes.Num());
-		for (TConstSetBitIterator<> It(MadeNode); It; ++It)
-		{
-			const int32 Node = It.GetIndex();
-			NewNode[Node] = SharedWith[Node] != INDEX_NONE ? OldNode[SharedWith[Node]] : Nodes.Add(MoveTemp(NewNodes[Node]));
-		}
-		TArray<FCSRoadSplineNetwork_EdgeRecord> Edges;
-		Edges.Reserve(Kept.Num() + Made.Num());
-		TArray<int32> MadeAt;
-		MadeAt.SetNumUninitialized(Made.Num());
-		auto Take = [&Edges](FCSRoadSplineNetwork_EdgeRecord& Edge, const TArray<int32>& NodeOf)
-		{
-			FCSRoadSplineNetwork_EdgeRecord& Out = Edges.Add_GetRef(MoveTemp(Edge));
-			Out.Spec.SourceStart = NodeOf[Out.Spec.SourceStart];
-			Out.Spec.SourceEnd = NodeOf[Out.Spec.SourceEnd];
-		};
-		for (int32 I = 0, J = 0; I < Kept.Num() || J < Made.Num();)
-		{
-			if (J >= Made.Num() || (I < Kept.Num() && !CSRoadSplineNetwork_RecordBefore(NewEdges[Made[J]], State.Edges[Kept[I]]))) Take(State.Edges[Kept[I++]], OldNode);
-			else
-			{
-				MadeAt[J] = Edges.Num();
-				Take(NewEdges[Made[J++]], NewNode);
-			}
-		}
-		TArray<int32> NodeOutput;
-		// The cache's records have moved: on failure it holds no build.
-		if (!CSRoadSplineNetwork_Assemble(Edges, Nodes, OutNodes, OutRoads, NodeOutput, OutError)) return EStep::Failed;
 
 		FSplineNetworkDiff& Diff = Cache.Diff;
 		Diff.bValid = true;
-		for (const int32 Position : Changes.GoneEdges) Diff.RemovedRoads.Add(Replaced[Position]);
-		for (const int32 Position : Changes.CameEdges) Diff.AddedRoads.Add(MadeAt[Position]);
-		for (const int32 Node : Changes.GoneNodes) Diff.RemovedNodes.Add(State.NodeOutput[Node]);
-		for (const int32 Node : Changes.CameNodes) Diff.AddedNodes.Add(NodeOutput[NewNode[Node]]);
-		Diff.RemovedNodes.Sort();
-		Diff.AddedNodes.Sort();
+		Diff.bSplineChangesValid = true;
+		for (const TPair<uint64, FSpline>& Pair : Fresh) Diff.ChangedSplines.Add(int32(Current[Pair.Key] - Drawn.GetData()));
+		Diff.RemovedSplines = GoneSplines;
+		if (!CSRoadSplineNetwork_PatchSlots(Cache, Replaced, Made, NewEdges, NewNodes, SharedWith, Changes, OutNodes, OutRoads, OutStats))
+		{
+			// Structural edits or ambiguous provenance use the compact snapshot path.
+			if (State.bStableSlots)
+			{
+				// Materialize the global kept lists only when the topology needs compact reconstruction.
+				for (int32 E = 0; E < State.Edges.Num(); E++) if (!ReplacedSlots.Contains(E)) Kept.Add(E);
+				Kept.Sort([&State](int32 A, int32 B) { return CSRoadSplineNetwork_RecordBefore(State.Edges[A], State.Edges[B]); });
+				KeptNode.Init(false, State.Nodes.Num());
+				for (int32 N = 0; N < State.Nodes.Num(); N++) KeptNode[N] = IsKeptNode(N);
+			}
+			// The kept edges and the made ones, both in the order of content: merged, a kept edge first where two
+			// tie. The kept nodes go first.
+			TArray<FCSRoadSplineNetwork_NodeRecord> Nodes;
+			Nodes.Reserve(State.Nodes.Num());
+			TArray<int32> OldNode;
+			OldNode.Init(INDEX_NONE, State.Nodes.Num());
+			for (TConstSetBitIterator<> It(KeptNode); It; ++It) OldNode[It.GetIndex()] = Nodes.Add(MoveTemp(State.Nodes[It.GetIndex()]));
+			TArray<int32> NewNode;
+			NewNode.Init(INDEX_NONE, NewNodes.Num());
+			for (TConstSetBitIterator<> It(MadeNode); It; ++It)
+			{
+				const int32 Node = It.GetIndex();
+				NewNode[Node] = SharedWith[Node] != INDEX_NONE ? OldNode[SharedWith[Node]] : Nodes.Add(MoveTemp(NewNodes[Node]));
+			}
+			TArray<FCSRoadSplineNetwork_EdgeRecord> Edges;
+			Edges.Reserve(Kept.Num() + Made.Num());
+			TArray<int32> MadeAt;
+			MadeAt.SetNumUninitialized(Made.Num());
+			auto Take = [&Edges](FCSRoadSplineNetwork_EdgeRecord& Edge, const TArray<int32>& NodeOf)
+			{
+				FCSRoadSplineNetwork_EdgeRecord& Out = Edges.Add_GetRef(MoveTemp(Edge));
+				Out.Spec.SourceStart = NodeOf[Out.Spec.SourceStart];
+				Out.Spec.SourceEnd = NodeOf[Out.Spec.SourceEnd];
+			};
+			for (int32 I = 0, J = 0; I < Kept.Num() || J < Made.Num();)
+			{
+				if (J >= Made.Num() || (I < Kept.Num() && !CSRoadSplineNetwork_RecordBefore(NewEdges[Made[J]], State.Edges[Kept[I]]))) Take(State.Edges[Kept[I++]], OldNode);
+				else
+				{
+					MadeAt[J] = Edges.Num();
+					Take(NewEdges[Made[J++]], NewNode);
+				}
+			}
+			TArray<int32> NodeOutput;
+			// The cache's records have moved: on failure it holds no build.
+			if (!CSRoadSplineNetwork_Assemble(Edges, Nodes, OutNodes, OutRoads, NodeOutput, OutError)) return EStep::Failed;
 
-		State.Edges = MoveTemp(Edges);
-		State.Nodes = MoveTemp(Nodes);
-		State.NodeOutput = MoveTemp(NodeOutput);
+			for (const int32 Position : Changes.GoneEdges) Diff.RemovedRoads.Add(Replaced[Position]);
+			for (const int32 Position : Changes.CameEdges) Diff.AddedRoads.Add(MadeAt[Position]);
+			for (const int32 Node : Changes.GoneNodes) Diff.RemovedNodes.Add(State.NodeOutput[Node]);
+			for (const int32 Node : Changes.CameNodes) Diff.AddedNodes.Add(NodeOutput[NewNode[Node]]);
+			Diff.RemovedRoads.Sort();
+			Diff.RemovedNodes.Sort();
+			Diff.AddedNodes.Sort();
+
+			State.Edges = MoveTemp(Edges);
+			State.Nodes = MoveTemp(Nodes);
+			State.NodeOutput = MoveTemp(NodeOutput);
+			if (State.bStableSlots) State.IndexSlots();
+			OutStats.WrittenRoads = OutRoads.Num();
+			OutStats.WrittenNodes = OutNodes.Num();
+		}
 		for (TPair<uint64, FSpline>& Pair : Fresh)
 		{
 			FSpline& Spline = State.Splines.FindOrAdd(Pair.Key);
 			Spline.Road = *Current[Pair.Key];
+			Spline.InputIndex = Pair.Value.InputIndex;
 			Spline.Segments = MoveTemp(Pair.Value.Segments);
 			Spline.Box = Pair.Value.Box;
+			State.Spatial.Update(Pair.Key, Spline.Box);
 		}
-		for (const uint64 Id : GoneSplines) State.Splines.Remove(Id);
+		for (const uint64 Id : GoneSplines)
+		{
+			State.Splines.Remove(Id);
+			State.Spatial.Remove(Id);
+		}
 		State.HalfWidth = HalfWidth;
 
 		OutStats.Junctions = RoundStats.Junctions;
@@ -1988,12 +2454,16 @@ ECSRoadSplineNetwork_Around CSRoadSplineNetwork_Around(FSplineNetworkCache& Cach
 }
 }
 
-bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
-	TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError, FSplineNetworkCache* Cache, bool bVerify)
+static bool CSRoadSplineNetwork_Build(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
+	TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError, FSplineNetworkCache* Cache, bool bVerify, const FSplineInputDelta* InputDelta, bool bStableSlots)
 {
 	using EStep = ECSRoadSplineNetwork_Around;
-	OutNodes.Reset();
-	OutRoads.Reset();
+	if (!bStableSlots)
+	{
+		OutNodes.Reset();
+		OutRoads.Reset();
+		if (Cache && Cache->State && Cache->State->bStableSlots) Cache->Reset();
+	}
 	OutStats = FSplineNetworkStats();
 	if (Cache) Cache->Diff = FSplineNetworkDiff();
 	if (Cache && Cache->State && Cache->State->bIds)
@@ -2001,7 +2471,7 @@ bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const
 		const FSplineNetworkCache::FState& State = *Cache->State;
 		const double Start = FPlatformTime::Seconds();
 		const bool bSame = State.Assets == &Assets && State.Terrain == Terrain && State.TerrainSerial == (Terrain ? Terrain->Serial : 0) && CSRoadSplineNetwork_SameSettings(State.Settings, Settings);
-		const EStep Step = bSame ? CSRoadSplineNetwork_Around(*Cache, Assets, Drawn, Settings, Terrain, OutNodes, OutRoads, OutStats, OutError) : EStep::Whole;
+		const EStep Step = bSame ? CSRoadSplineNetwork_Around(*Cache, Assets, Drawn, Settings, Terrain, OutNodes, OutRoads, OutStats, OutError, InputDelta) : EStep::Whole;
 		if (Step == EStep::Failed)
 		{
 			Cache->Reset();
@@ -2023,10 +2493,21 @@ bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const
 				return false;
 			}
 			FString First;
-			OutStats.Mismatches = CSRoadSplineNetwork_Differences(WholeNodes, WholeRoads, OutNodes, OutRoads, First);
+			if (bStableSlots)
+			{
+				TArray<FCSRoadSplineNetwork_EdgeRecord> Ordered = State.Edges;
+				Ordered.StableSort(CSRoadSplineNetwork_RecordBefore);
+				TArray<FSavedNode> CheckedNodes;
+				TArray<FRoadSpec> CheckedRoads;
+				TArray<int32> CheckedIndex;
+				if (!CSRoadSplineNetwork_Assemble(Ordered, State.Nodes, CheckedNodes, CheckedRoads, CheckedIndex, OutError)) return false;
+				OutStats.Mismatches = CSRoadSplineNetwork_Differences(WholeNodes, WholeRoads, CheckedNodes, CheckedRoads, First);
+			}
+			else OutStats.Mismatches = CSRoadSplineNetwork_Differences(WholeNodes, WholeRoads, OutNodes, OutRoads, First);
 			if (OutStats.Mismatches == 0) return true;
 			UE_LOG(LogCSRoadNet, Warning, TEXT("The spline network converted around %d changed splines differs from converting them all in %d values (first: %s); that conversion is used"),
 				OutStats.Changed, OutStats.Mismatches, *First);
+			OutStats.bPatchedSlots = false;
 			OutNodes = MoveTemp(WholeNodes);
 			OutRoads = MoveTemp(WholeRoads);
 			Cache->State = CSRoadSplineNetwork_State(Assets, Drawn, Settings, Terrain, MoveTemp(Edges), MoveTemp(Nodes), MoveTemp(NodeOutput));
@@ -2063,18 +2544,96 @@ bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const
 			return Out;
 		};
 		auto None = [](int32) { return false; };
-		const FCSRoadSplineNetwork_Changes Changes = CSRoadSplineNetwork_Changes(Last->Edges, Last->Nodes, All(Last->Edges.Num()), None, Edges, Nodes, All(Edges.Num()), None);
+		TArray<int32> LastOrder = All(Last->Edges.Num());
+		if (Last->bStableSlots) LastOrder.Sort([&Last](int32 A, int32 B) { return CSRoadSplineNetwork_RecordBefore(Last->Edges[A], Last->Edges[B]); });
+		const FCSRoadSplineNetwork_Changes Changes = CSRoadSplineNetwork_Changes(Last->Edges, Last->Nodes, LastOrder, None, Edges, Nodes, All(Edges.Num()), None);
 		FSplineNetworkDiff& Diff = Cache->Diff;
 		Diff.bValid = true;
-		Diff.RemovedRoads = Changes.GoneEdges;
+		for (const int32 Position : Changes.GoneEdges) Diff.RemovedRoads.Add(LastOrder[Position]);
+		Diff.RemovedRoads.Sort();
 		Diff.AddedRoads = Changes.CameEdges;
 		for (const int32 Node : Changes.GoneNodes) Diff.RemovedNodes.Add(Last->NodeOutput[Node]);
 		for (const int32 Node : Changes.CameNodes) Diff.AddedNodes.Add(NodeOutput[Node]);
 		Diff.RemovedNodes.Sort();
 		Diff.AddedNodes.Sort();
 		OutStats.DiffMs += (FPlatformTime::Seconds() - DiffStart) * 1000.0;
+		Diff.bSplineChangesValid = Last->bIds;
+		TSet<uint64> Seen;
+		for (int32 I = 0; I < Drawn.Num(); I++)
+		{
+			const FSplineRoad& Road = Drawn[I];
+			if (Road.Id == 0 || Seen.Contains(Road.Id)) Diff.bSplineChangesValid = false;
+			Seen.Add(Road.Id);
+			const FSplineNetworkCache::FState::FSpline* Old = Last->Splines.Find(Road.Id);
+			if (!Old || !CSRoadSplineNetwork_SameSpline(Old->Road, Road)) Diff.ChangedSplines.Add(I);
+		}
+		for (const auto& Pair : Last->Splines) if (!Seen.Contains(Pair.Key)) Diff.RemovedSplines.Add(Pair.Key);
 	}
 	Cache->State = CSRoadSplineNetwork_State(Assets, Drawn, Settings, Terrain, MoveTemp(Edges), MoveTemp(Nodes), MoveTemp(NodeOutput));
+	return true;
+}
+
+bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
+	TArray<FSavedNode>& OutNodes, TArray<FRoadSpec>& OutRoads, FSplineNetworkStats& OutStats, FString& OutError, FSplineNetworkCache* Cache, bool bVerify, const FSplineInputDelta* InputDelta)
+{
+	return CSRoadSplineNetwork_Build(Assets, Drawn, Settings, Terrain, OutNodes, OutRoads, OutStats, OutError, Cache, bVerify, InputDelta, false);
+}
+
+bool FSplineNetworkCache::BuildSnapshot(FAssets& Assets, const TArray<FSplineRoad>& Drawn, const FSplineNetworkSettings& Settings, const FSavedTerrain* Terrain,
+	TSharedPtr<FSavedNetwork>& Out, FSplineNetworkStats& Stats, FString& Error, bool bVerify, const FSplineInputDelta* InputDelta)
+{
+	// Never mutate a snapshot retained by a tile job, buildings, a preview, or another caller.
+	const bool bReuse = SpareOutput && SpareOutput.IsUnique();
+	TSharedPtr<FSavedNetwork> Next = bReuse ? MoveTemp(SpareOutput) : MakeShared<FSavedNetwork>();
+	int32 Copied = 0;
+	if (CurrentOutput)
+	{
+		if (bReuse && bSpareDelta)
+		{
+			for (const int32 R : OutputRoadChanges) Next->Roads[R] = CurrentOutput->Roads[R];
+			for (const int32 N : OutputNodeChanges) Next->Nodes[N] = CurrentOutput->Nodes[N];
+			Copied = OutputRoadChanges.Num() + OutputNodeChanges.Num();
+		}
+		else
+		{
+			Next->Roads = CurrentOutput->Roads;
+			Next->Nodes = CurrentOutput->Nodes;
+			Copied = Next->Roads.Num() + Next->Nodes.Num();
+		}
+	}
+	if (!CSRoadSplineNetwork_Build(Assets, Drawn, Settings, Terrain, Next->Nodes, Next->Roads, Stats, Error, this, bVerify, InputDelta, true))
+	{
+		Reset();
+		Out.Reset();
+		return false;
+	}
+	if (State && !State->bStableSlots)
+	{
+		State->bStableSlots = true;
+		State->IndexSlots();
+	}
+	Stats.CopiedSnapshotRecords = Copied;
+	if (!Stats.bPatchedSlots)
+	{
+		Stats.WrittenRoads = Next->Roads.Num();
+		Stats.WrittenNodes = Next->Nodes.Num();
+	}
+	Next->bLeftHandTraffic = Settings.bLeftHandTraffic;
+	Diff.bStableSlots = Stats.bPatchedSlots && Diff.bValid;
+	Diff.BaseSnapshot = CurrentOutput;
+	SpareOutput = MoveTemp(CurrentOutput);
+	CurrentOutput = MoveTemp(Next);
+	bSpareDelta = Stats.bPatchedSlots && Diff.bValid;
+	OutputRoadChanges = Diff.AddedRoads;
+	OutputNodeChanges = Diff.AddedNodes;
+	Out = CurrentOutput;
+	return true;
+}
+
+bool FSplineNetworkCache::OrderRoads(const TArray<FRoadSpec>& Roads, TArray<int32>& Indices) const
+{
+	if (!State || !State->bStableSlots || !CurrentOutput || &Roads != &CurrentOutput->Roads) return false;
+	Indices.StableSort([this](int32 A, int32 B) { return CSRoadSplineNetwork_RecordBefore(State->Edges[A], State->Edges[B]); });
 	return true;
 }
 

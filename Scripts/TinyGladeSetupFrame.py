@@ -31,15 +31,7 @@ FRAME_PROPS = (
     ("FrameBrickMesh", brick),
     ("FrameMaterial", mat),
     ("bFrameEnabled", True),
-    ("FrameBrickLength", 26.0),
-    ("FrameBrickDepth", 20.0),
-    ("FrameBrickThickness", 0.0),   # 0 = 用墙厚，砖正好填满 clip 断口
-    # 砖缝是**负的**：排布不留缝，全靠沿曲线胀大 10% 让相邻砖互相穿插（TG 的做法，
-    # 理由与轴的对位见 CSHouseActor.h 的 FrameBrickBloat 注释）。这两行必须一起改 ——
-    # 之前 CDO 写死的 FrameBrickGap = 1.5 是正缝，块数一跳整条拱缘就露一条缝。
-    # ⚠️ 光改 C++ 默认值不够：这个脚本把值烘进了 BP CDO 与关卡实例，改完必须重跑一次。
-    ("FrameBrickGap", 0.0),
-    ("FrameBrickBloat", 1.1),
+    # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。
 )
 
 bp = unreal.EditorAssetLibrary.load_asset("%s/BP_TinyGladeHouse" % PKG)

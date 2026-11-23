@@ -1,5 +1,5 @@
 // 披挂岩壳（计划 D9「侧面碎石：Tiny Glade 式披挂岩壳」的链 B，照 TG 的 displace_rocky_terrain.cs）。
-// 2026-09-30 起是**稀疏程序化**版本（设计与证据：Docs/TinyGlade/RockShell_Sparse.md）：
+// 2026-09-30 起是**稀疏程序化**版本（设计与证据：Docs/TinyGlade/index.md）：
 //
 //   · 图案不再是 TG 那一张不能平铺的原件，而是**世界锚定的抖动网格 Voronoi**（可选低频扭曲 /
 //     功率权重）—— 任意 XY 都能求值，没有覆盖上限、不重复。
@@ -790,7 +790,7 @@ void AverageRockShellNormalsCS(uint3 Id : SV_DispatchThreadID)
 
 // =============================================================================
 // ⑦ 假倒角 v3 的逐像素载荷（通道字典在 CSGroundRockShell.h 的 namespace TexCoord，设计在
-// Docs/TinyGlade/RockShell_EdgeBevel.md）。一线程一三角，写 UV1..UV6：
+// Docs/TinyGlade/index.md）。一线程一三角，写 UV1..UV6：
 //  ① 三条边的垂距，one-hot 的三角形高（插值出来第 k 个分量恒等于 λ[k]·h[k] = 到对边的精确垂距）；
 //  ② 三个邻面 + 自身的面法线（八面体编码，逐三角常量）。
 // 邻接查模板常量表：`B[k]–B[n]` 那条底边在石头外轮廓上 ⇒ −1 ⇒ 高顶到极大、邻面写自身（不倒角）。

@@ -6,7 +6,6 @@
 #include "CSMesh.h"
 #include "CSMeshBuild.h"
 #include "CSMeshOps.h"
-#include "CSMeshPool.h"
 #include "CSMeshRenderComponent.h"
 #include "CSGpuMeshSceneProxy.h"
 #include "MeshCardBuild.h"
@@ -14,15 +13,20 @@
 #include "RayTracingGeometry.h"
 #include "SceneInterface.h"
 #include "StaticMeshBatch.h"
+#include "StaticMeshRenderDataPointSampler.h"
 #include "RHI.h"
 #include "ComputeShaderMeshGenerator.h"
 
 #include "Components/BoxComponent.h"
+#include "Async/TaskGraphInterfaces.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "DynamicMesh/DynamicMeshAttributeSet.h"
 #include "EditorAssetLibrary.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "MaterialDomain.h"   // MD_Surface; unity builds hide its absence
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MeshDescription.h"
@@ -73,7 +77,8 @@ bool FCSGpuMeshStreamContractTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Fixed ignores both counts"),
 		CSGpuMeshStreams::UnitsForCountSource(ECSGpuCountSource::Fixed, 100, 300), 1u);
 
-	// The proxy-owned leaves must not gain a material-id readback stream they never fill.
+	// The default set carries no material-id readback stream; only the resident set forces one on (FCSMeshResident::
+	// BuildStandardStreamDescs), because every operator fills it.
 	TArray<FCSGpuStreamDesc> ProxyDescs;
 	CSGpuMeshStreams::BuildStandardTriangleStreamDescs(ProxyDescs);
 	TestEqual(TEXT("Proxy standard set keeps its seven streams"), ProxyDescs.Num(), 7);
@@ -332,59 +337,120 @@ bool FCSGpuMeshWeldTest::RunTest(const FString& Parameters)
 }
 
 // -----------------------------------------------------------------------------
-// Pool: reuse keeps the allocation, and the ceiling is VRAM rather than a count
+// Readbacks: one render command and one blocking flush each (CityEditGpu M3)
 // -----------------------------------------------------------------------------
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FCSGpuMeshPoolTest,
-	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.Pool",
+	FCSGpuMeshReadbackOneFlushTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.ReadbackOneFlush",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
-bool FCSGpuMeshPoolTest::RunTest(const FString& Parameters)
+bool FCSGpuMeshReadbackOneFlushTest::RunTest(const FString& Parameters)
 {
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
 
-	UCSMeshPool* Pool = NewObject<UCSMeshPool>(World);
-	if (!TestNotNull(TEXT("Mesh pool"), Pool)) return false;
+	// A 3 x 3 sheet of quads sharing their vertices: a colour and two UV sets a vertex, its triangles'
+	// materials alternating, so that every stream the readback copies holds something to compare.
+	FCSGpuMeshCPUData Sheet;
+	Sheet.NumTexCoordChannels = 2;
+	constexpr int32 Quads = 3;
+	constexpr int32 Side = Quads + 1;
+	for (int32 Y = 0; Y < Side; ++Y)
+	{
+		for (int32 X = 0; X < Side; ++X)
+		{
+			const FVector3f P(1000.0f + float(X) * 100.0f, -500.0f + float(Y) * 100.0f, float((X * 3 + Y) % 4) * 25.0f);
+			Sheet.Positions.Add(P);
+			Sheet.Normals.Add(FVector3f::UnitZ());
+			Sheet.Tangents.Add(FVector3f::UnitX());
+			Sheet.TexCoordChannels[0].Add(FVector2f(float(X) / float(Quads), float(Y) / float(Quads)));
+			Sheet.TexCoordChannels[1].Add(FVector2f(P.X, P.Y) * 0.01f);
+			Sheet.Colors.Add(FVector4f(float(X * 60) / 255.0f, float(Y * 70) / 255.0f, float((X + Y) * 20) / 255.0f, 1.0f));
+		}
+	}
+	for (int32 Y = 0; Y < Quads; ++Y)
+	{
+		for (int32 X = 0; X < Quads; ++X)
+		{
+			const uint32 A = uint32(Y * Side + X);
+			const uint32 C = A + uint32(Side);
+			for (const uint32 Index : { A, C, A + 1, A + 1, C, C + 1 }) Sheet.Indices.Add(Index);
+			Sheet.TriangleMaterialSlots.Add(0);
+			Sheet.TriangleMaterialSlots.Add(1);
+		}
+	}
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
+	if (!TestNotNull(TEXT("GPU mesh object"), Mesh)) return false;
+	if (!TestTrue(TEXT("Two UV sets declared"), UCSMeshOps::EnsureTexCoordSets(Mesh, 2))) return false;
+	if (!TestTrue(TEXT("Sheet uploaded"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Sheet))) return false;
 
-	UCSMesh* First = Pool->RequestMesh(1024, 1024);
-	if (!TestNotNull(TEXT("Pool hands out a mesh"), First)) return false;
-	TestEqual(TEXT("Handed-out meshes are tracked"), Pool->GetActiveMeshCount(), 1);
-	TestTrue(TEXT("The mesh carries the requested capacity"), First->GetVertexCapacity() >= 1024);
-	const int64 FirstBytes = First->GetResidentPtr()->GetAllocatedBytes();
-	TestTrue(TEXT("An allocated mesh reports its VRAM"), FirstBytes > 0);
+	// The counts: one flush (was two).
+	int64 Flushes = UCSMesh::GetBlockingFlushCount();
+	uint32 Vertices = 0;
+	uint32 Indices = 0;
+	TestTrue(TEXT("Counts read"), Mesh->GetCountsSync(Vertices, Indices));
+	TestEqual(TEXT("Counts: one blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+	TestEqual(TEXT("Counts: the vertices uploaded"), int32(Vertices), Sheet.Positions.Num());
+	TestEqual(TEXT("Counts: the indices uploaded"), int32(Indices), Sheet.Indices.Num());
 
-	Pool->ReturnMesh(First);
-	TestEqual(TEXT("Returning moves the mesh to the idle set"), Pool->GetActiveMeshCount(), 0);
-	TestEqual(TEXT("Idle meshes stay in the pool"), Pool->GetCachedMeshCount(), 1);
-	// The GPU pool's whole reason to exist: a returned mesh keeps its allocation, unlike the
-	// CPU pool where returning frees the storage.
-	TestEqual(TEXT("Returning keeps the allocation"), Pool->GetCachedBytes(), FirstBytes);
+	// Any uint buffer, here the counters themselves: one flush (was two), and back in the state the next reader needs.
+	const FCSMeshResident::FStream* Counters = Mesh->GetResidentPtr() ? Mesh->GetResidentPtr()->FindStream(ECSGpuStreamRole::MeshCounters) : nullptr;
+	if (!TestTrue(TEXT("Counter stream"), Counters && Counters->Pooled.IsValid())) return false;
+	TArray<uint32> Values;
+	Flushes = UCSMesh::GetBlockingFlushCount();
+	TestTrue(TEXT("Uint buffer read"), CSMeshReadback::ReadUintBufferSync(Counters->Pooled, 2u, ECSGpuStreamRole::MeshCounters, Values));
+	TestEqual(TEXT("Uint buffer: one blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+	TestTrue(TEXT("Uint buffer: the counters as they are"), Values.Num() == 2 && Values[0] == Vertices && Values[1] == Indices);
 
-	UCSMesh* Second = Pool->RequestMesh(512, 512);
-	TestEqual(TEXT("A smaller request reuses the idle allocation"), Second, First);
-	TestEqual(TEXT("Reuse hands back an empty mesh"), Second->GetTriangleCountSync(), 0);
-	TestEqual(TEXT("Reuse empties the idle set"), Pool->GetCachedMeshCount(), 0);
+	// The whole mesh, the counts and the streams sized by them: one flush (was four). Twice, so that the second read finds
+	// every stream where the first put it back.
+	for (int32 Pass = 0; Pass < 2; ++Pass)
+	{
+		const FString Case = Pass == 0 ? TEXT("Mesh readback") : TEXT("Mesh readback again");
+		FCSGpuMeshCPUData Data;
+		Flushes = UCSMesh::GetBlockingFlushCount();
+		if (!TestTrue(Case, Mesh->ReadbackMeshSync(Data))) return false;
+		TestEqual(Case + TEXT(": one blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+		TestEqual(Case + TEXT(": vertices"), Data.Positions.Num(), Sheet.Positions.Num());
+		TestEqual(Case + TEXT(": indices"), Data.Indices.Num(), Sheet.Indices.Num());
+		TestEqual(Case + TEXT(": UV sets"), Data.NumTexCoordChannels, 2);
+		TestEqual(Case + TEXT(": colours"), Data.Colors.Num(), Sheet.Colors.Num());
+		if (HasAnyErrors()) return false;
+		int32 Positions = 0;
+		int32 Frames = 0;
+		int32 UVs = 0;
+		int32 Colors = 0;
+		for (int32 V = 0; V < Sheet.Positions.Num(); ++V)
+		{
+			Positions += Data.Positions[V] == Sheet.Positions[V] ? 0 : 1;
+			Frames += Data.Normals[V].Equals(Sheet.Normals[V], 0.02f) && Data.Tangents[V].Equals(Sheet.Tangents[V], 0.02f) ? 0 : 1;
+			UVs += Data.TexCoordChannels[0][V] == Sheet.TexCoordChannels[0][V] && Data.TexCoordChannels[1][V] == Sheet.TexCoordChannels[1][V] ? 0 : 1;
+			Colors += Data.Colors[V].Equals(Sheet.Colors[V], 0.5f / 255.0f) ? 0 : 1;
+		}
+		TestEqual(Case + TEXT(": positions that differ"), Positions, 0);
+		TestEqual(Case + TEXT(": normals or tangents that differ"), Frames, 0);
+		TestEqual(Case + TEXT(": UVs that differ, either set"), UVs, 0);
+		TestEqual(Case + TEXT(": colours that differ"), Colors, 0);
+		TestTrue(Case + TEXT(": the indices as uploaded"), Data.Indices == Sheet.Indices);
+		TestTrue(Case + TEXT(": the triangles' materials as uploaded"), Data.TriangleMaterialSlots == Sheet.TriangleMaterialSlots);
+	}
 
-	UCSMesh* Third = Pool->RequestMesh(1024, 1024);
-	TestTrue(TEXT("A second concurrent request gets a different object"), Third != Second);
-	TestEqual(TEXT("Both are tracked as active"), Pool->GetActiveMeshCount(), 2);
+	// Counters that say the mesh is empty: refused, after the one flush that read them.
+	Mesh->Reset();
+	AddExpectedErrorPlain(TEXT("vertex count 0 invalid"), EAutomationExpectedErrorFlags::Contains, 1);
+	FCSGpuMeshCPUData Empty;
+	Flushes = UCSMesh::GetBlockingFlushCount();
+	TestFalse(TEXT("Empty mesh: refused"), Mesh->ReadbackMeshSync(Empty));
+	TestEqual(TEXT("Empty mesh: one blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+	TestEqual(TEXT("Empty mesh: nothing returned"), Empty.Positions.Num(), 0);
 
-	Pool->ReturnAllMeshes();
-	TestEqual(TEXT("ReturnAllMeshes empties the active set"), Pool->GetActiveMeshCount(), 0);
-	TestEqual(TEXT("ReturnAllMeshes fills the idle set"), Pool->GetCachedMeshCount(), 2);
-
-	// The safeguard is VRAM, not object count: a one-byte ceiling must evict everything, and
-	// lowering the ceiling has to take effect without waiting for the next return.
-	Pool->MaxCachedBytesOverride = 1;
-	Pool->EnforceMemoryLimit();
-	TestEqual(TEXT("The VRAM ceiling evicts idle meshes"), Pool->GetCachedMeshCount(), 0);
-
-	Pool->MaxCachedBytesOverride = 0;
-	Pool->FreeAllMeshes();
-	TestEqual(TEXT("FreeAllMeshes leaves nothing cached"), Pool->GetCachedMeshCount(), 0);
-	TestEqual(TEXT("FreeAllMeshes releases the VRAM"), Pool->GetTotalBytes(), (int64)0);
+	// No allocation: refused before anything waits.
+	UCSMesh* Bare = NewObject<UCSMesh>(World);
+	AddExpectedErrorPlain(TEXT("has no GPU allocation"), EAutomationExpectedErrorFlags::Contains, 1);
+	Flushes = UCSMesh::GetBlockingFlushCount();
+	TestFalse(TEXT("No allocation: refused"), Bare->ReadbackMeshSync(Empty));
+	TestEqual(TEXT("No allocation: no blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(0));
 	return true;
 }
 
@@ -472,76 +538,6 @@ bool FCSGpuMeshBoxSceneParityTest::RunTest(const FString& Parameters)
 
 	SourceActor->Destroy();
 	Generator->Destroy();
-	return true;
-}
-
-// -----------------------------------------------------------------------------
-// Render component: binds the resident set instead of regenerating it
-// -----------------------------------------------------------------------------
-
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FCSGpuMeshRenderComponentTest,
-	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.RenderComponent",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
-
-bool FCSGpuMeshRenderComponentTest::RunTest(const FString& Parameters)
-{
-	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
-	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
-
-	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
-	if (!TestNotNull(TEXT("Engine cube mesh"), CubeMesh)) return false;
-	const int32 SourceTriangles = CubeMesh->GetRenderData()->LODResources[0].GetNumTriangles();
-
-	const FTransform SourceTransform(FQuat::Identity, FVector(400.0, 200.0, 100.0));
-	UCSMesh* GpuMesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
-	FCSMeshFromStaticMeshOptions FromOptions;
-	FromOptions.Transform = SourceTransform;
-	UCSMeshOps::CopyFromStaticMesh(GpuMesh, CubeMesh, FromOptions);
-
-	AActor* HostActor = World->SpawnActor<AActor>();
-	if (!TestNotNull(TEXT("Host actor"), HostActor)) return false;
-
-	UCSMeshRenderComponent* RenderComponent = NewObject<UCSMeshRenderComponent>(HostActor);
-	HostActor->SetRootComponent(RenderComponent);
-	RenderComponent->RegisterComponent();
-	RenderComponent->SetGpuMesh(GpuMesh);
-	World->UpdateWorldComponents(true, false);
-	FlushRenderingCommands();
-
-	TestEqual(TEXT("Component reports the mesh it was given"), RenderComponent->GetGpuMesh(), GpuMesh);
-	const FBoxSphereBounds ComponentBounds = RenderComponent->CalcBounds(RenderComponent->GetComponentTransform());
-	TestTrue(TEXT("Component bounds come from the resident set"),
-		ComponentBounds.GetBox().GetCenter().Equals(GpuMesh->GetWorldBoundsApprox().GetCenter(), 1.0));
-
-	// Saving through the component must agree with reading the object directly — that is the
-	// point of lifting readback off the proxy.
-	FCSGpuMeshCPUData ViaObject;
-	if (!TestTrue(TEXT("Object-side readback"), GpuMesh->ReadbackMeshSync(ViaObject))) return false;
-	FCSGpuMeshCPUData ViaComponent;
-	if (!TestTrue(TEXT("Component-side readback"), RenderComponent->ReadbackMeshSync(ViaComponent))) return false;
-
-	TestEqual(TEXT("Both readbacks see the same vertex count"), ViaComponent.Positions.Num(), ViaObject.Positions.Num());
-	TestEqual(TEXT("Both readbacks see the same index count"), ViaComponent.Indices.Num(), ViaObject.Indices.Num());
-	TestEqual(TEXT("Both readbacks see every triangle"), ViaComponent.Indices.Num() / 3, SourceTriangles);
-	bool bPositionsMatch = ViaComponent.Positions.Num() == ViaObject.Positions.Num();
-	for (int32 Index = 0; bPositionsMatch && Index < ViaObject.Positions.Num(); ++Index)
-		bPositionsMatch = ViaComponent.Positions[Index].Equals(ViaObject.Positions[Index], 0.01f);
-	TestTrue(TEXT("Both readbacks see identical positions"), bPositionsMatch);
-
-	// Re-editing the mesh must reach the component without the component regenerating anything.
-	const uint32 GenerationBefore = GpuMesh->GetGeneration();
-	UCSMeshOps::TranslateMesh(GpuMesh, FVector(100.0, 0.0, 0.0));
-	FlushRenderingCommands();
-	TestTrue(TEXT("The change event advanced the generation"), GpuMesh->GetGeneration() > GenerationBefore);
-
-	FCSGpuMeshCPUData AfterEdit;
-	if (!TestTrue(TEXT("Component readback after an external edit"), RenderComponent->ReadbackMeshSync(AfterEdit))) return false;
-	TestTrue(TEXT("The component sees the edited geometry"),
-		AfterEdit.Positions.Num() == ViaObject.Positions.Num()
-		&& !AfterEdit.Positions[0].Equals(ViaObject.Positions[0], 0.01f));
-
-	HostActor->Destroy();
 	return true;
 }
 
@@ -1206,6 +1202,8 @@ bool FCSGpuMeshDrawArgsMirrorTest::RunTest(const FString& Parameters)
 
 	UCSMesh* GpuMesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
 	if (!TestNotNull(TEXT("GPU mesh object"), GpuMesh)) return false;
+	// Read as a bound render component reads it: a mesh nothing reads copies no args back (CityEditGpu M4).
+	GpuMesh->AddDrawArgsMirrorReader();
 	// Oversized up front so the operators below cannot reallocate: a reallocation legitimately
 	// discards the mirror, which would make every assertion here pass for the wrong reason.
 	if (!TestTrue(TEXT("Capacity reserved up front"), GpuMesh->EnsureCapacitySync(4096, 4096))) return false;
@@ -1237,21 +1235,32 @@ bool FCSGpuMeshDrawArgsMirrorTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("The mirrored count is the uploaded index count"), int32(Args.IndexCount), Soup.Indices.Num());
 	TestTrue(TEXT("The mirrored count is well under the 4096 capacity"), Args.IndexCount < 4096u);
 
-	// --- 3) an edit retires the publication immediately, before its replacement has landed.
-	//        Leaving the old counts up for the two or three frames the readback is in flight would
-	//        let a mesh that SHRANK cast a shadow built from index slots that now hold the previous
-	//        generation's indices pointing at re-used vertices — scrambled triangles, not a
-	//        slightly large shadow. Half the soup, so the count really does fall.
+	// --- 3) an edit that rewrites the args marks the publication behind at once (GetDrawArgs, which
+	//        the BLAS and the lighting refresh read, answers false until the new counts land) but
+	//        keeps it up for the shadows (GetShadowDrawArgs), having first made every index past its
+	//        new end degenerate: the old count, larger here, reaches the new triangles and triangles
+	//        with three equal corners, never index slots that still hold the previous generation's
+	//        indices pointing at re-used vertices (CityEditGpu M1, second tier; until then the
+	//        publication was withdrawn, and the shadow with it). Half the soup, so the count falls.
 	const TArray<int32> HalfSlots = { 0, 1, 2 };
 	FCSGpuMeshCPUData SmallerSoup;
 	CSGpuMeshTests_BuildTaggedSoup(HalfSlots, SmallerSoup);
+	const uint32 CountBefore = Args.IndexCount;
 	if (!TestTrue(TEXT("Shrinking re-upload"), UCSMeshOps::CopyFromMeshSnapshot(GpuMesh, SmallerSoup))) return false;
-	TestFalse(TEXT("An edit retires the previous publication rather than leaving it stale"),
+	TestFalse(TEXT("An edit marks the previous publication behind rather than current"),
 		Resident->GetDrawArgs(0, Args));
+	if (!TestTrue(TEXT("The previous publication stays up for the shadows"), Resident->GetShadowDrawArgs(0, Args))) return false;
+	TestEqual(TEXT("The shadows still draw the count before the edit"), Args.IndexCount, CountBefore);
+	TArray<uint32> ShrunkIndices;
+	if (!TestTrue(TEXT("Index stream readable"), CSGpuMeshTests_ReadStreamUints(GpuMesh, ECSGpuStreamRole::Index, 0, ShrunkIndices))) return false;
+	int32 LiveTail = 0;
+	for (int32 Slot = SmallerSoup.Indices.Num(); Slot < ShrunkIndices.Num(); ++Slot) LiveTail += ShrunkIndices[Slot] != 0u ? 1 : 0;
+	TestEqual(TEXT("Every index past the new end is degenerate"), LiveTail, 0);
 
 	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
 	if (!TestTrue(TEXT("Arg set 0 republished after the shrink"), Resident->GetDrawArgs(0, Args))) return false;
 	TestEqual(TEXT("The republished count is the shrunk index count"), int32(Args.IndexCount), SmallerSoup.Indices.Num());
+	TestTrue(TEXT("The shadows take the republished count"), Resident->GetShadowDrawArgs(0, Args) && int32(Args.IndexCount) == SmallerSoup.Indices.Num());
 
 	// --- 4) with sections, each set carries its own run. A shadow batch that took only set 0's
 	//        values would cast every section's shadow from the front of the index buffer.
@@ -1282,6 +1291,7 @@ bool FCSGpuMeshDrawArgsMirrorTest::RunTest(const FString& Parameters)
 	//        left standing would index into whatever the new buffers happen to hold.
 	if (!TestTrue(TEXT("Capacity grown"), GpuMesh->EnsureCapacitySync(16384, 16384))) return false;
 	TestFalse(TEXT("A reallocation discards the mirrored arg sets"), Resident->GetDrawArgs(0, Args));
+	TestFalse(TEXT("...for the shadows too: the buffers they indexed are gone"), Resident->GetShadowDrawArgs(0, Args));
 
 	// --- 6) the path costs no device sync, and that is checked rather than claimed. The request
 	//        rides in the edit's own graph and the pump only ever polls IsReady(), so neither can
@@ -1295,6 +1305,8 @@ bool FCSGpuMeshDrawArgsMirrorTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("Async resident set"), AsyncResident)) return false;
 
 	const int64 FlushesBeforeAsyncEdit = UCSMesh::GetBlockingFlushCount();
+	// A reader arriving over the allocation asks for its copy then, without a flush either.
+	AsyncMesh->AddDrawArgsMirrorReader();
 	const bool bAsyncAccepted = AsyncMesh->EditMeshAsync(
 		[](FCSMeshEditContext& Context) { UCSMeshOps::AddSetCountersPass(Context, 9u, 9u); });
 	if (!TestTrue(TEXT("Async edit accepted"), bAsyncAccepted)) return false;
@@ -1308,7 +1320,234 @@ bool FCSGpuMeshDrawArgsMirrorTest::RunTest(const FString& Parameters)
 }
 
 // -----------------------------------------------------------------------------
-// Ray tracing: the BLAS follows the published draw args
+// VSM: continuous content-only edits keep the direct shadow counts available.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshVSMDrawArgsContinuityTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.VSMDrawArgsContinuity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshVSMDrawArgsContinuityTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	FCSGpuMeshCPUData Soup;
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 1, 0, 1 }, Soup);
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 4096, 4096);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	// Read as a bound render component reads it (CityEditGpu M4).
+	Mesh->AddDrawArgsMirrorReader();
+	CSGpuMeshTests_MakeDistinctMaterials(World, 2, Mesh->Materials);
+	if (!TestTrue(TEXT("Upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Soup))) return false;
+	UCSMeshOps::BuildMaterialSections(Mesh);
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	const FCSMeshResident* Resident = Mesh->GetResidentPtr();
+	TArray<FCSGpuDrawArgs> Before;
+	for (int32 Set = 0; Set < 2; ++Set)
+	{
+		if (!TestTrue(TEXT("Section has published shadow counts"), Resident->GetDrawArgs(Set, Before.AddDefaulted_GetRef()))) return false;
+	}
+	const uint32 Serial = Resident->GetDrawArgsPublishSerial();
+	const uint32 ContentSerial = Resident->GetContentSerial();
+	const uint32 AttributeSerial = Resident->GetAttributeSerial();
+	const int64 Flushes = UCSMesh::GetBlockingFlushCount();
+	UCSMeshOps::FCSMeshPaintSphereDab Dab;
+	Dab.Center = FVector::ZeroVector;
+	Dab.Radius = 100000.0f;
+	Dab.Strength = 1.0f;
+	Dab.Color = FLinearColor::Red;
+	for (int32 Edit = 0; Edit < 16; ++Edit)
+	{
+		// Alternate the real paint operator and a position edit. Neither rewrites draw args.
+		TSharedRef<bool, ESPMode::ThreadSafe> Completed = MakeShared<bool, ESPMode::ThreadSafe>(false);
+		const bool bAccepted = Mesh->EditMeshAsync([Dab, Edit](FCSMeshEditContext& Context)
+		{
+			if ((Edit & 1) == 0) UCSMeshOps::AddPaintSpherePasses(Context, Dab);
+			else UCSMeshOps::AddTransformPasses(Context, FTransform(FVector(1.0, 0.0, 0.0)));
+		}, [Completed](bool bSuccess) { *Completed = bSuccess; });
+		if (!TestTrue(TEXT("Async content edit accepted"), bAccepted)) return false;
+		// Test harness fence only: production EditMeshAsync must not increment its flush counter.
+		FlushRenderingCommands();
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		if (!TestTrue(TEXT("Async edit completed"), *Completed)) return false;
+		for (int32 Set = 0; Set < 2; ++Set)
+		{
+			FCSGpuDrawArgs Args;
+			if (!TestTrue(TEXT("Every section remains drawable throughout editing"), Resident->GetDrawArgs(Set, Args))) return false;
+			TestEqual(TEXT("Shadow index count is unchanged"), Args.IndexCount, Before[Set].IndexCount);
+			TestEqual(TEXT("Shadow first index is unchanged"), Args.FirstIndex, Before[Set].FirstIndex);
+			TestEqual(TEXT("Shadow base vertex is unchanged"), Args.BaseVertexIndex, Before[Set].BaseVertexIndex);
+		}
+		TestEqual(TEXT("No count publication for a content-only edit"), Resident->GetDrawArgsPublishSerial(), Serial);
+		TestEqual(TEXT("Interactive path adds no blocking flush"), UCSMesh::GetBlockingFlushCount(), Flushes);
+	}
+	// The 8 position edits move the content serial; the 8 paint edits are colour-only and move the attribute serial instead,
+	// which the BLAS and the shadow invalidation do not follow (CityEditGpu M1).
+	TestEqual(TEXT("Geometry changes remain observable independently of counts"), Resident->GetContentSerial(), ContentSerial + 8u);
+	TestEqual(TEXT("Colour-only changes move the attribute serial alone"), Resident->GetAttributeSerial(), AttributeSerial + 8u);
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestEqual(TEXT("No unnecessary count copy was left in flight"), Resident->GetDrawArgsPublishSerial(), Serial);
+
+	// Surface-cache captures are optional; the VSM recovery poll and transform invalidation are not.
+	IConsoleVariable* SurfaceCache = IConsoleManager::Get().FindConsoleVariable(TEXT("r.CSGpuMesh.SurfaceCache"));
+	if (!TestNotNull(TEXT("Surface-cache cvar"), SurfaceCache)) return false;
+	const int32 OldSurfaceCache = SurfaceCache->GetInt();
+	const EConsoleVariableFlags OldPriority = EConsoleVariableFlags(SurfaceCache->GetFlags() & ECVF_SetByMask);
+	// ReplaceCurrent refuses a constructor-priority default in UE 5.7. Use a temporary console
+	// override and remove it afterwards so the previous value AND its priority are restored.
+	SurfaceCache->Set(0, ECVF_SetByConsole);
+	ON_SCOPE_EXIT
+	{
+		if (OldPriority == ECVF_SetByConsole) SurfaceCache->Set(OldSurfaceCache, ECVF_SetByConsole);
+		else SurfaceCache->Unset(ECVF_SetByConsole);
+	};
+	if (!TestEqual(TEXT("Surface-cache captures are actually disabled"), SurfaceCache->GetInt(), 0)) return false;
+	AActor* Host = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	ON_SCOPE_EXIT { Host->Destroy(); };
+	UCSMeshRenderComponent* Component = NewObject<UCSMeshRenderComponent>(Host);
+	Host->SetRootComponent(Component);
+	Component->RegisterComponent();
+	Component->SetGpuMesh(Mesh);
+	World->UpdateWorldComponents(true, false);
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+	FPrimitiveSceneProxy* Proxy = Component->GetSceneProxy();
+	if (!TestNotNull(TEXT("Scene proxy with surface cache off"), Proxy)) return false;
+	TestFalse(TEXT("Unchanged bounds must still invalidate VSM pages"), Proxy->CanSkipRedundantTransformUpdates());
+	Mesh->EditMeshSync([](FCSMeshEditContext& Context) { UCSMeshOps::AddSetCountersPass(Context, 3, 3); });
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+	TestFalse(TEXT("The initial edit update was sent"), Component->IsRenderTransformDirty());
+	TestTrue(TEXT("Lighting poll waits for rewritten counts even with surface cache off"), Component->TickMeshLightingRefreshForTest());
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestFalse(TEXT("Lighting poll finishes when counts land"), Component->TickMeshLightingRefreshForTest());
+	TestTrue(TEXT("Landed counts request a fresh VSM invalidation"), Component->IsRenderTransformDirty());
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// M1: an edit in place keeps the previous shadow counts drawn until its own land.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshInPlaceEditShadowTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.InPlaceEditKeepsShadow",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshInPlaceEditShadowTest::RunTest(const FString& Parameters)
+{
+	// A mesh written in place without waiting, smaller then larger, as a road tile is while its road is dragged (CityEditGpu M1,
+	// second tier): at no step does what the virtual shadow maps draw from go empty, it holds the counts from before the edit
+	// until the edit's own are read back, every index past the edit's end is degenerate by then, and once its counts land they
+	// are the GPU's and the lighting refresh (which waited for them) invalidates the shadow pages again.
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	FCSGpuMeshCPUData Six;
+	FCSGpuMeshCPUData Three;
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 1, 2, 0, 1, 2 }, Six);
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 1, 2 }, Three);
+	const TSharedRef<UCSMeshOps::FCSMeshUploadPayload> SixPayload = MakeShared<UCSMeshOps::FCSMeshUploadPayload>();
+	const TSharedRef<UCSMeshOps::FCSMeshUploadPayload> ThreePayload = MakeShared<UCSMeshOps::FCSMeshUploadPayload>();
+	if (!TestTrue(TEXT("Payloads"), UCSMeshOps::BuildUploadPayload(Six, *SixPayload, 1) && UCSMeshOps::BuildUploadPayload(Three, *ThreePayload, 1))) return false;
+
+	// Room for both from the start: every edit below is in place. A reallocation does withdraw the counts (the buffers they
+	// indexed are gone), which would make this test pass for the wrong reason.
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 4096, 4096);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	// Read before the component below binds it, as a bound component reads it (CityEditGpu M4).
+	Mesh->AddDrawArgsMirrorReader();
+	if (!TestTrue(TEXT("Upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Six))) return false;
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	const FCSMeshResident* Resident = Mesh->GetResidentPtr();
+	if (!TestNotNull(TEXT("Resident set"), Resident)) return false;
+	FCSGpuDrawArgs Args;
+	if (!TestTrue(TEXT("Published"), Resident->GetDrawArgs(0, Args)) || !TestEqual(TEXT("Published: six triangles"), Args.IndexCount, 18u)) return false;
+	const uint32 Allocation = Resident->AllocationGeneration;
+
+	// A component drawing it, whose lighting refresh has to wait for the counts an edit wrote.
+	AActor* Host = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	ON_SCOPE_EXIT { Host->Destroy(); };
+	UCSMeshRenderComponent* Component = NewObject<UCSMeshRenderComponent>(Host);
+	Host->SetRootComponent(Component);
+	Component->RegisterComponent();
+	Component->SetGpuMesh(Mesh);
+	World->UpdateWorldComponents(true, false);
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+	if (!TestNotNull(TEXT("Scene proxy"), Component->GetSceneProxy())) return false;
+	Component->TickMeshLightingRefreshForTest();
+
+	// What the shadows draw now: the count of arg set 0, or INDEX_NONE for nothing.
+	auto Shadow = [&]()
+	{
+		FCSGpuDrawArgs ShadowArgs;
+		return Resident->GetShadowDrawArgs(0, ShadowArgs) ? int32(ShadowArgs.IndexCount) : INDEX_NONE;
+	};
+	auto Write = [&](const TSharedRef<UCSMeshOps::FCSMeshUploadPayload>& Payload)
+	{
+		return Mesh->EditMeshAsync([Payload](FCSMeshEditContext& Context) { UCSMeshOps::AddCopyFromSnapshotPasses(Context, *Payload); });
+	};
+	// Test harness fence only: the edit's graph run and its game-thread hop landed.
+	auto Run = [&]()
+	{
+		FlushRenderingCommands();
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+	};
+	auto Edit = [&](const FString& Case, const TSharedRef<UCSMeshOps::FCSMeshUploadPayload>& Payload, int32 Before)
+	{
+		const uint32 Serial = Resident->GetDrawArgsPublishSerial();
+		const int64 Flushes = UCSMesh::GetBlockingFlushCount();
+		TestTrue(Case + TEXT(": accepted"), Write(Payload));
+		TestEqual(Case + TEXT(": no blocking flush"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(0));
+		TestEqual(Case + TEXT(": queued, the shadows draw the counts before it"), Shadow(), Before);
+		Run();
+		TestTrue(Case + TEXT(": its hop has landed"), !Mesh->IsEditInFlight());
+		TestEqual(Case + TEXT(": run, the shadows still draw the counts before it"), Shadow(), Before);
+		TestFalse(Case + TEXT(": run, those counts are behind for the BLAS and the refresh"), Resident->GetDrawArgs(0, Args));
+		TestEqual(Case + TEXT(": nothing published yet"), Resident->GetDrawArgsPublishSerial(), Serial);
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+		TestFalse(Case + TEXT(": the edit's own transform update was sent"), Component->IsRenderTransformDirty());
+		TestTrue(Case + TEXT(": the lighting refresh waits for its counts"), Component->TickMeshLightingRefreshForTest());
+		// What the counts before it reach past its end: nothing but triangles with three equal corners.
+		TArray<uint32> Indices;
+		if (TestTrue(Case + TEXT(": index stream readable"), CSGpuMeshTests_ReadStreamUints(Mesh, ECSGpuStreamRole::Index, 0, Indices)))
+		{
+			int32 LiveTail = 0;
+			for (int32 Slot = Payload->IndexCount; Slot < Indices.Num(); ++Slot) LiveTail += Indices[Slot] != 0u ? 1 : 0;
+			TestEqual(Case + TEXT(": every index past its end degenerate"), LiveTail, 0);
+		}
+		CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+		TestEqual(Case + TEXT(": landed, the shadows draw its counts"), Shadow(), Payload->IndexCount);
+		TestTrue(Case + TEXT(": landed, current again"), Resident->GetDrawArgs(0, Args) && int32(Args.IndexCount) == Payload->IndexCount);
+		TestEqual(Case + TEXT(": one publication"), Resident->GetDrawArgsPublishSerial(), Serial + 1u);
+		TArray<uint32> RawArgs;
+		TestTrue(Case + TEXT(": the landed counts are the GPU's args"), CSGpuMeshTests_ReadIndirectArgs(Mesh, RawArgs) && RawArgs.Num() >= 5
+			&& RawArgs[0] == Args.IndexCount && RawArgs[2] == Args.FirstIndex && int32(RawArgs[3]) == Args.BaseVertexIndex);
+		TestFalse(Case + TEXT(": the lighting refresh done once they landed"), Component->TickMeshLightingRefreshForTest());
+		TestTrue(Case + TEXT(": with a fresh shadow invalidation"), Component->IsRenderTransformDirty());
+	};
+	Edit(TEXT("shrunk in place"), ThreePayload, 18);
+	Edit(TEXT("grown back in place"), SixPayload, 9);
+
+	// A drag: edits back to back, none read back in between. The shadows hold the counts from before it all along.
+	for (int32 Step = 0; Step < 6; ++Step)
+	{
+		if (!TestTrue(TEXT("dragged: accepted"), Write((Step & 1) == 0 ? ThreePayload : SixPayload))) return false;
+		Run();
+		TestEqual(FString::Printf(TEXT("dragged, step %d: the shadows draw the counts from before the drag"), Step), Shadow(), 18);
+	}
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestEqual(TEXT("dragged, landed: the last edit's counts"), Shadow(), SixPayload->IndexCount);
+	TestEqual(TEXT("in place throughout: the same buffers"), Resident->AllocationGeneration, Allocation);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Ray tracing: the BLAS follows both draw counts and geometry content.
 // -----------------------------------------------------------------------------
 
 #if RHI_RAYTRACING
@@ -1324,6 +1563,10 @@ struct FCSGpuMeshRayTracingProbe
 	uint32 Segment0Primitives = 0;
 	uint32 Segment0FirstPrimitive = 0;
 	uint32 BuiltSerial = 0;
+	uint32 BuiltContentSerial = 0;
+	// BLAS builds the proxy has made, and the times the pump gathered the args for one (CityEditGpu M4).
+	uint32 BuildCount = 0;
+	uint32 GatherCount = 0;
 };
 
 FCSGpuMeshRayTracingProbe CSGpuMeshTests_ProbeRayTracing(UCSMeshRenderComponent* Component)
@@ -1337,6 +1580,9 @@ FCSGpuMeshRayTracingProbe CSGpuMeshTests_ProbeRayTracing(UCSMeshRenderComponent*
 			FCSGpuMeshSceneProxy::PumpRayTracingGeometries_RenderThread();
 			if (!Proxy) return;
 			Probe->BuiltSerial = Proxy->GetRayTracingBuiltSerialForTest();
+			Probe->BuiltContentSerial = Proxy->GetRayTracingBuiltContentSerialForTest();
+			Probe->BuildCount = Proxy->GetRayTracingBuildCountForTest();
+			Probe->GatherCount = Proxy->GetRayTracingGatherCountForTest();
 			const FRayTracingGeometry* Geometry = Proxy->GetRayTracingGeometryForTest();
 			if (!Geometry) return;
 			Probe->bHasGeometry = true;
@@ -1401,18 +1647,18 @@ bool FCSGpuMeshRayTracingGeometryTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Segment 0 covers exactly the uploaded triangles"), AfterPublish.Segment0Primitives, SourceTriangles);
 	TestEqual(TEXT("Segment 0 starts at the first triangle"), AfterPublish.Segment0FirstPrimitive, 0u);
 
-	// An edit retires the mirror until its own readback lands; the BLAS is baked and stays.
+	// Position edits keep the mirror but must still rebuild the BLAS from the changed vertices.
 	UCSMeshOps::TranslateMesh(GpuMesh, FVector(100.0, 0.0, 0.0));
 	FlushRenderingCommands();
 	const FCSGpuMeshRayTracingProbe DuringEdit = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
-	TestTrue(TEXT("The BLAS survives while the next readback is in flight"), DuringEdit.bHasGeometry);
-	TestEqual(TEXT("The surviving BLAS is the same build"), DuringEdit.BuiltSerial, AfterPublish.BuiltSerial);
+	TestTrue(TEXT("The BLAS remains available after a position edit"), DuringEdit.bHasGeometry);
+	TestEqual(TEXT("The position edit retains its count publication"), DuringEdit.BuiltSerial, AfterPublish.BuiltSerial);
+	TestTrue(TEXT("Changed positions rebuild the BLAS without a new readback"), DuringEdit.BuiltContentSerial > AfterPublish.BuiltContentSerial);
 
-	// When that readback lands the BLAS is rebuilt even though the counts did not change: the
-	// positions behind them did.
+	// There was no new count copy; polling again must leave that content revision alone.
 	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
 	const FCSGpuMeshRayTracingProbe AfterEdit = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
-	TestTrue(TEXT("The BLAS is rebuilt once the edit's readback lands"), AfterEdit.BuiltSerial > AfterPublish.BuiltSerial);
+	TestEqual(TEXT("No second BLAS rebuild without another content edit"), AfterEdit.BuiltContentSerial, DuringEdit.BuiltContentSerial);
 	TestEqual(TEXT("The rebuilt BLAS still covers exactly the uploaded triangles"), AfterEdit.TotalPrimitives, SourceTriangles);
 
 	HostActor->Destroy();
@@ -1544,7 +1790,7 @@ bool FCSGpuMeshSurfaceCacheTest::RunTest(const FString& Parameters)
 	// --- 2) The readback lands; the component's poll pushes a transform update, and the scene
 	//        collects the capture batches again — now with the counts. Same proxy.
 	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
-	RenderComponent->TickSurfaceCacheRefreshForTest();
+	RenderComponent->TickMeshLightingRefreshForTest();
 	const FCSGpuMeshSurfaceCacheProbe AfterPublish = CSGpuMeshTests_ProbeSurfaceCache(RenderComponent);
 	TestTrue(TEXT("Unchanged bounds refresh the batches in place, without a new proxy"), AfterPublish.Proxy == BeforePublish.Proxy);
 	if (!TestEqual(TEXT("One capture batch per draw batch"), AfterPublish.NumStaticBatches, 1)) return false;
@@ -1555,20 +1801,19 @@ bool FCSGpuMeshSurfaceCacheTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("It is never a depth-pass batch"), AfterPublish.bBatch0UseForDepthPass);
 	TestEqual(TEXT("It was built from the landed publication"), AfterPublish.BatchSerial, Resident->GetDrawArgsPublishSerial());
 
-	// --- 3) An edit retires the counts. Its own transform update collects the batches again and
-	//        finds nothing to build from: withdrawn, never stale counts over rewritten indices.
+	// --- 3) A position edit retains the counts and capture batches while moving the geometry.
 	UCSMeshOps::TranslateMesh(GpuMesh, FVector(100.0, 0.0, 0.0));
 	FlushRenderingCommands();
 	const FCSGpuMeshSurfaceCacheProbe DuringEdit = CSGpuMeshTests_ProbeSurfaceCache(RenderComponent);
 	const FBox BoundsAfter = RenderComponent->CalcBounds(FTransform::Identity).GetBox();
 	TestFalse(TEXT("The translation really moved the bounds"), BoundsAfter.Equals(BoundsBefore, 1.0));
-	TestEqual(TEXT("No capture batch while the edit's readback is in flight"), DuringEdit.NumStaticBatches, 0);
+	TestEqual(TEXT("Capture batch survives a position edit without a readback"), DuringEdit.NumStaticBatches, 1);
 	TestTrue(TEXT("The proxy's cards follow its new bounds"), DuringEdit.CardBounds.Equals(BoundsAfter, 0.01));
 
-	// --- 4) That readback lands, and the geometry now lies outside the card set Lumen built for the
-	//        old bounds. Lumen only ever moves a card set, so the poll replaces the proxy.
+	// --- 4) Content changed even though the count serial did not. Its new bounds lie outside the
+	//        old card set, so the lighting poll replaces the proxy without waiting for a count copy.
 	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
-	RenderComponent->TickSurfaceCacheRefreshForTest();
+	RenderComponent->TickMeshLightingRefreshForTest();
 	const FCSGpuMeshSurfaceCacheProbe AfterEdit = CSGpuMeshTests_ProbeSurfaceCache(RenderComponent);
 	TestTrue(TEXT("Geometry that outgrew its cards gets a new proxy"), AfterEdit.Proxy != DuringEdit.Proxy);
 	TestTrue(TEXT("The new proxy's cards cover the new bounds"), AfterEdit.CardBounds.Equals(BoundsAfter, 0.01));
@@ -1579,6 +1824,519 @@ bool FCSGpuMeshSurfaceCacheTest::RunTest(const FString& Parameters)
 	return true;
 }
 #endif // RHI_RAYTRACING
+
+// -----------------------------------------------------------------------------
+// M1, the rest: an edit that writes colours and no geometry rebuilds no BLAS and invalidates no shadow page.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshAttributeOnlyEditTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.AttributeOnlyEdit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshAttributeOnlyEditTest::RunTest(const FString& Parameters)
+{
+	// Colour edits (SetVertexColors; a paint stroke's async dabs, the ground brush's form) against position edits, on one mesh a
+	// component draws in the default material (opaque, no WPO: nothing it draws can take its shadow's shape from the colours).
+	// Counted: the content and attribute serials, the component's shadow invalidations (transform updates and proxy
+	// replacements) and, where ray tracing runs, the proxy's BLAS builds and the pump's gathers (CityEditGpu M1).
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	FCSGpuMeshCPUData Soup;
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 0, 0, 0 }, Soup);
+	// Room from the start: every edit below is in place, so the proxy (and the BLAS count it keeps) stays the same one.
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 4096, 4096);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	if (!TestTrue(TEXT("Upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Soup))) return false;
+	const FCSMeshResident* Resident = Mesh->GetResidentPtr();
+	if (!TestNotNull(TEXT("Resident set"), Resident)) return false;
+
+	AActor* Host = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	ON_SCOPE_EXIT { Host->Destroy(); };
+	UCSMeshRenderComponent* Component = NewObject<UCSMeshRenderComponent>(Host);
+	Host->SetRootComponent(Component);
+	Component->RegisterComponent();
+	Component->SetGpuMesh(Mesh);
+	World->UpdateWorldComponents(true, false);
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+	if (!TestNotNull(TEXT("Scene proxy"), Component->GetSceneProxy())) return false;
+
+	auto Settle = [&]()
+	{
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+	};
+	// Settled: the counts landed, the lighting poll served them and its transform update went out.
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	Component->TickMeshLightingRefreshForTest();
+	Settle();
+	if (!TestFalse(TEXT("Settled: no transform update pending"), Component->IsRenderTransformDirty())) return false;
+	FCSGpuDrawArgs Args;
+	if (!TestTrue(TEXT("Settled: the counts are current"), Resident->GetDrawArgs(0, Args))) return false;
+
+#if RHI_RAYTRACING
+	const bool bRayTracing = IsRayTracingEnabled();
+	if (!bRayTracing) AddInfo(TEXT("Ray tracing is not enabled on this RHI: the BLAS counts are not checked, only the content serial they follow."));
+	const FCSGpuMeshRayTracingProbe Settled = bRayTracing ? CSGpuMeshTests_ProbeRayTracing(Component) : FCSGpuMeshRayTracingProbe();
+	if (bRayTracing && !TestTrue(TEXT("Settled: a BLAS was built from the landed counts"), Settled.bHasGeometry)) return false;
+#endif
+
+	const uint32 Content = Resident->GetContentSerial();
+	const uint32 Attributes = Resident->GetAttributeSerial();
+	const uint32 Published = Resident->GetDrawArgsPublishSerial();
+	const uint32 Invalidations = Component->GetMeshShadowInvalidationsForTest();
+
+	// --- 1) A whole-mesh colour fill.
+	UCSMeshOps::SetVertexColors(Mesh, FLinearColor::Red);
+	TestEqual(TEXT("SetVertexColors: the content serial (what the BLAS follows) stays"), Resident->GetContentSerial(), Content);
+	TestEqual(TEXT("SetVertexColors: the attribute serial moves"), Resident->GetAttributeSerial(), Attributes + 1u);
+	TestFalse(TEXT("SetVertexColors: the edit requests no transform update"), Component->IsRenderTransformDirty());
+	TestFalse(TEXT("SetVertexColors: the lighting poll is done at once (the counts are current)"), Component->TickMeshLightingRefreshForTest());
+	TestFalse(TEXT("SetVertexColors: ...and requests no transform update either"), Component->IsRenderTransformDirty());
+
+	// --- 2) A paint stroke: dabs in an asynchronous edit, twice.
+	UCSMeshOps::FCSMeshPaintSphereDab Dab;
+	Dab.Center = FVector::ZeroVector;
+	Dab.Radius = 100000.0f;
+	Dab.Strength = 1.0f;
+	Dab.Color = FLinearColor::Blue;
+	for (int32 Stroke = 0; Stroke < 2; ++Stroke)
+	{
+		TSharedRef<bool, ESPMode::ThreadSafe> Completed = MakeShared<bool, ESPMode::ThreadSafe>(false);
+		const bool bAccepted = Mesh->EditMeshAsync([Dab](FCSMeshEditContext& Context) { UCSMeshOps::AddPaintSpherePasses(Context, Dab); },
+			[Completed](bool bSuccess) { *Completed = bSuccess; });
+		if (!TestTrue(TEXT("Paint: accepted"), bAccepted)) return false;
+		// Test harness fence only: the edit's graph ran and its game-thread hop landed.
+		FlushRenderingCommands();
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		if (!TestTrue(TEXT("Paint: landed"), *Completed)) return false;
+	}
+	TestEqual(TEXT("Paint: the content serial stays"), Resident->GetContentSerial(), Content);
+	TestEqual(TEXT("Paint: the attribute serial moves once a stroke"), Resident->GetAttributeSerial(), Attributes + 3u);
+	TestFalse(TEXT("Paint: no transform update requested"), Component->IsRenderTransformDirty());
+	TestFalse(TEXT("Paint: the lighting poll is done at once"), Component->TickMeshLightingRefreshForTest());
+	TestFalse(TEXT("Paint: ...with no transform update"), Component->IsRenderTransformDirty());
+	TestEqual(TEXT("Colour edits: no shadow invalidation at all"), Component->GetMeshShadowInvalidationsForTest(), Invalidations);
+	TestEqual(TEXT("Colour edits: no count publication"), Resident->GetDrawArgsPublishSerial(), Published);
+#if RHI_RAYTRACING
+	if (bRayTracing)
+	{
+		const FCSGpuMeshRayTracingProbe AfterColours = CSGpuMeshTests_ProbeRayTracing(Component);
+		TestTrue(TEXT("Colour edits: the BLAS is still there"), AfterColours.bHasGeometry);
+		TestEqual(TEXT("Colour edits: no BLAS rebuild"), AfterColours.BuildCount, Settled.BuildCount);
+		TestEqual(TEXT("Colour edits: the pump did not even gather the args"), AfterColours.GatherCount, Settled.GatherCount);
+	}
+#endif
+
+	// --- 3) Checked rather than trusted: a dab and a transform in one edit write positions, whatever the dab declared.
+	Mesh->EditMeshSync([&Dab](FCSMeshEditContext& Context)
+	{
+		UCSMeshOps::AddPaintSpherePasses(Context, Dab);
+		UCSMeshOps::AddTransformPasses(Context, FTransform::Identity);
+	});
+	TestEqual(TEXT("Dab and transform: a geometry edit"), Resident->GetContentSerial(), Content + 1u);
+	TestEqual(TEXT("Dab and transform: the attribute serial stays"), Resident->GetAttributeSerial(), Attributes + 3u);
+	TestTrue(TEXT("Dab and transform: the edit requests its transform update"), Component->IsRenderTransformDirty());
+	Settle();
+	TestFalse(TEXT("Dab and transform: the lighting poll is done at once (the counts are current)"), Component->TickMeshLightingRefreshForTest());
+	TestTrue(TEXT("Dab and transform: ...and invalidates the shadow pages again"), Component->IsRenderTransformDirty());
+	TestEqual(TEXT("Dab and transform: two shadow invalidations, the edit's and the poll's"), Component->GetMeshShadowInvalidationsForTest(), Invalidations + 2u);
+	Settle();
+#if RHI_RAYTRACING
+	uint32 BuildsAfterMixed = Settled.BuildCount;
+	if (bRayTracing)
+	{
+		const FCSGpuMeshRayTracingProbe AfterMixed = CSGpuMeshTests_ProbeRayTracing(Component);
+		TestEqual(TEXT("Dab and transform: one BLAS rebuild"), AfterMixed.BuildCount, Settled.BuildCount + 1u);
+		TestEqual(TEXT("Dab and transform: built from the new content serial"), AfterMixed.BuiltContentSerial, Resident->GetContentSerial());
+		BuildsAfterMixed = AfterMixed.BuildCount;
+	}
+#endif
+
+	// --- 4) A plain position edit (in place, bounds unchanged, so the proxy stays): both, as before.
+	UCSMeshOps::TransformMesh(Mesh, FTransform::Identity);
+	TestEqual(TEXT("Position edit: the content serial moves"), Resident->GetContentSerial(), Content + 2u);
+	TestTrue(TEXT("Position edit: the edit requests its transform update"), Component->IsRenderTransformDirty());
+	Settle();
+	TestFalse(TEXT("Position edit: the lighting poll is done at once"), Component->TickMeshLightingRefreshForTest());
+	TestTrue(TEXT("Position edit: ...and invalidates the shadow pages again"), Component->IsRenderTransformDirty());
+	TestEqual(TEXT("Position edit: two more shadow invalidations"), Component->GetMeshShadowInvalidationsForTest(), Invalidations + 4u);
+	Settle();
+#if RHI_RAYTRACING
+	if (bRayTracing)
+	{
+		const FCSGpuMeshRayTracingProbe AfterPosition = CSGpuMeshTests_ProbeRayTracing(Component);
+		TestEqual(TEXT("Position edit: one BLAS rebuild"), AfterPosition.BuildCount, BuildsAfterMixed + 1u);
+	}
+#endif
+	TestEqual(TEXT("Throughout: the counts were never rewritten"), Resident->GetDrawArgsPublishSerial(), Published);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// M4: the draw-args mirror is copied back only for a mesh something reads it for.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshDrawArgsMirrorReadersTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.DrawArgsMirrorReaders",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshDrawArgsMirrorReadersTest::RunTest(const FString& Parameters)
+{
+	// An intermediate mesh (a boolean's or a Nanite cut's: its Outer is no render component and nothing binds it) asks the GPU
+	// for no copy of its args however it is edited. Bound by a render component it does: a catch-up copy asked for on binding,
+	// without a flush, then one per edit that rewrites the args. Unbound again it stops, marks its counts behind and drops a copy
+	// on its way; bound again it catches up. A mesh made inside a render component is read from its first edit (CityEditGpu M4).
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	FCSGpuMeshCPUData Six;
+	FCSGpuMeshCPUData Three;
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 0, 0, 0, 0, 0 }, Six);
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 0, 0 }, Three);
+	FCSGpuDrawArgs Args;
+
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 4096, 4096);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	const FCSMeshResident* Resident = Mesh->GetResidentPtr();
+	if (!TestNotNull(TEXT("Resident set"), Resident)) return false;
+
+	// --- 1) Unbound: nothing reads the mirror, and no edit of any kind copies it.
+	TestFalse(TEXT("Unbound: nothing reads the mirror"), Mesh->IsDrawArgsMirrorRead());
+	if (!TestTrue(TEXT("Unbound: upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Six))) return false;
+	UCSMeshOps::SetVertexColors(Mesh, FLinearColor::Green);
+	UCSMeshOps::TransformMesh(Mesh, FTransform::Identity);
+	TSharedRef<bool, ESPMode::ThreadSafe> Completed = MakeShared<bool, ESPMode::ThreadSafe>(false);
+	const bool bAccepted = Mesh->EditMeshAsync([](FCSMeshEditContext& Context) { UCSMeshOps::AddSetCountersPass(Context, 18u, 18u); },
+		[Completed](bool bSuccess) { *Completed = bSuccess; });
+	if (!TestTrue(TEXT("Unbound: async counter edit accepted"), bAccepted)) return false;
+	FlushRenderingCommands();
+	FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+	if (!TestTrue(TEXT("Unbound: async counter edit landed"), *Completed)) return false;
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestEqual(TEXT("Unbound: no arg copy asked for across an upload, colour, position and counter edits"), Resident->GetDrawArgsCopyCount(), 0u);
+	TestEqual(TEXT("Unbound: nothing published"), Resident->GetDrawArgsPublishSerial(), 0u);
+	TestFalse(TEXT("Unbound: no counts known"), Resident->GetDrawArgs(0, Args));
+
+	// --- 2) Bound: the component reads it. Binding asks for the copy the unread edits skipped, without a flush.
+	AActor* Host = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	ON_SCOPE_EXIT { Host->Destroy(); };
+	UCSMeshRenderComponent* Component = NewObject<UCSMeshRenderComponent>(Host);
+	Host->SetRootComponent(Component);
+	Component->RegisterComponent();
+	const int64 FlushesBeforeBind = UCSMesh::GetBlockingFlushCount();
+	Component->SetGpuMesh(Mesh);
+	TestEqual(TEXT("Bound: binding blocks nothing"), UCSMesh::GetBlockingFlushCount() - FlushesBeforeBind, int64(0));
+	TestTrue(TEXT("Bound: the component reads the mirror"), Mesh->IsDrawArgsMirrorRead());
+	FlushRenderingCommands();
+	TestEqual(TEXT("Bound: one catch-up copy"), Resident->GetDrawArgsCopyCount(), 1u);
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestTrue(TEXT("Bound: the counts landed (18 indices)"), Resident->GetDrawArgs(0, Args) && Args.IndexCount == 18u);
+	if (!TestTrue(TEXT("Bound: shrinking re-upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Three))) return false;
+	TestEqual(TEXT("Bound: an edit that rewrites the args copies them"), Resident->GetDrawArgsCopyCount(), 2u);
+	UCSMeshOps::SetVertexColors(Mesh, FLinearColor::Red);
+	TestEqual(TEXT("Bound: one that leaves them alone does not"), Resident->GetDrawArgsCopyCount(), 2u);
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestTrue(TEXT("Bound: the shrunk counts landed (9 indices)"), Resident->GetDrawArgs(0, Args) && Args.IndexCount == 9u);
+	const uint32 PublishedBound = Resident->GetDrawArgsPublishSerial();
+
+	// --- 3) Unbound again, with a copy on its way: the next edit that rewrites the args copies nothing, drops that copy (it
+	//        would land counts the edit replaced) and marks the counts behind. The shadows keep the last landed ones.
+	if (!TestTrue(TEXT("Unbinding: an upload whose copy is on its way"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Six))) return false;
+	TestEqual(TEXT("Unbinding: that copy was asked for while bound"), Resident->GetDrawArgsCopyCount(), 3u);
+	Component->SetGpuMesh(nullptr);
+	TestFalse(TEXT("Unbound again: nothing reads the mirror"), Mesh->IsDrawArgsMirrorRead());
+	if (!TestTrue(TEXT("Unbound again: shrinking re-upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Three))) return false;
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestEqual(TEXT("Unbound again: no copy asked for"), Resident->GetDrawArgsCopyCount(), 3u);
+	TestEqual(TEXT("Unbound again: the copy on its way was dropped, not published"), Resident->GetDrawArgsPublishSerial(), PublishedBound);
+	TestFalse(TEXT("Unbound again: the counts are behind"), Resident->GetDrawArgs(0, Args));
+	TestTrue(TEXT("Unbound again: the shadows keep the last landed counts"), Resident->GetShadowDrawArgs(0, Args) && Args.IndexCount == 9u);
+
+	// --- 4) Bound again: one catch-up copy, of the last edit's counts.
+	Component->SetGpuMesh(Mesh);
+	FlushRenderingCommands();
+	TestEqual(TEXT("Bound again: one catch-up copy"), Resident->GetDrawArgsCopyCount(), 4u);
+	CSGpuMeshTests_ForcePublishDrawArgs(Mesh);
+	TestTrue(TEXT("Bound again: current, at the last edit's counts"), Resident->GetDrawArgs(0, Args) && Args.IndexCount == 9u);
+	TestEqual(TEXT("Bound again: one more publication"), Resident->GetDrawArgsPublishSerial(), PublishedBound + 1u);
+
+	// --- 5) Made inside a render component, as CSMeshWrite makes a component's meshes (written before they are bound): read
+	//        from its first edit, with nothing binding it.
+	UCSMesh* Owned = UCSMeshOps::AllocateGpuMesh(Component, 4096, 4096);
+	if (!TestNotNull(TEXT("Owned mesh"), Owned)) return false;
+	ON_SCOPE_EXIT { Owned->ReleaseDeferred(); };
+	TestTrue(TEXT("Owned: read with nothing binding it"), Owned->IsDrawArgsMirrorRead());
+	if (!TestTrue(TEXT("Owned: upload"), UCSMeshOps::CopyFromMeshSnapshot(Owned, Six))) return false;
+	const FCSMeshResident* OwnedResident = Owned->GetResidentPtr();
+	if (!TestNotNull(TEXT("Owned resident set"), OwnedResident)) return false;
+	TestTrue(TEXT("Owned: its edits copy the args"), OwnedResident->GetDrawArgsCopyCount() > 0u);
+	CSGpuMeshTests_ForcePublishDrawArgs(Owned);
+	TestTrue(TEXT("Owned: the counts landed before any bind (18 indices)"), OwnedResident->GetDrawArgs(0, Args) && Args.IndexCount == 18u);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// M4: the ray tracing pump compares the serials before it gathers the args.
+// -----------------------------------------------------------------------------
+
+#if RHI_RAYTRACING
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshRayTracingPumpTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.RayTracingPumpSkipsUnchanged",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshRayTracingPumpTest::RunTest(const FString& Parameters)
+{
+	if (!IsRayTracingEnabled())
+	{
+		AddInfo(TEXT("Ray tracing is not enabled on this RHI; the BLAS pump has nothing to build."));
+		return true;
+	}
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	if (!TestNotNull(TEXT("Engine cube mesh"), CubeMesh)) return false;
+
+	UCSMesh* GpuMesh = UCSMeshOps::AllocateGpuMesh(World, 4096, 4096);
+	if (!TestNotNull(TEXT("GPU mesh"), GpuMesh)) return false;
+	UCSMeshOps::CopyFromStaticMesh(GpuMesh, CubeMesh, FCSMeshFromStaticMeshOptions());
+	AActor* HostActor = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), HostActor)) return false;
+	ON_SCOPE_EXIT { HostActor->Destroy(); };
+	UCSMeshRenderComponent* RenderComponent = NewObject<UCSMeshRenderComponent>(HostActor);
+	HostActor->SetRootComponent(RenderComponent);
+	RenderComponent->RegisterComponent();
+	RenderComponent->SetGpuMesh(GpuMesh);
+	World->UpdateWorldComponents(true, false);
+	FlushRenderingCommands();
+	if (!TestNotNull(TEXT("Scene proxy"), RenderComponent->GetSceneProxy())) return false;
+
+	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
+	const FCSGpuMeshRayTracingProbe Built = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	if (!TestTrue(TEXT("Built: the landed counts made a BLAS"), Built.bHasGeometry)) return false;
+
+	// Pumps with nothing changed: neither serial moved, so the pump neither gathers the args nor rebuilds.
+	FCSGpuMeshRayTracingProbe Idle = Built;
+	for (int32 Pump = 0; Pump < 4; ++Pump) Idle = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestEqual(TEXT("Idle pumps: no gather"), Idle.GatherCount, Built.GatherCount);
+	TestEqual(TEXT("Idle pumps: no rebuild"), Idle.BuildCount, Built.BuildCount);
+
+	// A colour edit moves neither serial the pump compares.
+	UCSMeshOps::SetVertexColors(GpuMesh, FLinearColor::Red);
+	const FCSGpuMeshRayTracingProbe AfterColour = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestEqual(TEXT("Colour edit: no gather"), AfterColour.GatherCount, Built.GatherCount);
+	TestEqual(TEXT("Colour edit: no rebuild"), AfterColour.BuildCount, Built.BuildCount);
+
+	// A geometry edit moves the content serial: one gather, one build, then idle again.
+	UCSMeshOps::TransformMesh(GpuMesh, FTransform::Identity);
+	const FCSGpuMeshRayTracingProbe AfterGeometry = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestEqual(TEXT("Geometry edit: one gather"), AfterGeometry.GatherCount, Built.GatherCount + 1u);
+	TestEqual(TEXT("Geometry edit: one rebuild"), AfterGeometry.BuildCount, Built.BuildCount + 1u);
+	const FCSGpuMeshRayTracingProbe IdleAgain = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestEqual(TEXT("Geometry edit: then idle again"), IdleAgain.GatherCount, AfterGeometry.GatherCount);
+
+	// An edit that rewrites the args: the content moved but the counts are behind, so the pump gathers, finds them unknown
+	// and keeps the BLAS it has; once they land it rebuilds from them.
+	UCSMeshOps::CopyFromStaticMesh(GpuMesh, CubeMesh, FCSMeshFromStaticMeshOptions());
+	const FCSGpuMeshRayTracingProbe Behind = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestTrue(TEXT("Counts behind: the BLAS stays"), Behind.bHasGeometry);
+	TestEqual(TEXT("Counts behind: no rebuild"), Behind.BuildCount, AfterGeometry.BuildCount);
+	CSGpuMeshTests_ForcePublishDrawArgs(GpuMesh);
+	const FCSGpuMeshRayTracingProbe Landed = CSGpuMeshTests_ProbeRayTracing(RenderComponent);
+	TestEqual(TEXT("Counts landed: one rebuild"), Landed.BuildCount, AfterGeometry.BuildCount + 1u);
+	return true;
+}
+#endif // RHI_RAYTRACING
+
+// -----------------------------------------------------------------------------
+// M3: the consumer readbacks take the module's one-flush readback.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshConsumerReadbacksTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.ConsumerReadbacksOneFlush",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshConsumerReadbacksTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+
+	// --- ComputeWorldBoundsSync: the reduction is a readback now, not an edit. One flush for it and one for the edit that
+	//     publishes the bounds (was three: the reducing edit, the consume, the publishing edit), and one edit, not two.
+	const FVector3f Corners[6] = {
+		FVector3f(-1234.5f, -678.25f, -90.125f), FVector3f(2345.75f, -678.25f, 78.375f), FVector3f(-1234.5f, 456.5f, -90.125f),
+		FVector3f(2345.75f, 456.5f, 78.375f), FVector3f(0.0f, 0.0f, 0.0f), FVector3f(-1234.5f, 0.0f, 78.375f) };
+	FCSGpuMeshCPUData Soup;
+	for (const FVector3f& Corner : Corners)
+	{
+		Soup.Indices.Add(uint32(Soup.Positions.Num()));
+		Soup.Positions.Add(Corner);
+		Soup.Normals.Add(FVector3f::UnitZ());
+		Soup.Tangents.Add(FVector3f::UnitX());
+		Soup.TexCoords().Add(FVector2f::ZeroVector);
+	}
+	Soup.TriangleMaterialSlots = { 0, 0 };
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	if (!TestTrue(TEXT("Upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Soup))) return false;
+	const FBox Oversized(FVector(-1.0e6), FVector(1.0e6));
+	if (!TestTrue(TEXT("Planting a conservative bound"),
+		Mesh->EditMeshSync([Oversized](FCSMeshEditContext& Context) { Context.SetWorldBounds(Oversized); })))
+	{
+		return false;
+	}
+	const uint32 GenerationBefore = Mesh->GetGeneration();
+	int64 Flushes = UCSMesh::GetBlockingFlushCount();
+	UCSMeshOps::ComputeWorldBoundsSync(Mesh);
+	TestEqual(TEXT("Bounds: two blocking flushes (was three)"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(2));
+	TestEqual(TEXT("Bounds: one edit, the one that publishes them"), Mesh->GetGeneration(), GenerationBefore + 1u);
+	const FBox Reduced = Mesh->GetWorldBoundsApprox();
+	TestTrue(*FString::Printf(TEXT("Bounds: the exact box of the corners: got %s"), *Reduced.ToString()),
+		Reduced.IsValid != 0 && Reduced.Min.Equals(FVector(-1234.5, -678.25, -90.125), 0.01) && Reduced.Max.Equals(FVector(2345.75, 456.5, 78.375), 0.01));
+
+	// --- SamplePointsSync: one flush (was two). With room for every triangle it samples each one at its centroid, which an
+	//     independent CPU walk over the cube's own triangles gives too: two placements, twelve points each.
+	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	if (!TestNotNull(TEXT("Engine cube mesh"), CubeMesh)) return false;
+	const FMeshDescription* Description = CubeMesh->GetMeshDescription(0);
+	if (!TestNotNull(TEXT("Engine cube LOD0 MeshDescription"), Description)) return false;
+	const int32 RenderTriangles = CubeMesh->GetRenderData()->LODResources[0].GetNumTriangles();
+	FStaticMeshConstAttributes Attributes(*Description);
+	TVertexAttributesConstRef<FVector3f> VertexPositions = Attributes.GetVertexPositions();
+	TArray<FVector> LocalCentroids;
+	for (const FTriangleID Triangle : Description->Triangles().GetElementIDs())
+	{
+		FVector Sum = FVector::ZeroVector;
+		for (const FVertexID Vertex : Description->GetTriangleVertices(Triangle)) Sum += FVector(VertexPositions[Vertex]);
+		LocalCentroids.Add(Sum / 3.0);
+	}
+	if (!TestEqual(TEXT("The cube's description and render data hold the same triangles"), LocalCentroids.Num(), RenderTriangles)) return false;
+
+	const FTransform Placements[2] = {
+		FTransform(FRotator(0.0, 30.0, 0.0), FVector(1000.0, -2000.0, 300.0)),
+		FTransform(FRotator(0.0, -45.0, 0.0), FVector(-5000.0, 4000.0, 0.0)) };
+	TArray<FStaticMeshRenderDataPointSampleRequest> Requests;
+	for (const FTransform& Placement : Placements)
+	{
+		FStaticMeshRenderDataPointSampleRequest& Request = Requests.AddDefaulted_GetRef();
+		Request.StaticMesh = CubeMesh;
+		Request.LocalToWorld = Placement;
+		Request.WorldBounds = FBox(FVector(-1.0e5), FVector(1.0e5));
+		Request.MaxPoints = 64;   // more than the triangles: every triangle once, no jitter
+		Request.VoxelCellSize = 1.0f;
+	}
+	TArray<FVector> Points;
+	TArray<int32> PointsPerRequest;
+	Flushes = UCSMesh::GetBlockingFlushCount();
+	TestTrue(TEXT("Sampler: points found"), FStaticMeshRenderDataPointSampler::SamplePointsSync(Requests, Points, PointsPerRequest));
+	TestEqual(TEXT("Sampler: one blocking flush (was two)"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+	TestTrue(*FString::Printf(TEXT("Sampler: twelve points a placement: got %s"), *FString::JoinBy(PointsPerRequest, TEXT(","), [](int32 Count) { return FString::FromInt(Count); })),
+		PointsPerRequest.Num() == 2 && PointsPerRequest[0] == RenderTriangles && PointsPerRequest[1] == RenderTriangles);
+	TestEqual(TEXT("Sampler: every point once"), Points.Num(), RenderTriangles * 2);
+	// The compaction hands out slots with an atomic cursor, so the order is not the triangles'; the set is.
+	TArray<bool> Matched;
+	Matched.Init(false, Points.Num());
+	int32 Unmatched = 0;
+	for (const FTransform& Placement : Placements)
+	{
+		for (const FVector& Centroid : LocalCentroids)
+		{
+			const FVector Want = Placement.TransformPosition(Centroid);
+			int32 Found = INDEX_NONE;
+			for (int32 Index = 0; Index < Points.Num() && Found == INDEX_NONE; ++Index) if (!Matched[Index] && Points[Index].Equals(Want, 0.05)) Found = Index;
+			if (Found == INDEX_NONE) ++Unmatched;
+			else Matched[Found] = true;
+		}
+	}
+	TestEqual(TEXT("Sampler: centroids the GPU did not return (CPU walk of the cube's triangles)"), Unmatched, 0);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// Wave 6 fix: an async edit's landing never runs inside a counted flush.
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuMeshAsyncLandingOutsideFlushTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuMeshObject.AsyncLandingOutsideFlush",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSGpuMeshAsyncLandingOutsideFlushTest::RunTest(const FString& Parameters)
+{
+	// Ground.ResizeKeepsPaintedContent's shape at the mesh layer: a paint stroke's async edit still on its way when a synchronous
+	// operation reallocates the same mesh (EnsureCapacitySync growing it, as a resize does). The growth's flush pumps game-thread
+	// tasks while the render thread rebuilds the stream list, and the stroke's landing used to run there and read that list (the
+	// bound component's change handler asks IsAllocated). It is held now until a counted flush returns. A render command that
+	// sleeps between the two keeps the flush waiting, so the landing is all but sure to be pumped inside it.
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	FCSGpuMeshCPUData Soup;
+	CSGpuMeshTests_BuildTaggedSoup({ 0, 0, 0, 0 }, Soup);
+	UCSMesh* Mesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
+	if (!TestNotNull(TEXT("GPU mesh"), Mesh)) return false;
+	if (!TestTrue(TEXT("Upload"), UCSMeshOps::CopyFromMeshSnapshot(Mesh, Soup))) return false;
+	AActor* Host = World->SpawnActor<AActor>();
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	ON_SCOPE_EXIT { Host->Destroy(); };
+	UCSMeshRenderComponent* Component = NewObject<UCSMeshRenderComponent>(Host);
+	Host->SetRootComponent(Component);
+	Component->RegisterComponent();
+	Component->SetGpuMesh(Mesh);
+	World->UpdateWorldComponents(true, false);
+	FlushRenderingCommands();
+
+	// What the landing found when it ran: whether a counted flush was in progress, and the stream list.
+	struct FLanding
+	{
+		bool bLanded = false;
+		bool bInsideFlush = true;
+		bool bAllocated = false;
+		int32 Streams = 0;
+	};
+	const TSharedRef<FLanding> Landing = MakeShared<FLanding>();
+	UCSMeshOps::FCSMeshPaintSphereDab Dab;
+	Dab.Center = FVector::ZeroVector;
+	Dab.Radius = 100000.0f;
+	Dab.Strength = 1.0f;
+	Dab.Color = FLinearColor::Red;
+	const int32 StreamsBefore = Mesh->GetResidentPtr()->Streams.Num();
+	const uint32 GenerationBefore = Mesh->GetGeneration();
+	const int64 HeldBefore = UCSMesh::GetHeldLandingCount();
+	const bool bAccepted = Mesh->EditMeshAsync([Dab](FCSMeshEditContext& Context) { UCSMeshOps::AddPaintSpherePasses(Context, Dab); },
+		[Landing, Mesh](bool bSuccess)
+		{
+			Landing->bLanded = bSuccess;
+			Landing->bInsideFlush = UCSMesh::IsInsideCountedFlush();
+			const FCSMeshResident* Resident = Mesh->GetResidentPtr();
+			Landing->bAllocated = Resident && Resident->IsAllocated();
+			Landing->Streams = Resident ? Resident->Streams.Num() : 0;
+		});
+	if (!TestTrue(TEXT("Stroke: accepted"), bAccepted)) return false;
+	ENQUEUE_RENDER_COMMAND(CSGpuMeshTestsKeepRenderThreadBusy)([](FRHICommandListImmediate&) { FPlatformProcess::Sleep(0.05f); });
+
+	const int64 Flushes = UCSMesh::GetBlockingFlushCount();
+	if (!TestTrue(TEXT("Growth while the stroke is on its way"), Mesh->EnsureCapacitySync(16384, 16384))) return false;
+	TestEqual(TEXT("Growth: one blocking flush, as before"), UCSMesh::GetBlockingFlushCount() - Flushes, int64(1));
+	const bool bHeld = UCSMesh::GetHeldLandingCount() > HeldBefore;
+	const bool bLandedWithTheGrowth = Landing->bLanded;
+	AddInfo(FString::Printf(TEXT("The stroke's landing was %s the growth's flush."), bHeld ? TEXT("pumped and held by") : TEXT("not pumped by")));
+	if (bHeld) TestTrue(TEXT("Held: it landed when the growth's flush returned, before EnsureCapacitySync did"), bLandedWithTheGrowth);
+	FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+
+	TestTrue(TEXT("The stroke landed"), Landing->bLanded);
+	TestFalse(TEXT("...outside any counted flush"), Landing->bInsideFlush);
+	TestTrue(TEXT("...with the stream list whole"), Landing->bAllocated && Landing->Streams == StreamsBefore);
+	TestFalse(TEXT("...and the mesh is no longer in flight"), Mesh->IsEditInFlight());
+	TestEqual(TEXT("Two edits counted: the stroke and the growth"), Mesh->GetGeneration(), GenerationBefore + 2u);
+	TestEqual(TEXT("The growth took"), Mesh->GetVertexCapacity() >= 16384, true);
+	TestFalse(TEXT("No landing is left held"), UCSMesh::IsInsideCountedFlush());
+	return true;
+}
 
 // -----------------------------------------------------------------------------
 // ComputeWorldBoundsSync: the ordered-float reduction

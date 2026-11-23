@@ -76,8 +76,10 @@ ParticleNormals    // float4 × N：本帧末的粒子法线；风的受力面�
 RestNormals        // float4 × N：setup 时用同一套法线 pass 算出
 
 // 约束域（setup 时 CPU 一次性构建上传，运行期只读）
-Constraints        // uint4  × C：(A, B, asuint(RestLength), Type)，拉伸 / 弯曲 / tether 三类，按颜色连续存放
+Constraints        // uint4  × C：(A, B, asuint(RestLength), Type)，拉伸 / 弯曲 / 胶 / tether 四类，按颜色连续存放
 Lambdas            // float  × C：XPBD 的 λ，每 substep 第一次迭代视为 0
+RestCapture        // float  × C：带锚点的布在 GlueRingOpenTime 那一刻被拉到原长的几倍（RingOpenStretchKeep > 0 时记一次，setup 与重置清零）
+DeltaAccum         // int    × 4N：Jacobi 的定点位移和 xyz + 约束数（ApplyJacobi 读完即清；GS 不用）
 TriangleParticles  // uint   × 3T：法线累加用（退化三角与双面网格的背面已剔除）
 
 // 映射域
@@ -110,16 +112,23 @@ C++ 与 HLSL 共用的布局常量（定点比例、约束类型、碰撞体 / �
 for s in 0..Substeps:                # small-steps XPBD：substep 数替代迭代数，默认 8
   PredictCS        # 1 thread/粒子：v = (x-xPrev)/dtPrev·damp + (g + wind)·dt；钉住粒子按钉组变换插值
   for i in 0..Iterations:            # 默认 1
-    for c in Colors:                 # 拉伸 + 弯曲的颜色在前，tether 的颜色在最后
+    for c in Colors:                 # Solver = ColoredGaussSeidel（默认）：拉伸 + 弯曲的颜色在前，tether 其次，胶的颜色在最后
       SolveColorCS # 1 thread/约束：XPBD 距离约束，直接改写两端位置（同色约束不共享可动粒子）
+    # Solver = Jacobi 时上面的颜色循环换成：
+    SolveJacobiCS  # 1 thread/约束：胶以外的全部约束一次，按派发前的位置算，两端位移定点原子累加进 DeltaAccum
+    ApplyJacobiCS  # 1 thread/粒子：位移和 / 约束数 × JacobiRelaxation 写回，清零 DeltaAccum
+    for c in GlueColors:             # 有胶时（带状分块的两截）：平均写回之后逐色解胶
+      SolveColorCS
   CollideCS        # 1 thread/粒子：analytic 球 / 胶囊 / 半空间投影 + 位置级摩擦（有碰撞体时）
 AccumulateNormalsCS  # 1 thread/三角：角度加权单位面法线，定点 InterlockedAdd 到三个粒子
 FinalizeNormalsCS    # 1 thread/粒子：归一化写 ParticleNormals，清零累加器
 SkinBackCS           # 1 thread/渲染顶点：位置写回；rest 切线基按粒子法线 rest→当前的最小旋转转过去
 ```
 
-- **约束是上色的 Gauss-Seidel**：setup 时贪心上色，同一种颜色里的约束两两不共享可动粒子（钉住的端点只读，共享不算冲突），一次派发内每条约束直接改写两端，没有原子、没有平均。规则网格是 13 种距离约束颜色 + 1 种 tether 颜色。没有用 Jacobi + 定点原子累加：每个粒子的修正要除以挂在它身上的约束数（约 13），拉伸收敛太慢，过不了 P0 的边长误差门（实测最大 12.8%，上色后 3.25%）。
-- **三类距离约束一种记录**：拉伸（每条唯一边）、弯曲（流形内边两侧对顶点之间的跨边距离）、tether（每个自由粒子到最近钉点，上限 = 测地距离 × TetherScale，单边，只在拉长时起作用）。拉伸边被压短时换用更软的 `CompressionCompliance`：布受压起皱，不像橡皮一样顶回去。
+- **约束默认是上色的 Gauss-Seidel**：setup 时贪心上色，同一种颜色里的约束两两不共享可动粒子（钉住的端点只读，共享不算冲突），一次派发内每条约束直接改写两端，没有原子、没有平均。规则网格是 13 种距离约束颜色 + 1 种 tether 颜色。
+- **`Solver = Jacobi` 是对照用的开关**：全部约束一次派发、都按派发前的位置算，两端位移定点原子累加进 `DeltaAccum`，再每粒子取平均 × `JacobiRelaxation`（SOR 的 ω，默认 1.5）写回。每次迭代固定 2 个派发，不随颜色数涨；代价是收敛：每个粒子的修正要除以挂在它身上的约束数（约 13），同样 1 次迭代拉伸差得多，过不了 P0 的 5% 边长误差门，所以默认仍是 GS。`JacobiSolver` 用例的峰值误差见下面的验收表；Jacobi 的耗散也更少，同一块布摆得更高。FallSplit 演示关卡上的耗时与画面对比见 [`HoudiniFallSplit_Port.md`](HoudiniFallSplit_Port.md) 的「求解器对照」：派发 320 → 32，求解只快 44%（每条约束两端各 4 次原子加）。`ACSClothSplitActor` 默认用 Jacobi：那个效果要的正是条带被拉得动（Houdini 1 substep × 6 次迭代同样收敛不足），见同一文档的「有意的偏离」。
+- **四类距离约束一种记录**：拉伸（每条唯一边）、弯曲（流形内边两侧对顶点之间的跨边距离）、tether（每个自由粒子到最近钉点，上限 = 测地距离 × TetherScale，单边，只在拉长时起作用）、胶（绑定给的顶点对，长度 0，到断开时刻为止；`RestLength` 位存的是断开时刻在区间里的比例）。拉伸边被压短时换用更软的 `CompressionCompliance`：布受压起皱，不像橡皮一样顶回去。
+- **胶最后解、不截断**：带状分块的两截只靠胶连着，胶排在 tether 前面时 tether（只沿网格边走、过不了切口）把连着钉点的那一截拽回去，切口又裂开；按 `MaxCorrection` 截断时一次最多合拢 2 × `MaxCorrection`，两截被扯得更远就合不上。Jacobi 模式下胶不进平均（平均会把它冲淡），平均写回之后逐色解一遍。用法与实测见 [`HoudiniFallSplit_Port.md`](HoudiniFallSplit_Port.md)。
 - **切线基**：每个渲染顶点用自己的 rest 切线基，按所在粒子的法线从 rest 到当前的最小旋转转过去。rest 姿态下严格恒等（`RestPoseIsIdentity` 用例：位置零漂移、切线基在 8 bit 量化以内）；硬边与 UV 缝两侧共享粒子，但各自的 rest 偏差保留下来。
 - **NaN 守卫在写回之前**：`SkinBackCS` 遇到非有限粒子不写回那个角点（保留上一帧的值），计数进 `Status`；状态 buffer 非阻塞回读，游戏线程见到非零就停摆。
 - 所有 pass 用参数结构体声明资源走 `FComputeShaderUtils::AddPass`；颜色之间的写后读由 RDG 排序并插 UAV 屏障。`r.RDG.ImmediateMode=1` 下全部用例照绿，且结果与默认模式逐位相同。
@@ -141,8 +150,8 @@ CPU 半程在 [`CSClothSim.cpp`](../Source/ComputeShaderGenerator/Private/CSClot
 2. 位置焊接：网格哈希，格宽 = `WeldTolerance`，查 27 邻格 → 粒子表 + `CornerToParticle`。
 3. 三角映射到粒子；退化三角与重复三角（同一组粒子，即双面网格的背面）剔除——背面若参与法线累加，正反两面的面法线正好抵消。
 4. 质量 = 相邻三角面积的 1/3 × `ArealDensity`；钉点 = 钉盒（宿主局部空间，先到先得）∪ 顶点色遮罩（`PinColorChannel` ≥ 阈值）；不属于任何三角的粒子钉在组 0。
-5. 约束：唯一边 → 拉伸，流形内边 → 弯曲（两端都钉死的不出）；多源 Dijkstra 求到最近钉点的测地距离 → tether 与各钉组的可达半径。
-6. 上色：拉伸 + 弯曲一起贪心上色，tether 另占一组颜色排在最后；按颜色计数排序，得到每次派发的 `[Offset, Count)`。
+5. 约束：唯一边 → 拉伸，流形内边 → 弯曲（两端都钉死的不出），绑定给的 `GluePairs` → 胶；多源 Dijkstra 求到最近钉点的测地距离 → tether 与各钉组的可达半径。
+6. 上色：拉伸 + 弯曲一起贪心上色，tether、胶各占一组颜色依次排在后面（`GlueColorBegin/End` 记下胶的颜色段）；按颜色计数排序，得到每次派发的 `[Offset, Count)`。
 7. 过显存预检后，一条渲染命令建全部 pooled buffer 并上传；rest 切线基从网格切线流原样拷贝（CPU 快照解包时丢了副切线符号，所以不从快照来）；rest 粒子法线用运行期同一套法线 pass 算——整数原子累加与顺序无关，所以 rest 姿态下写回严格恒等。
 8. `EditMeshSync` 写放大后的包围盒与精确计数（它的 flush 同时是上一步的栅栏）。
 
@@ -168,8 +177,8 @@ CPU 半程在 [`CSClothSim.cpp`](../Source/ComputeShaderGenerator/Private/CSClot
 | [`Public/CSClothActor.h`](../Source/ComputeShaderGenerator/Public/CSClothActor.h) / [`Private/CSClothActor.cpp`](../Source/ComputeShaderGenerator/Private/CSClothActor.cpp) | `ACSClothActor`：源网格或程序化网格布 + 渲染组件 + 布料组件；网格布预设钉边；当前姿态存成 StaticMesh |
 | [`Public/CSClothBandSplit.h`](../Source/ComputeShaderGenerator/Public/CSClothBandSplit.h) / [`Private/CSClothBandSplit.cpp`](../Source/ComputeShaderGenerator/Private/CSClothBandSplit.cpp) | 带状分块：按测地距离把网格切成条带，产出焊接键、锚点、旋流方向的逐顶点绑定；切分前的均匀重网格（`Remesh`）与 primuv 绑回原网格（`BindToSurface`）（[`HoudiniFallSplit_Port.md`](HoudiniFallSplit_Port.md)） |
 | [`Public/CSClothSplitActor.h`](../Source/ComputeShaderGenerator/Public/CSClothSplitActor.h) / [`Private/CSClothSplitActor.cpp`](../Source/ComputeShaderGenerator/Private/CSClothSplitActor.cpp) | `ACSClothSplitActor`：骨骼网格角色播动画、切成条带、锚点每帧跟 CPU 蒙皮位置走（`CSClothSkinning` 按段并行）；循环到点 `Replay` 复位、不重建；`BakeSplit` 把重网格 + 切分烘成 StaticMesh（`UCSClothSplitBakeData` 存绑定），设了 `BakedSplit` 运行时只读它 |
-| [`Shaders/Private/CSClothSim.usf`](../Shaders/Private/CSClothSim.usf)、`CSClothLayout.ush` | 7 个 kernel（含锚点绳 `SolveAnchorsCS`）；C++ / HLSL 共用常量 |
-| [`Private/Tests/CSClothSimTests.cpp`](../Source/ComputeShaderGenerator/Private/Tests/CSClothSimTests.cpp) | `PCGPlugins.ComputeShaderGenerator.ClothSim.*` 11 条、`ClothSplit.*` 7 条 |
+| [`Shaders/Private/CSClothSim.usf`](../Shaders/Private/CSClothSim.usf)、`CSClothLayout.ush` | 9 个 kernel（含锚点绳 `SolveAnchorsCS`、Jacobi 的 `SolveJacobiCS` / `ApplyJacobiCS`）；C++ / HLSL 共用常量 |
+| [`Private/Tests/CSClothSimTests.cpp`](../Source/ComputeShaderGenerator/Private/Tests/CSClothSimTests.cpp) | `PCGPlugins.ComputeShaderGenerator.ClothSim.*` 12 条、`ClothSplit.*` 13 条 |
 | [`Scripts/RunClothEditorModeCheck.ps1`](../Scripts/RunClothEditorModeCheck.ps1) + [`ClothEditorModeCheck.py`](../Scripts/ClothEditorModeCheck.py) | 真编辑器里（不进 PIE）验 `ACSClothActor` 放下即有布、只靠编辑器 tick 模拟；跑之前备份、跑完恢复编辑器偏好 |
 
 最小用法：关卡里放一个 `ACSClothActor`（默认 2 m × 2 m、64² 格、−X 边钉住，编辑器视口里就开始摆）；或者在自己的 actor 上给已有的 `UCSMesh` 加一个 `UCSClothSimComponent`，`SetTargetMesh` 后 `SetupFromMeshSync`。
@@ -180,6 +189,7 @@ CPU 半程在 [`CSClothSim.cpp`](../Source/ComputeShaderGenerator/Private/CSClot
 | --- | --- | --- |
 | `SetupTopology` | 焊接、各类约束数、质量、钉点、tether 锚定、上色互不冲突且 tether 排最后、双面去重、逐角点快照被拒 | 4×3 格 85 条约束 12 种颜色 |
 | `HangingCloth` | 21² 布（5 cm 格）挂 120 帧：钉点漂移 < 0.01 cm、自由端落下、最大边长误差 < 5%、写回位置 = 粒子位置、法线与 CPU 重算差 < 5°、发布的包围盒装得下全部粒子、零阻塞 | 平均 0.32%、最大 3.25% |
+| `JacobiSolver`（2026-11-09 加） | 同一块布，GS ×1、Jacobi ×1、Jacobi ×4（substep 8）各挂 120 帧、每 10 帧回读：Jacobi 有限、不停摆、钉点漂移 < 0.01 cm、自由边摆下来过（全程最低 < 150 cm）、峰值最大边长误差 < 50%。布整段在摆，所以不看某一帧的高度 | 峰值平均 / 最大：GS 0.68% / 4.2%，Jacobi ×1 3.6% / 21.3%（ω = 1 时最大 25.9%），Jacobi ×4 1.6% / 6.8% |
 | `RestPoseIsIdentity` | 零重力 10 帧：位置零漂移，切线基在 8 bit 量化以内（斜摆、双面） | 通过 |
 | `SphereCollision` | 不钉的布落到 r = 40 的球上：没有粒子进入球 + 厚度，中心搭在球顶 | 通过 |
 | `Wind` | 竖帘沿法线吹 +X 500 cm/s：无风时贴在平面里，有风时自由部分往 +X 鼓 > 10 cm | 通过 |
@@ -197,14 +207,14 @@ CPU 半程在 [`CSClothSim.cpp`](../Source/ComputeShaderGenerator/Private/CSClot
 ## 风险
 
 - **sim 自有 buffer 的访问态**：`FCSMeshRenderThreadEdit` 只恢复网格流；sim 自持的 pooled buffer 只在本插件的 compute pass 之间流转，每帧 `RegisterExternalBuffer` 后交给 RDG 默认收尾（SRVMask），没有图外的消费者。
-- **定点累加器溢出**：只剩法线累加（每角贡献 ≤ π），比例与上限写在 `CSClothLayout.ush` 的注释里。约束不走累加器。
+- **定点累加器溢出**：法线累加（每角贡献 ≤ π）与 Jacobi 的位移累加（每端 ≤ `MaxCorrection`，2^20 / cm，一个粒子的和不到 2048 cm 就不溢出），比例与上限写在 `CSClothLayout.ush` 的注释里。默认的上色 GS 不走累加器。
 - **爆炸 / NaN**：dt 钳到 `MaxDeltaTime`、速度钳到 `MaxSpeed`、单次修正钳到 `MaxCorrection`，写回前的 NaN 守卫 + 停摆（D3）。
 - **运动矢量**：顶点工厂没有上一帧位置流，TAA / TSR 看不到形变的速度，摆得快时有拖影。
 - **光追 BLAS 停在 rest 姿态**：BLAS 跟着 draw-args 回读重建，布料的逐帧写回不触发它；硬件 Lumen / 光追阴影 / 反射看到的是 rest 形状。
 - **自由落体的包围盒**：连不到钉点的布按 rest 尺寸放宽，掉出范围就被剔除；要么加地面碰撞体，要么周期性重新 setup。
 - **TDR**：P2 LBVH 每粒子查询在大场景要设深度上限（本机 `MeshBoolean` 有百万级三角 TDR 前科）；粒子数 × 查询代价预算化。
 - **一帧延迟只在 GDF 模式**：现在的自建图当帧生效；若 P2 切 GDF 宿主则延迟一帧，文档与参数面板都要明示。
-- **派发数**：每帧约 substep × (颜色数 + 2) + 3 个 pass（默认约 130）；单块布不成问题，几十块同屏时 CPU 录制开销会显出来，P4 的多实例批处理在这里。
+- **派发数**：每帧约 substep × (颜色数 + 2) + 3 个 pass（默认约 130；Jacobi 是 substep × (2 × 迭代数 + 2) + 3）；单块布不成问题，几十块同屏时 CPU 录制开销会显出来，P4 的多实例批处理在这里。
 - **unity/jumbo 同名符号**：新 TU 的 file-local helper 一律 `CSCloth_` 前缀（`CSMB_` 教训）；四个新 `.cpp` 都过了 UBT `-SingleFile`。
 - **headless 测试判定看日志不看退出码**（本机无头编辑器退出约 20% 概率异常的既有结论）。
 

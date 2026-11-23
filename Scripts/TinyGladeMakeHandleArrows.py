@@ -9,7 +9,7 @@ EditHouse（`ACSHouseActor::EnterResizeMode`）的推墙抓手、脊长抓手与
   `rectangle__edit_dims_arrow_`）画的那一对，本体 + 外扩一圈、更薄的描边；TG 楼梯拉宽（`ui_focus_stairs`）也用它。
 - `brush_arrow_flat_single_foward`（TG 原文如此拼写）：TG 拖脊长（`ui_edit_roof_ridge_length.rs`，signifier id
   `edit_roof_ridge_signifier`）在脊两端各画一只，尾在脊端外 0.2 m、放大 2 倍。TG 没给它做描边网格。
-  本项目的脊长抓手 `ACSHouseRidgeHandleActor` 用它（2026-10-02，证据 `Docs/TinyGlade/RE_RoofRidgeGable.md`）。
+  本项目的脊长抓手 `ACSHouseRidgeHandleActor` 用它（2026-10-02，证据 `Docs/TinyGlade/index.md`）。
 - `brush_arrow_flat_single_up`：TG 聚焦模式的墙高 / 抬升控件（`ui_focus_mode_shape_height`，上下各一只，下面那只翻转）
   与屋顶高度控件（`ui_edit_roof_ridge_and_height_focused`，一只、放大 1.5）。TG 没给它做描边网格。
   ⚠️ 本项目的高度抓手 2026-09-22 试过这一版，用户判不如原先的四条框、已还原 —— 这张网格当前无人引用，留着备用。

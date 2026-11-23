@@ -1,0 +1,105 @@
+// The road map's layout (CSRoadMapGpu.h has the rules and the numbers), shared by its passes (CSRoadMap.usf) and its queries
+// (CSRoadMap.ush). Everything in the map's frame: world cm relative to its origin (a whole number of 64 m pages), z the world's.
+#pragma once
+
+// A road's record, ROADMAP_ROAD_STRIDE float4s:
+//  0: its flags (asuint: ROADMAP_*, the bits of its surface strips and outer edges), its start and end nodes' slots (asuint; ROADMAP_NONE:
+//     none), its prefab (asuint: the map's id for it)
+//  1: the box of its curves' control points (xy lowest, xy highest), the valid curves only
+//  2: their lowest and highest z, its half width, its centre curve's length (cm)
+//  3 + 3 K: curve K's control points (a.xyz b.x, b.yz c.xy, c.z d.xyz)
+// Its curves, as the build's geometry has them (EdgeGeometry, EdgeNodeGeometry): 0 the centre; 1, 2 its start half's left and right edges;
+// 3, 4 its end half's; 5 .. 9 its share of the junction at its start: its left half's outer and inner curves, its right half's inner and outer
+// curves, the middle curve; 10 .. 14 the same at its end.
+#define ROADMAP_ROAD_STRIDE 48u
+#define ROADMAP_CURVES 15u
+// A node's record, ROADMAP_NODE_STRIDE float4s:
+//  0: where it is (xyz), its flags (asuint: ROADMAP_VALID, how many roads it lists << 8)
+//  1: how far its roads' shares of it reach from where it is (xy), their lowest and highest z, 0
+//  2 .. 5: its roads in order of their way out of it, counter-clockwise from -X (asuint: a road's slot, ROADMAP_NODE_END where it ends here;
+//          ROADMAP_NONE past the last)
+//  6 .. 9: those ways (radians, atan2 of the way out)
+#define ROADMAP_NODE_STRIDE 10u
+#define ROADMAP_NODE_ROADS 16u
+#define ROADMAP_NODE_END 0x80000000u
+// The grid: 32 m cells hashed into 512 x 512 buckets, repeating every 512 cells (16.4 km), as the plots' obstacles (CSCityLots.usf). An
+// item is a road's slot, or ROADMAP_ITEM_NODE | a node's.
+#define ROADMAP_GRID_SIDE 512
+#define ROADMAP_GRID_BUCKETS 262144u
+#define ROADMAP_ITEM_NODE 0x80000000u
+#define ROADMAP_NONE 0xFFFFFFFFu
+// The most cells a box may take each way: past it, it is binned nowhere (and counted, ROADMAP_STAT_HUGE).
+#define ROADMAP_MAX_CELLS 64
+// What the grid's passes count (the stats buffer): items past the grid's room, boxes too big.
+#define ROADMAP_STAT_DROPPED 0u
+#define ROADMAP_STAT_HUGE 1u
+#define ROADMAP_STATS 2u
+// Flags.
+#define ROADMAP_VALID 1u
+#define ROADMAP_ELEVATED 2u
+#define ROADMAP_TUNNEL 4u
+#define ROADMAP_ALLEY 8u
+#define ROADMAP_PLOTS 16u
+// The surface strips' bits (ROADMAP_STRIPS of them, from this bit), the outer edges' (ROADMAP_BORDERS, from this one).
+#define ROADMAP_STRIP_SHIFT 8u
+#define ROADMAP_STRIPS 12u
+#define ROADMAP_BORDER_SHIFT 20u
+#define ROADMAP_BORDERS 8u
+// A curve is taken as chords within this of it (cm), at most ROADMAP_MAX_STEPS of them.
+#define ROADMAP_TOLERANCE 2.0
+#define ROADMAP_MAX_STEPS 32u
+
+uint RoadMapBucket(int2 Cell)
+{
+	return uint(Cell.x & (ROADMAP_GRID_SIDE - 1)) + uint(Cell.y & (ROADMAP_GRID_SIDE - 1)) * uint(ROADMAP_GRID_SIDE);
+}
+
+struct FRoadMapCurve
+{
+	float3 A;
+	float3 B;
+	float3 C;
+	float3 D;
+};
+
+float3 RoadMapPointOn(FRoadMapCurve K, float T)
+{
+	const float U = 1.0 - T;
+	return K.A * (U * U * U) + K.B * (3.0 * U * U * T) + K.C * (3.0 * U * T * T) + K.D * (T * T * T);
+}
+
+// How many equal steps of the parameter keep the chords within ROADMAP_TOLERANCE of a curve: a step of h is off the curve by at most h^2 / 8
+// of its second derivative, which is at most 6 times the larger second difference of its control points.
+uint RoadMapSteps(FRoadMapCurve K)
+{
+	const float M = max(length(K.A - 2.0 * K.B + K.C), length(K.B - 2.0 * K.C + K.D));
+	if (!(M < 1.0e9)) return 1u;
+	return clamp(uint(ceil(sqrt(0.75 * M / ROADMAP_TOLERANCE))), 1u, ROADMAP_MAX_STEPS);
+}
+
+// The surface strips (two curves each, the surface between them) and the outer edges, as the ground takes a road's surface and its outer
+// edges (CSRoadNetworkActor.cpp, UpdateGroundShapes). Strips: 0 its start half, 1 its end half; 2, 3 its start junction's halves, 4, 5 between
+// their inner curves and the middle curve (or 6, between the inner curves, where there is no middle curve); 7 .. 11 the same at its end. Edges:
+// 0 .. 3 its halves' edges; 4, 5 its start junction's outer curves; 6, 7 its end junction's. Each a nibble of curve indices.
+uint2 RoadMapStripCurves(uint Strip)
+{
+	const uint Word = Strip < 4u ? 0x87654321u : (Strip < 8u ? 0xBA767996u : 0xCBCEEBDCu);
+	const uint Byte = (Word >> ((Strip & 3u) * 8u)) & 0xFFu;
+	return uint2(Byte & 15u, Byte >> 4u);
+}
+
+uint RoadMapBorderCurve(uint Border)
+{
+	return (0xDA854321u >> (Border * 4u)) & 15u;
+}
+
+// Which part of its road a strip or an outer edge is of: 0 its stretch, 1 its share of the junction at its start, 2 at its end.
+uint RoadMapStripPart(uint Strip)
+{
+	return Strip < 2u ? 0u : (Strip < 7u ? 1u : 2u);
+}
+
+uint RoadMapBorderPart(uint Border)
+{
+	return Border < 4u ? 0u : (Border < 6u ? 1u : 2u);
+}

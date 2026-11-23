@@ -13,7 +13,7 @@
 #include "Tests/AutomationEditorCommon.h"
 
 // -----------------------------------------------------------------------------
-// 样条墙（「房子变成墙」第 1 步，计划 `Docs/TinyGlade/Plan_Wall.md`）
+// 样条墙（「房子变成墙」第 1 步，计划 `Docs/TinyGlade/index.md`）
 //
 // 纯函数那一层逐条钉口径：斜接皮线、墙体闭合且朝外、墙顶砖的奇偶与断点、角石落位、藤的两面墙；
 // actor 那一层走真路径：地面 + 土包 + 默认 L 形样条，断言贴地、GPU 回读的砖数 / 叶数、幂等、改样条重建。
@@ -688,13 +688,13 @@ bool FCSWallActorOnGroundTest::RunTest(const FString& Parameters)
 	// ⑤ 改样条：拖远末点 ⇒ 墙变长、重建一次。
 	const float LengthBefore = Wall->GetWallLength();
 	Wall->GetSpline()->SetLocationAtSplinePoint(2, FVector(600.0, 800.0, 0.0), ESplineCoordinateSpace::Local, true);
-	Wall->FlushPendingReevaluate();
+	Wall->FlushPendingUpdate();
 	TestTrue(TEXT("改样条后墙变长"), Wall->GetWallLength() > LengthBefore + 300.0f);
 	TestTrue(TEXT("改样条后墙体重传"), Wall->GetBodyUploadCount() > Uploads);
 
 	// ⑥ 闭合：墙端没了（端头角石清掉），拐角角石按转角判（这条闭合边的两个角都比直角尖，不出）。
 	Wall->GetSpline()->SetClosedLoop(true, true);
-	Wall->FlushPendingReevaluate();
+	Wall->FlushPendingUpdate();
 	TestTrue(TEXT("闭合后路径闭合"), Wall->GetBuiltPath().bClosed);
 	TestEqual(TEXT("闭合后只剩一根拐角角石"), Wall->GetQuoinColumnCount(), 1);
 	TestEqual(TEXT("闭合后墙体没有端面"), Wall->GetBodyTriangleCount(), Wall->GetPathPointCount() * 8);

@@ -1,0 +1,661 @@
+// The road network's traffic on the GPU (CityEditGpu C4): the cars live in TrafficCars and nowhere else, a fixed step (1/30 s) is a few
+// passes, and the cars' instances are written straight into the instance rows two UCSGpuInstancedMeshComponents draw. The rules and the
+// numbers are written down in CSRoadTrafficGpu.h; this file follows them pass by pass.
+//
+// A step: TrafficClearCS (each lane's list of occupants and each junction's holder and bid emptied), TrafficOccupyCS (every car puts its
+// front, and the front of each of its tails, into the list of the lane it is on; a car on a connector holds the connector's junction),
+// TrafficPlanCS (every car works out its move as if no other car moved this step and bids for each junction it would enter), TrafficMoveCS
+// (every car moves again, now seeing the bids: a junction is entered only by the lowest car id that bid for it), and once a second
+// TrafficClearCS + TrafficOccupyCS again and TrafficSpawnCS (one group: new cars where there is room, lane by lane in order). A car reads
+// only what TrafficOccupyCS copied of the others, the holders and the bids, so the result does not depend on the order threads run in;
+// every random choice is a hash of the car's id, the step and the lane.
+//
+// TrafficRenderCS writes each car's body and cabin rows (CSGpuSharedLayout.ush: five float4 a row) from its lane's curve and arc-length
+// table; an empty slot writes a hidden row (.w of the origin row < 0). TrafficHideCS hides them all, TrafficResetCS empties every slot,
+// TrafficRemapCS carries the cars over to rebuilt lanes (a lane whose geometry did not change keeps its cars).
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadMath.ush"
+
+#define TRAFFIC_GROUP 64
+#define TRAFFIC_SPAWN_GROUP 256
+#define TRAFFIC_NONE 0xFFFFFFFFu
+// A car's tails: the lanes it left whose end its rear and the gap behind it have not cleared yet (the oldest goes when a fifth comes).
+#define TRAFFIC_TAILS 4
+// Occupants a car puts into the lanes' lists: its front, and one for each tail.
+#define TRAFFIC_ENTRIES 5
+#define TRAFFIC_LOOKAHEAD 8
+// Lane ends a car may pass in one step (a step is at most 55 m/s x 1/30 s; only lanes shorter than that can make it more than two).
+#define TRAFFIC_CROSSINGS 16
+// Distance table entries a curve (FRoadLane::Distances: 64 steps a curve, one more a lane).
+#define TRAFFIC_CURVE_STEPS 64
+#define TRAFFIC_LANE_VALID 1u
+#define TRAFFIC_LANE_CONNECTOR 2u
+// Signals: each approach of a junction with traffic lights gets 8 s of green, then 2 s of all red (30 steps a second).
+#define TRAFFIC_STEPS_PER_PHASE 300u
+#define TRAFFIC_GREEN_STEPS 240u
+#define TRAFFIC_CAR_LENGTH 4.2f
+#define TRAFFIC_INF asfloat(0x7F800000u)
+
+#define TRAFFIC_STAT_ALIVE 0
+#define TRAFFIC_STAT_COMPLETED 1
+#define TRAFFIC_STAT_TRANSITIONS 2
+#define TRAFFIC_STAT_NEXT_ID 3
+#define TRAFFIC_STAT_SPAWNED 4
+#define TRAFFIC_STATS 8
+
+// CSRoadTraffic::FGpuLane.
+struct FTrafficLane
+{
+	float Length;           // m
+	float SpeedLimit;       // m/s
+	uint Flags;             // TRAFFIC_LANE_*, curves << 8
+	uint Junction;          // the junction's dense index + 1; 0: none
+	uint Signal;            // the approach's group | the junction's groups << 16; group 0xFFFF: no signal
+	uint NextFirst;         // its successors in TrafficNext
+	uint NextCount;
+	uint CurveFirst;        // its first curve (three float4 each in TrafficCurves); its distances start at CurveFirst * 64 + the lane's index
+};
+
+// CSRoadTraffic::FGpuCar.
+struct FTrafficCar
+{
+	uint Id;                // TRAFFIC_NONE: an empty slot
+	int Lane;
+	int Next;               // -1: none (the car leaves the network at the lane's end)
+	float Distance;         // the front's arc length along Lane (m)
+	float Speed;            // m/s
+	uint TailCount;
+	int TailLane[TRAFFIC_TAILS];
+	float TailTravel[TRAFFIC_TAILS];  // how far the front has gone past that lane's end (m)
+	uint Pad0;
+	uint Pad1;
+};
+
+uint TrafficNumLanes;
+uint TrafficNumJunctions;
+uint TrafficCapacity;
+uint TrafficTarget;
+uint TrafficStep;           // the steps run before this one (signals and the random choices)
+uint TrafficSeed;
+uint TrafficSignals;
+uint TrafficSpawnRounds;    // 1: a step's spawn at the lanes' starts; more: a reset's rounds further and further along
+uint TrafficNumRemap;
+uint TrafficCabins;         // write the cabins (the default look); else hide them
+float TrafficStepSeconds;
+float TrafficMaxSpeed;      // m/s
+float TrafficGap;           // m
+float TrafficSpawnAt;       // where a new car's front goes on its lane (m): two separations in, so that a car may still come in behind it
+float4 TrafficBodyScale;    // a body's scale (xyz)
+float4 TrafficBodyOffset;   // where a body's origin sits in the car's frame (cm; x forward, z up)
+float4 TrafficBodySphere;   // its culling sphere: centre in the car's frame (cm), radius
+float4 TrafficCabinScale;
+float4 TrafficCabinOffset;
+float4 TrafficCabinSphere;
+
+StructuredBuffer<FTrafficLane> TrafficLanes;
+StructuredBuffer<uint> TrafficNext;
+StructuredBuffer<float4> TrafficCurves;
+StructuredBuffer<float> TrafficDistances;
+StructuredBuffer<uint> TrafficRemap;            // the old lane's new index; TRAFFIC_NONE: changed or gone
+RWStructuredBuffer<FTrafficCar> TrafficCars;
+RWStructuredBuffer<uint> TrafficLaneHeads;      // a lane's first occupant in TrafficEntries
+RWStructuredBuffer<uint4> TrafficEntries;       // an occupant: next, the car's slot, its front (float bits), 0
+RWStructuredBuffer<uint> TrafficHolders;        // a junction: the lowest id of the cars on its connectors
+RWStructuredBuffer<uint> TrafficBids;           // a junction: the lowest id of the cars entering it this step
+RWStructuredBuffer<uint> TrafficStats;          // TRAFFIC_STAT_*
+RWStructuredBuffer<uint> TrafficFree;           // the spawn's empty slots, in order
+RWStructuredBuffer<float> TrafficLastSpawn;     // a reset's last car put on each lane
+RWBuffer<float4> TrafficBodyRows;
+RWBuffer<uint> TrafficBodyCount;
+RWBuffer<float4> TrafficCabinRows;
+RWBuffer<uint> TrafficCabinCount;
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Lanes
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+float TrafficSeparation() { return TRAFFIC_CAR_LENGTH + TrafficGap; }
+
+bool TrafficValid(int Lane)
+{
+	if (Lane < 0 || uint(Lane) >= TrafficNumLanes) return false;
+	return (TrafficLanes[uint(Lane)].Flags & TRAFFIC_LANE_VALID) != 0u;
+}
+
+bool TrafficIsConnector(FTrafficLane Lane) { return (Lane.Flags & TRAFFIC_LANE_CONNECTOR) != 0u; }
+
+FTrafficCar TrafficEmptyCar()
+{
+	FTrafficCar Car;
+	Car.Id = TRAFFIC_NONE;
+	Car.Lane = -1;
+	Car.Next = -1;
+	Car.Distance = 0.0f;
+	Car.Speed = 0.0f;
+	Car.TailCount = 0u;
+	[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++)
+	{
+		Car.TailLane[Tail] = -1;
+		Car.TailTravel[Tail] = 0.0f;
+	}
+	Car.Pad0 = 0u;
+	Car.Pad1 = 0u;
+	return Car;
+}
+
+// PCG's output permutation.
+uint TrafficHash(uint Value)
+{
+	const uint State = Value * 747796405u + 2891336453u;
+	const uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+	return (Word >> 22u) ^ Word;
+}
+
+// A choice of a car at a lane in this step: the same whichever thread makes it and whenever.
+uint TrafficRandom(uint Id, uint Lane)
+{
+	return TrafficHash(TrafficHash(TrafficHash(Id ^ TrafficSeed) + TrafficStep) + Lane);
+}
+
+// One of the lane's driveable successors, or -1 (CSRoadTraffic's Choose).
+int TrafficChoose(uint Lane, uint Id)
+{
+	const FTrafficLane Here = TrafficLanes[Lane];
+	uint Options = 0u;
+	for (uint I = 0u; I < Here.NextCount; I++) Options += TrafficValid(int(TrafficNext[Here.NextFirst + I])) ? 1u : 0u;
+	if (Options == 0u) return -1;
+	uint Pick = TrafficRandom(Id, Lane) % Options;
+	for (uint J = 0u; J < Here.NextCount; J++)
+	{
+		const int Next = int(TrafficNext[Here.NextFirst + J]);
+		if (!TrafficValid(Next)) continue;
+		if (Pick == 0u) return Next;
+		Pick--;
+	}
+	return -1;
+}
+
+// Whether the lane's approach has green now: always without signals, else 8 s of each ten its group's.
+bool TrafficGreen(FTrafficLane Lane)
+{
+	const uint Group = Lane.Signal & 0xFFFFu;
+	const uint Groups = Lane.Signal >> 16u;
+	if (TrafficSignals == 0u || Group == 0xFFFFu || Groups < 2u) return true;
+	const uint Phase = TrafficStep % (Groups * TRAFFIC_STEPS_PER_PHASE);
+	return Phase / TRAFFIC_STEPS_PER_PHASE == Group && Phase % TRAFFIC_STEPS_PER_PHASE < TRAFFIC_GREEN_STEPS;
+}
+
+// How far the car's front may go along the lane from Distance before it is a separation behind the nearest occupant ahead (infinite
+// with none): over the lane's occupants as TrafficOccupyCS listed them, the car's own left out.
+float TrafficLeader(uint Lane, float Distance, uint Slot)
+{
+	float Ahead = TRAFFIC_INF;
+	uint Entry = TrafficLaneHeads[Lane];
+	[loop] for (uint Guard = 0u; Entry != TRAFFIC_NONE && Guard < TrafficCapacity * TRAFFIC_ENTRIES; Guard++)
+	{
+		const uint4 Occupant = TrafficEntries[Entry];
+		const float Front = asfloat(Occupant.z);
+		if (Occupant.y != Slot && Front >= Distance - 0.001f) Ahead = min(Ahead, Front - Distance - TrafficSeparation());
+		Entry = Occupant.x;
+	}
+	return Ahead;
+}
+
+// Mode 0 (planning): a junction is open when no other car holds it. 1 (moving, looking ahead): nor did another car win it this step.
+// 2 (moving, entering): and this car won it.
+bool TrafficJunctionOpen(uint Junction, uint Id, uint Mode)
+{
+	if (Junction == 0u) return true;
+	const uint Holder = TrafficHolders[Junction - 1u];
+	if (Holder != TRAFFIC_NONE && Holder != Id) return false;
+	if (Mode == 0u) return true;
+	const uint Bid = TrafficBids[Junction - 1u];
+	if (Mode == 1u) return Bid == TRAFFIC_NONE || Bid == Id;
+	return Bid == Id;
+}
+
+// Whether the car may enter the connector: green, the junction open to it, and room for the whole car on the lane it leads to.
+bool TrafficCanEnter(uint Connector, uint Slot, uint Id, uint Mode)
+{
+	const FTrafficLane Lane = TrafficLanes[Connector];
+	if (!TrafficGreen(Lane) || !TrafficJunctionOpen(Lane.Junction, Id, Mode)) return false;
+	if (Lane.NextCount == 0u) return false;
+	const int Out = int(TrafficNext[Lane.NextFirst]);
+	if (!TrafficValid(Out)) return false;
+	return TrafficLeader(uint(Out), 0.0f, Slot) >= TrafficSeparation();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// A step
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadId.x;
+	if (Index < TrafficNumLanes) TrafficLaneHeads[Index] = TRAFFIC_NONE;
+	if (Index < TrafficNumJunctions)
+	{
+		TrafficHolders[Index] = TRAFFIC_NONE;
+		TrafficBids[Index] = TRAFFIC_NONE;
+	}
+}
+
+void TrafficOccupy(uint Slot, uint Index, int Lane, float Front, uint Id)
+{
+	const uint Entry = Slot * TRAFFIC_ENTRIES + Index;
+	uint Previous;
+	InterlockedExchange(TrafficLaneHeads[uint(Lane)], Entry, Previous);
+	TrafficEntries[Entry] = uint4(Previous, Slot, asuint(Front), 0u);
+	const FTrafficLane Here = TrafficLanes[uint(Lane)];
+	if (TrafficIsConnector(Here) && Here.Junction != 0u) InterlockedMin(TrafficHolders[Here.Junction - 1u], Id);
+}
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficOccupyCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot >= TrafficCapacity) return;
+	const FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE || !TrafficValid(Car.Lane)) return;
+	TrafficOccupy(Slot, 0u, Car.Lane, Car.Distance, Car.Id);
+	[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++)
+	{
+		if (Tail >= Car.TailCount || Car.TailLane[Tail] < 0 || uint(Car.TailLane[Tail]) >= TrafficNumLanes) continue;
+		TrafficOccupy(Slot, 1u + Tail, Car.TailLane[Tail], TrafficLanes[uint(Car.TailLane[Tail])].Length + Car.TailTravel[Tail], Car.Id);
+	}
+}
+
+// The car's step (CSRoadTrafficGpu.h): its speed from what it sees ahead, then its move, lane end by lane end. Planning (Mode 0) bids
+// for every junction the move enters and changes nothing else that lasts; moving (Mode 1) is the move itself.
+void TrafficDrive(inout FTrafficCar Car, uint Slot, uint Mode, inout uint Completed, inout uint Transitions)
+{
+	const float Step = TrafficStepSeconds;
+	const float Separation = TrafficSeparation();
+	const FTrafficLane Here = TrafficLanes[uint(Car.Lane)];
+	float Available = TrafficLeader(uint(Car.Lane), Car.Distance, Slot);
+	float SpeedLimit = min(TrafficMaxSpeed, Here.SpeedLimit);
+	float Offset = Here.Length - Car.Distance;
+	int Next = Car.Next;
+	// Braking looks ahead across lane ends; a connector's exit is its only successor.
+	[loop] for (uint Depth = 0u; Depth < TRAFFIC_LOOKAHEAD && TrafficValid(Next); Depth++)
+	{
+		const FTrafficLane Ahead = TrafficLanes[uint(Next)];
+		Available = min(Available, Offset + TrafficLeader(uint(Next), 0.0f, Slot));
+		if (TrafficIsConnector(Ahead))
+		{
+			SpeedLimit = min(SpeedLimit, sqrt(Ahead.SpeedLimit * Ahead.SpeedLimit + 2.0f * 4.0f * max(0.0f, Offset)));
+			if (!TrafficCanEnter(uint(Next), Slot, Car.Id, Mode == 0u ? 0u : 1u)) Available = min(Available, Offset - TRAFFIC_CAR_LENGTH * 0.5f - 0.25f);
+		}
+		Offset += Ahead.Length;
+		if (Ahead.NextCount != 1u) break;
+		Next = int(TrafficNext[Ahead.NextFirst]);
+	}
+	Available = max(0.0f, Available);
+	const float Desired = min(SpeedLimit, sqrt(2.0f * 4.0f * Available));
+	const float Speed = clamp(Desired, max(0.0f, Car.Speed - 6.0f * Step), Car.Speed + 2.5f * Step);
+	float Move = min(Speed * Step, Available);
+	Car.Speed = Move / Step;
+	// The motion goes through every lane end it reaches, very short connectors included.
+	[loop] for (uint Crossing = 0u; Crossing < TRAFFIC_CROSSINGS && Move > 0.000001f && Car.Lane >= 0; Crossing++)
+	{
+		const float Length = TrafficLanes[uint(Car.Lane)].Length;
+		const float Travel = min(Move, max(0.0f, Length - Car.Distance));
+		Car.Distance += Travel;
+		[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++) if (Tail < Car.TailCount) Car.TailTravel[Tail] += Travel;
+		Move -= Travel;
+		if (Car.Distance + 0.000001f < Length) break;
+		if (!TrafficValid(Car.Next))
+		{
+			Car.Lane = -1;
+			Completed++;
+			break;
+		}
+		const FTrafficLane Entered = TrafficLanes[uint(Car.Next)];
+		if (TrafficIsConnector(Entered))
+		{
+			if (!TrafficCanEnter(uint(Car.Next), Slot, Car.Id, Mode == 0u ? 0u : 2u))
+			{
+				Car.Speed = 0.0f;
+				break;
+			}
+			if (Mode == 0u && Entered.Junction != 0u) InterlockedMin(TrafficBids[Entered.Junction - 1u], Car.Id);
+		}
+		// The lane left becomes a tail; with four already the oldest goes.
+		if (Car.TailCount >= TRAFFIC_TAILS)
+		{
+			[unroll] for (uint Tail = 1u; Tail < TRAFFIC_TAILS; Tail++)
+			{
+				Car.TailLane[Tail - 1u] = Car.TailLane[Tail];
+				Car.TailTravel[Tail - 1u] = Car.TailTravel[Tail];
+			}
+			Car.TailCount = TRAFFIC_TAILS - 1u;
+		}
+		Car.TailLane[Car.TailCount] = Car.Lane;
+		Car.TailTravel[Car.TailCount] = 0.0f;
+		Car.TailCount++;
+		Car.Lane = Car.Next;
+		Car.Distance = 0.0f;
+		Car.Next = TrafficChoose(uint(Car.Lane), Car.Id);
+		Transitions++;
+	}
+	// A tail goes once the rear and the gap behind it have cleared that lane's end.
+	uint Kept = 0u;
+	[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++)
+	{
+		if (Tail >= Car.TailCount || Car.TailTravel[Tail] >= Separation) continue;
+		Car.TailLane[Kept] = Car.TailLane[Tail];
+		Car.TailTravel[Kept] = Car.TailTravel[Tail];
+		Kept++;
+	}
+	Car.TailCount = Kept;
+}
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficPlanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot >= TrafficCapacity) return;
+	FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE || !TrafficValid(Car.Lane)) return;
+	uint Completed = 0u;
+	uint Transitions = 0u;
+	TrafficDrive(Car, Slot, 0u, Completed, Transitions);
+}
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficMoveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot >= TrafficCapacity) return;
+	FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE) return;
+	uint Completed = 0u;
+	uint Transitions = 0u;
+	if (TrafficValid(Car.Lane)) TrafficDrive(Car, Slot, 1u, Completed, Transitions);
+	else Car.Lane = -1;
+	// A car that reached the end of a lane leading nowhere has left the network: its slot is free.
+	if (Car.Lane < 0)
+	{
+		Car = TrafficEmptyCar();
+		InterlockedAdd(TrafficStats[TRAFFIC_STAT_ALIVE], 0xFFFFFFFFu);
+	}
+	TrafficCars[Slot] = Car;
+	if (Completed != 0u) InterlockedAdd(TrafficStats[TRAFFIC_STAT_COMPLETED], Completed);
+	if (Transitions != 0u) InterlockedAdd(TrafficStats[TRAFFIC_STAT_TRANSITIONS], Transitions);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// New cars
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+groupshared uint TrafficScan[TRAFFIC_SPAWN_GROUP];
+
+// The exclusive prefix sum of Value over the group, and the group's total. Every thread of the group calls it.
+uint TrafficPrefix(uint Thread, uint Value, out uint Total)
+{
+	TrafficScan[Thread] = Value;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint Offset = 1u; Offset < TRAFFIC_SPAWN_GROUP; Offset <<= 1u)
+	{
+		const uint Add = Thread >= Offset ? TrafficScan[Thread - Offset] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		TrafficScan[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	const uint Inclusive = TrafficScan[Thread];
+	Total = TrafficScan[TRAFFIC_SPAWN_GROUP - 1u];
+	GroupMemoryBarrierWithGroupSync();
+	return Inclusive - Value;
+}
+
+// Whether a car fits on the lane with its front At m along: a driveable lane that is not a connector, long enough, with no occupant
+// (a car, or a car's tail) within a separation and a metre of it, nor a car this reset put there in an earlier round.
+bool TrafficCanSpawn(uint Lane, float At, float Separation)
+{
+	const FTrafficLane Here = TrafficLanes[Lane];
+	if ((Here.Flags & TRAFFIC_LANE_VALID) == 0u || TrafficIsConnector(Here) || Here.Length < At + Separation) return false;
+	if (TrafficSpawnRounds > 1u && abs(TrafficLastSpawn[Lane] - At) < Separation + 1.0f) return false;
+	uint Entry = TrafficLaneHeads[Lane];
+	[loop] for (uint Guard = 0u; Entry != TRAFFIC_NONE && Guard < TrafficCapacity * TRAFFIC_ENTRIES; Guard++)
+	{
+		const uint4 Occupant = TrafficEntries[Entry];
+		if (abs(asfloat(Occupant.z) - At) < Separation + 1.0f) return false;
+		Entry = Occupant.x;
+	}
+	return true;
+}
+
+// One group. Cars up to TrafficTarget, each into the first empty slot left, ids counting on: round by round (a step has one, a reset up
+// to 256), the lanes in order, the first that have room; a round that places none ends it. The first round puts a car's front at
+// TrafficSpawnAt: a car may enter a lane only once its first car's front is two separations in (TrafficCanEnter), so a car put a single
+// separation in, as the CPU version did, closed the lane to the junction behind it until it drove off, and with cars to spare every
+// second's spawn closed the lanes again before a car waiting at a junction could get through.
+[numthreads(TRAFFIC_SPAWN_GROUP, 1, 1)]
+void TrafficSpawnCS(uint3 GroupThreadId : SV_GroupThreadID)
+{
+	const uint Thread = GroupThreadId.x;
+	uint Free = 0u;
+	for (uint SlotBase = 0u; SlotBase < TrafficCapacity; SlotBase += TRAFFIC_SPAWN_GROUP)
+	{
+		const uint Slot = SlotBase + Thread;
+		const uint Empty = (Slot < TrafficCapacity && TrafficCars[Slot].Id == TRAFFIC_NONE) ? 1u : 0u;
+		uint Total;
+		const uint Before = TrafficPrefix(Thread, Empty, Total);
+		if (Empty != 0u) TrafficFree[Free + Before] = Slot;
+		Free += Total;
+	}
+	if (TrafficSpawnRounds > 1u) for (uint Lane = Thread; Lane < TrafficNumLanes; Lane += TRAFFIC_SPAWN_GROUP) TrafficLastSpawn[Lane] = -TRAFFIC_INF;
+	AllMemoryBarrierWithGroupSync();
+
+	const uint Alive = TrafficCapacity - Free;
+	const uint Need = TrafficTarget > Alive ? min(TrafficTarget - Alive, Free) : 0u;
+	const uint FirstId = TrafficStats[TRAFFIC_STAT_NEXT_ID];
+	const float Separation = TrafficSeparation();
+	const float Stride = max(20.0f, Separation);
+	uint Spawned = 0u;
+	for (uint Round = 0u; Round < TrafficSpawnRounds && Spawned < Need; Round++)
+	{
+		const float At = TrafficSpawnAt + float(Round) * Stride;
+		uint Added = 0u;
+		for (uint LaneBase = 0u; LaneBase < TrafficNumLanes && Spawned < Need; LaneBase += TRAFFIC_SPAWN_GROUP)
+		{
+			const uint Lane = LaneBase + Thread;
+			const uint Fits = (Lane < TrafficNumLanes && TrafficCanSpawn(Lane, At, Separation)) ? 1u : 0u;
+			uint Total;
+			const uint Rank = Spawned + TrafficPrefix(Thread, Fits, Total);
+			if (Fits != 0u && Rank < Need)
+			{
+				FTrafficCar Car = TrafficEmptyCar();
+				Car.Id = FirstId + Rank;
+				Car.Lane = int(Lane);
+				Car.Distance = At;
+				Car.Next = TrafficChoose(Lane, Car.Id);
+				TrafficCars[TrafficFree[Rank]] = Car;
+				if (TrafficSpawnRounds > 1u) TrafficLastSpawn[Lane] = At;
+			}
+			const uint Taken = min(Total, Need - Spawned);
+			Spawned += Taken;
+			Added += Taken;
+			AllMemoryBarrierWithGroupSync();
+		}
+		if (Added == 0u) break;
+	}
+	if (Thread == 0u)
+	{
+		TrafficStats[TRAFFIC_STAT_NEXT_ID] = FirstId + Spawned;
+		TrafficStats[TRAFFIC_STAT_ALIVE] = Alive + Spawned;
+		TrafficStats[TRAFFIC_STAT_SPAWNED] += Spawned;
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Resets and rebuilt lanes
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficResetCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot == 0u) for (uint Stat = 0u; Stat < TRAFFIC_STATS; Stat++) TrafficStats[Stat] = 0u;
+	if (Slot < TrafficCapacity) TrafficCars[Slot] = TrafficEmptyCar();
+}
+
+uint TrafficRemapLane(int Old)
+{
+	if (Old < 0 || uint(Old) >= TrafficNumRemap) return TRAFFIC_NONE;
+	return TrafficRemap[uint(Old)];
+}
+
+// A car carried over to the rebuilt lanes: on its lane's new index, its next lane kept while it is still a successor (else chosen
+// again), its tails on lanes that changed dropped; a car whose own lane changed goes.
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficRemapCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot >= TrafficCapacity) return;
+	FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE) return;
+	const uint Lane = TrafficRemapLane(Car.Lane);
+	if (Lane == TRAFFIC_NONE || !TrafficValid(int(Lane)))
+	{
+		TrafficCars[Slot] = TrafficEmptyCar();
+		InterlockedAdd(TrafficStats[TRAFFIC_STAT_ALIVE], 0xFFFFFFFFu);
+		return;
+	}
+	Car.Lane = int(Lane);
+	const uint Next = TrafficRemapLane(Car.Next);
+	const FTrafficLane Here = TrafficLanes[Lane];
+	bool bKept = false;
+	for (uint I = 0u; I < Here.NextCount && Next != TRAFFIC_NONE; I++) bKept = bKept || TrafficNext[Here.NextFirst + I] == Next;
+	Car.Next = bKept ? int(Next) : TrafficChoose(Lane, Car.Id);
+	uint Kept = 0u;
+	[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++)
+	{
+		if (Tail >= Car.TailCount) continue;
+		const uint TailLane = TrafficRemapLane(Car.TailLane[Tail]);
+		if (TailLane == TRAFFIC_NONE) continue;
+		Car.TailLane[Kept] = int(TailLane);
+		Car.TailTravel[Kept] = Car.TailTravel[Tail];
+		Kept++;
+	}
+	Car.TailCount = Kept;
+	TrafficCars[Slot] = Car;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// Instances
+// ---------------------------------------------------------------------------------------------------------------------------------------
+
+// FRoadLane::Sample: the position and unit tangent at an arc length, by the lane's distance table (.NET Array.BinarySearch).
+void TrafficSample(uint LaneIndex, FTrafficLane Lane, float Distance, out float3 Position, out float3 Tangent)
+{
+	const uint Curves = (Lane.Flags >> 8u) & 0xFFu;
+	const uint First = Lane.CurveFirst * TRAFFIC_CURVE_STEPS + LaneIndex;
+	const int Count = int(Curves * TRAFFIC_CURVE_STEPS + 1u);
+	Distance = U_clamp(Distance, 0.0f, Lane.Length);
+	int Lo = 0;
+	int Hi = Count - 1;
+	int Found = -1;
+	[loop] while (Lo <= Hi)
+	{
+		const int Middle = Lo + ((Hi - Lo) >> 1);
+		const float Value = TrafficDistances[First + uint(Middle)];
+		if (Value == Distance)
+		{
+			Found = Middle;
+			break;
+		}
+		if (Value < Distance) Lo = Middle + 1;
+		else Hi = Middle - 1;
+	}
+	const int I = clamp(Found >= 0 ? Found : Lo, 1, Count - 1);
+	const int Part = (I - 1) / TRAFFIC_CURVE_STEPS;
+	const float Low = TrafficDistances[First + uint(I - 1)];
+	const float High = TrafficDistances[First + uint(I)];
+	const float F = (Distance - Low) / U_max(1e-6f, High - Low);
+	const float T = (float(I - 1 - Part * TRAFFIC_CURVE_STEPS) + F) / float(TRAFFIC_CURVE_STEPS);
+	const uint Curve = (Lane.CurveFirst + uint(Part)) * 3u;
+	const float4 C0 = TrafficCurves[Curve + 0u];
+	const float4 C1 = TrafficCurves[Curve + 1u];
+	const float4 C2 = TrafficCurves[Curve + 2u];
+	const Bezier4x3 Bezier = Bezier4x3_Make(C0.xyz, float3(C0.w, C1.xy), float3(C1.zw, C2.x), C2.yzw);
+	Position = MU_Position(Bezier, T);
+	Tangent = normalizesafe(MU_Tangent(Bezier, T), float3(0.0f, 0.0f, 1.0f));
+}
+
+void TrafficHideRows(uint Slot)
+{
+	const uint Row = Slot * CS_GPU_INSTANCED_ROW_FLOAT4S;
+	[unroll] for (uint I = 0u; I < CS_GPU_INSTANCED_ROW_FLOAT4S; I++)
+	{
+		TrafficBodyRows[Row + I] = float4(0.0f, 0.0f, 0.0f, I == 3u ? -1.0f : 0.0f);
+		TrafficCabinRows[Row + I] = float4(0.0f, 0.0f, 0.0f, I == 3u ? -1.0f : 0.0f);
+	}
+}
+
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficHideCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot == 0u)
+	{
+		TrafficBodyCount[0] = TrafficCapacity;
+		TrafficCabinCount[0] = TrafficCapacity;
+	}
+	if (Slot < TrafficCapacity) TrafficHideRows(Slot);
+}
+
+// A slot's rows, one per car (empty slots hidden): the car's frame on its lane (x along the lane, z up as FRotationMatrix::MakeFromXZ
+// makes it, in the network's space in cm), the body and the cabin each placed, scaled and given a culling sphere in it.
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficRenderCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot == 0u)
+	{
+		TrafficBodyCount[0] = TrafficCapacity;
+		TrafficCabinCount[0] = TrafficCapacity;
+	}
+	if (Slot >= TrafficCapacity) return;
+	const FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE || !TrafficValid(Car.Lane))
+	{
+		TrafficHideRows(Slot);
+		return;
+	}
+	float3 Position;
+	float3 Tangent;
+	TrafficSample(uint(Car.Lane), TrafficLanes[uint(Car.Lane)], Car.Distance, Position, Tangent);
+	// Unity metres to UE centimetres: (x, -z, y) * 100.
+	const float3 P = float3(Position.x, -Position.z, Position.y) * 100.0f;
+	const float3 Forward = float3(Tangent.x, -Tangent.z, Tangent.y);
+	const float ForwardLength = length(Forward);
+	const float3 X = ForwardLength > 1e-8f ? Forward / ForwardLength : float3(1.0f, 0.0f, 0.0f);
+	const float3 Up = abs(X.z) < 0.9999f ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+	const float3 Y = normalize(cross(Up, X));
+	const float3 Z = cross(X, Y);
+	const float Random = float(TrafficHash(Car.Id ^ 0x5bd1e995u) >> 8u) / 16777216.0f;
+	const uint Row = Slot * CS_GPU_INSTANCED_ROW_FLOAT4S;
+
+	const float3 BodyOrigin = P + X * TrafficBodyOffset.x + Y * TrafficBodyOffset.y + Z * TrafficBodyOffset.z;
+	TrafficBodyRows[Row + 0u] = float4(X * TrafficBodyScale.x, 0.0f);
+	TrafficBodyRows[Row + 1u] = float4(Y * TrafficBodyScale.y, 0.0f);
+	TrafficBodyRows[Row + 2u] = float4(Z * TrafficBodyScale.z, 0.0f);
+	TrafficBodyRows[Row + 3u] = float4(BodyOrigin, Random);
+	TrafficBodyRows[Row + 4u] = float4(P + X * TrafficBodySphere.x + Y * TrafficBodySphere.y + Z * TrafficBodySphere.z, TrafficBodySphere.w);
+
+	if (TrafficCabins == 0u)
+	{
+		[unroll] for (uint I = 0u; I < CS_GPU_INSTANCED_ROW_FLOAT4S; I++) TrafficCabinRows[Row + I] = float4(0.0f, 0.0f, 0.0f, I == 3u ? -1.0f : 0.0f);
+		return;
+	}
+	const float3 CabinOrigin = P + X * TrafficCabinOffset.x + Y * TrafficCabinOffset.y + Z * TrafficCabinOffset.z;
+	TrafficCabinRows[Row + 0u] = float4(X * TrafficCabinScale.x, 0.0f);
+	TrafficCabinRows[Row + 1u] = float4(Y * TrafficCabinScale.y, 0.0f);
+	TrafficCabinRows[Row + 2u] = float4(Z * TrafficCabinScale.z, 0.0f);
+	TrafficCabinRows[Row + 3u] = float4(CabinOrigin, Random);
+	TrafficCabinRows[Row + 4u] = float4(P + X * TrafficCabinSphere.x + Y * TrafficCabinSphere.y + Z * TrafficCabinSphere.z, TrafficCabinSphere.w);
+}

@@ -2,9 +2,9 @@
 // every edge's deformed chord is within 1 cm of the deformed curve (in xz).
 //
 // The C# version refines a whole material group pass by pass, memoising each edge's split by its
-// vertex pair. Here one thread refines one base triangle depth first. That gives the same output:
+// vertex pair. Here each base triangle is refined on its own, which gives the same output:
 //  - Refine replaces every triangle by its children in place, so its final triangle list is the
-//    depth-first leaf order of the subdivision trees, which is the order this thread emits leaves.
+//    depth-first leaf order of the subdivision trees.
 //  - An edge's split and midpoint are functions of the edge's two vertices taken in the order of
 //    the first Midpoint call that saw it. That order is fixed per edge (its "defining direction"):
 //    a base edge's comes from the first base triangle using it (FRefineTriangle flip bits), a split
@@ -14,7 +14,19 @@
 // What differs is vertex sharing: a midpoint is created once per triangle split rather than once
 // per edge, so a refined mesh has more vertices than RoadLab's (same positions, same triangles).
 //
-// Needs, declared by the includer: MeshVertices, RefinedVerticesRW, RW_Indices, RW_MaterialIds.
+// Two ways to walk the trees, the same output (test Refine.LevelByLevel):
+//  - RMR_Refine: one thread a base triangle, depth first, counting and then emitting. The deepest
+//    tree sets the pass's time (2.5 ms a pass at any size, 11-20), and each graph ran it twice. Kept
+//    only for that test (FGpuRoadMeshInput::bLegacyRefine).
+//  - Level by level (CityEditGpu B8, the passes in CSRoadMesh.usf): every split triangle of a depth
+//    at once, a thread each. A split triangle is a node (FRefineNode: its parent, its split mask,
+//    which child it is); its corners are not stored but walked down to from its base triangle, each
+//    step as RMR_Split and RMR_Child take it here. Where the nodes are stored (atomic adds) does not
+//    show in the output, which is laid out by the trees: a node's leaves and midpoints follow its
+//    item's offsets, its own midpoints, then its children's in child order (RefineEmitCS).
+//
+// Needs, declared by the includer: MeshVertices, RefinedVerticesRW, RW_Indices, RW_MaterialIds, and RM_Slot (a base
+// triangle's material as the input's slot: CityEditGpu B2, CSRoadMesh.usf).
 #pragma once
 
 #include "CSRoadDeform.ush"
@@ -371,7 +383,7 @@ void RMR_WriteLeaf(FRefineContext c, FRefineVertex v[3], uint leaf, uint indexCa
 	RW_Indices[dst + 0u] = c.VertexBase + RMR_LocalIndex(c, v[0]);
 	RW_Indices[dst + 1u] = c.VertexBase + RMR_LocalIndex(c, v[2]);
 	RW_Indices[dst + 2u] = c.VertexBase + RMR_LocalIndex(c, v[1]);
-	RW_MaterialIds[dst / 3u] = c.MaterialSlot;
+	RW_MaterialIds[dst / 3u] = RM_Slot(c.MaterialSlot);
 }
 
 // Refines one base triangle depth first. Returns (leaf triangles, midpoints, unconverged leaves:
@@ -413,4 +425,49 @@ uint3 RMR_Refine(FRefineContext c, bool bEmit, uint indexCapacity)
 		RMR_Child(c, frames[level], k, v, flips);
 	}
 	return uint3(leaves, midpoints, unconverged);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Level by level (CityEditGpu B8)
+// ---------------------------------------------------------------------------------------------
+
+#define RMR_NO_NODE 0xFFFFFFFFu
+// Split triangles have depths 0 to 18 (one of depth 19 would be split past Refine's 20 passes):
+// RefineLevelsRW[d] counts the nodes asked for at depth d, RefineLevelsRW[RMR_LEVELS] is set when
+// one found no room.
+#define RMR_LEVELS RMR_MAX_DEPTH
+
+// A split triangle. Parent: the parent's node, or for depth 0 the base triangle's refine item.
+// Info: split mask (bits 0-2), which child of its parent (3-4), depth (5-9), which of its children
+// split (10-13), how many of its leaf children are unconverged (14-16). FirstChild: the node of its
+// first split child, the others after it in child order (RMR_NO_NODE: none, or no room).
+struct FRefineNode
+{
+	uint Parent;
+	uint Info;
+	uint FirstChild;
+};
+
+uint RMR_NodeInfo(uint mask, uint child, uint depth) { return mask | (child << 3) | (depth << 5); }
+uint RMR_NodeMask(uint info) { return info & 7u; }
+uint RMR_NodeChild(uint info) { return (info >> 3) & 3u; }
+uint RMR_NodeDepth(uint info) { return (info >> 5) & 31u; }
+uint RMR_NodeSplitChildren(uint info) { return (info >> 10) & 15u; }
+uint RMR_NodeUnconverged(uint info) { return (info >> 14) & 7u; }
+
+// The children Refine makes of a triangle with that split mask (RMR_Split's child count).
+uint RMR_ChildCount(uint mask)
+{
+	uint count = countbits(mask);
+	return count == 3u ? 4u : count + 1u;
+}
+
+// The base triangle's corners, as RMR_Refine starts from them.
+void RMR_BaseCorners(FRefineContext c, out FRefineVertex v[3])
+{
+	for (uint i = 0u; i < 3u; i++)
+	{
+		v[i].Position = c.Position[i];
+		v[i].Ref = (i << 29) | i;
+	}
 }

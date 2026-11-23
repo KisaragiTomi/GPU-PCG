@@ -21,7 +21,7 @@ class UStaticMesh;
 
 /**
  * 样条墙 —— TG 的 freehand 墙（2026-09-22 用户："我需要一个新的 actor，它包含一个 spline component，
- * 可以根据 spline 生产出墙"）。计划与参考截图见 `Docs/TinyGlade/Plan_Wall.md`。
+ * 可以根据 spline 生产出墙"）。计划与参考截图见 `Docs/TinyGlade/index.md`。
  *
  * **墙 = 样条的中线**：视口里拖点、加点、删点、闭合（样条的 Closed Loop）全是引擎现成的交互。
  * 样条按 `SampleSpacing` 密采成折线，墙以它为中线、两边各偏半个墙厚（斜接），墙脚贴地、墙顶离地
@@ -34,7 +34,7 @@ class UStaticMesh;
  *     与房子的门框砖同一套交接纪律：注册期定容、交互期零阻塞。
  *
  * 什么时候重建：构造脚本、样条改动 / 组件变换通知、编辑器拖动、地面变化 —— 一律**本帧标脏、
- * 下一帧重建**（与房子同一条裁决，`RequestReevaluate`）。每一样产物各自哈希守卫，没变就不碰 GPU。
+ * 下一帧重建**（与房子同一条裁决，`RequestUpdate`）。每一样产物各自哈希守卫，没变就不碰 GPU。
  *
  * 没做的（计划第 2 步以后）：路穿墙开拱、窗 / 门、墙与墙 / 墙与房子相交的开洞与接缝砖、端点吸附合并、
  * 发布到世界级墙表、碰撞（gpumesh 全线无碰撞，编辑器放置射线打不到墙）。
@@ -175,55 +175,51 @@ public:
 	USplineComponent* GetSpline() const { return Spline; }
 
 	/** 上一次重建用的路径（世界空间）。脚本与单测读它对答案。 */
-	const FCSWallPath& GetBuiltPath() const { FlushPendingReevaluate(); return BuiltPath; }
-	const FCSWallSkins& GetBuiltSkins() const { FlushPendingReevaluate(); return BuiltSkins; }
+	const FCSWallPath& GetBuiltPath() const { FlushPendingUpdate(); return BuiltPath; }
+	const FCSWallSkins& GetBuiltSkins() const { FlushPendingUpdate(); return BuiltSkins; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	float GetWallLength() const { FlushPendingReevaluate(); return float(BuiltSkins.Length); }
+	float GetWallLength() const { FlushPendingUpdate(); return float(BuiltSkins.Length); }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetPathPointCount() const { FlushPendingReevaluate(); return BuiltPath.NumPoints(); }
+	int32 GetPathPointCount() const { FlushPendingUpdate(); return BuiltPath.NumPoints(); }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetBodyTriangleCount() const { FlushPendingReevaluate(); return CurrentBodyTriangles; }
+	int32 GetBodyTriangleCount() const { FlushPendingUpdate(); return CurrentBodyTriangles; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetCopingBrickCount() const { FlushPendingReevaluate(); return CurrentTop.CopingBricks; }
+	int32 GetCopingBrickCount() const { FlushPendingUpdate(); return CurrentTop.CopingBricks; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetMerlonCount() const { FlushPendingReevaluate(); return CurrentTop.MerlonBricks; }
+	int32 GetMerlonCount() const { FlushPendingUpdate(); return CurrentTop.MerlonBricks; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetQuoinColumnCount() const { FlushPendingReevaluate(); return CurrentQuoinColumns; }
+	int32 GetQuoinColumnCount() const { FlushPendingUpdate(); return CurrentQuoinColumns; }
 
 	/** 砖路上的总砖数（压顶 + 垛口 + 角石）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetBrickCount() const { FlushPendingReevaluate(); return CurrentBrickCount; }
+	int32 GetBrickCount() const { FlushPendingUpdate(); return CurrentBrickCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetVineStrandCount() const { FlushPendingReevaluate(); return CurrentVineStrands; }
+	int32 GetVineStrandCount() const { FlushPendingUpdate(); return CurrentVineStrands; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetVineLeafCount() const { FlushPendingReevaluate(); return CurrentVineLeaves; }
+	int32 GetVineLeafCount() const { FlushPendingUpdate(); return CurrentVineLeaves; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetVineFlowerCount() const { FlushPendingReevaluate(); return CurrentVineFlowers; }
-
-	/** 真正跑完的重建次数（合批的观测量）。 */
-	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetRebuildCount() const { FlushPendingReevaluate(); return RebuildCount; }
+	int32 GetVineFlowerCount() const { FlushPendingUpdate(); return CurrentVineFlowers; }
 
 	/** 墙体网格真的重传了几次（哈希短路的观测量）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetBodyUploadCount() const { FlushPendingReevaluate(); return BodyUploadCount; }
+	int32 GetBodyUploadCount() const { FlushPendingUpdate(); return BodyUploadCount; }
 
 	/** 砖真的重排了几次。 */
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	int32 GetBrickScatterCount() const { FlushPendingReevaluate(); return BrickScatterCount; }
+	int32 GetBrickScatterCount() const { FlushPendingUpdate(); return BrickScatterCount; }
 
 	/** 墙脚下有没有接到地面（至少一个采样点落在地面范围内）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Wall")
-	bool IsOnGround() const { FlushPendingReevaluate(); return bOnGround; }
+	bool IsOnGround() const { FlushPendingUpdate(); return bOnGround; }
 
 	/** GPU 真的在画几块砖（**阻塞**回读，诊断用）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Wall|Diagnostics", meta = (DevelopmentOnly))
@@ -233,8 +229,6 @@ public:
 	UFUNCTION(BlueprintPure, Category = "CS Wall|Diagnostics", meta = (DevelopmentOnly))
 	int32 DebugReadVineLeafCountGpuSync() const;
 
-	/** 补上欠着的那次重建（读派生状态之前调；无头脚本单帧跑完，Tick 插不进来）。 */
-	void FlushPendingReevaluate() const;
 
 	/**
 	 * 样条 → 路径（只填 XY、样条自己的高度与控制点标记；墙脚 / 墙顶在 `ApplyGround` 里定）。
@@ -255,8 +249,6 @@ public:
 	virtual void PostRegisterAllComponents() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Destroyed() override;
-	virtual void Tick(float DeltaSeconds) override;
-	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
 #if WITH_EDITOR
 	virtual void PostEditMove(bool bFinished) override;
 	virtual void PostEditUndo() override;
@@ -311,10 +303,8 @@ private:
 
 	bool bOnGround = false;
 	bool bForceFullRebuild = false;
-	bool bReevaluatePending = false;
 	bool bInReevaluate = false;
 	bool bSubscriptionsDisabled = false;
-	int32 RebuildCount = 0;
 
 	FDelegateHandle GroundChangedHandle;
 	FDelegateHandle AnyGroundRebuiltHandle;
@@ -323,12 +313,10 @@ private:
 	FDelegateHandle SplineChangedHandle;
 	FDelegateHandle SplineUpdatedHandle;
 	FDelegateHandle SplineTransformChangedHandle;
-#if WITH_EDITOR
-	/** 非实时 / 被节流的视口不跑 actor tick：有欠账时挂一次性的编辑器刷新（同楼梯）。 */
-	FTSTicker::FDelegateHandle EditorRebuildTicker;
-#endif
 
-	void RequestReevaluate();
+	//~ ACSGpuMeshActor：退订之后（删除途中）不收通知；重求值途中补票只是一次布尔判断。
+	virtual bool AcceptsUpdates() const override;
+	virtual bool IsUpdateRunning() const override;
 	void SubscribeChanges();
 	void UnsubscribeChanges();
 	void UnsubscribeSplineChanges();

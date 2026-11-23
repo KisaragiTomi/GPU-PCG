@@ -1035,7 +1035,7 @@ def demo_rock_shell():
     falloff = shaper.get_editor_property("FalloffDistance")
     reach = radius + falloff
 
-    # ---- 槽位池：稀疏程序化岩壳（Docs/TinyGlade/RockShell_Sparse.md）----
+    # ---- 槽位池：稀疏程序化岩壳（Docs/TinyGlade/index.md）----
     # 2026-09-30 起图案是程序化的，不再有「原件 49,598 三角」可核；池容量 × 5M 就是全部三角。
     active_cells, capacity, per_cell = rock_shell_pool_stats(ground)
     m = ground.get_editor_property("RockShellBoundaryPoints")
@@ -2196,11 +2196,11 @@ def demo_house_seam():
         flush_delta = unreal.CSMesh.get_blocking_flush_count() - before
         check("dragging an edge for 12 frames with a seam on blocks the game thread zero times",
               flush_delta == 0, "flushes=%d" % flush_delta)
-        check("the neighbour is not written while dragging", house.is_in_gizmo_drag() and not other.is_reevaluate_pending(),
-              "drag=%s pending=%s" % (house.is_in_gizmo_drag(), other.is_reevaluate_pending()))
+        check("the neighbour is not written while dragging", house.is_in_gizmo_drag() and not other.is_update_pending(),
+              "drag=%s pending=%s" % (house.is_in_gizmo_drag(), other.is_update_pending()))
         house.push_edge(1, 0.0, True)
-        check("release writes the neighbour once", (not house.is_in_gizmo_drag()) and other.is_reevaluate_pending(),
-              "drag=%s pending=%s" % (house.is_in_gizmo_drag(), other.is_reevaluate_pending()))
+        check("release writes the neighbour once", (not house.is_in_gizmo_drag()) and other.is_update_pending(),
+              "drag=%s pending=%s" % (house.is_in_gizmo_drag(), other.is_update_pending()))
         check("the dragged house still has a seam", house.get_contact_count() == 1 and house.get_seam_cut_count() > 0,
               "contacts=%d cuts=%d" % (house.get_contact_count(), house.get_seam_cut_count()))
         check("both tables audit clean after the drag", len(house.audit_contacts()) == 0 and len(other.audit_contacts()) == 0,

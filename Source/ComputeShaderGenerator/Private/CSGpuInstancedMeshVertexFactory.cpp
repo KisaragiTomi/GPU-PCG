@@ -93,7 +93,8 @@ void FCSGpuInstancedMeshVertexFactory::InitRHI(FRHICommandListBase& RHICmdList)
 	// 条数置 0 —— 条数是材质侧的读取步长，0 意味着材质里的 `Per Instance Custom Data`
 	// 一律读 0，而不是去读那条冒名顶替的缓冲。
 	UniformParameters.InstanceCustomDataBuffer = InstanceCustomDataSRV ? InstanceCustomDataSRV : InstanceOriginSRV;
-	UniformParameters.NumCustomDataFloats = InstanceCustomDataSRV ? CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS : 0;
+	// The producer's own stride when it gave one (FCSGpuInstanceSourceGPU::CustomDataFloats, set in the visible-source-index layout only).
+	UniformParameters.NumCustomDataFloats = InstanceCustomDataSRV ? (InstanceCustomDataFloats > 0 ? InstanceCustomDataFloats : uint32(CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS)) : 0;
 	InstanceUniformBuffer = TUniformBufferRef<FInstancedStaticMeshVertexFactoryUniformShaderParameters>::CreateUniformBufferImmediate(
 		UniformParameters, UniformBuffer_MultiFrame, EUniformBufferValidation::None);
 }

@@ -29,7 +29,7 @@ UV0 = 地面局部 XY / UVWorldPeriod（默认 500 cm），等价于 TG 米坐�
 草地图必须用 dirtpath_grass；grass_patch_summer 是带白色透明边框的草叶卡片。
 
 保留材质与实例资产身份、已有 Grass/Dirt 参数覆盖，不切换或保存关卡。
-详细证据和用户参考图见 Docs/TinyGlade/Ground_Material.md。
+详细证据和用户参考图见 Docs/TinyGlade/index.md。
 """
 import unreal
 

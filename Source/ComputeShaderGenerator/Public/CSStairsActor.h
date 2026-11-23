@@ -177,7 +177,6 @@ public:
 
 	/** 只读查询，同一份输入同时供楼梯落点与房屋围边入口使用。 */
 	void GetTerraceConnections(TArray<FCSStairsTerraceLink>& OutLinks) const;
-	void FlushPendingReevaluate() const;
 
 	UFUNCTION(BlueprintPure, Category = "CS Stairs|Connection")
 	int32 GetTerraceConnectionCount() const;
@@ -190,28 +189,28 @@ public:
 
 	/** 上一次重建出了几级踏步。 */
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetStepCount() const { FlushPendingReevaluate(); return CurrentStepCount; }
+	int32 GetStepCount() const { FlushPendingUpdate(); return CurrentStepCount; }
 
 	/** 上一次重建出了几块砖（一级可以横向切成几块）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetBrickCount() const { FlushPendingReevaluate(); return CurrentBricks.Num(); }
+	int32 GetBrickCount() const { FlushPendingUpdate(); return CurrentBricks.Num(); }
 
 	/** 上一次重建真的上传了几次（砖表哈希短路的观测量，单测用）。 */
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetUploadCount() const { FlushPendingReevaluate(); return UploadCount; }
+	int32 GetUploadCount() const { FlushPendingUpdate(); return UploadCount; }
 
 	/** 上一次重建识别出的木梯分段数。 */
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetLadderRunCount() const { FlushPendingReevaluate(); return CurrentLadderRunCount; }
+	int32 GetLadderRunCount() const { FlushPendingUpdate(); return CurrentLadderRunCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetRailingPieceCount() const { FlushPendingReevaluate(); return CurrentRailingCount; }
+	int32 GetRailingPieceCount() const { FlushPendingUpdate(); return CurrentRailingCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS Stairs")
-	int32 GetLadderRungCount() const { FlushPendingReevaluate(); return CurrentLadderRungCount; }
+	int32 GetLadderRungCount() const { FlushPendingUpdate(); return CurrentLadderRungCount; }
 
 	/** 上一次重建的砖表（世界空间）。脚本与单测读它对答案，不必回读 GPU。 */
-	const TArray<CSStairs::FBrick>& GetBricks() const { FlushPendingReevaluate(); return CurrentBricks; }
+	const TArray<CSStairs::FBrick>& GetBricks() const { FlushPendingUpdate(); return CurrentBricks; }
 
 	/**
 	 * 把样条 + 地面翻成纯函数层的输入：逐段密采样、夹地、按坡度分类、同类合并成 run。
@@ -229,8 +228,6 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Destroyed() override;
 	virtual void PostRegisterAllComponents() override;
-	virtual void Tick(float DeltaSeconds) override;
-	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
 #if WITH_EDITOR
 	virtual void PostEditMove(bool bFinished) override;
 	virtual void PostEditUndo() override;
@@ -275,7 +272,6 @@ private:
 	uint32 BrickHash = 0;
 	int32 UploadCount = 0;
 	uint32 ConnectionHash = 0;
-	bool bReevaluatePending = false;
 	bool bInRebuild = false;
 	bool bConnectionsDisabled = false;
 	FDelegateHandle TerraceChangedHandle;
@@ -284,11 +280,10 @@ private:
 	FDelegateHandle SplineChangedHandle;
 	FDelegateHandle SplineUpdatedHandle;
 	FDelegateHandle SplineTransformChangedHandle;
-#if WITH_EDITOR
-	/** 非实时/被节流的视口不跑 actor tick，使用仅在有变化时登记的一次性编辑器刷新。 */
-	FTSTicker::FDelegateHandle EditorRebuildTicker;
-#endif
-	void RequestReevaluate();
+	//~ ACSGpuMeshActor：兑现标脏 = 重建楼梯；断开连接之后（删除途中）不收通知；重建途中补票只是一次布尔判断。
+	virtual bool RunUpdate() override;
+	virtual bool AcceptsUpdates() const override;
+	virtual bool IsUpdateRunning() const override;
 	void SubscribeChanges();
 	void UnsubscribeChanges();
 	void UnsubscribeSplineChanges();

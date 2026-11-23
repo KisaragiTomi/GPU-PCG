@@ -1,5 +1,11 @@
 #pragma once
 
+// 与 Houdini 原版的差异与没做的（原 Docs/HoudiniFallSplit_Port.md，2026-11-12 删除）：BackVel 只移植了表面旋流项（要更像可以
+// 把速度场烘成 Vector Field）；圆罩是横环、原版是竖弧加几片帆（差别可能来自没移植的流线外延）；网格已均匀 1 cm，16 个
+// substep 可能能降到 8；CPU 蒙皮全部 LOD0 顶点（0.36 ms，可挪 GPU 只传骨骼矩阵）；烘焙后重建仍有 31–33 ms 在
+// SetupFromMeshSync（约束与上色也能烘进 UCSClothSplitBakeData）；条带只在 StartTime 姿态切一次；无自碰撞；收回段旋涡绕竖轴，
+// 头顶几圈卷不动；环开口是全局同一时刻；倒放（拼回人形）由 AnchorReturn 收回段代替，顶点位置插值那段没做。
+
 #include "CoreMinimal.h"
 #include "CSClothSim.h"
 #include "CSGpuMeshTypes.h"
@@ -8,7 +14,7 @@
 // -----------------------------------------------------------------------------
 // 带状分块：把一张三角网格沿「到起点的测地距离」切成一圈圈条带，每条带是一块独立的布。
 //
-// 移植自 Houdini 场景 AnimationFallSplit 的 CharSplit 链（Docs/HoudiniFallSplit_Port.md 有逐节点的对照）：
+// 移植自 Houdini 场景 AnimationFallSplit 的 CharSplit 链（CSClothBandSplit.h 有逐节点的对照）：
 //   起点捕获（kalou_attribfromgeometry）→ 测地距离（distancealonggeometry）→
 //   split = floor((5·aanoise(P·39) + 222·dist) × 0.1)（attribvop2）→ 面取三角最小值（attribpromote min）→
 //   沿 split 变化处切开（splitpoints）→ 切口曲线平滑并带动附近的点（attribblur + attribwrangle18）→
@@ -60,6 +66,21 @@ struct COMPUTESHADERGENERATOR_API FCSClothBandSplitSettings
 	/** 追加翻转的背面：条带会翻过来，单面材质从背后看是透明的。背面焊到同一批粒子上，不进约束。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Band Split")
 	bool bDoubleSided = true;
+
+	/**
+	 * 每段条带再从中点（curvev = 0.5，放开速度正负号的分界）切成两截：两截的顶点各自独立、焊接键不同，切口上的
+	 * 顶点对记进绑定的 GluePairs，setup 用胶粘住，放开后到断开时刻（布料组件的 GlueBreakTimeRange）松开。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Band Split")
+	bool bSplitHalves = false;
+
+	/**
+	 * bSplitHalves 时，绕身体闭合的环上先断的那条切口（GlueEarly）斜着切：从带的一条边界斜到另一条边界，沿环横跨
+	 * 这个比例的周长（用户 2026-11-12「每个环形布料切口改斜并且切口横跨三分之一的周长」）。环开口后两端是长长的斜尖。
+	 * 0 = 直切（跨过带宽就完）。另一条切口（到 GlueBreakTimeRange 才断的那条）照旧直切。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Band Split", meta = (ClampMin = "0.0", ClampMax = "0.9"))
+	float RingCutSpan = 1.0f / 3.0f;
 };
 
 struct COMPUTESHADERGENERATOR_API FCSClothBandSplitResult
@@ -68,7 +89,8 @@ struct COMPUTESHADERGENERATOR_API FCSClothBandSplitResult
 	FCSGpuMeshCPUData Mesh;
 
 	/** 每输出顶点的绑定：WeldKeys = 条带号；AnchorSources / AnchorWeights = 输入网格的渲染顶点及权重（宿主每帧按
-	 *  输入网格的顶点序交位置）；AnchorParams = (High, RandomU, ReleaseSign, 0)；SwirlDirs = 沿条带的旋流方向。 */
+	 *  输入网格的顶点序交位置）；AnchorParams = (High, RandomU, ReleaseSign, 0)；SwirlDirs = 沿条带的旋流方向；
+	 *  StripCoords = 沿条带的坐标 ±(1 + S)（每段从外端 0 到另一端 1，正号 = 外端在旋流上游）；GluePairs = 两截之间的切口顶点对。 */
 	FCSClothVertexBinding Binding;
 
 	/** 每输出顶点：测地距离（cm）与所在块号（连通分量）。调试与测试用。 */
@@ -77,6 +99,8 @@ struct COMPUTESHADERGENERATOR_API FCSClothBandSplitResult
 
 	int32 NumBands = 0;
 	int32 NumPieces = 0;
+	/** bSplitHalves 时先断的切口数（FCSClothVertexBinding::GlueEarly）：每条会让一块绕回自己、闭成圈的切口，开口的条带一条都不算。 */
+	int32 NumRingOpenings = 0;
 	int32 NumSeedVertices = 0;
 	/** 被切口平滑挪动过的顶点数（它们的锚点落在原网格的三角内部）。 */
 	int32 NumSmoothedVertices = 0;

@@ -1,5 +1,6 @@
 #include "CSClothSplitActor.h"
 
+#include "CSClothCurveSet.h"
 #include "CSClothSimComponent.h"
 #include "CSGpuMeshTypes.h"
 #include "CSMesh.h"
@@ -79,7 +80,7 @@ ACSClothSplitActor::ACSClothSplitActor()
 	RenderComponent->ShadowCacheInvalidationBehavior = EShadowCacheInvalidationBehavior::Always;
 
 	ClothComponent = CreateDefaultSubobject<UCSClothSimComponent>(TEXT("ClothSim"));
-	// Houdini vellumcloth4 / vellumsolver4 / forces 子网的参数（Docs/HoudiniFallSplit_Port.md 的「模拟」一节）。
+	// Houdini vellumcloth4 / vellumsolver4 / forces 子网的参数（CSClothBandSplit.h 的「模拟」一节）。
 	ClothComponent->Gravity = FVector::ZeroVector;          // gravity 0
 	ClothComponent->ArealDensity = 0.1f;                    // density 0.1
 	ClothComponent->StretchCompliance = 1.0f / 3.0e6f;      // 拉伸刚度 0.0003 × 1e10
@@ -88,8 +89,54 @@ ACSClothSplitActor::ACSClothSplitActor()
 	// 这里的弯曲是跨边距离、每 substep 只解一次，在 LOD 0 原网格上柔度给到 100 时条带在三角尺度上皱成锯齿
 	// （2026-10-28 实测），1 是视觉上的折中。
 	ClothComponent->BendCompliance = 1.0f;
-	// 小白人的边长约 1.3 cm：格距 ≤ 2 cm 的布要 16 个 substep 才拉得住（Docs/GpuClothSim_Plan.md 的 substep 扫描）。
+	// 小白人的边长约 1.3 cm：格距 ≤ 2 cm 的布要 16 个 substep 才拉得住（CSClothSim.h 的 substep 扫描）。
 	ClothComponent->Substeps = 16;
+	// Jacobi 而不是上色 GS：Houdini 那边 1 substep × 6 次迭代收敛不足，条带被绳和胀缩拉成细长的弧、整体撑成一个大圆罩；
+	// 上色 GS 16 × 1 把边长守得很死，条带保持一圈圈的环，堆成一根细柱。Jacobi 的平均修正正好给出那份「拉得动」，
+	// 求解也更省（0.45 vs 0.80 ms）。抖动不是它的问题，是场阻力太弱（见 FieldDrag）—— 2026-11-10 对照渲染选定。
+	ClothComponent->Solver = ECSClothConstraintSolver::Jacobi;
+	// 比 Houdini 的 1.9~2 m 绳、1.9~2 倍胀缩更大：照搬时 UE 里撑出来的圆罩偏小（用户 2026-11-10「膨胀的程度还是太低」）；
+	// 绳 3 m 把圆罩放大约 1.5 倍（粒子到身体中心的中位距离 160 → 240 cm），3 倍胀缩让条带更宽、更像帆。
+	ClothComponent->AnchorRestLengthRange = FVector2D(290.0, 300.0);
+	ClothComponent->ClothRestScaleRange = FVector2D(2.9, 3.0);
+	// 每段条带从中点切成两截、用胶粘住，到点（曲线的 GlueBreakFrames）断开再各自收回（用户 2026-11-10）。改它要重烘 BakedSplit。
+	Split.bSplitHalves = true;
+	// 圆罩胀开以后的收缩全交给收回段（AnchorReturn）：Houdini 的 restlengthchange 通道（AnchorReelIn）从脚往头一层层
+	// 收绳、也收布的胀缩，放开 0.6 s 起整体往里缩（中位绳长 294 → 182 cm，到 1.6 s），用户 2026-11-11 不要这段。
+	// 组件默认仍是 Houdini 的曲线。
+	FRichCurve* ReelIn = ClothComponent->AnchorReelIn.GetRichCurve();
+	ReelIn->Reset();
+	ReelIn->AddKey(0.0f, 0.0f);
+	// 开口时不留下拉长（2026-11-13 起；11-11 曾取 1）。留下拉长把开口那一刻所有边的长度记成新原长，被拉长的斜边从此不再把
+	// 条带两边往里拽，条带停在色带原宽、不会像原片那样被拉细（用户 2026-11-13「三角形向两边拉自然会变细」）。取 0 时条带到
+	// 第 110 帧细到色带的 0.58 倍，开口那一帧的跳也没了，圆罩大小与收缩时刻不变。当初取 1 是因为圆罩在顶上要停将近 1 s，
+	// 拉长的布往回收（用户 2026-11-11「扩散后会有回收的现象」）；现在胀满就收，那段停留没有了。
+	ClothComponent->RingOpenStretchKeep = 0.0f;
+	// 按时间走的曲线（绳长、刚度、收回、近约束下限、旋涡 / 往外 / 下沉）、三种力的速度、胶与开口的时刻：FallSplit 那一套
+	// （CSClothCurveSet.cpp 的键表，帧号同录像 —— 60 fps、第 30 帧放开；每条曲线按用户哪次要求定的写在键表旁）。关卡里的演示 actor
+	// 引用同一套键的曲线资产 /Game/ClothSplitDemo/DA_FallSplitCurves（组件的 CurveSet），在编辑器里调它（用户 2026-11-18「创建一个
+	// data set 文件……让效果引用这个文件，我要在引擎中调整」）。2026-11-17 按 Houdini Retime 加的效果时钟已经烘进这些曲线，不再变速。
+	CSClothFallSplitCurves::Apply(*ClothComponent);
+	// 每一块的收回进度用 EaseOut：一开收就最快、越近家越慢（用户 2026-11-16「我希望加速从刚开始收缩的时候就产生」）。收回曲线自己在
+	// 第 110 帧从 0 斜率起步，所有块在头 6 帧里一起加速，不会在起点一帧起速。
+	ClothComponent->ReturnEase = ECSClothReturnEase::EaseOut;
+	// 下限起作用时绳是双边的（组件默认 AnchorNearPush 1）。这边每块收回的快慢不同（AnchorReturnSpeedVariation 3），不夹的话
+	// 原片第 43 帧那一刻还有一成的布在 1 m 以外；近约束段里绳长不超过下限的 4 倍，那时都在 80 cm 以内。
+	ClothComponent->AnchorNearCeiling = 4.0f;
+	// 只留一个旋流（用户 2026-11-18「能不能将力减少？比如现在有 3 个旋流，能不能减少一些」）：绕身体竖轴的旋涡（曲线的 Forces.X，
+	// 放开起 20%、第 60–108 帧变强到全速）。rest 时刻的表面旋流（SwirlSpeed，Houdini BackVel 的表面项，原先放开时占八成、第 108 帧
+	// 前被旋涡换掉）与近约束段的旋流（NearSwirlSpeed）关掉。
+	ClothComponent->SwirlSpeed = 0.0f;
+	ClothComponent->NearSwirlSpeed = 0.0f;
+	// 胀缩渐入：效果时钟烘进曲线以后按实际时间 0.31 s 走完（原先是效果时间 0.3 s）。
+	ClothComponent->ClothRestScaleRampTime = 0.31f;
+	// 只用起身那一段（用户 2026-11-12「我在 Houdini 中这个效果只在起身的时候有做，用那个时间开始播放动画，并且在 100 帧后
+	// 开始播放起身动画，缩放动画时间让起身动画播放到三分之一的时候收缩恰好结束」）。角色和布料是两段动画（用户 2026-11-13
+	// 「角色动画不用改」）：起身的速度固定成那一版算出来的 —— 第 100 帧起、5.4 s 播完（收回段 1.8 s 走完时播到三分之一），
+	// 布料收回的节奏怎么改都不带动它。
+	bStartOnHoldPose = true;
+	StandUpStartTime = 70.0f / 60.0f;
+	StandUpSeconds = 1.8f * 3.0f;
 	ClothComponent->Damping = 0.1f;                         // 风速为 0 时 vellum 的 winddrag 0.1 就是线性阻尼
 	ClothComponent->bUseTethers = false;
 	ClothComponent->WindTurbulence = 205.0f;                // popwind amp 2.05 m/s
@@ -337,6 +384,8 @@ bool ACSClothSplitActor::LoadBakedSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVert
 	OutBinding.AnchorWeights.SetNumUninitialized(NumVertices);
 	OutBinding.AnchorParams.SetNumUninitialized(NumVertices);
 	OutBinding.SwirlDirs.SetNumUninitialized(NumVertices);
+	const bool bStripCoords = Data->StripCoords.Num() == Data->AnchorSources.Num();
+	if (bStripCoords) OutBinding.StripCoords.SetNumUninitialized(NumVertices);
 	for (int32 Vertex = 0; Vertex < NumVertices; ++Vertex)
 	{
 		const int32 Id = FMath::RoundToInt(Vertices.GetVertexUV(uint32(Vertex), uint32(IdChannel)).X);
@@ -359,6 +408,27 @@ bool ACSClothSplitActor::LoadBakedSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVert
 		OutBinding.AnchorWeights[Vertex] = Data->AnchorWeights[Id];
 		OutBinding.AnchorParams[Vertex] = Data->AnchorParams[Id];
 		OutBinding.SwirlDirs[Vertex] = Data->SwirlDirs[Id];
+		if (bStripCoords) OutBinding.StripCoords[Vertex] = Data->StripCoords[Id];
+	}
+	// 胶：烘焙顶点号的对 → 渲染顶点的对（每个渲染顶点的号互不相同；构建时丢掉的孤立顶点上的胶跟着丢）。
+	if (Data->GluePairs.Num() > 0)
+	{
+		TMap<int32, int32> VertexOfId;
+		VertexOfId.Reserve(NumVertices);
+		for (int32 Vertex = 0; Vertex < NumVertices; ++Vertex)
+		{
+			VertexOfId.Add(FMath::RoundToInt(Vertices.GetVertexUV(uint32(Vertex), uint32(IdChannel)).X), Vertex);
+		}
+		OutBinding.GluePairs.Reserve(Data->GluePairs.Num());
+		const bool bEarly = Data->GlueEarly.Num() == Data->GluePairs.Num();
+		for (int32 G = 0; G < Data->GluePairs.Num(); ++G)
+		{
+			const int32* A = VertexOfId.Find(Data->GluePairs[G].X);
+			const int32* B = VertexOfId.Find(Data->GluePairs[G].Y);
+			if (!A || !B) continue;
+			OutBinding.GluePairs.Add(FIntPoint(*A, *B));
+			if (bEarly) OutBinding.GlueEarly.Add(Data->GlueEarly[G]);
+		}
 	}
 	OutMesh.Indices = MoveTemp(Indices);
 	OutMesh.TriangleMaterialSlots.SetNumZeroed(OutMesh.Indices.Num() / 3);
@@ -432,7 +502,64 @@ void ACSClothSplitActor::Tick(float DeltaSeconds)
 		Replay();
 		return;
 	}
+	DriveHeldPose();
 	PushAnchors();
+}
+
+void ACSClothSplitActor::DriveHeldPose()
+{
+	if (!bHoldPoseUntilReturn || !Animation || !Body || !ClothComponent) return;
+	auto SetAnimTime = [this](float Time)
+	{
+		Body->SetPlayRate(0.0f);
+		Body->SetPosition(Time, false);
+		// 当场求骨骼（不给 tick 函数 = 同步求值），PushAnchors 拿到的就是这一帧的姿势。
+		Body->TickAnimation(0.0f, false);
+		Body->RefreshBoneTransforms();
+	};
+	if (!ClothComponent->IsReleased())
+	{
+		ReleaseAnimTime = -1.0f;
+		// 只用起身那一段：放开之前就停在开始起身的那一刻。否则放开那一帧之前 Body 自己按 PlayRate 播。
+		if (bStartOnHoldPose && HoldPoseTime >= 0.0f) SetAnimTime(HoldPoseTime);
+		return;
+	}
+	// 放开之后动画时间由这里定：先接着播到停住的那一刻，再站起来。
+	if (ReleaseAnimTime < 0.0f) ReleaseAnimTime = Body->GetPosition();
+	const float Since = ClothComponent->GetTimeSinceRelease();
+	const float Hold = FMath::Max(HoldPoseTime >= 0.0f ? HoldPoseTime : ReleaseAnimTime, ReleaseAnimTime);
+	const float End = FMath::Max(StandUpEndTime >= 0.0f ? StandUpEndTime : Animation->GetPlayLength(), Hold);
+	// 收回曲线：组件引用了曲线资产时是资产里绳的 Y（横轴是帧）。
+	const UCSClothCurveSet* Curves = ClothComponent->CurveSet;
+	const FRichCurve* ReturnCurve = Curves ? Curves->Rope.GetRichCurveConst(1) : ClothComponent->AnchorReturn.GetRichCurveConst();
+	const auto CurveTime = [Curves](float Seconds) { return Curves ? Curves->ToFrame(Seconds) : Seconds; };
+	float Target = FMath::Min(ReleaseAnimTime + Since * PlayRate, Hold);
+	if (StandUpStartTime >= 0.0f)
+	{
+		// 起身按时间匀速播：从 StandUpStartTime 起，StandUpSeconds 秒播完；没给时收回段走完时恰好播到 StandUpAtReturnEnd 成，
+		// 之后同一速度播到站直（用户 2026-11-12「100 帧后开始播放起身动画，缩放动画时间让起身动画播放到三分之一的时候收缩恰好结束」）。
+		float Rate = 0.0f;
+		if (StandUpSeconds > 0.0f)
+		{
+			Rate = (End - Hold) / StandUpSeconds;
+		}
+		else
+		{
+			float FirstKey = 0.0f;
+			float LastKey = 0.0f;
+			ReturnCurve->GetTimeRange(FirstKey, LastKey);
+			const float ReturnEnd = ReturnCurve->GetNumKeys() > 0 ? (Curves ? Curves->ToSeconds(LastKey) : LastKey) : StandUpStartTime + 1.0f;
+			Rate = (End - Hold) * FMath::Clamp(StandUpAtReturnEnd, 0.01f, 1.0f) / FMath::Max(ReturnEnd - StandUpStartTime, 1e-3f);
+		}
+		if (Since > StandUpStartTime) Target = FMath::Min(Hold + (Since - StandUpStartTime) * Rate, End);
+	}
+	else
+	{
+		// 收回段里按进度站起来，收回段走完时站直。
+		const float Return = FMath::Clamp(ReturnCurve->Eval(CurveTime(Since), 0.0f), 0.0f, 1.0f);
+		if (Return > 0.0f) Target = FMath::Lerp(Hold, End, Return);
+	}
+	SetAnimTime(Target);
 }
 
 #if WITH_EDITOR
@@ -584,8 +711,11 @@ bool ACSClothSplitActor::WriteBakedSplit(UStaticMesh* StaticMesh, const FCSGpuMe
 	Data->AnchorWeights = Binding.AnchorWeights;
 	Data->AnchorParams = Binding.AnchorParams;
 	Data->SwirlDirs = Binding.SwirlDirs;
-	UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] Bake: %s: %d vertices, %d triangles, %d bands, %d pieces (remesh %.2f cm) -> %d render vertices."),
-		*StaticMesh->GetPathName(), NumVertices, Mesh.Indices.Num() / 3, NumBands, NumPieces, Data->RemeshEdgeLength,
+	Data->StripCoords = Binding.StripCoords;
+	Data->GluePairs = Binding.GluePairs;   // 烘焙顶点号就是这里的顶点下标（UV1 = Vertex）
+	Data->GlueEarly = Binding.GlueEarly;
+	UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] Bake: %s: %d vertices, %d triangles, %d bands, %d pieces, %d glue pairs (remesh %.2f cm) -> %d render vertices."),
+		*StaticMesh->GetPathName(), NumVertices, Mesh.Indices.Num() / 3, NumBands, NumPieces, Data->GluePairs.Num(), Data->RemeshEdgeLength,
 		StaticMesh->GetRenderData() && !StaticMesh->GetRenderData()->LODResources.IsEmpty() ? StaticMesh->GetRenderData()->LODResources[0].GetNumVertices() : 0);
 	return true;
 }

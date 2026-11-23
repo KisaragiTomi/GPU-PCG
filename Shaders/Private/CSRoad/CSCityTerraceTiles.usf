@@ -1,0 +1,4212 @@
+// CityEditGpu B4, the GPU half (2026-11-20): the terraces' outlines worked out a tile at a time, step for step as CSCityTerraceTiles.cpp
+// works one out. Its rules: CSCityTerraceTiles.h; the passes, which of the CPU's steps each does, what keeps them deterministic and the
+// numbers: CSCityTerraceTilesGpu.h. Geometry is in cells relative to a tile's corner (a cut's: its home tile's), in floats; levels are ints
+// (-32768: none). The file also compiles as C++ (TT_CPU, with a shim of the HLSL types and intrinsics), so that the offline check can run
+// it against the CPU's: hence no swizzles, no out parameters and every float literal an f.
+#ifndef TT_CPU
+#include "/Engine/Public/Platform.ush"
+#define TT_PRECISE precise
+#define TT_GROUPSHARED groupshared
+// CityEditGpu wave 6 X6: a thread's own variables (the offline check runs a group's lanes on threads of their own: thread_local there).
+#define TT_STATIC static
+#define TT_GROUP_SYNC() GroupMemoryBarrierWithGroupSync()
+#define TT_DEVICE_SYNC() DeviceMemoryBarrierWithGroupSync()
+#define TT_ENTRY(Name, Threads) [numthreads(Threads, 1, 1)] void Name(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+// The threads of a pass that works a tile with a group.
+#define TT_GROUP 256
+#endif
+// The threads of a pass that works an item a thread.
+#define TT_THREADS 64
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The numbers (CSCityTerraceTiles.cpp's and CSCityTerrace.cpp's), the layout of what the passes keep.
+// ---------------------------------------------------------------------------------------------------------------------
+#define TT_NONE (-32768)
+#define TT_INVALID 0xFFFFFFFFu
+#define TT_PAGE_UNIFORM 0x80000000u
+#define TT_PAGE_SIZE 16384u
+#define TT_PI 3.14159265358979f
+#define TT_HALF_PI 1.5707963267948966f
+#define TT_DEG 57.29577951308232f
+#define TT_RAD 0.017453292519943295f
+// sin(3 degrees): lines closer than this to parallel do not meet (CSCityTerrace_Intersect).
+#define TT_SIN3 0.052335956242943835f
+// sin(20 degrees): a boundary crosses a border on its own line at least this far off it.
+#define TT_SIN20 0.34202014332566871f
+#define TT_WINDOW 8
+#define TT_LEAST_WINDOW 4
+#define TT_SLIDE 0.49f
+#define TT_TURN_WINDOW 6
+#define TT_LEAST_TURN 70.0f
+#define TT_SPIKE_SKIP 3
+#define TT_SPIKE_SIDE 24
+#define TT_SPIKE_APEX 4.0f
+#define TT_SPIKE_SLACK 3.0f
+#define TT_SPIKE_LEAST 8
+#define TT_SPIKE_OFF_BORDER 3.0f
+#define TT_GOING_ON 2.0f
+#define TT_BLUNT_POINT 3.0f
+#define TT_MIN_PIECE 1.0f
+#define TT_REACH 1.5f
+#define TT_LEAST_DEGREES 0.5f
+#define TT_SPECK 1.5f
+// The CPU's tests that two doubles are equal up to rounding (1e-6, 1e-9), as floats: a float's rounding is 1e-7 of the value, and the values
+// compared are a few cells to a hundred (CSCityTerraceTilesGpu.h). The offline check's double build sets the CPU's.
+#ifndef TT_EPS_ALONG
+#define TT_EPS_ALONG 1e-4f
+#define TT_EPS_APEX 1e-4f
+#define TT_EPS_TURN 1e-6f
+#define TT_EPS_COST 1e-5f
+#define TT_EPS_COST_REL 0.0f
+#endif
+// A value this close to a threshold it is tested against counts as on it, and goes the way exact arithmetic takes it: cells' staircases make
+// exact ties (a run's farthest point exactly Tolerance off its line, an edge exactly MinEdge long, a cell's middle exactly on a cut), which
+// a float's rounding would otherwise decide at random (CSCityTerraceTilesGpu.h). The offline check's double build sets 0.
+#ifndef TT_TIE
+#define TT_TIE 1e-5f
+#endif
+
+// Each tile's words in TTTileInfo.
+#define TT_INFO 16u
+#define TT_I_STEPS 0u
+#define TT_I_OPEN 1u
+#define TT_I_STRETCHES 2u
+#define TT_I_FLAGS 3u
+#define TT_I_CHAINS 4u
+#define TT_I_POINTS 5u
+#define TT_I_MOVED 6u
+#define TT_I_OUT 7u
+#define TT_I_POOL 8u
+// TTCounters.
+#define TT_C_POINTS 0u
+#define TT_C_JUNCTIONS 1u
+#define TT_C_FLAGS 2u
+#define TT_C_NEED_STEPS 3u
+#define TT_C_OUT_WORDS 4u
+// What ran out of room (TTCounters[TT_C_FLAGS], each tile's TT_I_FLAGS, TTOut[0]).
+#define TT_F_CAND 1u
+#define TT_F_CUT_CELLS 2u
+#define TT_F_STEPS 4u
+#define TT_F_SQUARE 8u
+#define TT_F_OUT 16u
+#define TT_F_WINDOW 32u
+// CityEditGpu wave 5 X: a thread went past TTWorkCap (TT_Go). Never grown into: the run is dropped and the CPU works the tiles out.
+#define TT_F_WORK 64u
+// A stretch's flags (TTStretch.z).
+#define TT_SF_CLOSED 1u
+#define TT_SF_CROSS_START 2u
+#define TT_SF_CROSS_END 4u
+// A chain's flags (TTChain.w).
+#define TT_CF_CLOSED 1u
+// TTAux: a move squaring made (TT_AUX_MOVED + the level), and another tile's sides in the way of the tile's cuts (TT_AUX_SIDES << side).
+#define TT_AUX_MOVED 0x10000u
+#define TT_AUX_SIDES 0x100000u
+// A cut's room (squaring a single corner or junction).
+#define TT_CUT_CHAINS 8u
+#define TT_CUT_POOL 64u
+#define TT_CUT_HASH 64u
+#define TT_CUT_ENDS 16u
+// Wave 6 X6: a point's cut's trials (CutPoint's five widths) run at once, a lane each (TT_CUT_LANES a cut), each in a region of its own:
+// trial 0's the cut's own, trials 1 .. 4 a point's in four more sets of TTCapCand (TT_CutRegion). The cells are written (CutEmit) in trial 0's.
+#define TT_CUT_TRIALS 5u
+#define TT_CUT_LANES 8
+// The generations a region's hash lookups start from in each pass that uses it (TT_SqRegion): a tile's groups, then its squaring (which
+// takes one more each time it looks its ends up again: a few thousand at most); a cut's deciding run, then its emitting run.
+#define TT_GEN_GROUPS 1u
+#define TT_GEN_SQUARE 16u
+#define TT_GEN_CUT 1u
+#define TT_GEN_EMIT 16u
+// TTOut: a head, then 4 words a tile (chains, cells moved, where each list starts).
+#define TT_OUT_HEAD 4u
+#define TT_OUT_TILE 4u
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the passes bind (CSCityTerraceTilesGpu.cpp's FCSCityTerraceTilesParams).
+// ---------------------------------------------------------------------------------------------------------------------
+StructuredBuffer<uint> TTPageTable;        // the painted pages (CSCityTerraceGpu.h): an entry a page of TTPages' box
+StructuredBuffer<uint> TTPagePool;         // their cells, two to a word
+StructuredBuffer<int4> TTTiles;            // the tiles worked out (x, y), row by row
+StructuredBuffer<int4> TTSlotTiles;        // each slot of TTArea: its tile (x, y)
+StructuredBuffer<int> TTAreaTable;         // each tile of TTAreaBox: its slot in TTArea, -1 none; bit 30: within a tile of one worked out
+RWStructuredBuffer<int> TTArea;            // the cells as despeckled, S x S a slot
+RWStructuredBuffer<uint> TTCounters;       // TT_C_*
+RWStructuredBuffer<uint4> TTCand;          // sharp points (the first TTCapCand) and junctions (the next) as found: kind, x, y, side
+RWStructuredBuffer<uint4> TTCuts;          // them in order: the points by their steps, then the junctions row by row
+RWStructuredBuffer<uint> TTCutCells;       // the cuts' cells moved, cut after cut: (x, y, level), TTCapCutCells of them in all
+RWStructuredBuffer<uint> TTCutCount;       // how many each cut moved
+RWStructuredBuffer<uint2> TTCutInfo;       // each cut's trial taken, and where its cells start in TTCutCells
+RWStructuredBuffer<uint> TTMark;           // each tile's window: the last of its cuts to move a cell, (order + 1) << 16 | level; 0 none
+RWStructuredBuffer<uint> TTAux;            // each tile's window: TT_AUX_*
+RWStructuredBuffer<uint> TTTileInfo;       // TT_INFO words a tile
+RWStructuredBuffer<uint> TTSlot;           // each tile's own cells x 4 sides: its step, TT_INVALID none
+RWStructuredBuffer<uint> TTStep;           // a step (TTCapSteps a tile, in the order the CPU finds them): its cell in the tile << 2 | side
+RWStructuredBuffer<uint> TTNext;           // its next step in the tile, TT_INVALID none
+RWStructuredBuffer<uint> TTPrev;           // the step it is next of
+RWStructuredBuffer<uint4> TTJump;          // pointer jumping, two halves of TTNumTiles x TTCapSteps
+RWStructuredBuffer<uint2> TTStepOf;        // a step's stretch and its place along it
+RWStructuredBuffer<uint4> TTStretch;       // a stretch (TTCapSteps a tile): its steps' first in TTList, count, TT_SF_*, its Q's first
+RWStructuredBuffer<uint4> TTStretchB;      // its Q's count, group (the root stretch), runs, 0
+RWStructuredBuffer<uint> TTList;           // a tile's steps stretch by stretch
+RWStructuredBuffer<float4> TTCross;        // a stretch's crossings: at its start (xy), at its end (zw)
+RWStructuredBuffer<float2> TTQ;            // the points stretches are fitted to, 4 x TTCapSteps a tile (CSCityTerrace.cpp's FTerraceFit::Q)
+RWStructuredBuffer<int> TTRun;             // where each run starts (FTerraceFit::Starts), laid out as TTQ
+RWStructuredBuffer<float4> TTLine;         // each run's line: a point on it, its direction
+RWStructuredBuffer<float> TTMain;          // a group's main direction, at its root stretch
+RWStructuredBuffer<int> TTParent;          // the groups' union-find
+RWStructuredBuffer<uint4> TTChain;         // squaring's chains: their points' first in TTPool, count, room, TT_CF_*
+RWStructuredBuffer<int4> TTChainLR;        // left, right, group
+RWStructuredBuffer<float4> TTChainBox;     // bounds: min xy, max xy (min past max: none)
+RWStructuredBuffer<float2> TTPool;         // the chains' points
+RWStructuredBuffer<uint4> TTHash;          // points looked up: x, y (bits), value, generation
+RWStructuredBuffer<uint4> TTEndPt;         // the ends map's points: x, y (bits), ends
+RWStructuredBuffer<uint4> TTEndIdx;        // each point's ends, eight 16-bit indices in angle order
+RWStructuredBuffer<uint4> TTEnd;           // an end: chain | start << 31, its direction x, y and length (bits)
+RWStructuredBuffer<uint4> TTEndB;          // its angle (bits), the level counterclockwise and clockwise of it
+RWStructuredBuffer<uint2> TTMoved;         // each tile's cells moved: window index, level
+RWStructuredBuffer<uint> TTOut;            // what is read back
+
+int4 TTPages;                              // the table's first page x, y; pages x, y
+int4 TTAreaBox;                            // TTAreaTable's first tile x, y; tiles x, y
+int4 TTCutBox;                             // the cells looked at for sharp points and junctions: first x, y; how many x, y
+uint TTNumTiles;
+uint TTNumSlots;
+int TTS;                                   // a tile's cells a side
+int TTFar;                                 // CSCityTerraceTiles_SpikeFar (as clamped)
+int TTMargin;                              // other tiles' sides in the way of a tile's cuts, this far round it
+int TTRadius;                              // a cut in the cells looks this far round it for sides in the way
+int TTViewPad;                             // a tile's window: its cells and this many round them
+int TTViewSize;
+uint TTCapSteps;                           // steps a tile has room for
+uint TTCapCand;                            // sharp points (and junctions) there is room for
+uint TTCapCutCells;                        // cells the cuts may move in all
+uint TTCapOut;                             // TTOut's words
+uint TTWorkCap;                            // a thread's work (TT_Go), CSCityTerraceTilesGpu.h's WorkCap of the tile's cells
+float TTTolerance;
+float TTSnapDegrees;
+float TTMergeDegrees;
+float TTMinEdge;
+float TTSharpDegrees;
+float TTSquareWidth;
+float TTMaxSquareCut;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CityEditGpu wave 5 X: a thread's work, a count every loop whose length the data decides adds to as it goes round (TT_Go in its test).
+// Past TTWorkCap its loops stop and the run is flagged TT_F_WORK (TTOutScanCS reads it into TTOut[0]; TT_GoOut, the readback's loops after
+// that, sets it there too): a bug, or a field past what the GPU is meant for, shows up as a logged error and the CPU's outlines, never as a
+// GPU hung on one thread. A thread of a run already flagged stops at its first loop. Loops round a group barrier are not counted (their
+// rounds are fixed: a divergent barrier would hang). Only TTCounters is bound for it: a pass binds 16 UAVs at the most (TTSquareCS has 16).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_STATIC uint TTWork = 0u;
+
+bool TT_Go()
+{
+	TTWork++;
+	if (TTWork == 1u && (TTCounters[TT_C_FLAGS] & TT_F_WORK) != 0u) TTWork = TTWorkCap + 2u;
+	if (TTWork <= TTWorkCap) return true;
+	if (TTWork == TTWorkCap + 1u) InterlockedOr(TTCounters[TT_C_FLAGS], TT_F_WORK);
+	return false;
+}
+
+bool TT_GoOut()
+{
+	if (TT_Go()) return true;
+	if (TTWork == TTWorkCap + 1u) InterlockedOr(TTOut[0], TT_F_WORK);
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Math. The trigonometry is Cephes' single precision (as CSRoadMath.ush's): the GPU's own only bounds the absolute error.
+// ---------------------------------------------------------------------------------------------------------------------
+float TT_Cross(float2 A, float2 B)
+{
+	TT_PRECISE float R = A.x * B.y - A.y * B.x;
+	return R;
+}
+
+float TT_Dot(float2 A, float2 B)
+{
+	TT_PRECISE float R = A.x * B.x + A.y * B.y;
+	return R;
+}
+
+float TT_Size(float2 V)
+{
+	return sqrt(TT_Dot(V, V));
+}
+
+float TT_Dist(float2 A, float2 B)
+{
+	return TT_Size(B - A);
+}
+
+float TT_DistSq(float2 A, float2 B)
+{
+	return TT_Dot(B - A, B - A);
+}
+
+bool TT_Eq(float2 A, float2 B)
+{
+	return A.x == B.x && A.y == B.y;
+}
+
+// FVector2D::GetSafeNormal.
+float2 TT_SafeNormal(float2 V)
+{
+	const float L2 = TT_Dot(V, V);
+	if (L2 > 1e-8f) return V * (1.0f / sqrt(L2));
+	return float2(0.0f, 0.0f);
+}
+
+int TT_FloorDiv(int A, int B)
+{
+	return A >= 0 ? A / B : -((-A + B - 1) / B);
+}
+
+int2 TT_TileOf(int2 C)
+{
+	return int2(TT_FloorDiv(C.x, TTS), TT_FloorDiv(C.y, TTS));
+}
+
+int TT_Level16(uint Bits)
+{
+	const uint B = Bits & 0xFFFFu;
+	return B >= 32768u ? int(B) - 65536 : int(B);
+}
+
+// fmod of X >= 0 by Y > 0, exact for X under 2 Y as C's fmod is.
+float TT_FmodPos(float X, float Y)
+{
+	if (X < Y) return X;
+	if (X < 2.0f * Y) return X - Y;
+	return X - Y * floor(X / Y);
+}
+
+float TT_AtanPos(float X)
+{
+	float Y = 0.0f;
+	float Z = X;
+	if (X > 2.414213562373095f)
+	{
+		Y = TT_HALF_PI;
+		Z = -1.0f / X;
+	}
+	else if (X > 0.4142135623730950f)
+	{
+		Y = 0.7853981633974483f;
+		Z = (X - 1.0f) / (X + 1.0f);
+	}
+	const float Z2 = Z * Z;
+	return Y + ((((8.05374449538e-2f * Z2 - 1.38776856032e-1f) * Z2 + 1.99777106478e-1f) * Z2 - 3.33329491539e-1f) * Z2 * Z + Z);
+}
+
+// As UE's Atan2 on doubles: 0 at (0, 0), the sign of a zero Y kept.
+float TT_Atan2(float Y, float X)
+{
+	if (X == 0.0f && Y == 0.0f) return 0.0f;
+	if (X == 0.0f) return Y < 0.0f ? -TT_HALF_PI : TT_HALF_PI;
+	if (Y == 0.0f)
+	{
+		if (X > 0.0f) return Y;
+		return (asuint(Y) >> 31) != 0u ? -TT_PI : TT_PI;
+	}
+	const float Q = Y / X;
+	const float A = Q < 0.0f ? -TT_AtanPos(-Q) : TT_AtanPos(Q);
+	if (X > 0.0f) return A;
+	return Y > 0.0f ? A + TT_PI : A - TT_PI;
+}
+
+// X >= 0 reduced to [-pi/4, pi/4], and its octant (made even).
+float2 TT_ReduceOctant(float X)
+{
+	uint J = uint(1.27323954473516f * X);
+	float Y = float(J);
+	if ((J & 1u) != 0u)
+	{
+		J += 1u;
+		Y += 1.0f;
+	}
+	const float R = ((X - Y * 0.78515625f) - Y * 2.4187564849853515625e-4f) - Y * 3.77489497744594108e-8f;
+	return float2(R, float(J));
+}
+
+float TT_SinPoly(float X, float Z)
+{
+	return ((-1.9515295891e-4f * Z + 8.3321608736e-3f) * Z - 1.6666654611e-1f) * Z * X + X;
+}
+
+float TT_CosPoly(float Z)
+{
+	return ((2.443315711809948e-5f * Z - 1.388731625493765e-3f) * Z + 4.166664568298827e-2f) * Z * Z - 0.5f * Z + 1.0f;
+}
+
+float TT_Sin(float XX)
+{
+	float Sign = XX < 0.0f ? -1.0f : 1.0f;
+	const float2 R = TT_ReduceOctant(abs(XX));
+	uint J = uint(R.y) & 7u;
+	if (J > 3u)
+	{
+		Sign = -Sign;
+		J -= 4u;
+	}
+	const float Z = R.x * R.x;
+	const float Y = (J == 1u || J == 2u) ? TT_CosPoly(Z) : TT_SinPoly(R.x, Z);
+	return Sign < 0.0f ? -Y : Y;
+}
+
+float TT_Cos(float XX)
+{
+	float Sign = 1.0f;
+	const float2 R = TT_ReduceOctant(abs(XX));
+	uint J = uint(R.y) & 7u;
+	if (J > 3u)
+	{
+		J -= 4u;
+		Sign = -Sign;
+	}
+	if (J > 1u) Sign = -Sign;
+	const float Z = R.x * R.x;
+	const float Y = (J == 1u || J == 2u) ? TT_SinPoly(R.x, Z) : TT_CosPoly(Z);
+	return Sign < 0.0f ? -Y : Y;
+}
+
+float TT_Asin(float XX)
+{
+	const float A = abs(XX);
+	if (A > 1.0f) return 0.0f;
+	float Z = A;
+	if (A >= 1.0e-4f)
+	{
+		const bool bFlag = A > 0.5f;
+		float X = A;
+		float ZZ = X * X;
+		if (bFlag)
+		{
+			ZZ = 0.5f * (1.0f - A);
+			X = sqrt(ZZ);
+		}
+		Z = ((((4.2163199048e-2f * ZZ + 2.4181311049e-2f) * ZZ + 4.5470025998e-2f) * ZZ + 7.4953002686e-2f) * ZZ + 1.6666752422e-1f) * ZZ * X + X;
+		if (bFlag) Z = TT_HALF_PI - (Z + Z);
+	}
+	return XX < 0.0f ? -Z : Z;
+}
+
+float TT_Acos(float X)
+{
+	if (X < -1.0f) return 0.0f;
+	if (X < -0.5f) return TT_PI - 2.0f * TT_Asin(sqrt(0.5f * (1.0f + X)));
+	if (X > 1.0f) return 0.0f;
+	if (X > 0.5f) return 2.0f * TT_Asin(sqrt(0.5f * (1.0f - X)));
+	return TT_HALF_PI - TT_Asin(X);
+}
+
+// The angle between two directions (degrees, 0 .. 180; CSCityTerrace_Between).
+float TT_Between(float2 U, float2 W)
+{
+	return TT_Acos(clamp(TT_Dot(U, W), -1.0f, 1.0f)) * TT_DEG;
+}
+
+// A line's direction either way, 0 .. 180 (CSCityTerrace_AngleOf).
+float TT_AngleOf(float2 Dir)
+{
+	float Degrees = TT_Atan2(Dir.y, Dir.x) * TT_DEG;
+	if (Degrees < 0.0f) Degrees += 180.0f;
+	if (Degrees < 0.0f) Degrees += 180.0f;
+	if (Degrees >= 180.0f) Degrees -= 180.0f;
+	return Degrees;
+}
+
+float TT_AngleBetween(float A, float B, float Period)
+{
+	const float D = TT_FmodPos(abs(A - B), Period);
+	return min(D, Period - D);
+}
+
+// The direction at Degrees, the world's axes exactly (as the CPU's doubles have them to 1e-16).
+float2 TT_DirAt(float Degrees)
+{
+	if (Degrees == 0.0f) return float2(1.0f, 0.0f);
+	if (Degrees == 90.0f) return float2(0.0f, 1.0f);
+	const float Radians = Degrees * TT_RAD;
+	return float2(TT_Cos(Radians), TT_Sin(Radians));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cells: as painted (the pages), despeckled (TTArea, else worked out from the pages), a tile's view (its cuts over them).
+// ---------------------------------------------------------------------------------------------------------------------
+int TT_Painted(int2 C)
+{
+	const int PX = (C.x >> 7) - TTPages.x;
+	const int PY = (C.y >> 7) - TTPages.y;
+	if (PX < 0 || PY < 0 || PX >= TTPages.z || PY >= TTPages.w) return TT_NONE;
+	const uint Entry = TTPageTable[uint(PY * TTPages.z + PX)];
+	if (Entry == 0u) return TT_NONE;
+	uint Bits = Entry & 0xFFFFu;
+	if ((Entry & TT_PAGE_UNIFORM) == 0u)
+	{
+		const uint I = (Entry - 1u) * TT_PAGE_SIZE + uint(C.y & 127) * 128u + uint(C.x & 127);
+		Bits = (TTPagePool[I >> 1u] >> ((I & 1u) * 16u)) & 0xFFFFu;
+	}
+	return TT_Level16(Bits);
+}
+
+// A cell whose eight neighbours are all one level is that level (FTileCells::Despeckle).
+int TT_Despeckle(int2 C)
+{
+	const int Here = TT_Painted(C);
+	const int A0 = TT_Painted(int2(C.x - 1, C.y - 1));
+	if (TT_Painted(int2(C.x, C.y - 1)) != A0) return Here;
+	if (TT_Painted(int2(C.x + 1, C.y - 1)) != A0) return Here;
+	if (TT_Painted(int2(C.x - 1, C.y)) != A0) return Here;
+	if (TT_Painted(int2(C.x + 1, C.y)) != A0) return Here;
+	if (TT_Painted(int2(C.x - 1, C.y + 1)) != A0) return Here;
+	if (TT_Painted(int2(C.x, C.y + 1)) != A0) return Here;
+	if (TT_Painted(int2(C.x + 1, C.y + 1)) != A0) return Here;
+	return A0;
+}
+
+int TT_AreaEntry(int2 Tile)
+{
+	const int RX = Tile.x - TTAreaBox.x;
+	const int RY = Tile.y - TTAreaBox.y;
+	if (RX < 0 || RY < 0 || RX >= TTAreaBox.z || RY >= TTAreaBox.w) return -1;
+	return TTAreaTable[RY * TTAreaBox.z + RX];
+}
+
+int TT_Level0(int2 C)
+{
+	const int2 T = TT_TileOf(C);
+	const int Entry = TT_AreaEntry(T);
+	if (Entry >= 0) return TTArea[uint(Entry & 0x3FFFFFFF) * uint(TTS * TTS) + uint((C.y - T.y * TTS) * TTS + (C.x - T.x * TTS))];
+	return TT_Despeckle(C);
+}
+
+// What a thread is working on: the cells it reads (TTCtxView < 0: as despeckled; else that tile's view, its window from TTCtxWinMin) and
+// the cell geometry is relative to.
+TT_STATIC int TTCtxView;
+TT_STATIC int2 TTCtxWinMin;
+TT_STATIC int2 TTCtxOrigin;
+
+uint TT_WindowCells()
+{
+	return uint(TTViewSize * TTViewSize);
+}
+
+// A cell's index in the tile's window, -1 outside it.
+int TT_WindowIndex(int2 C)
+{
+	const int LX = C.x - TTCtxWinMin.x;
+	const int LY = C.y - TTCtxWinMin.y;
+	if (LX < 0 || LY < 0 || LX >= TTViewSize || LY >= TTViewSize) return -1;
+	return LY * TTViewSize + LX;
+}
+
+int TT_Cell(int2 C)
+{
+	if (TTCtxView >= 0)
+	{
+		const int W = TT_WindowIndex(C);
+		if (W >= 0)
+		{
+			const uint M = TTMark[uint(TTCtxView) * TT_WindowCells() + uint(W)];
+			if (M != 0u) return TT_Level16(M);
+		}
+	}
+	return TT_Level0(C);
+}
+
+void TT_SetTile(uint Tile)
+{
+	const int4 T = TTTiles[Tile];
+	TTCtxView = int(Tile);
+	TTCtxOrigin = int2(T.x * TTS, T.y * TTS);
+	TTCtxWinMin = int2(TTCtxOrigin.x - TTViewPad, TTCtxOrigin.y - TTViewPad);
+}
+
+bool TT_Mine(int2 C)
+{
+	return C.x >= TTCtxOrigin.x && C.y >= TTCtxOrigin.y && C.x < TTCtxOrigin.x + TTS && C.y < TTCtxOrigin.y + TTS;
+}
+
+float2 TT_Local(int2 P)
+{
+	return float2(float(P.x - TTCtxOrigin.x), float(P.y - TTCtxOrigin.y));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Steps: a cell side where the level falls, the greater on its left (CSCityTerraceTiles.cpp's FTileStep). A cell's sides 0 .. 3: its
+// right going +y, its left going -y, its top going -x, its bottom going +x, in the order the CPU visits them.
+// ---------------------------------------------------------------------------------------------------------------------
+struct FTTStep
+{
+	int2 From;
+	int2 To;
+	int Left;
+	int Right;
+};
+
+struct FTTStepOpt
+{
+	bool Ok;
+	FTTStep Step;
+};
+
+FTTStep TT_MakeStep(int2 From, int2 To, int Left, int Right)
+{
+	FTTStep S;
+	S.From = From;
+	S.To = To;
+	S.Left = Left;
+	S.Right = Right;
+	return S;
+}
+
+FTTStepOpt TT_NoStep()
+{
+	FTTStepOpt R;
+	R.Ok = false;
+	R.Step = TT_MakeStep(int2(0, 0), int2(0, 0), 0, 0);
+	return R;
+}
+
+FTTStepOpt TT_SomeStep(FTTStep S)
+{
+	FTTStepOpt R;
+	R.Ok = true;
+	R.Step = S;
+	return R;
+}
+
+bool TT_StepEq(FTTStep A, FTTStep B)
+{
+	return A.From.x == B.From.x && A.From.y == B.From.y && A.To.x == B.To.x && A.To.y == B.To.y;
+}
+
+int2 TT_StepCell(FTTStep S)
+{
+	if (S.From.x == S.To.x) return int2(S.To.y > S.From.y ? S.From.x - 1 : S.From.x, min(S.From.y, S.To.y));
+	return int2(min(S.From.x, S.To.x), S.To.x > S.From.x ? S.From.y : S.From.y - 1);
+}
+
+uint TT_StepSide(FTTStep S)
+{
+	if (S.From.x == S.To.x) return S.To.y > S.From.y ? 0u : 1u;
+	return S.To.x < S.From.x ? 2u : 3u;
+}
+
+float2 TT_StepMiddle(FTTStep S)
+{
+	return float2(float(S.From.x + S.To.x - 2 * TTCtxOrigin.x), float(S.From.y + S.To.y - 2 * TTCtxOrigin.y)) * 0.5f;
+}
+
+// The order sharp points are taken in: by their steps' corners (CSCityTerraceTiles_Before).
+bool TT_StepBefore(FTTStep A, FTTStep B)
+{
+	if (A.From.x != B.From.x) return A.From.x < B.From.x;
+	if (A.From.y != B.From.y) return A.From.y < B.From.y;
+	if (A.To.x != B.To.x) return A.To.x < B.To.x;
+	return A.To.y < B.To.y;
+}
+
+// Cell C's side K, where the level falls across it.
+FTTStepOpt TT_SideStep(int2 C, uint K)
+{
+	const int V = TT_Cell(C);
+	if (V == TT_NONE) return TT_NoStep();
+	int2 N = C;
+	int2 From = C;
+	int2 To = C;
+	if (K == 0u)
+	{
+		N = int2(C.x + 1, C.y);
+		From = int2(C.x + 1, C.y);
+		To = int2(C.x + 1, C.y + 1);
+	}
+	else if (K == 1u)
+	{
+		N = int2(C.x - 1, C.y);
+		From = int2(C.x, C.y + 1);
+		To = C;
+	}
+	else if (K == 2u)
+	{
+		N = int2(C.x, C.y + 1);
+		From = int2(C.x + 1, C.y + 1);
+		To = int2(C.x, C.y + 1);
+	}
+	else
+	{
+		N = int2(C.x, C.y - 1);
+		From = C;
+		To = int2(C.x + 1, C.y);
+	}
+	const int L = TT_Cell(N);
+	if (L >= V) return TT_NoStep();
+	return TT_SomeStep(TT_MakeStep(From, To, V, L));
+}
+
+// Wave 6 X6 tuning: which of a cell's four sides are steps (bit K: TT_SideStep(C, K).Ok; right, left, top, bottom) from five reads of the
+// cells, not TT_SideStep's eight.
+uint TT_SideMask(int2 C)
+{
+	const int V = TT_Cell(C);
+	if (V == TT_NONE) return 0u;
+	uint Mask = 0u;
+	if (TT_Cell(int2(C.x + 1, C.y)) < V) Mask |= 1u;
+	if (TT_Cell(int2(C.x - 1, C.y)) < V) Mask |= 2u;
+	if (TT_Cell(int2(C.x, C.y + 1)) < V) Mask |= 4u;
+	if (TT_Cell(int2(C.x, C.y - 1)) < V) Mask |= 8u;
+	return Mask;
+}
+
+// What meets at a cell corner (CSCityTerraceTiles_Kind).
+#define TT_PLAIN 0
+#define TT_JUNCTION 1
+#define TT_CONTACT 2
+
+int TT_Kind(int2 P)
+{
+	const int C0 = TT_Cell(int2(P.x - 1, P.y - 1));
+	const int C1 = TT_Cell(int2(P.x, P.y - 1));
+	const int C2 = TT_Cell(int2(P.x - 1, P.y));
+	const int C3 = TT_Cell(P);
+	int Levels = 1;
+	if (C1 != C0) Levels++;
+	if (C2 != C0 && C2 != C1) Levels++;
+	if (C3 != C0 && C3 != C1 && C3 != C2) Levels++;
+	if (Levels >= 3) return TT_JUNCTION;
+	return Levels == 2 && C0 == C3 && C1 == C2 ? TT_CONTACT : TT_PLAIN;
+}
+
+// The steps into a corner and out of it (CSCityTerraceTiles_StepsAt), in its order.
+struct FTTCorner
+{
+	FTTStep In[4];
+	FTTStep Out[4];
+	int NumIn;
+	int NumOut;
+};
+
+FTTCorner TT_StepsAt(int2 P)
+{
+	FTTCorner R;
+	R.NumIn = 0;
+	R.NumOut = 0;
+	for (int I = 0; I < 4; I++)
+	{
+		R.In[I] = TT_MakeStep(P, P, 0, 0);
+		R.Out[I] = TT_MakeStep(P, P, 0, 0);
+	}
+	const int SW = TT_Cell(int2(P.x - 1, P.y - 1));
+	const int SE = TT_Cell(int2(P.x, P.y - 1));
+	const int NW = TT_Cell(int2(P.x - 1, P.y));
+	const int NE = TT_Cell(P);
+	{
+		const int2 Q = int2(P.x, P.y + 1);
+		if (NW > NE) { R.Out[R.NumOut] = TT_MakeStep(P, Q, NW, NE); R.NumOut++; }
+		else if (NE > NW) { R.In[R.NumIn] = TT_MakeStep(Q, P, NE, NW); R.NumIn++; }
+	}
+	{
+		const int2 Q = int2(P.x, P.y - 1);
+		if (SE > SW) { R.Out[R.NumOut] = TT_MakeStep(P, Q, SE, SW); R.NumOut++; }
+		else if (SW > SE) { R.In[R.NumIn] = TT_MakeStep(Q, P, SW, SE); R.NumIn++; }
+	}
+	{
+		const int2 Q = int2(P.x + 1, P.y);
+		if (NE > SE) { R.Out[R.NumOut] = TT_MakeStep(P, Q, NE, SE); R.NumOut++; }
+		else if (SE > NE) { R.In[R.NumIn] = TT_MakeStep(Q, P, SE, NE); R.NumIn++; }
+	}
+	{
+		const int2 Q = int2(P.x - 1, P.y);
+		if (SW > NW) { R.Out[R.NumOut] = TT_MakeStep(P, Q, SW, NW); R.NumOut++; }
+		else if (NW > SW) { R.In[R.NumIn] = TT_MakeStep(Q, P, NW, SW); R.NumIn++; }
+	}
+	return R;
+}
+
+// The step after S: through a plain corner, where there is just one; with bContacts through a contact too, turning left. Never through a
+// junction (CSCityTerraceTiles_Next).
+FTTStepOpt TT_Next(FTTStep S, bool bContacts)
+{
+	const int Kind = TT_Kind(S.To);
+	if (Kind == TT_JUNCTION || (Kind == TT_CONTACT && !bContacts)) return TT_NoStep();
+	const FTTCorner C = TT_StepsAt(S.To);
+	const int2 Way = S.To - S.From;
+	for (int I = 0; (I < C.NumOut) && TT_Go(); I++)
+	{
+		const int2 Then = C.Out[I].To - C.Out[I].From;
+		if (C.NumOut != 1 && Way.x * Then.y - Way.y * Then.x <= 0) continue;
+		return TT_SomeStep(C.Out[I]);
+	}
+	return TT_NoStep();
+}
+
+FTTStepOpt TT_Prev(FTTStep S, bool bContacts)
+{
+	const int Kind = TT_Kind(S.From);
+	if (Kind == TT_JUNCTION || (Kind == TT_CONTACT && !bContacts)) return TT_NoStep();
+	const FTTCorner C = TT_StepsAt(S.From);
+	const int2 Way = S.To - S.From;
+	for (int I = 0; (I < C.NumIn) && TT_Go(); I++)
+	{
+		const int2 Before = C.In[I].To - C.In[I].From;
+		if (C.NumIn != 1 && Before.x * Way.y - Before.y * Way.x <= 0) continue;
+		return TT_SomeStep(C.In[I]);
+	}
+	return TT_NoStep();
+}
+
+// The outline's turn at a step (degrees; CSCityTerraceTiles_Turn).
+float TT_Turn(FTTStep Here)
+{
+	FTTStep Back = Here;
+	FTTStep Ahead = Here;
+	int Backs = 0;
+	int Aheads = 0;
+	for (; Backs < TT_TURN_WINDOW; Backs++)
+	{
+		const FTTStepOpt N = TT_Prev(Back, true);
+		if (!N.Ok || TT_StepEq(N.Step, Here)) break;
+		Back = N.Step;
+	}
+	for (; Aheads < TT_TURN_WINDOW; Aheads++)
+	{
+		const FTTStepOpt N = TT_Next(Ahead, true);
+		if (!N.Ok || TT_StepEq(N.Step, Here)) break;
+		Ahead = N.Step;
+	}
+	if (Backs < 3 || Aheads < 3) return 0.0f;
+	const float2 In = TT_SafeNormal(TT_StepMiddle(Here) - TT_StepMiddle(Back));
+	const float2 Out = TT_SafeNormal(TT_StepMiddle(Ahead) - TT_StepMiddle(Here));
+	return TT_Between(In, Out);
+}
+
+// Whether a step is on a single cell's outline (CSCityTerraceTiles_OnSpeck).
+bool TT_OnSpeck(FTTStep Step)
+{
+	FTTStep Here = Step;
+	for (int K = 0; K < 4; K++)
+	{
+		const FTTStepOpt N = TT_Next(Here, true);
+		if (!N.Ok) return false;
+		if (TT_StepEq(N.Step, Step)) return true;
+		Here = N.Step;
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Lines fitted (CSCityTerrace_Fit, FitRun): to a stretch's Q (TTFitQ: its first TTFitBase, TTFitCount points, indices taken round it)
+// or to TTPts. The centroid is taken from the first point, so that a run along an axis lies on it exactly.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_STATIC bool TTFitQ;
+TT_STATIC uint TTFitBase;
+TT_STATIC int TTFitCount;
+TT_STATIC float2 TTPts[32];
+
+struct FTTLine
+{
+	float2 Point;
+	float2 Dir;
+};
+
+struct FTTFit
+{
+	FTTLine Line;
+	float Worst;
+	float Squares;
+};
+
+FTTLine TT_MakeLine(float2 Point, float2 Dir)
+{
+	FTTLine L;
+	L.Point = Point;
+	L.Dir = Dir;
+	return L;
+}
+
+float2 TT_At(int I)
+{
+	if (TTFitQ)
+	{
+		const int N = TTFitCount;
+		return TTQ[TTFitBase + uint(((I % N) + N) % N)];
+	}
+	return TTPts[I];
+}
+
+FTTFit TT_FitRange(int From, int To)
+{
+	const int Num = max(To - From, 1);
+	const float2 P0 = TT_At(From);
+	TT_PRECISE float SX = 0.0f;
+	TT_PRECISE float SY = 0.0f;
+	for (int I = From; (I < To) && TT_Go(); I++)
+	{
+		const float2 P = TT_At(I);
+		SX += P.x - P0.x;
+		SY += P.y - P0.y;
+	}
+	TT_PRECISE float CX = P0.x + SX / float(Num);
+	TT_PRECISE float CY = P0.y + SY / float(Num);
+	const float2 Centre = float2(CX, CY);
+	TT_PRECISE float Sxx = 0.0f;
+	TT_PRECISE float Syy = 0.0f;
+	TT_PRECISE float Sxy = 0.0f;
+	for (int I = From; (I < To) && TT_Go(); I++)
+	{
+		const float2 D = TT_At(I) - Centre;
+		Sxx += D.x * D.x;
+		Syy += D.y * D.y;
+		Sxy += D.x * D.y;
+	}
+	float2 Dir = float2(1.0f, 0.0f);
+	if (Sxy == 0.0f)
+	{
+		if (Sxx - Syy < 0.0f) Dir = float2(0.0f, 1.0f);
+	}
+	else
+	{
+		const float Angle = 0.5f * TT_Atan2(2.0f * Sxy, Sxx - Syy);
+		Dir = float2(TT_Cos(Angle), TT_Sin(Angle));
+	}
+	if (To - From >= 2 && TT_Dot(TT_At(To - 1) - TT_At(From), Dir) < 0.0f) Dir = -Dir;
+	FTTFit R;
+	R.Line = TT_MakeLine(Centre, Dir);
+	R.Worst = 0.0f;
+	R.Squares = 0.0f;
+	for (int I = From; (I < To) && TT_Go(); I++)
+	{
+		TT_PRECISE float Off = TT_Cross(Dir, TT_At(I) - Centre);
+		R.Worst = max(R.Worst, abs(Off));
+		R.Squares += Off * Off;
+	}
+	return R;
+}
+
+// Where two lines cross; Ok false when nearly parallel (CSCityTerrace_Intersect).
+struct FTTMeet
+{
+	bool Ok;
+	float2 At;
+};
+
+FTTMeet TT_Intersect(FTTLine A, FTTLine B)
+{
+	FTTMeet R;
+	R.Ok = false;
+	R.At = A.Point;
+	const float Den = TT_Cross(A.Dir, B.Dir);
+	if (abs(Den) < TT_SIN3) return R;
+	TT_PRECISE float T = TT_Cross(B.Point - A.Point, B.Dir) / Den;
+	R.Ok = true;
+	R.At = A.Point + A.Dir * T;
+	return R;
+}
+
+float2 TT_Project(FTTLine L, float2 P)
+{
+	return L.Point + L.Dir * TT_Dot(P - L.Point, L.Dir);
+}
+
+// Where two neighbouring lines meet (CSCityTerrace_Corner).
+float2 TT_CornerOf(FTTLine A, FTTLine B, float2 Split)
+{
+	const FTTMeet M = TT_Intersect(A, B);
+	if (M.Ok && TT_Dist(M.At, Split) < 3.0f) return M.At;
+	return (TT_Project(A, Split) + TT_Project(B, Split)) * 0.5f;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Squaring (CSCityTerrace.cpp's FTerraceSquarer), on chains in a region of TTChain / TTPool: a tile's (TTSqCut false: its view, its
+// other tiles' sides in TTAux, its moves into TTAux), or a cut's in the cells (TTSqCut: the cells as despeckled, the sides round it, its
+// moves counted, and written to TTCutCells when TTCutEmit).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_STATIC bool TTSqCut;
+TT_STATIC uint TTSqChains;
+TT_STATIC uint TTSqNum;
+TT_STATIC uint TTSqChainCap;
+TT_STATIC uint TTSqPool;
+TT_STATIC uint TTSqPoolUsed;
+TT_STATIC uint TTSqPoolCap;
+TT_STATIC uint TTSqHash;
+TT_STATIC uint TTSqHashCap;
+TT_STATIC uint TTSqEndPts;
+TT_STATIC uint TTSqEndRecs;
+TT_STATIC uint TTSqEndCap;
+TT_STATIC uint TTSqGen;
+TT_STATIC uint TTSqNumPts;
+TT_STATIC uint TTSqNumEnds;
+TT_STATIC uint TTSqFail;
+TT_STATIC float TTSqSharp;
+TT_STATIC float TTSqWidth;
+// A tile's: its crossings (in TTCross, TTStretch from TTSqStretches, TTSqNumStretches of them).
+TT_STATIC uint TTSqStretches;
+TT_STATIC uint TTSqNumStretches;
+// A cut's: the sides in its way lie in TTObMin .. TTObMax (cells, not in), not the steps its sides were fitted to (TTWalked), nor a
+// single cell's outline; its moves: how many, whether one lies outside its home tile, and where they go when emitted.
+TT_STATIC int2 TTObMin;
+TT_STATIC int2 TTObMax;
+TT_STATIC uint TTWalked[128];
+TT_STATIC int TTNumWalked;
+// Wave 6 X6: the walked steps as a set (TT_Walked was a scan of TTWalked, half a junction cut's rounds): open addressing over
+// TT_WALKED_SLOTS slots, a slot a key with its place in TTWalked plus 1 (bits 24-31; 0 an empty slot; its first place that still holds
+// it). A step is walked where its place is below TTNumWalked and TTWalked holds its key there: the same answers as the scan, also once
+// TTNumWalked is cut back (a cut's walk forgetting the steps past where it stopped).
+#define TT_WALKED_SLOTS 256u
+TT_STATIC uint TTWalkedSet[TT_WALKED_SLOTS];
+TT_STATIC bool TTCutEmit;
+TT_STATIC uint TTCutBase;
+TT_STATIC uint TTCutMoves;
+TT_STATIC bool TTCutAway;
+TT_STATIC int2 TTCutHome;
+
+uint TT_ChainCapT()
+{
+	return TTCapSteps + 64u;
+}
+
+uint TT_PoolCapT()
+{
+	return 8u * TTCapSteps + 1024u;
+}
+
+uint TT_HashCapT()
+{
+	return 4u * TT_ChainCapT();
+}
+
+uint TT_EndCapT()
+{
+	return 2u * TT_ChainCapT();
+}
+
+// A tile's squaring region (Region < TTNumTiles) or a cut's. Gen: the generation its hash lookups start from, apart for every pass that uses
+// the region (its hash is cleared once, before the first).
+void TT_SqRegion(uint Region, bool bCut, uint Gen)
+{
+	TTSqCut = bCut;
+	const uint NT = TTNumTiles;
+	if (!bCut)
+	{
+		TTSqChainCap = TT_ChainCapT();
+		TTSqChains = Region * TTSqChainCap;
+		TTSqPoolCap = TT_PoolCapT();
+		TTSqPool = Region * TTSqPoolCap;
+		TTSqHashCap = TT_HashCapT();
+		TTSqHash = Region * TTSqHashCap;
+		TTSqEndCap = TT_EndCapT();
+		TTSqEndPts = Region * TTSqEndCap;
+	}
+	else
+	{
+		const uint C = Region - NT;
+		TTSqChainCap = TT_CUT_CHAINS;
+		TTSqChains = NT * TT_ChainCapT() + C * TT_CUT_CHAINS;
+		TTSqPoolCap = TT_CUT_POOL;
+		TTSqPool = NT * TT_PoolCapT() + C * TT_CUT_POOL;
+		TTSqHashCap = TT_CUT_HASH;
+		TTSqHash = NT * TT_HashCapT() + C * TT_CUT_HASH;
+		TTSqEndCap = TT_CUT_ENDS;
+		TTSqEndPts = NT * TT_EndCapT() + C * TT_CUT_ENDS;
+	}
+	TTSqEndRecs = TTSqEndPts;
+	TTSqNum = 0u;
+	TTSqPoolUsed = 0u;
+	TTSqGen = Gen;
+	TTSqNumPts = 0u;
+	TTSqNumEnds = 0u;
+	TTSqFail = 0u;
+}
+
+uint TT_CNum(uint C)
+{
+	return TTChain[TTSqChains + C].y;
+}
+
+bool TT_CClosed(uint C)
+{
+	return (TTChain[TTSqChains + C].w & TT_CF_CLOSED) != 0u;
+}
+
+float2 TT_CP(uint C, int I)
+{
+	return TTPool[TTChain[TTSqChains + C].x + uint(I)];
+}
+
+void TT_CSet(uint C, int I, float2 P)
+{
+	TTPool[TTChain[TTSqChains + C].x + uint(I)] = P;
+}
+
+int TT_CLeft(uint C)
+{
+	return TTChainLR[TTSqChains + C].x;
+}
+
+int TT_CRight(uint C)
+{
+	return TTChainLR[TTSqChains + C].y;
+}
+
+// Room for Need points in chain C, moved to fresh room in the pool when it has too little.
+bool TT_CReserve(uint C, uint Need)
+{
+	uint4 R = TTChain[TTSqChains + C];
+	if (Need <= R.z) return true;
+	const uint Room = max(Need, R.z * 2u) + 4u;
+	if (TTSqPoolUsed + Room > TTSqPoolCap)
+	{
+		TTSqFail |= TT_F_SQUARE;
+		return false;
+	}
+	const uint At = TTSqPool + TTSqPoolUsed;
+	for (uint I = 0u; (I < R.y) && TT_Go(); I++) TTPool[At + I] = TTPool[R.x + I];
+	TTSqPoolUsed += Room;
+	R.x = At;
+	R.z = Room;
+	TTChain[TTSqChains + C] = R;
+	return true;
+}
+
+void TT_CSetCount(uint C, uint Count)
+{
+	uint4 R = TTChain[TTSqChains + C];
+	R.y = Count;
+	TTChain[TTSqChains + C] = R;
+}
+
+// As TArray::Insert.
+void TT_CInsert(uint C, int At, float2 P)
+{
+	const uint N = TT_CNum(C);
+	if (!TT_CReserve(C, N + 1u)) return;
+	const uint Base = TTChain[TTSqChains + C].x;
+	for (int I = int(N); (I > At) && TT_Go(); I--) TTPool[Base + uint(I)] = TTPool[Base + uint(I - 1)];
+	TTPool[Base + uint(At)] = P;
+	TT_CSetCount(C, N + 1u);
+}
+
+// As TArray::RemoveAt(At, Count).
+void TT_CRemove(uint C, int At, int Count)
+{
+	const uint N = TT_CNum(C);
+	const uint Base = TTChain[TTSqChains + C].x;
+	for (int I = At; (I + Count < int(N)) && TT_Go(); I++) TTPool[Base + uint(I)] = TTPool[Base + uint(I + Count)];
+	TT_CSetCount(C, N - uint(Count));
+}
+
+void TT_CAdd(uint C, float2 P)
+{
+	const uint N = TT_CNum(C);
+	if (!TT_CReserve(C, N + 1u)) return;
+	TTPool[TTChain[TTSqChains + C].x + N] = P;
+	TT_CSetCount(C, N + 1u);
+}
+
+// A new chain, its room taken from the pool; TT_INVALID with none left.
+uint TT_CNew(int Left, int Right, bool bClosed, int Loop, uint Room)
+{
+	if (TTSqNum >= TTSqChainCap || TTSqPoolUsed + Room > TTSqPoolCap)
+	{
+		TTSqFail |= TT_F_SQUARE;
+		return TT_INVALID;
+	}
+	const uint C = TTSqNum;
+	TTSqNum++;
+	TTChain[TTSqChains + C] = uint4(TTSqPool + TTSqPoolUsed, 0u, Room, bClosed ? TT_CF_CLOSED : 0u);
+	TTChainLR[TTSqChains + C] = int4(Left, Right, Loop, 0);
+	TTChainBox[TTSqChains + C] = float4(1e30f, 1e30f, -1e30f, -1e30f);
+	TTSqPoolUsed += Room;
+	return C;
+}
+
+float4 TT_NoBox()
+{
+	return float4(1e30f, 1e30f, -1e30f, -1e30f);
+}
+
+float4 TT_BoxAdd(float4 B, float2 P)
+{
+	return float4(min(B.x, P.x), min(B.y, P.y), max(B.z, P.x), max(B.w, P.y));
+}
+
+bool TT_BoxValid(float4 B)
+{
+	return B.x <= B.z;
+}
+
+bool TT_BoxMeets(float4 A, float4 B)
+{
+	return !(A.x > B.z || B.x > A.z || A.y > B.w || B.y > A.w);
+}
+
+float4 TT_BoxOfChain(uint C)
+{
+	float4 B = TT_NoBox();
+	const int N = int(TT_CNum(C));
+	for (int I = 0; (I < N) && TT_Go(); I++) B = TT_BoxAdd(B, TT_CP(C, I));
+	return B;
+}
+
+// FTerraceSquarer::Bound.
+void TT_Bound()
+{
+	for (uint C = 0u; (C < TTSqNum) && TT_Go(); C++) TTChainBox[TTSqChains + C] = TT_BoxOfChain(C);
+}
+
+// Whether P is in the triangle A B C or on a side of it (CSCityTerrace_InTriangle).
+// A side test's sign, a value within TT_TIE of 0 as 0.
+float TT_Side(float D)
+{
+	return abs(D) <= TT_TIE ? 0.0f : D;
+}
+
+bool TT_InTriangle(float2 P, float2 A, float2 B, float2 C)
+{
+	const float D1 = TT_Side(TT_Cross(B - A, P - A));
+	const float D2 = TT_Side(TT_Cross(C - B, P - B));
+	const float D3 = TT_Side(TT_Cross(A - C, P - C));
+	return !((D1 < 0.0f || D2 < 0.0f || D3 < 0.0f) && (D1 > 0.0f || D2 > 0.0f || D3 > 0.0f));
+}
+
+// Whether two segments cross, not just touch (CSCityTerrace_Crosses).
+bool TT_Crosses(float2 P, float2 Q, float2 A, float2 B)
+{
+	const float D1 = TT_Side(TT_Cross(Q - P, A - P));
+	const float D2 = TT_Side(TT_Cross(Q - P, B - P));
+	const float D3 = TT_Side(TT_Cross(B - A, P - A));
+	const float D4 = TT_Side(TT_Cross(B - A, Q - A));
+	return D1 * D2 < 0.0f && D3 * D4 < 0.0f;
+}
+
+float TT_ToSegment(float2 P, float2 A, float2 B)
+{
+	const float2 D = B - A;
+	const float T = clamp(TT_Dot(P - A, D) / max(TT_Dot(D, D), 1e-12f), 0.0f, 1.0f);
+	return TT_Dist(P, A + D * T);
+}
+
+// An edge (From, To) in the way of the triangle A B C (Clear's test of one).
+bool TT_InWay(float2 From, float2 To, float2 A, float2 B, float2 C)
+{
+	if (TT_Eq(From, A) || TT_Eq(To, A) || TT_Eq(From, B) || TT_Eq(To, B) || TT_Eq(From, C) || TT_Eq(To, C)) return false;
+	if (TT_InTriangle(From, A, B, C) || TT_InTriangle(To, A, B, C)) return true;
+	return TT_Crosses(From, To, A, B) || TT_Crosses(From, To, B, C) || TT_Crosses(From, To, C, A);
+}
+
+// Which edges are a corner's own (Clear's Own): Mode 0, chain C0's from E0 round Span on (of N); else C0's E0 and C1's E1.
+struct FTTOwn
+{
+	int Mode;
+	uint C0;
+	int E0;
+	int Span;
+	int N;
+	uint C1;
+	int E1;
+};
+
+bool TT_IsOwn(FTTOwn O, uint K, int E)
+{
+	if (O.Mode == 0) return K == O.C0 && (E - O.E0 + O.N) % O.N <= O.Span;
+	return (K == O.C0 && E == O.E0) || (K == O.C1 && E == O.E1);
+}
+
+// A cut's side step in its way: in its rect, not one its sides were fitted to, not a single cell's outline.
+uint TT_StepKey(int2 Cell, uint Side)
+{
+	return uint((Cell.x - TTCtxOrigin.x + 1024) & 0x7FF) | (uint((Cell.y - TTCtxOrigin.y + 1024) & 0x7FF) << 11) | (Side << 22);
+}
+
+// No steps walked (the set emptied: a fixed loop of stores, no reads).
+void TT_ResetWalked()
+{
+	TTNumWalked = 0;
+	for (uint I = 0u; I < TT_WALKED_SLOTS; I++) TTWalkedSet[I] = 0u;
+}
+
+uint TT_WalkedHash(uint Key)
+{
+	return (Key * 2654435761u) >> 24;
+}
+
+bool TT_Walked(FTTStep S)
+{
+	const uint Key = TT_StepKey(TT_StepCell(S), TT_StepSide(S));
+	uint H = TT_WalkedHash(Key);
+	for (uint Probe = 0u; (Probe < TT_WALKED_SLOTS) && TT_Go(); Probe++)
+	{
+		const uint E = TTWalkedSet[H];
+		if (E == 0u) return false;
+		if ((E & 0xFFFFFFu) == Key)
+		{
+			const int At = int(E >> 24) - 1;
+			return At < TTNumWalked && TTWalked[At] == Key;
+		}
+		H = (H + 1u) & (TT_WALKED_SLOTS - 1u);
+	}
+	return false;
+}
+
+void TT_Walk(FTTStep S)
+{
+	if (TTNumWalked >= 128)
+	{
+		TTSqFail |= TT_F_SQUARE;
+		return;
+	}
+	const uint Key = TT_StepKey(TT_StepCell(S), TT_StepSide(S));
+	TTWalked[TTNumWalked] = Key;
+	TTNumWalked++;
+	// Its slot: the one with its key, else the first empty one on its way (a key is never taken out: at most one slot a key). A step walked
+	// again (a junction's sides' first steps are not looked up) keeps its first place while that still holds it.
+	uint H = TT_WalkedHash(Key);
+	for (uint Probe = 0u; (Probe < TT_WALKED_SLOTS) && TT_Go(); Probe++)
+	{
+		const uint E = TTWalkedSet[H];
+		if (E != 0u && (E & 0xFFFFFFu) != Key)
+		{
+			H = (H + 1u) & (TT_WALKED_SLOTS - 1u);
+			continue;
+		}
+		bool bKeep = false;
+		if (E != 0u)
+		{
+			// An occupied slot's place is 0 .. 127 (no read out of TTWalked, short-circuit or not).
+			const int At = int(E >> 24) - 1;
+			bKeep = At < TTNumWalked - 1 && TTWalked[At] == Key;
+		}
+		if (!bKeep) TTWalkedSet[H] = (uint(TTNumWalked) << 24) | Key;
+		return;
+	}
+	TTSqFail |= TT_F_SQUARE;
+}
+
+// The sides of other tiles (a tile's squaring) or round a cut in the way of the triangle A B C, with bounds Box.
+bool TT_SidesInWay(float2 A, float2 B, float2 C, float4 Box)
+{
+	const int X0 = int(floor(Box.x)) - 1 + TTCtxOrigin.x;
+	const int Y0 = int(floor(Box.y)) - 1 + TTCtxOrigin.y;
+	const int X1 = int(floor(Box.z)) + TTCtxOrigin.x;
+	const int Y1 = int(floor(Box.w)) + TTCtxOrigin.y;
+	for (int Y = Y0; (Y <= Y1) && TT_Go(); Y++)
+	{
+		for (int X = X0; (X <= X1) && TT_Go(); X++)
+		{
+			const int2 Cell = int2(X, Y);
+			uint Sides = 0u;
+			if (!TTSqCut)
+			{
+				const int W = TT_WindowIndex(Cell);
+				if (W < 0) continue;
+				Sides = (TTAux[uint(TTCtxView) * TT_WindowCells() + uint(W)] / TT_AUX_SIDES) & 15u;
+			}
+			else
+			{
+				if (X < TTObMin.x || Y < TTObMin.y || X >= TTObMax.x || Y >= TTObMax.y) continue;
+				Sides = 15u;
+			}
+			for (uint K = 0u; K < 4u; K++)
+			{
+				if ((Sides & (1u << K)) == 0u) continue;
+				const FTTStepOpt S = TT_SideStep(Cell, K);
+				if (!S.Ok) continue;
+				const float2 From = TT_Local(S.Step.From);
+				const float2 To = TT_Local(S.Step.To);
+				const float4 SideBox = float4(min(From.x, To.x), min(From.y, To.y), max(From.x, To.x), max(From.y, To.y));
+				if (!TT_BoxMeets(SideBox, Box)) continue;
+				if (TTSqCut && (TT_Walked(S.Step) || TT_OnSpeck(S.Step))) continue;
+				if (TT_InWay(From, To, A, B, C)) return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Whether no edge but the corner's own comes into the triangle A B C (FTerraceSquarer::Clear).
+bool TT_Clear(float2 A, float2 B, float2 C, FTTOwn Own)
+{
+	float4 Box = TT_NoBox();
+	Box = TT_BoxAdd(Box, A);
+	Box = TT_BoxAdd(Box, B);
+	Box = TT_BoxAdd(Box, C);
+	for (uint K = 0u; (K < TTSqNum) && TT_Go(); K++)
+	{
+		const float4 ChainBox = TTChainBox[TTSqChains + K];
+		if (!TT_BoxValid(ChainBox) || !TT_BoxMeets(ChainBox, Box)) continue;
+		const int N = int(TT_CNum(K));
+		const int Edges = TT_CClosed(K) ? N : N - 1;
+		for (int E = 0; (E < Edges) && TT_Go(); E++)
+		{
+			if (TT_IsOwn(Own, K, E)) continue;
+			if (TT_InWay(TT_CP(K, E), TT_CP(K, (E + 1) % N), A, B, C)) return false;
+		}
+	}
+	return !TT_SidesInWay(A, B, C, Box);
+}
+
+// A cell's level as squaring has it, and a cell moved (FTerraceSquarer::Level, Moved.Add).
+int TT_SqLevel(int2 Cell)
+{
+	if (!TTSqCut)
+	{
+		const int W = TT_WindowIndex(Cell);
+		if (W >= 0)
+		{
+			const uint Aux = TTAux[uint(TTCtxView) * TT_WindowCells() + uint(W)];
+			if ((Aux & TT_AUX_MOVED) != 0u) return TT_Level16(Aux);
+		}
+	}
+	return TT_Cell(Cell);
+}
+
+void TT_SqMoveCell(int2 Cell, int Level)
+{
+	if (!TTSqCut)
+	{
+		const int W = TT_WindowIndex(Cell);
+		if (W < 0)
+		{
+			TTSqFail |= TT_F_WINDOW;
+			return;
+		}
+		const uint I = uint(TTCtxView) * TT_WindowCells() + uint(W);
+		TTAux[I] = (TTAux[I] & ~0x1FFFFu) | TT_AUX_MOVED | (uint(Level) & 0xFFFFu);
+		return;
+	}
+	if (TT_TileOf(Cell).x != TTCutHome.x || TT_TileOf(Cell).y != TTCutHome.y) TTCutAway = true;
+	if (TTCutEmit && TTCutBase + TTCutMoves < TTCapCutCells)
+	{
+		const uint I = (TTCutBase + TTCutMoves) * 3u;
+		TTCutCells[I] = uint(Cell.x);
+		TTCutCells[I + 1u] = uint(Cell.y);
+		TTCutCells[I + 2u] = uint(Level);
+	}
+	TTCutMoves++;
+}
+
+// The cells under a piece cut off a spike (FTerraceSquarer::Move).
+void TT_Move(float2 Apex, float2 F1, int Beyond1, float2 F2, int Beyond2, int Spike, int Tip)
+{
+	float4 Box = TT_NoBox();
+	Box = TT_BoxAdd(Box, Apex);
+	Box = TT_BoxAdd(Box, F1);
+	Box = TT_BoxAdd(Box, F2);
+	float2 Towards = float2(F1.y - F2.y, F2.x - F1.x);
+	if (TT_Dot(Towards, Apex - F1) < 0.0f) Towards = -Towards;
+	const int X0 = int(floor(Box.x - TT_REACH));
+	const int Y0 = int(floor(Box.y - TT_REACH));
+	const int X1 = int(floor(Box.z + TT_REACH));
+	const int Y1 = int(floor(Box.w + TT_REACH));
+	for (int Y = Y0; (Y <= Y1) && TT_Go(); Y++)
+	{
+		for (int X = X0; (X <= X1) && TT_Go(); X++)
+		{
+			const float2 Centre = float2(float(X) + 0.5f, float(Y) + 0.5f);
+			const int2 Cell = int2(X + TTCtxOrigin.x, Y + TTCtxOrigin.y);
+			if (TT_Side(TT_Dot(Towards, Centre - F1)) < 0.0f || TT_SqLevel(Cell) != Spike) continue;
+			if (TT_InTriangle(Centre, Apex, F1, F2))
+			{
+				TT_SqMoveCell(Cell, Tip);
+				continue;
+			}
+			const float To1 = TT_ToSegment(Centre, Apex, F1);
+			const float To2 = TT_ToSegment(Centre, Apex, F2);
+			if (min(To1, To2) <= TT_REACH + TT_TIE) TT_SqMoveCell(Cell, To1 <= To2 + TT_TIE ? Beyond1 : Beyond2);
+		}
+	}
+}
+
+// A side of a spike from its apex (FTerraceSquarer::FSide).
+struct FTTSide
+{
+	float2 Dir;
+	float D;
+	float L;
+	float2 End;
+	bool bTakeEnd;
+};
+
+float TT_Most(FTTSide S)
+{
+	return S.D + S.L - (S.bTakeEnd ? 0.0f : min(TT_MIN_PIECE, 0.5f * S.L));
+}
+
+struct FTTCutResult
+{
+	bool Ok;
+	float2 OnBase;
+	float2 OnOther;
+	bool bTookBase;
+	bool bTookOther;
+};
+
+// Where a spike at Apex is cut (FTerraceSquarer::Cut).
+FTTCutResult TT_Cut(float2 Apex, FTTSide Base, FTTSide Other, float Degrees, FTTOwn Own)
+{
+	FTTCutResult R;
+	R.Ok = false;
+	R.OnBase = Apex;
+	R.OnOther = Apex;
+	R.bTookBase = false;
+	R.bTookOther = false;
+	const float Radians = Degrees * TT_RAD;
+	const float Cos = TT_Cos(Radians);
+	const float Least = max(Base.D, Other.D * Cos);
+	const float Most = min(min(TT_Most(Base), TT_Most(Other) * Cos), TTMaxSquareCut);
+	if (Most < Least - TT_TIE || Most <= 1e-3f) return R;
+	const float Lo = max(Least, 1e-3f);
+	float Along = TTSqWidth * Cos / TT_Sin(Radians);
+	Along = Along < Lo ? Lo : (Along < Most ? Along : Most);
+	for (int Try = 0; Try < 6; Try++)
+	{
+		R.bTookBase = Base.bTakeEnd && Along >= Base.D + Base.L - TT_EPS_ALONG;
+		R.bTookOther = Other.bTakeEnd && Along / Cos >= Other.D + Other.L - TT_EPS_ALONG;
+		if (R.bTookBase) R.OnBase = Base.End;
+		else R.OnBase = Apex + Base.Dir * Along;
+		if (R.bTookOther) R.OnOther = Other.End;
+		else R.OnOther = Apex + Other.Dir * (Along / Cos);
+		if (TT_Clear(Apex, R.OnBase, R.OnOther, Own))
+		{
+			R.Ok = true;
+			return R;
+		}
+		const float Nearer = max(Least, Along * 0.5f);
+		if (Nearer >= Along - TT_EPS_ALONG || Nearer <= 1e-3f) return R;
+		Along = Nearer;
+	}
+	return R;
+}
+
+// Where the blunt point ending at corner K starts (CSCityTerrace_BluntFrom).
+int TT_BluntFrom(uint C, int K, int FirstCorner, bool bRound)
+{
+	const int N = int(TT_CNum(C));
+	if (TT_Dist(TT_CP(C, K), TT_CP(C, (K + 1) % N)) < TT_BLUNT_POINT - TT_TIE) return K;
+	float Short = 0.0f;
+	int J = K;
+	for (int Steps = 0; (Steps < N) && TT_Go(); Steps++)
+	{
+		const int Prev = (J + N - 1) % N;
+		const float Edge = TT_Dist(TT_CP(C, Prev), TT_CP(C, J));
+		if (Edge >= TT_BLUNT_POINT - TT_TIE) return J;
+		Short += Edge;
+		if (Short > TT_BLUNT_POINT + TT_TIE || (!bRound && J <= FirstCorner)) return K;
+		J = Prev;
+	}
+	return K;
+}
+
+// The corner a chain makes from J round to K (CSCityTerrace_CornerFrom).
+struct FTTCornerAt
+{
+	bool Ok;
+	float Degrees;
+	bool bLeft;
+	float2 Apex;
+};
+
+FTTCornerAt TT_CornerFrom(uint C, int J, int K)
+{
+	FTTCornerAt R;
+	R.Ok = false;
+	R.Degrees = 180.0f;
+	R.bLeft = false;
+	R.Apex = float2(0.0f, 0.0f);
+	const int N = int(TT_CNum(C));
+	const float2 ToBefore = TT_CP(C, (J + N - 1) % N) - TT_CP(C, J);
+	const float2 ToAfter = TT_CP(C, (K + 1) % N) - TT_CP(C, K);
+	if (TT_Dot(ToBefore, ToBefore) < 1e-12f || TT_Dot(ToAfter, ToAfter) < 1e-12f) return R;
+	const float2 UBefore = ToBefore / TT_Size(ToBefore);
+	const float2 UAfter = ToAfter / TT_Size(ToAfter);
+	float Turn = 0.0f;
+	int V = J;
+	for (int Steps = 0; (Steps < N) && TT_Go(); Steps++)
+	{
+		const float Here = TT_Side(TT_Cross(TT_CP(C, V) - TT_CP(C, (V + N - 1) % N), TT_CP(C, (V + 1) % N) - TT_CP(C, V)));
+		if (Here * Turn < 0.0f) return R;
+		if (Here != 0.0f) Turn = Here;
+		if (V == K) break;
+		V = (V + 1) % N;
+	}
+	if (Turn == 0.0f) return R;
+	R.Degrees = TT_Between(UBefore, UAfter);
+	R.bLeft = Turn > 0.0f;
+	R.Apex = TT_CP(C, J);
+	if (J == K)
+	{
+		R.Ok = true;
+		return R;
+	}
+	const FTTMeet M = TT_Intersect(TT_MakeLine(TT_CP(C, J), UBefore), TT_MakeLine(TT_CP(C, K), UAfter));
+	if (!M.Ok) return R;
+	R.Apex = M.At;
+	R.Ok = TT_Dot(M.At - TT_CP(C, J), UBefore) <= TT_EPS_APEX && TT_Dot(M.At - TT_CP(C, K), UAfter) <= TT_EPS_APEX;
+	return R;
+}
+
+struct FTTCutAt
+{
+	bool Ok;
+	float2 Before;
+	float2 After;
+};
+
+// A chain's corner cut square if it is sharp (FTerraceSquarer::SquareCorner).
+FTTCutAt TT_SquareCorner(uint C, int J, int K)
+{
+	FTTCutAt Out;
+	Out.Ok = false;
+	Out.Before = float2(0.0f, 0.0f);
+	Out.After = float2(0.0f, 0.0f);
+	const int N = int(TT_CNum(C));
+	const bool bClosed = TT_CClosed(C);
+	const FTTCornerAt At = TT_CornerFrom(C, J, K);
+	if (!At.Ok || At.Degrees >= TTSqSharp) return Out;
+	if (At.Degrees < TT_LEAST_DEGREES) return Out;
+	const int Before = (J + N - 1) % N;
+	const int After = (K + 1) % N;
+	const int Spike = At.bLeft ? TT_CLeft(C) : TT_CRight(C);
+	const int Tip = At.bLeft ? TT_CRight(C) : TT_CLeft(C);
+	const float2 PJ = TT_CP(C, J);
+	const float2 PK = TT_CP(C, K);
+	FTTSide SBefore;
+	SBefore.D = TT_Dist(At.Apex, PJ);
+	SBefore.L = TT_Dist(PJ, TT_CP(C, Before));
+	SBefore.Dir = (TT_CP(C, Before) - PJ) / SBefore.L;
+	SBefore.End = TT_CP(C, Before);
+	SBefore.bTakeEnd = bClosed || Before > 0;
+	FTTSide SAfter;
+	SAfter.D = TT_Dist(At.Apex, PK);
+	SAfter.L = TT_Dist(PK, TT_CP(C, After));
+	SAfter.Dir = (TT_CP(C, After) - PK) / SAfter.L;
+	SAfter.End = TT_CP(C, After);
+	SAfter.bTakeEnd = bClosed || After < N - 1;
+	bool bBaseBefore = SBefore.L >= SAfter.L - TT_TIE;
+	FTTOwn Own;
+	Own.Mode = 0;
+	Own.C0 = C;
+	Own.E0 = Before;
+	Own.Span = (K - Before + N) % N;
+	Own.N = N;
+	Own.C1 = 0u;
+	Own.E1 = 0;
+	FTTCutResult Cut;
+	if (bBaseBefore) Cut = TT_Cut(At.Apex, SBefore, SAfter, At.Degrees, Own);
+	else Cut = TT_Cut(At.Apex, SAfter, SBefore, At.Degrees, Own);
+	if (!Cut.Ok)
+	{
+		bBaseBefore = !bBaseBefore;
+		if (bBaseBefore) Cut = TT_Cut(At.Apex, SBefore, SAfter, At.Degrees, Own);
+		else Cut = TT_Cut(At.Apex, SAfter, SBefore, At.Degrees, Own);
+	}
+	if (!Cut.Ok) return Out;
+	float2 OnBefore = Cut.OnOther;
+	float2 OnAfter = Cut.OnBase;
+	bool bTookBefore = Cut.bTookOther;
+	bool bTookAfter = Cut.bTookBase;
+	if (bBaseBefore)
+	{
+		OnBefore = Cut.OnBase;
+		OnAfter = Cut.OnOther;
+		bTookBefore = Cut.bTookBase;
+		bTookAfter = Cut.bTookOther;
+	}
+	// A loop keeps three corners, a stretch its two ends.
+	if (N - (K - J + 1) + (bTookBefore ? 0 : 1) + (bTookAfter ? 0 : 1) < (bClosed ? 3 : 2)) return Out;
+	TT_Move(At.Apex, OnBefore, Tip, OnAfter, Tip, Spike, Tip);
+	TT_CRemove(C, J, K - J + 1);
+	if (!bTookAfter) TT_CInsert(C, J, OnAfter);
+	if (!bTookBefore) TT_CInsert(C, J, OnBefore);
+	Out.Ok = true;
+	Out.Before = OnBefore;
+	Out.After = OnAfter;
+	return Out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The ends map (CSCityTerrace_Ends): the open chains' ends by the point they end at, the points in the order they first come, each
+// point's ends by angle as UE's Sort leaves them (a selection of the greatest from the back: CSCityTerraceTilesGpu.h).
+// ---------------------------------------------------------------------------------------------------------------------
+struct FTTEnd
+{
+	bool Ok;
+	uint Chain;
+	bool bStart;
+	float2 Dir;
+	float Length;
+	float Angle;
+	int Ccw;
+	int Cw;
+};
+
+// A chain's end as it is now (CSCityTerrace_EndOf).
+FTTEnd TT_EndOf(uint C, bool bStart)
+{
+	FTTEnd R;
+	R.Ok = false;
+	R.Chain = C;
+	R.bStart = bStart;
+	R.Dir = float2(1.0f, 0.0f);
+	R.Length = 0.0f;
+	R.Angle = 0.0f;
+	R.Ccw = 0;
+	R.Cw = 0;
+	const int N = int(TT_CNum(C));
+	if (TT_CClosed(C) || N < 2) return R;
+	float2 Along = TT_CP(C, N - 2) - TT_CP(C, N - 1);
+	if (bStart) Along = TT_CP(C, 1) - TT_CP(C, 0);
+	R.Length = TT_Size(Along);
+	if (R.Length < 1e-9f) return R;
+	R.Ok = true;
+	R.Dir = Along / R.Length;
+	R.Angle = TT_Atan2(R.Dir.y, R.Dir.x);
+	R.Ccw = bStart ? TT_CLeft(C) : TT_CRight(C);
+	R.Cw = bStart ? TT_CRight(C) : TT_CLeft(C);
+	return R;
+}
+
+uint TT_Hash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+uint TT_KeyBits(float V)
+{
+	const uint B = asuint(V);
+	return B == 0x80000000u ? 0u : B;
+}
+
+// The value at a point (TTHash, generation TTSqGen), or TT_INVALID; with bAdd, Value put there if there was none.
+uint TT_HashFind(float2 P, bool bAdd, uint Value)
+{
+	const uint KX = TT_KeyBits(P.x);
+	const uint KY = TT_KeyBits(P.y);
+	uint H = TT_Hash(KX * 73856093u ^ TT_Hash(KY)) % TTSqHashCap;
+	for (uint Probe = 0u; (Probe < TTSqHashCap) && TT_Go(); Probe++)
+	{
+		const uint4 E = TTHash[TTSqHash + H];
+		if (E.w != TTSqGen)
+		{
+			if (bAdd) TTHash[TTSqHash + H] = uint4(KX, KY, Value, TTSqGen);
+			return TT_INVALID;
+		}
+		if (E.x == KX && E.y == KY) return E.z;
+		H = (H + 1u) % TTSqHashCap;
+	}
+	TTSqFail |= TT_F_SQUARE;
+	return TT_INVALID;
+}
+
+uint TT_EndIndex(uint Pt, uint K)
+{
+	const uint4 Idx = TTEndIdx[TTSqEndPts + Pt];
+	uint W = Idx.x;
+	if (K >= 6u) W = Idx.w;
+	else if (K >= 4u) W = Idx.z;
+	else if (K >= 2u) W = Idx.y;
+	return (W >> ((K & 1u) * 16u)) & 0xFFFFu;
+}
+
+void TT_SetEndIndex(uint Pt, uint K, uint E)
+{
+	uint4 Idx = TTEndIdx[TTSqEndPts + Pt];
+	const uint Shift = (K & 1u) * 16u;
+	const uint Mask = ~(0xFFFFu << Shift);
+	if (K >= 6u) Idx.w = (Idx.w & Mask) | (E << Shift);
+	else if (K >= 4u) Idx.z = (Idx.z & Mask) | (E << Shift);
+	else if (K >= 2u) Idx.y = (Idx.y & Mask) | (E << Shift);
+	else Idx.x = (Idx.x & Mask) | (E << Shift);
+	TTEndIdx[TTSqEndPts + Pt] = Idx;
+}
+
+FTTEnd TT_GetEnd(uint E)
+{
+	const uint4 A = TTEnd[TTSqEndRecs + E];
+	const uint4 B = TTEndB[TTSqEndRecs + E];
+	FTTEnd R;
+	R.Ok = true;
+	R.Chain = A.x & 0x7FFFFFFFu;
+	R.bStart = (A.x >> 31) != 0u;
+	R.Dir = float2(asfloat(A.y), asfloat(A.z));
+	R.Length = asfloat(A.w);
+	R.Angle = asfloat(B.x);
+	R.Ccw = int(B.y);
+	R.Cw = int(B.z);
+	return R;
+}
+
+uint TT_PointEnds(uint Pt)
+{
+	return TTEndPt[TTSqEndPts + Pt].z;
+}
+
+float2 TT_PointAt(uint Pt)
+{
+	const uint4 P = TTEndPt[TTSqEndPts + Pt];
+	return float2(asfloat(P.x), asfloat(P.y));
+}
+
+void TT_BuildEnds()
+{
+	TTSqGen++;
+	TTSqNumPts = 0u;
+	TTSqNumEnds = 0u;
+	for (uint C = 0u; (C < TTSqNum) && TT_Go(); C++)
+	{
+		for (int Which = 0; Which < 2; Which++)
+		{
+			const bool bStart = Which == 0;
+			const FTTEnd E = TT_EndOf(C, bStart);
+			if (!E.Ok) continue;
+			const float2 P = bStart ? TT_CP(C, 0) : TT_CP(C, int(TT_CNum(C)) - 1);
+			if (TTSqNumEnds >= TTSqEndCap || TTSqNumPts >= TTSqEndCap)
+			{
+				TTSqFail |= TT_F_SQUARE;
+				return;
+			}
+			uint Pt = TT_HashFind(P, true, TTSqNumPts);
+			if (Pt == TT_INVALID)
+			{
+				Pt = TTSqNumPts;
+				TTSqNumPts++;
+				TTEndPt[TTSqEndPts + Pt] = uint4(asuint(P.x), asuint(P.y), 0u, 0u);
+				TTEndIdx[TTSqEndPts + Pt] = uint4(0u, 0u, 0u, 0u);
+			}
+			const uint Count = TT_PointEnds(Pt);
+			if (Count >= 8u)
+			{
+				TTSqFail |= TT_F_SQUARE;
+				continue;
+			}
+			const uint Index = TTSqNumEnds;
+			TTSqNumEnds++;
+			TTEnd[TTSqEndRecs + Index] = uint4(C | (bStart ? 0x80000000u : 0u), asuint(E.Dir.x), asuint(E.Dir.y), asuint(E.Length));
+			TTEndB[TTSqEndRecs + Index] = uint4(asuint(E.Angle), uint(E.Ccw), uint(E.Cw), 0u);
+			TT_SetEndIndex(Pt, Count, Index);
+			uint4 Rec = TTEndPt[TTSqEndPts + Pt];
+			Rec.z = Count + 1u;
+			TTEndPt[TTSqEndPts + Pt] = Rec;
+		}
+	}
+	// Each point's ends by angle.
+	for (uint Pt = 0u; (Pt < TTSqNumPts) && TT_Go(); Pt++)
+	{
+		int Max = int(TT_PointEnds(Pt)) - 1;
+		while ((Max > 0) && TT_Go())
+		{
+			int Best = 0;
+			float BestAngle = asfloat(TTEndB[TTSqEndRecs + TT_EndIndex(Pt, 0u)].x);
+			for (int Item = 1; (Item <= Max) && TT_Go(); Item++)
+			{
+				const float Angle = asfloat(TTEndB[TTSqEndRecs + TT_EndIndex(Pt, uint(Item))].x);
+				if (BestAngle < Angle)
+				{
+					Best = Item;
+					BestAngle = Angle;
+				}
+			}
+			const uint A = TT_EndIndex(Pt, uint(Best));
+			const uint B = TT_EndIndex(Pt, uint(Max));
+			TT_SetEndIndex(Pt, uint(Best), B);
+			TT_SetEndIndex(Pt, uint(Max), A);
+			Max--;
+		}
+	}
+}
+
+// The angle counterclockwise from one end round to the next (CSCityTerrace_Sector).
+float TT_Sector(FTTEnd From, FTTEnd To)
+{
+	float Degrees = (To.Angle - From.Angle) * TT_DEG;
+	if (Degrees <= 1e-9f) Degrees += 360.0f;
+	if (Degrees <= 1e-9f) Degrees += 360.0f;
+	if (Degrees > 360.0f) Degrees -= 360.0f;
+	return Degrees;
+}
+
+// The angle at J from First counterclockwise round to Second cut square, if it can be (FTerraceSquarer::SquareSector).
+bool TT_SquareSector(float2 J, FTTEnd First, FTTEnd Second, float Degrees)
+{
+	const int Spike = First.Ccw;
+	bool bBaseFirst = First.Length >= Second.Length - TT_TIE;
+	if ((First.Cw == TT_NONE) != (Second.Ccw == TT_NONE)) bBaseFirst = Second.Ccw != TT_NONE;
+	FTTEnd Base = Second;
+	FTTEnd Other = First;
+	int BeyondBase = Second.Ccw;
+	int Tip = First.Cw;
+	if (bBaseFirst)
+	{
+		Base = First;
+		Other = Second;
+		BeyondBase = First.Cw;
+		Tip = Second.Ccw;
+	}
+	const int BaseN = int(TT_CNum(Base.Chain));
+	const int OtherN = int(TT_CNum(Other.Chain));
+	FTTOwn Own;
+	Own.Mode = 1;
+	Own.C0 = Base.Chain;
+	Own.E0 = Base.bStart ? 0 : BaseN - 2;
+	Own.Span = 0;
+	Own.N = 1;
+	Own.C1 = Other.Chain;
+	Own.E1 = Other.bStart ? 0 : OtherN - 2;
+	// The two ends' first edges as the spike's sides; their far corners are not taken.
+	FTTSide SBase;
+	SBase.Dir = Base.Dir;
+	SBase.D = 0.0f;
+	SBase.L = Base.Length;
+	SBase.End = Base.bStart ? TT_CP(Base.Chain, 1) : TT_CP(Base.Chain, BaseN - 2);
+	SBase.bTakeEnd = false;
+	FTTSide SOther;
+	SOther.Dir = Other.Dir;
+	SOther.D = 0.0f;
+	SOther.L = Other.Length;
+	SOther.End = Other.bStart ? TT_CP(Other.Chain, 1) : TT_CP(Other.Chain, OtherN - 2);
+	SOther.bTakeEnd = false;
+	const FTTCutResult Cut = TT_Cut(J, SBase, SOther, Degrees, Own);
+	if (!Cut.Ok) return false;
+	TT_Move(J, Cut.OnBase, BeyondBase, Cut.OnOther, Tip, Spike, Tip);
+	// The base now starts at the cut; the other side goes along the cut first.
+	if (!Cut.bTookBase)
+	{
+		if (Base.bStart) TT_CSet(Base.Chain, 0, Cut.OnBase);
+		else TT_CSet(Base.Chain, BaseN - 1, Cut.OnBase);
+	}
+	else if (Base.bStart) TT_CRemove(Base.Chain, 0, 1);
+	else TT_CSetCount(Base.Chain, uint(BaseN - 1));
+	{
+		const float2 Where = Cut.bTookOther ? Cut.OnBase : Cut.OnOther;
+		if (Other.bStart)
+		{
+			TT_CSet(Other.Chain, 0, Where);
+			if (!Cut.bTookOther) TT_CInsert(Other.Chain, 0, Cut.OnBase);
+		}
+		else
+		{
+			TT_CSet(Other.Chain, int(TT_CNum(Other.Chain)) - 1, Where);
+			if (!Cut.bTookOther) TT_CAdd(Other.Chain, Cut.OnBase);
+		}
+		TTChainBox[TTSqChains + Other.Chain] = TT_BoxAdd(TTChainBox[TTSqChains + Other.Chain], Cut.OnBase);
+	}
+	// What is left of the base's side, from J to the cut, now parts the level beyond it from the piece: a stretch of its own.
+	if (BeyondBase != Tip)
+	{
+		const int OnLeft = bBaseFirst ? Tip : BeyondBase;
+		const int OnRight = bBaseFirst ? BeyondBase : Tip;
+		const uint C = TT_CNew(max(OnLeft, OnRight), min(OnLeft, OnRight), false, TTChainLR[TTSqChains + Base.Chain].z, 4u);
+		if (C != TT_INVALID)
+		{
+			if (OnLeft > OnRight)
+			{
+				TT_CAdd(C, J);
+				TT_CAdd(C, Cut.OnBase);
+			}
+			else
+			{
+				TT_CAdd(C, Cut.OnBase);
+				TT_CAdd(C, J);
+			}
+			TTChainBox[TTSqChains + C] = TT_BoxOfChain(C);
+		}
+	}
+	return true;
+}
+
+// Where chains end at the map's point Pt: of the sharp angles between two, the sharpest that can be cut square (SquareJunction).
+bool TT_SquareJunction(uint Pt)
+{
+	const float2 J = TT_PointAt(Pt);
+	const int Count = int(TT_PointEnds(Pt));
+	FTTEnd Ends[8];
+	for (int K = 0; (K < Count) && TT_Go(); K++)
+	{
+		const FTTEnd Known = TT_GetEnd(TT_EndIndex(Pt, uint(K)));
+		const int N = int(TT_CNum(Known.Chain));
+		if (N < 2) return false;
+		const float2 End = Known.bStart ? TT_CP(Known.Chain, 0) : TT_CP(Known.Chain, N - 1);
+		if (!TT_Eq(End, J)) return false;
+		Ends[K] = TT_EndOf(Known.Chain, Known.bStart);
+		if (!Ends[K].Ok) return false;
+	}
+	if (Count < 2) return false;
+	float Sectors[8];
+	int Order[8];
+	int NumSharp = 0;
+	for (int K = 0; (K < Count) && TT_Go(); K++)
+	{
+		const FTTEnd Next = Ends[(K + 1) % Count];
+		const float Sector = TT_Sector(Ends[K], Next);
+		if (Sector >= TTSqSharp) continue;
+		if (Sector < TT_LEAST_DEGREES || Ends[K].Ccw != Next.Cw) continue;
+		Sectors[NumSharp] = Sector;
+		Order[NumSharp] = K;
+		NumSharp++;
+	}
+	// By how sharp, as UE's Sort leaves ties.
+	for (int Max = NumSharp - 1; (Max > 0) && TT_Go(); Max--)
+	{
+		int Best = 0;
+		for (int Item = 1; (Item <= Max) && TT_Go(); Item++) if (Sectors[Best] < Sectors[Item]) Best = Item;
+		const float S = Sectors[Best];
+		const int O = Order[Best];
+		Sectors[Best] = Sectors[Max];
+		Order[Best] = Order[Max];
+		Sectors[Max] = S;
+		Order[Max] = O;
+	}
+	for (int I = 0; (I < NumSharp) && TT_Go(); I++)
+	{
+		const int K = Order[I];
+		if (TT_SquareSector(J, Ends[K], Ends[(K + 1) % Count], Sectors[I])) return true;
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Where a boundary crosses from one tile to the next (CSCityTerraceTiles_Cross), in the tile's view. CityEditGpu wave 5 X: worked out from
+// the corner it crosses at (P), not from the tile's: both tiles then fit the very same numbers and come to the same float along the border,
+// which each adds to the same coordinate of P (two tiles across a border share their origin along it). In the tile's own frame a window of
+// other than 16 steps left a centroid each tile rounded its own way, and about 1 crossing in 300 came out a float's ulp apart in the two
+// tiles (the offline check's random fields): their stretches then did not meet where the ground's GatherGroundTerraces pairs them.
+// ---------------------------------------------------------------------------------------------------------------------
+float2 TT_CrossAt(FTTStep In, FTTStep Out)
+{
+	const int2 P = In.To;
+	const float2 Corner = TT_Local(P);
+	const int2 A = TT_TileOf(TT_StepCell(In));
+	const int2 B = TT_TileOf(TT_StepCell(Out));
+	if ((A.x != B.x) == (A.y != B.y)) return Corner;
+	const bool bAcrossX = A.x != B.x;
+	const int Line = (bAcrossX ? max(A.x, B.x) : max(A.y, B.y)) * TTS;
+	if ((bAcrossX ? P.x : P.y) != Line) return Corner;
+	// The boundary round it each way: TTPts[0 .. 7] before (In first), TTPts[8 ..] after.
+	FTTStep Before[TT_WINDOW];
+	int NumBefore = 0;
+	FTTStep Step = In;
+	while (NumBefore < TT_WINDOW)
+	{
+		Before[NumBefore] = Step;
+		NumBefore++;
+		const FTTStepOpt Prior = TT_Prev(Step, false);
+		if (!Prior.Ok || TT_StepEq(Prior.Step, Out)) break;
+		Step = Prior.Step;
+	}
+	FTTStep After[TT_WINDOW];
+	int NumAfter = 0;
+	Step = Out;
+	while (NumAfter < TT_WINDOW)
+	{
+		bool bSeen = false;
+		for (int I = 0; I < NumBefore; I++) bSeen = bSeen || TT_StepEq(Before[I], Step);
+		if (bSeen) break;
+		After[NumAfter] = Step;
+		NumAfter++;
+		const FTTStepOpt Later = TT_Next(Step, false);
+		if (!Later.Ok) break;
+		Step = Later.Step;
+	}
+	if (NumBefore < TT_LEAST_WINDOW || NumAfter < TT_LEAST_WINDOW) return Corner;
+	TTFitQ = false;
+	int Num = 0;
+	// The steps' middles from P (exact: halves of whole numbers).
+	for (int I = NumBefore - 1; I >= 0; I--)
+	{
+		TTPts[Num] = TT_StepMiddle(Before[I]) - Corner;
+		Num++;
+	}
+	for (int I = 0; I < NumAfter; I++)
+	{
+		TTPts[Num] = TT_StepMiddle(After[I]) - Corner;
+		Num++;
+	}
+	const FTTFit F = TT_FitRange(0, Num);
+	const float Across = bAcrossX ? F.Line.Dir.x : F.Line.Dir.y;
+	if (F.Worst > TTTolerance + TT_TIE || abs(Across) < TT_SIN20) return Corner;
+	// P lies on the border: where the line crosses it, along it from P, slid at most TT_SLIDE from P and kept on the border the two tiles share.
+	TT_PRECISE float T = -(bAcrossX ? F.Line.Point.x : F.Line.Point.y) / Across;
+	TT_PRECISE float Along = bAcrossX ? F.Line.Point.y + F.Line.Dir.y * T : F.Line.Point.x + F.Line.Dir.x * T;
+	const float Lo = float((bAcrossX ? A.y : A.x) * TTS - (bAcrossX ? P.y : P.x));
+	const float SlideLo = max(-TT_SLIDE, Lo);
+	const float SlideHi = min(TT_SLIDE, Lo + float(TTS));
+	const float Slid = (bAcrossX ? Corner.y : Corner.x) + (Along < SlideLo ? SlideLo : (Along < SlideHi ? Along : SlideHi));
+	const float LocalLine = float(Line - (bAcrossX ? TTCtxOrigin.x : TTCtxOrigin.y));
+	if (bAcrossX) return float2(LocalLine, Slid);
+	return float2(Slid, LocalLine);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The cuts in the cells (CSCityTerraceTiles_CutPoint, CutJunction), each a pure function of the cells as despeckled: worked out once
+// for every tile that takes it.
+// ---------------------------------------------------------------------------------------------------------------------
+// A cut's 3-point corner (or 2-point sides) as chains of its region, CutCornerAt's squaring: the corner At = 1 (FTerraceSquarer, a
+// single chain). Ok with the cut's two ends.
+FTTCutAt TT_CutCornerAt(uint C)
+{
+	FTTCutAt Out;
+	Out.Ok = false;
+	Out.Before = float2(0.0f, 0.0f);
+	Out.After = float2(0.0f, 0.0f);
+	const int N = int(TT_CNum(C));
+	const int At = 1;
+	if (TTSharpDegrees <= 0.0f || At > N - 2) return Out;
+	TT_Bound();
+	for (int K = min(At + 3, N - 2); K >= At; K--)
+	{
+		const int J = TT_BluntFrom(C, K, 1, false);
+		FTTCutAt R;
+		R.Ok = false;
+		R.Before = float2(0.0f, 0.0f);
+		R.After = float2(0.0f, 0.0f);
+		if (J < K && J <= At) R = TT_SquareCorner(C, J, K);
+		if (!R.Ok && K == At) R = TT_SquareCorner(C, K, K);
+		if (R.Ok) return R;
+	}
+	return Out;
+}
+
+float TT_OffBorder(float2 P)
+{
+	const float S = float(TTS);
+	const float X = P.x - floor(P.x / S) * S;
+	const float Y = P.y - floor(P.y / S) * S;
+	return min(min(X, S - X), min(Y, S - Y));
+}
+
+// A sharp point's sides fitted and where they meet; Ok false where it is no point to cut.
+struct FTTSpike
+{
+	bool Ok;
+	float2 Corner0;
+	float2 Apex;
+	float2 Corner2;
+};
+
+// Wave 6 X6: a cut's sides walked and fitted by its group's lanes together (Cut and CutEmit, a group a cut). Each lane walks the side (the
+// same steps: its own copy of the walk, which reads the cells only) as far as it goes, then the lanes fit its points at once, a lane a
+// length (the walk's fit, the same arithmetic), to find where the walk stopped (the first length whose fit is worse than the tolerance);
+// the steps past that one are forgotten (TTNumWalked cut back). The fits were 90 % of a junction cut's rounds once the walked steps were a
+// set. Called by all the group's lanes alike. What decides how many barriers they meet is lane 0's (its walk's length, through TTCtCount)
+// or the group's (TTCtWorse), never a lane's own: a lane past the work cap walks short (TT_Go), and must not then leave the others waiting.
+#define TT_WORSE_NONE 0xFFFFFFFFu
+TT_GROUPSHARED uint TTCtWorse[2];
+TT_GROUPSHARED int TTCtCount;
+
+// Of the walk's points TTPts[0, Count): lane 0's Count (y), and the least Num in [4, y] whose fit of TTPts[0, Num) is worse than the
+// tolerance, or y + 1 (x): Lanes lengths at a time from the least. Batch b's lanes put theirs in slot b & 1 (left unset where none is worse,
+// so not set again before it is read); the last barrier keeps TTCtCount and the slots until every lane has read them.
+int2 TT_FirstWorse(int Count, uint Lane, uint Lanes)
+{
+	if (Lane == 0u)
+	{
+		TTCtCount = Count;
+		TTCtWorse[0] = TT_WORSE_NONE;
+		TTCtWorse[1] = TT_WORSE_NONE;
+	}
+	TT_GROUP_SYNC();
+	const int All = TTCtCount;
+	int Found = All + 1;
+	for (int Batch = 0; Batch < TT_SPIKE_SIDE + 1; Batch++)
+	{
+		const int First = 4 + Batch * int(Lanes);
+		if (First > All) break;
+		const int Num = First + int(Lane);
+		// Nested, not &&: no fit past the walk whether or not && short-circuits (HLSL before 2021 evaluates both sides).
+		if (Num <= min(All, Count))
+		{
+			if (!(TT_FitRange(0, Num).Worst <= TTTolerance + TT_TIE)) InterlockedMin(TTCtWorse[Batch & 1], uint(Num));
+		}
+		TT_GROUP_SYNC();
+		const uint Worse = TTCtWorse[Batch & 1];
+		if (Worse == TT_WORSE_NONE) continue;
+		Found = int(Worse);
+		break;
+	}
+	TT_GROUP_SYNC();
+	return int2(Found, All);
+}
+
+FTTSpike TT_SpikeOf(FTTStep Tip, uint Lane, uint Lanes)
+{
+	FTTSpike R;
+	R.Ok = false;
+	R.Corner0 = float2(0.0f, 0.0f);
+	R.Apex = float2(0.0f, 0.0f);
+	R.Corner2 = float2(0.0f, 0.0f);
+	TT_ResetWalked();
+	TT_Walk(Tip);
+	float2 Middle[2];
+	float2 Dir[2];
+	float2 Far[2];
+	for (int Side = 0; Side < 2; Side++)
+	{
+		Middle[Side] = float2(0.0f, 0.0f);
+		Dir[Side] = float2(1.0f, 0.0f);
+		Far[Side] = float2(0.0f, 0.0f);
+		TTFitQ = false;
+		const int Before = TTNumWalked;
+		int Num = 0;
+		FTTStep Step = Tip;
+		for (int K = 1; K <= TT_SPIKE_SKIP + TT_SPIKE_SIDE; K++)
+		{
+			FTTStepOpt Then = TT_Next(Step, true);
+			if (Side == 0) Then = TT_Prev(Step, true);
+			if (!Then.Ok || TT_Walked(Then.Step)) break;
+			Step = Then.Step;
+			TT_Walk(Step);
+			if (K <= TT_SPIKE_SKIP) continue;
+			TTPts[Num] = TT_StepMiddle(Step);
+			Num++;
+		}
+		// The walk stopped at the first point whose fit is worse, that point's step its last walked.
+		const int2 Worse = TT_FirstWorse(Num, Lane, Lanes);
+		Num = Worse.y;
+		if (Worse.x <= Num)
+		{
+			Num = Worse.x - 1;
+			TTNumWalked = Before + TT_SPIKE_SKIP + Worse.x;
+		}
+		if (Num < TT_SPIKE_LEAST) return R;
+		const FTTFit F = TT_FitRange(0, Num);
+		Middle[Side] = F.Line.Point;
+		Dir[Side] = F.Line.Dir;
+		Far[Side] = TTPts[Num - 1];
+	}
+	const float Den = TT_Cross(Dir[0], Dir[1]);
+	if (abs(Den) < 1e-6f) return R;
+	const float2 Delta = Middle[1] - Middle[0];
+	TT_PRECISE float T = TT_Cross(Delta, Dir[1]) / Den;
+	const float2 Apex = Middle[0] + Dir[0] * T;
+	const float Degrees = TT_Between(Dir[0], Dir[1]);
+	const float ReachBefore = TT_Dot(Far[0] - Apex, Dir[0]);
+	const float ReachAfter = TT_Dot(Far[1] - Apex, Dir[1]);
+	if (Degrees >= TTSharpDegrees - TT_SPIKE_SLACK || TT_Dist(Apex, TT_StepMiddle(Tip)) > TT_SPIKE_APEX || ReachBefore <= 1.0f || ReachAfter <= 1.0f) return R;
+	R.Ok = true;
+	R.Corner0 = Apex + Dir[0] * ReachBefore;
+	R.Apex = Apex;
+	R.Corner2 = Apex + Dir[1] * ReachAfter;
+	return R;
+}
+
+// One trial of a point's cut: the corner as a chain, squared as CutCornerAt squares it, SquareWidth x Width.
+FTTCutAt TT_PointTrial(FTTSpike Spike, FTTStep Tip, float Width, uint Region, bool bEmit)
+{
+	TT_SqRegion(Region, true, bEmit ? TT_GEN_EMIT : TT_GEN_CUT);
+	TTSqSharp = TTSharpDegrees;
+	TTSqWidth = TTSquareWidth * Width;
+	TTCutEmit = bEmit;
+	TTCutMoves = 0u;
+	TTCutAway = false;
+	const uint C = TT_CNew(Tip.Left, Tip.Right, false, 0, 8u);
+	TT_CAdd(C, Spike.Corner0);
+	TT_CAdd(C, Spike.Apex);
+	TT_CAdd(C, Spike.Corner2);
+	return TT_CutCornerAt(C);
+}
+
+float TT_Width(int Trial)
+{
+	if (Trial == 1) return 1.15f;
+	if (Trial == 2) return 0.87f;
+	if (Trial == 3) return 1.3f;
+	if (Trial == 4) return 0.75f;
+	return 1.0f;
+}
+
+bool TT_WalkedHome()
+{
+	for (int I = 0; (I < TTNumWalked) && TT_Go(); I++)
+	{
+		const uint Key = TTWalked[I];
+		const int2 Cell = int2(int(Key & 0x7FFu) - 1024 + TTCtxOrigin.x, int((Key >> 11) & 0x7FFu) - 1024 + TTCtxOrigin.y);
+		const int2 T = TT_TileOf(Cell);
+		if (T.x != TTCutHome.x || T.y != TTCutHome.y) return false;
+	}
+	return true;
+}
+
+// The spike of a sharp point (Tip: the step it turns most at), its context set: worked out by all the group's lanes alike.
+FTTSpike TT_PointSpike(FTTStep Tip, uint Lane, uint Lanes)
+{
+	TTCutHome = TT_TileOf(TT_StepCell(Tip));
+	TTCtxView = -1;
+	TTCtxOrigin = int2(TTCutHome.x * TTS, TTCutHome.y * TTS);
+	const FTTSpike Spike = TT_SpikeOf(Tip, Lane, Lanes);
+	if (!Spike.Ok) return Spike;
+	const int2 Around = int2(int(floor(Spike.Apex.x)) + TTCtxOrigin.x, int(floor(Spike.Apex.y)) + TTCtxOrigin.y);
+	TTObMin = int2(Around.x - TTRadius, Around.y - TTRadius);
+	TTObMax = int2(Around.x + TTRadius + 1, Around.y + TTRadius + 1);
+	return Spike;
+}
+
+// A sharp point cut in the cells (CSCityTerraceTiles_CutPoint): its trial Chosen again, its cells written from TTCutBase (CutEmit; lane 0
+// writes them).
+void TT_CutPointEmit(FTTStep Tip, uint Cut, uint Chosen, uint Lane, uint Lanes)
+{
+	const FTTSpike Spike = TT_PointSpike(Tip, Lane, Lanes);
+	if (!Spike.Ok || Lane != 0u) return;
+	TT_PointTrial(Spike, Tip, TT_Width(int(Chosen)), TTNumTiles + Cut, true);
+}
+
+// Wave 6 X6: the region of a cut's trial: trial 0's is the cut's own (TTNumTiles + Cut, as before); a point's trials 1 .. 4 past the cuts'
+// two sets, a set of TTCapCand each (a point's slot is below TTCapCand: the points come first, the junctions after them).
+uint TT_CutRegion(uint Cut, uint Trial)
+{
+	if (Trial == 0u) return TTNumTiles + Cut;
+	return TTNumTiles + 2u * TTCapCand + (Trial - 1u) * TTCapCand + Cut;
+}
+
+// Wave 6 X6: one trial of a point's cut (CutPoint's loop, a lane a trial: lane Lane's, none past TT_CUT_TRIALS) in its own region, after
+// the spike all the group's lanes work out: bit 0 it cuts with both ends off the borders, bit 1 the cut is not made (trial 0: no spike, it
+// does not cut, or its cells all stay home); its cells moved; its failures (TTSqFail).
+uint3 TT_CutPointTrial(FTTStep Tip, uint Cut, uint Lane, uint Lanes)
+{
+	const FTTSpike Spike = TT_PointSpike(Tip, Lane, Lanes);
+	if (!Spike.Ok) return uint3(2u, 0u, 0u);
+	if (Lane >= TT_CUT_TRIALS) return uint3(0u, 0u, 0u);
+	const FTTCutAt R = TT_PointTrial(Spike, Tip, TT_Width(int(Lane)), TT_CutRegion(Cut, Lane), false);
+	uint Word = 0u;
+	if (Lane == 0u && (!R.Ok || (!TTCutAway && TT_WalkedHome()))) Word |= 2u;
+	if (R.Ok && TT_OffBorder(R.Before) >= TT_SPIKE_OFF_BORDER && TT_OffBorder(R.After) >= TT_SPIKE_OFF_BORDER) Word |= 1u;
+	return uint3(Word, TTCutMoves, TTSqFail);
+}
+
+// One side of a junction from its first step (CutJunction's Fit), walked and fitted by the group's lanes together: not Ok where it is too
+// short to fit; else its direction from J and how far it reaches.
+struct FTTSideFit
+{
+	bool Ok;
+	float2 Dir;
+	float Reach;
+};
+
+FTTSideFit TT_JunctionSideFit(int2 J, FTTStep First, bool bOut, uint Lane, uint Lanes)
+{
+	FTTSideFit R;
+	R.Ok = false;
+	R.Dir = float2(1.0f, 0.0f);
+	R.Reach = 0.0f;
+	const float2 At = TT_Local(J);
+	TTFitQ = false;
+	const int Before = TTNumWalked;
+	TTPts[0] = TT_StepMiddle(First);
+	int Num = 1;
+	TT_Walk(First);
+	FTTStep Step = First;
+	for (int K = 0; K < TT_SPIKE_SIDE; K++)
+	{
+		FTTStepOpt Then = TT_Prev(Step, true);
+		if (bOut) Then = TT_Next(Step, true);
+		if (!Then.Ok || TT_Walked(Then.Step)) break;
+		Step = Then.Step;
+		TT_Walk(Step);
+		TTPts[Num] = TT_StepMiddle(Step);
+		Num++;
+	}
+	const int2 Worse = TT_FirstWorse(Num, Lane, Lanes);
+	Num = Worse.y;
+	if (Worse.x <= Num)
+	{
+		Num = Worse.x - 1;
+		TTNumWalked = Before + Worse.x;
+	}
+	if (Num < TT_SPIKE_LEAST) return R;
+	const FTTFit F = TT_FitRange(0, Num);
+	float2 Dir = F.Line.Dir;
+	if (TT_Dot(Dir, TTPts[Num - 1] - At) < 0.0f) Dir = -Dir;
+	const float Reach = TT_Dot(TTPts[Num - 1] - At, Dir);
+	if (Reach <= 1.0f) return R;
+	R.Ok = true;
+	R.Dir = Dir;
+	R.Reach = Reach;
+	return R;
+}
+
+// A side of a junction as a chain (CutJunction's Fit, its chain): false where there is no room.
+bool TT_JunctionSideChain(int2 J, FTTStep First, bool bOut, FTTSideFit Fit)
+{
+	const float2 Dir = Fit.Dir;
+	const float Reach = Fit.Reach;
+	const float2 At = TT_Local(J);
+	const uint C = TT_CNew(First.Left, First.Right, false, 0, 4u);
+	if (C == TT_INVALID) return false;
+	if (bOut)
+	{
+		TT_CAdd(C, At);
+		TT_CAdd(C, At + Dir * Reach);
+	}
+	else
+	{
+		TT_CAdd(C, At + Dir * Reach);
+		TT_CAdd(C, At);
+	}
+	return true;
+}
+
+// A junction's sides as chains and its sharpest sector cut as CutJunctionAt cuts it. Whether it cut (lane 0's answer; the other lanes
+// return false once the sides are walked). The sides are walked and fitted first, all of them, and only then made chains: the walks read
+// the cells and the walked steps only, so it is the CPU's order of the work that shows. Every side is walked even past one too short (the
+// CPU stops there; it then cuts nothing either way), so that the lanes meet the same barriers whatever a lane's own fits came to.
+bool TT_JunctionTrial(int2 J, uint Region, bool bEmit, uint Lane, uint Lanes)
+{
+	TT_SqRegion(Region, true, bEmit ? TT_GEN_EMIT : TT_GEN_CUT);
+	TTSqSharp = TTSharpDegrees - TT_SPIKE_SLACK;
+	TTSqWidth = TTSquareWidth;
+	TTCutEmit = bEmit;
+	TTCutMoves = 0u;
+	TTCutAway = false;
+	TT_ResetWalked();
+	const FTTCorner Steps = TT_StepsAt(J);
+	FTTSideFit OutFit[4];
+	FTTSideFit InFit[4];
+	bool bSides = true;
+	for (int I = 0; I < Steps.NumOut; I++)
+	{
+		OutFit[I] = TT_JunctionSideFit(J, Steps.Out[I], true, Lane, Lanes);
+		bSides = bSides && OutFit[I].Ok;
+	}
+	for (int I = 0; I < Steps.NumIn; I++)
+	{
+		InFit[I] = TT_JunctionSideFit(J, Steps.In[I], false, Lane, Lanes);
+		bSides = bSides && InFit[I].Ok;
+	}
+	if (Lane != 0u || !bSides) return false;
+	for (int I = 0; I < Steps.NumOut; I++) if (!TT_JunctionSideChain(J, Steps.Out[I], true, OutFit[I])) return false;
+	for (int I = 0; I < Steps.NumIn; I++) if (!TT_JunctionSideChain(J, Steps.In[I], false, InFit[I])) return false;
+	if (TTNumWalked == 0) return false;
+	{
+		const uint Key = TTWalked[0];
+		TTCutHome = TT_TileOf(int2(int(Key & 0x7FFu) - 1024 + TTCtxOrigin.x, int((Key >> 11) & 0x7FFu) - 1024 + TTCtxOrigin.y));
+	}
+	TT_Bound();
+	TT_BuildEnds();
+	const uint Pt = TT_HashFind(TT_Local(J), false, 0u);
+	if (Pt == TT_INVALID) return false;
+	return TT_SquareJunction(Pt);
+}
+
+// A junction (cell corner J) cut in the cells (CSCityTerraceTiles_CutJunction): how many cells it moves (0: none; lane 0's answer). With
+// bEmit, its cells written from TTCutBase.
+uint TT_CutJunction(int2 J, uint Cut, bool bEmit, uint Lane, uint Lanes)
+{
+	TTCtxView = -1;
+	TTCtxOrigin = int2(TT_TileOf(J).x * TTS, TT_TileOf(J).y * TTS);
+	TTObMin = int2(J.x - TTRadius, J.y - TTRadius);
+	TTObMax = int2(J.x + TTRadius, J.y + TTRadius);
+	const uint Region = TTNumTiles + Cut;
+	if (!TT_JunctionTrial(J, Region, bEmit, Lane, Lanes)) return 0u;
+	if (!bEmit && !TTCutAway && TT_WalkedHome()) return 0u;
+	return TTCutMoves;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fitting a stretch (CSCityTerrace.cpp's TerraceDetail::FitStretches, a stretch a thread): its Q in TTQ from TTFitBase, its runs' starts
+// in TTRun and lines in TTLine at the same places.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_STATIC int TTNumRuns;
+TT_STATIC bool TTFitClosed;
+
+int TT_RunStart(int S)
+{
+	return TTRun[TTFitBase + uint(S)];
+}
+
+int TT_RunEnd(int S)
+{
+	if (S + 1 < TTNumRuns) return TT_RunStart(S + 1);
+	return TTFitClosed ? TT_RunStart(0) + TTFitCount : TTFitCount;
+}
+
+float2 TT_SplitPoint(int S)
+{
+	return (TT_At(TT_RunStart(S) - 1) + TT_At(TT_RunStart(S))) * 0.5f;
+}
+
+FTTLine TT_GetLine(int S)
+{
+	const float4 L = TTLine[TTFitBase + uint(S)];
+	return TT_MakeLine(float2(L.x, L.y), float2(L.z, L.w));
+}
+
+void TT_SetLine(int S, FTTLine L)
+{
+	TTLine[TTFitBase + uint(S)] = float4(L.Point.x, L.Point.y, L.Dir.x, L.Dir.y);
+}
+
+void TT_RemoveRun(int S)
+{
+	for (int I = S; (I + 1 < TTNumRuns) && TT_Go(); I++)
+	{
+		TTRun[TTFitBase + uint(I)] = TTRun[TTFitBase + uint(I + 1)];
+		TTLine[TTFitBase + uint(I)] = TTLine[TTFitBase + uint(I + 1)];
+	}
+	TTNumRuns--;
+}
+
+// The stretch split greedily into runs from Start (CSCityTerrace_Split).
+void TT_Split(int Start)
+{
+	const int End = Start + TTFitCount;
+	TTNumRuns = 0;
+	int I = Start;
+	while ((I < End) && TT_Go())
+	{
+		int J = min(I + 2, End);
+		while ((J < End && TT_FitRange(I, J + 1).Worst <= TTTolerance + TT_TIE) && TT_Go()) J++;
+		if (End - J == 1) J = End;
+		TTRun[TTFitBase + uint(TTNumRuns)] = I;
+		TTNumRuns++;
+		I = J;
+	}
+	if (TTFitClosed && TTNumRuns < 3)
+	{
+		TTNumRuns = 4;
+		for (int S = 0; S < 4; S++) TTRun[TTFitBase + uint(S)] = Start + S * TTFitCount / 4;
+	}
+}
+
+// Each place one run gives way to the next moved a few points to where the two fit best (CSCityTerrace_Refine).
+void TT_Refine()
+{
+	const int K = TTNumRuns;
+	if (K < 2) return;
+	for (int Pass = 0; Pass < 8; Pass++)
+	{
+		bool bMoved = false;
+		for (int B = TTFitClosed ? 0 : 1; (B < K) && TT_Go(); B++)
+		{
+			const int BeforeStart = B == 0 ? TT_RunStart(K - 1) - TTFitCount : TT_RunStart(B - 1);
+			const int AfterEnd = TT_RunEnd(B);
+			const int Here = TT_RunStart(B);
+			float Best = TT_FitRange(BeforeStart, Here).Squares + TT_FitRange(Here, AfterEnd).Squares;
+			int BestAt = Here;
+			for (int D = -3; D <= 3; D++)
+			{
+				const int At = Here + D;
+				if (D == 0 || At - BeforeStart < 2 || AfterEnd - At < 2) continue;
+				const float Cost = TT_FitRange(BeforeStart, At).Squares + TT_FitRange(At, AfterEnd).Squares;
+				if (Cost >= Best - (TT_EPS_COST + TT_EPS_COST_REL * Best)) continue;
+				Best = Cost;
+				BestAt = At;
+			}
+			if (BestAt == Here) continue;
+			TTRun[TTFitBase + uint(B)] = BestAt;
+			bMoved = true;
+		}
+		if (!bMoved) break;
+	}
+}
+
+// Snapped onto the world's axes or the group's main direction, square or along, when close enough (FitStretches' Snap).
+FTTLine TT_Snap(FTTLine L, float Main)
+{
+	const float Angle = TT_AngleOf(L.Dir);
+	float Best = TTSnapDegrees;
+	float Target = -1.0f;
+	for (int I = 0; I < 4; I++)
+	{
+		float Candidate = 0.0f;
+		if (I == 1) Candidate = 90.0f;
+		else if (I == 2) Candidate = Main;
+		else if (I == 3) Candidate = Main + 90.0f;
+		const float Off = TT_AngleBetween(Angle, Candidate, 180.0f);
+		if (Off > Best) continue;
+		Best = Off;
+		Target = Candidate;
+	}
+	if (Target < 0.0f) return L;
+	float2 Dir = TT_DirAt(Target);
+	if (TT_Dot(Dir, L.Dir) < 0.0f) Dir = -Dir;
+	return TT_MakeLine(L.Point, Dir);
+}
+
+// The main direction of a group's runs (0 .. 90 degrees), weighted by length (CSCityTerrace_MainDirection): the stretches of tile slots
+// From .. From + Count whose group is Group, in their order.
+float TT_MainDirection(uint From, uint Count, uint Group, uint QTile)
+{
+	float Bins[90];
+	for (int B = 0; B < 90; B++) Bins[B] = 0.0f;
+	for (uint S = 0u; (S < Count) && TT_Go(); S++)
+	{
+		const uint4 SB = TTStretchB[From + S];
+		if (SB.y != Group) continue;
+		const uint4 SA = TTStretch[From + S];
+		TTFitBase = QTile + SA.w;
+		TTFitCount = int(SB.x);
+		TTFitQ = true;
+		TTFitClosed = (SA.z & TT_SF_CLOSED) != 0u;
+		TTNumRuns = int(SB.z);
+		for (int R = 0; (R < TTNumRuns) && TT_Go(); R++)
+		{
+			const float2 Dir = TT_GetLine(R).Dir;
+			const float Angle = TT_AngleOf(Dir);
+			const float Length = TT_Dist(TT_At(TT_RunStart(R)), TT_At(TT_RunEnd(R) - 1));
+			// A run straight down is 89.99999999999999 degrees to the CPU (its fit's direction is -cos(pi/2), -1): bin 89.
+			const int Bin = Dir.x == 0.0f && Dir.y < 0.0f ? 89 : clamp(int(TT_FmodPos(Angle, 90.0f)), 0, 89);
+			Bins[Bin] += Length;
+		}
+	}
+	int Best = 0;
+	float BestWeight = -1.0f;
+	for (int Bin = 0; Bin < 90; Bin++)
+	{
+		float Weight = 0.0f;
+		for (int D = -2; D <= 2; D++) Weight += Bins[(Bin + D + 90) % 90];
+		if (Weight > BestWeight + TT_TIE)
+		{
+			BestWeight = Weight;
+			Best = Bin;
+		}
+	}
+	// The mean of the angles near the peak, as offsets from it.
+	float Sum = 0.0f;
+	float Weight = 0.0f;
+	for (uint S = 0u; (S < Count) && TT_Go(); S++)
+	{
+		const uint4 SB = TTStretchB[From + S];
+		if (SB.y != Group) continue;
+		const uint4 SA = TTStretch[From + S];
+		TTFitBase = QTile + SA.w;
+		TTFitCount = int(SB.x);
+		TTFitQ = true;
+		TTFitClosed = (SA.z & TT_SF_CLOSED) != 0u;
+		TTNumRuns = int(SB.z);
+		for (int R = 0; (R < TTNumRuns) && TT_Go(); R++)
+		{
+			const float Angle = TT_AngleOf(TT_GetLine(R).Dir);
+			const float Length = TT_Dist(TT_At(TT_RunStart(R)), TT_At(TT_RunEnd(R) - 1));
+			float Offset = TT_FmodPos(Angle, 90.0f) - (float(Best) + 0.5f);
+			if (Offset > 45.0f) Offset -= 90.0f;
+			if (Offset < -45.0f) Offset += 90.0f;
+			if (abs(Offset) > 3.0f) continue;
+			Sum += Offset * Length;
+			Weight += Length;
+		}
+	}
+	return Weight > 0.0f ? float(Best) + 0.5f + Sum / Weight : float(Best) + 0.5f;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A tile's own squaring (FTerraceSquarer::Run with SquareStretches' settings): its border and contacts kept as they are.
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 6 X6: the tile's crossings at whole points of its border, a bit each round the border (TT_BorderPlace), so that TT_IsShared does not
+// look through all its stretches each time (11 % of the level's busiest tile's squaring). Square's own (a group a tile, one thread);
+// TTSqSharedOk false where the border has more points than the bits, or for any other pass.
+#define TT_SHARED_WORDS 128u
+TT_GROUPSHARED uint TTSqShared[TT_SHARED_WORDS];
+TT_STATIC bool TTSqSharedOk;
+
+// A whole point of the tile's border (each way in [0, S]) as its place round it from (0, 0), or -1.
+int TT_BorderPlace(float2 P)
+{
+	const float S = float(TTS);
+	if (P.x < 0.0f || P.y < 0.0f || P.x > S || P.y > S || floor(P.x) != P.x || floor(P.y) != P.y) return -1;
+	const int X = int(P.x);
+	const int Y = int(P.y);
+	if (Y == 0) return X;
+	if (X == TTS) return TTS + Y;
+	if (Y == TTS) return 3 * TTS - X;
+	if (X == 0) return 4 * TTS - Y;
+	return -1;
+}
+
+void TT_MarkSharedAt(float2 P)
+{
+	const int I = TT_BorderPlace(P);
+	if (I >= 0) TTSqShared[uint(I) >> 5] |= 1u << (uint(I) & 31u);
+}
+
+// The tile's crossings marked (TTSqStretches, TTSqNumStretches set).
+void TT_MarkShared()
+{
+	TTSqSharedOk = 4u * uint(TTS) <= 32u * TT_SHARED_WORDS;
+	if (!TTSqSharedOk) return;
+	for (uint W = 0u; W < TT_SHARED_WORDS; W++) TTSqShared[W] = 0u;
+	for (uint S = 0u; (S < TTSqNumStretches) && TT_Go(); S++)
+	{
+		const uint Flags = TTStretch[TTSqStretches + S].z;
+		const float4 X = TTCross[TTSqStretches + S];
+		if ((Flags & TT_SF_CROSS_START) != 0u) TT_MarkSharedAt(float2(X.x, X.y));
+		if ((Flags & TT_SF_CROSS_END) != 0u) TT_MarkSharedAt(float2(X.z, X.w));
+	}
+}
+
+// Whether P (in the tile) is one of its crossings. Wave 6 X6: a whole point of the border by its bit (a crossing equal to it is one too).
+bool TT_IsShared(float2 P)
+{
+	if (TTSqSharedOk)
+	{
+		const int I = TT_BorderPlace(P);
+		if (I >= 0) return (TTSqShared[uint(I) >> 5] & (1u << (uint(I) & 31u))) != 0u;
+	}
+	for (uint S = 0u; (S < TTSqNumStretches) && TT_Go(); S++)
+	{
+		const uint Flags = TTStretch[TTSqStretches + S].z;
+		const float4 X = TTCross[TTSqStretches + S];
+		if ((Flags & TT_SF_CROSS_START) != 0u && TT_Eq(float2(X.x, X.y), P)) return true;
+		if ((Flags & TT_SF_CROSS_END) != 0u && TT_Eq(float2(X.z, X.w), P)) return true;
+	}
+	return false;
+}
+
+// Where another tile's stretch may end too: no cut and no joining there (VectorizeTerraceTile's Kept).
+bool TT_Kept(float2 P)
+{
+	const float S = float(TTS);
+	if (P.x != 0.0f && P.x != S && P.y != 0.0f && P.y != S) return false;
+	const float2 F = float2(floor(P.x), floor(P.y));
+	if (F.x != P.x || F.y != P.y) return true;
+	if (TT_IsShared(P)) return true;
+	const int2 Corner = int2(int(F.x) + TTCtxOrigin.x, int(F.y) + TTCtxOrigin.y);
+	const FTTCorner C = TT_StepsAt(Corner);
+	for (int I = 0; I < C.NumIn; I++) if (!TT_Mine(TT_StepCell(C.In[I]))) return true;
+	for (int I = 0; I < C.NumOut; I++) if (!TT_Mine(TT_StepCell(C.Out[I]))) return true;
+	return false;
+}
+
+// Specks taken away (FTerraceSquarer::DropSpecks, loops pinned at one point too).
+void TT_DropSpecks()
+{
+	for (uint C = 0u; (C < TTSqNum) && TT_Go(); C++)
+	{
+		const int N = int(TT_CNum(C));
+		const bool bClosed = TT_CClosed(C);
+		const bool bPinned = !bClosed && N > 2 && TT_Eq(TT_CP(C, 0), TT_CP(C, N - 1));
+		if ((!bClosed && !bPinned) || N == 0) continue;
+		const float4 Box = TT_BoxOfChain(C);
+		if (max(Box.z - Box.x, Box.w - Box.y) >= TT_SPECK) continue;
+		const float2 Centre = float2((Box.x + Box.z) * 0.5f, (Box.y + Box.w) * 0.5f);
+		const int Inside = TT_Cell(int2(int(floor(Centre.x)) + TTCtxOrigin.x, int(floor(Centre.y)) + TTCtxOrigin.y));
+		const int Left = TT_CLeft(C);
+		const int Right = TT_CRight(C);
+		if (Inside != Left && Inside != Right) continue;
+		const int Outside = Inside == Left ? Right : Left;
+		const int X0 = int(floor(Box.x - 1.0f));
+		const int Y0 = int(floor(Box.y - 1.0f));
+		const int X1 = int(floor(Box.z + 1.0f));
+		const int Y1 = int(floor(Box.w + 1.0f));
+		for (int Y = Y0; (Y <= Y1) && TT_Go(); Y++)
+		{
+			for (int X = X0; (X <= X1) && TT_Go(); X++)
+			{
+				const int2 Cell = int2(X + TTCtxOrigin.x, Y + TTCtxOrigin.y);
+				if (TT_SqLevel(Cell) == Inside) TT_SqMoveCell(Cell, Outside);
+			}
+		}
+		TT_CSetCount(C, 0u);
+	}
+}
+
+// A loop whose last edge is short started again after its longest (FTerraceSquarer::StartAfterLongEdge).
+void TT_StartAfterLongEdge(uint C)
+{
+	const int N = int(TT_CNum(C));
+	if (N < 3 || TT_Dist(TT_CP(C, N - 1), TT_CP(C, 0)) >= TT_BLUNT_POINT - TT_TIE) return;
+	int Longest = 0;
+	for (int E = 1; (E < N) && TT_Go(); E++) if (TT_DistSq(TT_CP(C, E), TT_CP(C, (E + 1) % N)) > TT_DistSq(TT_CP(C, Longest), TT_CP(C, (Longest + 1) % N)) + TT_TIE) Longest = E;
+	// Turned in place: reversing the two parts and then the whole rotates it.
+	const uint Base = TTChain[TTSqChains + C].x;
+	const int Shift = (Longest + 1) % N;
+	if (Shift == 0) return;
+	for (int A = 0, B = Shift - 1; (A < B) && TT_Go(); A++, B--)
+	{
+		const float2 T = TTPool[Base + uint(A)];
+		TTPool[Base + uint(A)] = TTPool[Base + uint(B)];
+		TTPool[Base + uint(B)] = T;
+	}
+	for (int A = Shift, B = N - 1; (A < B) && TT_Go(); A++, B--)
+	{
+		const float2 T = TTPool[Base + uint(A)];
+		TTPool[Base + uint(A)] = TTPool[Base + uint(B)];
+		TTPool[Base + uint(B)] = T;
+	}
+	for (int A = 0, B = N - 1; (A < B) && TT_Go(); A++, B--)
+	{
+		const float2 T = TTPool[Base + uint(A)];
+		TTPool[Base + uint(A)] = TTPool[Base + uint(B)];
+		TTPool[Base + uint(B)] = T;
+	}
+}
+
+// Merge's word for a point (TTEndPt's w): whether it merges as Merge takes it (two ends, a start and an end, not kept; a loop of 4 points
+// or more, or two chains parting the same levels) and then its place, the first of its two ends in the chains' order (chain x 2, its end
+// 1), and whether it is kept, once known (TT_Kept reads the cells and the tile's crossings only).
+#define TT_MP_PLACE 0x0FFFFFFFu
+#define TT_MP_MERGES 0x10000000u
+#define TT_MP_KNOWN 0x20000000u
+#define TT_MP_KEPT 0x40000000u
+
+uint TT_EndPlace(FTTEnd E)
+{
+	return E.Chain * 2u + (E.bStart ? 0u : 1u);
+}
+
+uint TT_MergeWord(uint Pt)
+{
+	uint W = (TTEndPt[TTSqEndPts + Pt].w & (TT_MP_KNOWN | TT_MP_KEPT)) | TT_MP_PLACE;
+	if (TT_PointEnds(Pt) != 2u) return W;
+	const FTTEnd E0 = TT_GetEnd(TT_EndIndex(Pt, 0u));
+	const FTTEnd E1 = TT_GetEnd(TT_EndIndex(Pt, 1u));
+	if (E0.bStart == E1.bStart) return W;
+	if ((W & TT_MP_KNOWN) == 0u)
+	{
+		W |= TT_MP_KNOWN;
+		if (TT_Kept(TT_PointAt(Pt))) W |= TT_MP_KEPT;
+	}
+	if ((W & TT_MP_KEPT) != 0u) return W;
+	const uint In = E0.bStart ? E1.Chain : E0.Chain;
+	const uint Out = E0.bStart ? E0.Chain : E1.Chain;
+	bool bMerges = false;
+	if (In == Out) bMerges = TT_CNum(In) >= 4u;
+	else bMerges = TT_CLeft(In) == TT_CLeft(Out) && TT_CRight(In) == TT_CRight(Out);
+	if (!bMerges) return W;
+	return (W & ~TT_MP_PLACE) | TT_MP_MERGES | min(TT_EndPlace(E0), TT_EndPlace(E1));
+}
+
+void TT_SetMergeWord(uint Pt, uint W)
+{
+	uint4 Rec = TTEndPt[TTSqEndPts + Pt];
+	Rec.w = W;
+	TTEndPt[TTSqEndPts + Pt] = Rec;
+}
+
+// Whether the map's point Pt is kept (TT_Kept), worked out once a build of the map (its word's bits).
+bool TT_KeptAt(uint Pt)
+{
+	uint4 Rec = TTEndPt[TTSqEndPts + Pt];
+	if ((Rec.w & TT_MP_KNOWN) == 0u)
+	{
+		Rec.w |= TT_MP_KNOWN;
+		if (TT_Kept(float2(asfloat(Rec.x), asfloat(Rec.y)))) Rec.w |= TT_MP_KEPT;
+		TTEndPt[TTSqEndPts + Pt] = Rec;
+	}
+	return (Rec.w & TT_MP_KEPT) != 0u;
+}
+
+// Where no junction is squared: kept, or a contact's corner (the map's point Pt).
+bool TT_KeepJunctionAt(uint Pt)
+{
+	if (TT_KeptAt(Pt)) return true;
+	const float2 P = TT_PointAt(Pt);
+	const float2 F = float2(floor(P.x), floor(P.y));
+	if (F.x != P.x || F.y != P.y) return false;
+	return TT_Kind(int2(int(F.x) + TTCtxOrigin.x, int(F.y) + TTCtxOrigin.y)) == TT_CONTACT;
+}
+
+// Where only two chains end, parting the same two levels, the one goes on as the other (FTerraceSquarer::Merge, unkept points only).
+// Wave 6 X6: the ends built once and kept up to date merge by merge (built again after each, they took 46 % of the level's busiest tile's
+// squaring). The CPU builds them again after each merge and takes the first point that merges in their order, which is the points' places'
+// order (a point is put in the map by the first of its ends). A merge changes no other point's ends but the one it is made at (none left)
+// and the far end of the chain going on (Out's end, In's now), nor whether any other point merges (In keeps its levels; a loop's two ends
+// at one point are that far end's): so only that point's word is worked out again, and each merge takes the point that merges with the
+// least place. bBuilt: the map built since the chains last changed (a sweep that squared no junction), taken as it is.
+// The points that merged once since the map was built (their words say whether they still do), TT_MERGE_LIST of them at most: past that,
+// every point is looked at. Square's own (a group a tile, one thread).
+#define TT_MERGE_LIST 64u
+TT_GROUPSHARED uint TTMgList[TT_MERGE_LIST];
+TT_STATIC uint TTMgNum;
+
+void TT_MergeListAdd(uint Pt)
+{
+	if (TTMgNum < TT_MERGE_LIST) TTMgList[TTMgNum] = Pt;
+	TTMgNum = min(TTMgNum + 1u, TT_MERGE_LIST + 1u);
+}
+
+void TT_Merge(bool bBuilt)
+{
+	if (!bBuilt) TT_BuildEnds();
+	if (TTSqFail != 0u) return;
+	TTMgNum = 0u;
+	for (uint Pt = 0u; (Pt < TTSqNumPts) && TT_Go(); Pt++)
+	{
+		const uint W = TT_MergeWord(Pt);
+		TT_SetMergeWord(Pt, W);
+		if ((W & TT_MP_MERGES) != 0u) TT_MergeListAdd(Pt);
+	}
+	for (int Round = 0; Round < 4096; Round++)
+	{
+		uint Pt = TT_INVALID;
+		uint Least = TT_MP_PLACE;
+		const bool bList = TTMgNum <= TT_MERGE_LIST;
+		const uint Look = bList ? TTMgNum : TTSqNumPts;
+		for (uint I = 0u; (I < Look) && TT_Go(); I++)
+		{
+			// Not ?: (both sides read before HLSL 2021: TTMgList past its end).
+			uint P = I;
+			if (bList) P = TTMgList[I];
+			const uint W = TTEndPt[TTSqEndPts + P].w;
+			if ((W & TT_MP_MERGES) == 0u || (W & TT_MP_PLACE) >= Least) continue;
+			Pt = P;
+			Least = W & TT_MP_PLACE;
+		}
+		if (Pt == TT_INVALID) return;
+		const FTTEnd E0 = TT_GetEnd(TT_EndIndex(Pt, 0u));
+		const FTTEnd E1 = TT_GetEnd(TT_EndIndex(Pt, 1u));
+		const uint In = E0.bStart ? E1.Chain : E0.Chain;
+		const uint Out = E0.bStart ? E0.Chain : E1.Chain;
+		const int N = int(TT_CNum(In));
+		uint Far = TT_INVALID;
+		if (In == Out)
+		{
+			TT_CSetCount(In, uint(N - 1));
+			uint4 R = TTChain[TTSqChains + In];
+			R.w |= TT_CF_CLOSED;
+			TTChain[TTSqChains + In] = R;
+		}
+		else
+		{
+			const int M = int(TT_CNum(Out));
+			if (!TT_CReserve(In, uint(N + M - 1))) return;
+			// The point Out ends at, where In now ends (its last point Out's, bit for bit).
+			Far = TT_HashFind(TT_CP(Out, M - 1), false, 0u);
+			const uint IntoBase = TTChain[TTSqChains + In].x;
+			const uint FromBase = TTChain[TTSqChains + Out].x;
+			for (int I = 1; (I < M) && TT_Go(); I++) TTPool[IntoBase + uint(N + I - 1)] = TTPool[FromBase + uint(I)];
+			TT_CSetCount(In, uint(N + M - 1));
+			const float4 BoxIn = TTChainBox[TTSqChains + In];
+			const float4 BoxOut = TTChainBox[TTSqChains + Out];
+			if (TT_BoxValid(BoxOut)) TTChainBox[TTSqChains + In] = float4(min(BoxIn.x, BoxOut.x), min(BoxIn.y, BoxOut.y), max(BoxIn.z, BoxOut.z), max(BoxIn.w, BoxOut.w));
+			TT_CSetCount(Out, 0u);
+		}
+		// No ends left where it merged.
+		uint4 Rec = TTEndPt[TTSqEndPts + Pt];
+		Rec.z = 0u;
+		Rec.w &= ~TT_MP_MERGES;
+		TTEndPt[TTSqEndPts + Pt] = Rec;
+		// Out's far end is In's (where Out's end was one: In's is then too, the same last two points).
+		if (Far != TT_INVALID)
+		{
+			bool bHad = false;
+			const uint Count = TT_PointEnds(Far);
+			for (uint K = 0u; (K < Count) && TT_Go(); K++)
+			{
+				const uint E = TT_EndIndex(Far, K);
+				uint4 A = TTEnd[TTSqEndRecs + E];
+				if (A.x != Out) continue;
+				A.x = In;
+				TTEnd[TTSqEndRecs + E] = A;
+				bHad = true;
+			}
+			if (bHad)
+			{
+				const bool bMerged = (TTEndPt[TTSqEndPts + Far].w & TT_MP_MERGES) != 0u;
+				const uint W = TT_MergeWord(Far);
+				TT_SetMergeWord(Far, W);
+				if (!bMerged && (W & TT_MP_MERGES) != 0u) TT_MergeListAdd(Far);
+			}
+		}
+		if (TTSqFail != 0u) return;
+	}
+	TTSqFail |= TT_F_SQUARE;
+}
+
+void TT_Run()
+{
+	if (TTSharpDegrees <= 0.0f) return;
+	TT_DropSpecks();
+	for (int Sweep = 0; Sweep < 32; Sweep++)
+	{
+		bool bAny = false;
+		TT_Bound();
+		// Within each chain, from its last corner back; a blunt point at once.
+		for (uint C = 0u; (C < TTSqNum) && TT_Go(); C++)
+		{
+			if (TT_CNum(C) < 3u) continue;
+			const bool bClosed = TT_CClosed(C);
+			if (bClosed) TT_StartAfterLongEdge(C);
+			const int N = int(TT_CNum(C));
+			const int FirstCorner = bClosed ? 0 : 1;
+			for (int K = bClosed ? N - 1 : N - 2; (K >= FirstCorner) && TT_Go(); K--)
+			{
+				const int J = TT_BluntFrom(C, K, FirstCorner, false);
+				if (J < K && TT_SquareCorner(C, J, K).Ok)
+				{
+					bAny = true;
+					K = J;
+					continue;
+				}
+				bAny = TT_SquareCorner(C, K, K).Ok || bAny;
+				if (TTSqFail != 0u) return;
+			}
+		}
+		// Where chains meet: the sharpest at each point that can be cut. Wave 6 X6: where none is, Merge takes this map as it is (a junction
+		// not squared changes nothing), and whether each point is kept is worked out once for both.
+		TT_BuildEnds();
+		const uint NumPts = TTSqNumPts;
+		bool bJunctions = false;
+		for (uint Pt = 0u; (Pt < NumPts) && TT_Go(); Pt++)
+		{
+			if (TT_KeepJunctionAt(Pt)) continue;
+			if (TT_SquareJunction(Pt)) bJunctions = true;
+		}
+		bAny = bAny || bJunctions;
+		TT_Merge(!bJunctions);
+		if (!bAny || TTSqFail != 0u) break;
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The group passes' sums: an exclusive prefix over the group's threads, each with a run of items of its own.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_GROUPSHARED uint TTScan[TT_GROUP];
+TT_GROUPSHARED uint TTScanTotal;
+
+// This thread's first among all (x) and every thread's together (y).
+uint2 TT_GroupScan(uint Lane, uint Mine)
+{
+	TTScan[Lane] = Mine;
+	TT_GROUP_SYNC();
+	if (Lane == 0u)
+	{
+		uint Sum = 0u;
+		for (uint I = 0u; I < uint(TT_GROUP); I++)
+		{
+			const uint V = TTScan[I];
+			TTScan[I] = Sum;
+			Sum += V;
+		}
+		TTScanTotal = Sum;
+	}
+	TT_GROUP_SYNC();
+	const uint2 R = uint2(TTScan[Lane], TTScanTotal);
+	TT_GROUP_SYNC();
+	return R;
+}
+
+// A thread's items of Count: First .. First + Num.
+uint2 TT_Chunk(uint Lane, uint Count)
+{
+	const uint Per = (Count + uint(TT_GROUP) - 1u) / uint(TT_GROUP);
+	const uint First = min(Lane * Per, Count);
+	return uint2(First, min(First + Per, Count) - First);
+}
+
+void TT_Flag(uint Tile, uint Flag)
+{
+	InterlockedOr(TTCounters[TT_C_FLAGS], Flag);
+	if (Tile != TT_INVALID) InterlockedOr(TTTileInfo[Tile * TT_INFO + TT_I_FLAGS], Flag);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1. The cells as despeckled (FTileCells), a thread a cell of the area's slots.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTDespeckleCS, TT_THREADS)
+{
+	const uint Slot = Gid.y;
+	const uint Cell = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Slot >= TTNumSlots || Cell >= uint(TTS * TTS)) return;
+	const int4 T = TTSlotTiles[Slot];
+	const int2 C = int2(T.x * TTS + int(Cell) % TTS, T.y * TTS + int(Cell) / TTS);
+	TTArea[Slot * uint(TTS * TTS) + Cell] = TT_Despeckle(C);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2. Sharp points and junctions (CSCityTerraceTiles_SharpCuts' finding), a thread a cell of TTCutBox: its four sides as points (a turn of
+// LeastTurn or more, the most within 2 x TurnWindow steps either way, of two alike the lesser step), its lower left corner as a junction.
+// Found in any order; the next pass puts them in the CPU's.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTCutFindCS, TT_THREADS)
+{
+	const int X = int(Gid.x * uint(TT_THREADS) + GTid.x);
+	const int Y = int(Gid.y);
+	if (X >= TTCutBox.z || Y >= TTCutBox.w || TTSharpDegrees <= 0.0f) return;
+	const int2 C = int2(TTCutBox.x + X, TTCutBox.y + Y);
+	// Only near a tile worked out (within a tile of one: SpikeFar is under a tile).
+	const int Entry = TT_AreaEntry(TT_TileOf(C));
+	if (Entry < 0 || (Entry & 0x40000000) == 0) return;
+	TTCtxView = -1;
+	TTCtxOrigin = int2(TT_TileOf(C).x * TTS, TT_TileOf(C).y * TTS);
+	if (TT_Kind(C) == TT_JUNCTION)
+	{
+		uint Index = 0u;
+		InterlockedAdd(TTCounters[TT_C_JUNCTIONS], 1u, Index);
+		if (Index < TTCapCand) TTCand[TTCapCand + Index] = uint4(1u, uint(C.x), uint(C.y), 0u);
+		else TT_Flag(TT_INVALID, TT_F_CAND);
+	}
+	for (uint K = 0u; K < 4u; K++)
+	{
+		const FTTStepOpt S = TT_SideStep(C, K);
+		if (!S.Ok) continue;
+		const float Turn = TT_Turn(S.Step);
+		if (Turn < TT_LEAST_TURN) continue;
+		bool bPoint = true;
+		for (int Way = 0; Way < 2 && bPoint; Way++)
+		{
+			FTTStep Other = S.Step;
+			for (int Step = 0; Step < 2 * TT_TURN_WINDOW; Step++)
+			{
+				FTTStepOpt Then = TT_Next(Other, true);
+				if (Way == 0) Then = TT_Prev(Other, true);
+				if (!Then.Ok || TT_StepEq(Then.Step, S.Step)) break;
+				Other = Then.Step;
+				const float Near = TT_Turn(Other);
+				if (Near > Turn || (Near == Turn && TT_StepBefore(Other, S.Step)))
+				{
+					bPoint = false;
+					break;
+				}
+			}
+		}
+		if (!bPoint) continue;
+		uint Index = 0u;
+		InterlockedAdd(TTCounters[TT_C_POINTS], 1u, Index);
+		if (Index < TTCapCand) TTCand[Index] = uint4(0u, uint(C.x), uint(C.y), K);
+		else TT_Flag(TT_INVALID, TT_F_CAND);
+	}
+}
+
+FTTStep TT_CandStep(uint4 Cand)
+{
+	TTCtxView = -1;
+	return TT_SideStep(int2(int(Cand.y), int(Cand.z)), Cand.w).Step;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3. The cuts in order (a thread a candidate, its rank among the others: the order of the atomics never shows): the points by their steps,
+// then the junctions row by row.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTCutSortCS, TT_THREADS)
+{
+	const uint I = DTid.x;
+	const uint NumPoints = min(TTCounters[TT_C_POINTS], TTCapCand);
+	const uint NumJunctions = min(TTCounters[TT_C_JUNCTIONS], TTCapCand);
+	if (I < TTCapCand)
+	{
+		if (I >= NumPoints) return;
+		const FTTStep Mine = TT_CandStep(TTCand[I]);
+		uint Rank = 0u;
+		for (uint J = 0u; (J < NumPoints) && TT_Go(); J++) if (J != I && TT_StepBefore(TT_CandStep(TTCand[J]), Mine)) Rank++;
+		TTCuts[Rank] = TTCand[I];
+		return;
+	}
+	const uint Own = I - TTCapCand;
+	if (Own >= NumJunctions) return;
+	const uint4 Mine = TTCand[I];
+	uint Rank = 0u;
+	for (uint J = 0u; (J < NumJunctions) && TT_Go(); J++)
+	{
+		const uint4 Other = TTCand[TTCapCand + J];
+		if (int(Other.z) < int(Mine.z) || (int(Other.z) == int(Mine.z) && int(Other.y) < int(Mine.y))) Rank++;
+	}
+	TTCuts[NumPoints + Rank] = Mine;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4. Each cut worked out (CutPoint, CutJunction): whether it cuts, its trial and how many cells it moves; then where its cells go (a prefix
+// in the cuts' order), and its cells written there (the same trial again). Wave 6 X6: Cut and CutEmit a group a cut (TT_CUT_LANES lanes
+// walking and fitting its sides together, TT_FirstWorse; Cut's five trials then a lane each), no longer a thread a cut.
+// ---------------------------------------------------------------------------------------------------------------------
+uint TT_NumCuts()
+{
+	return min(TTCounters[TT_C_POINTS], TTCapCand) + min(TTCounters[TT_C_JUNCTIONS], TTCapCand);
+}
+
+// Wave 6 X6: a group a cut. A point's five trials at once, a lane each, lane 0 taking them in the CPU's order: none where trial 0 says so, else
+// the first that keeps both ends off the borders (trial 0 where none does); its failures those of the last trial the CPU's loop runs. A
+// junction's one trial on lane 0.
+TT_GROUPSHARED uint3 TTCtRes[TT_CUT_LANES];
+
+TT_ENTRY(TTCutCS, TT_CUT_LANES)
+{
+	const uint Cut = Gid.x;
+	const uint Lane = GTid.x;
+	if (Cut >= TT_NumCuts()) return;
+	const uint4 Rec = TTCuts[Cut];
+	TTCutEmit = false;
+	if (Rec.x != 0u)
+	{
+		const uint Moves = TT_CutJunction(int2(int(Rec.y), int(Rec.z)), Cut, false, Lane, uint(TT_CUT_LANES));
+		if (Lane != 0u) return;
+		TTCutCount[Cut] = Moves;
+		TTCutInfo[Cut] = uint2(0u, 0u);
+		if (TTSqFail != 0u) TT_Flag(TT_INVALID, TTSqFail);
+		return;
+	}
+	const uint3 Res = TT_CutPointTrial(TT_CandStep(Rec), Cut, Lane, uint(TT_CUT_LANES));
+	TTCtRes[Lane] = Res;
+	TT_GROUP_SYNC();
+	if (Lane != 0u) return;
+	uint Chosen = 0u;
+	uint Last = 0u;
+	uint Moves = 0u;
+	if ((TTCtRes[0].x & 2u) == 0u)
+	{
+		Last = TT_CUT_TRIALS - 1u;
+		for (uint T = 0u; T < TT_CUT_TRIALS; T++)
+		{
+			if ((TTCtRes[T].x & 1u) == 0u) continue;
+			Chosen = T;
+			Last = T;
+			break;
+		}
+		Moves = TTCtRes[Chosen].y;
+	}
+	TTCutCount[Cut] = Moves;
+	TTCutInfo[Cut] = uint2(Chosen, 0u);
+	if (TTCtRes[Last].z != 0u) TT_Flag(TT_INVALID, TTCtRes[Last].z);
+}
+
+TT_ENTRY(TTCutScanCS, 1)
+{
+	if (DTid.x != 0u) return;
+	const uint NumCuts = TT_NumCuts();
+	uint At = 0u;
+	for (uint Cut = 0u; (Cut < NumCuts) && TT_Go(); Cut++)
+	{
+		uint2 Info = TTCutInfo[Cut];
+		Info.y = At;
+		TTCutInfo[Cut] = Info;
+		At += TTCutCount[Cut];
+	}
+	if (At > TTCapCutCells) TT_Flag(TT_INVALID, TT_F_CUT_CELLS);
+}
+
+// Wave 6 X6: a group a cut, as Cut: its lanes walk and fit its sides together, lane 0 writes its cells.
+TT_ENTRY(TTCutEmitCS, TT_CUT_LANES)
+{
+	const uint Cut = Gid.x;
+	const uint Lane = GTid.x;
+	if (Cut >= TT_NumCuts() || TTCutCount[Cut] == 0u) return;
+	const uint4 Rec = TTCuts[Cut];
+	const uint2 Info = TTCutInfo[Cut];
+	TTCutBase = Info.y;
+	if (Rec.x == 0u) TT_CutPointEmit(TT_CandStep(Rec), Cut, Info.x, Lane, uint(TT_CUT_LANES));
+	else TT_CutJunction(int2(int(Rec.y), int(Rec.z)), Cut, true, Lane, uint(TT_CUT_LANES));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5. Each tile's cuts over its window (a group a cut and tile): those within SpikeFar of its cells, a later cut's cells over an earlier's
+// by the greatest order (InterlockedMax: the order of the atomics never shows).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTViewMarkCS, TT_THREADS)
+{
+	const uint Cut = Gid.x;
+	const uint Tile = Gid.y;
+	const uint NumPoints = min(TTCounters[TT_C_POINTS], TTCapCand);
+	const uint NumCuts = NumPoints + min(TTCounters[TT_C_JUNCTIONS], TTCapCand);
+	if (Cut >= NumCuts || Tile >= TTNumTiles) return;
+	const uint Count = TTCutCount[Cut];
+	const uint First = TTCutInfo[Cut].y;
+	if (Count == 0u || First + Count > TTCapCutCells) return;
+	const int4 T = TTTiles[Tile];
+	const int2 Min = int2(T.x * TTS - TTFar, T.y * TTS - TTFar);
+	const int2 Max = int2((T.x + 1) * TTS + TTFar, (T.y + 1) * TTS + TTFar);
+	const uint4 Rec = TTCuts[Cut];
+	int2 At = int2(int(Rec.y), int(Rec.z));
+	if (Cut < NumPoints)
+	{
+		// A point's step's cell in [Min, Max).
+		if (At.x < Min.x || At.y < Min.y || At.x >= Max.x || At.y >= Max.y) return;
+	}
+	// A junction's corner in [Min, Max].
+	else if (At.x < Min.x || At.y < Min.y || At.x > Max.x || At.y > Max.y) return;
+	TT_SetTile(Tile);
+	for (uint I = GTid.x; (I < Count) && TT_Go(); I += uint(TT_THREADS))
+	{
+		const uint B = (First + I) * 3u;
+		const int W = TT_WindowIndex(int2(int(TTCutCells[B]), int(TTCutCells[B + 1u])));
+		if (W < 0) continue;
+		InterlockedMax(TTMark[Tile * TT_WindowCells() + uint(W)], ((Cut + 1u) << 16) | (TTCutCells[B + 2u] & 0xFFFFu));
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 6. Each tile's steps (VectorizeTerraceTile's 1), a group a tile: its cells row by row, each cell's sides in order, numbered in that
+// order by a prefix over the group.
+// ---------------------------------------------------------------------------------------------------------------------
+// Wave 6 X6 tuning: a lane's cells' side masks between its two loops, a nibble a cell.
+#define TT_STEP_MASK_CELLS 1024u
+TT_STATIC uint TTStepMasks[TT_STEP_MASK_CELLS / 8u];
+
+TT_ENTRY(TTStepsCS, TT_GROUP)
+{
+	const uint Tile = Gid.x;
+	const uint Lane = GTid.x;
+	if (Tile >= TTNumTiles) return;
+	TT_SetTile(Tile);
+	const uint Cells = uint(TTS * TTS);
+	const uint2 Chunk = TT_Chunk(Lane, Cells);
+	// Wave 6 X6 tuning: each cell's sides worked out once (TT_SideMask), kept a nibble a cell for the second loop (a lane's chunk up to
+	// TT_STEP_MASK_CELLS cells; past that worked out again).
+	const bool bKeep = Chunk.y <= TT_STEP_MASK_CELLS;
+	uint Mine = 0u;
+	for (uint I = Chunk.x; (I < Chunk.x + Chunk.y) && TT_Go(); I++)
+	{
+		const int2 C = int2(TTCtxOrigin.x + int(I) % TTS, TTCtxOrigin.y + int(I) / TTS);
+		const uint Mask = TT_SideMask(C);
+		if (bKeep)
+		{
+			const uint At = I - Chunk.x;
+			if ((At & 7u) == 0u) TTStepMasks[At >> 3] = 0u;
+			TTStepMasks[At >> 3] |= Mask << ((At & 7u) * 4u);
+		}
+		Mine += countbits(Mask);
+	}
+	const uint2 Scan = TT_GroupScan(Lane, Mine);
+	const uint Base = Tile * TTCapSteps;
+	uint Index = Scan.x;
+	for (uint I = Chunk.x; (I < Chunk.x + Chunk.y) && TT_Go(); I++)
+	{
+		const int2 C = int2(TTCtxOrigin.x + int(I) % TTS, TTCtxOrigin.y + int(I) / TTS);
+		uint Mask = 0u;
+		if (bKeep) Mask = (TTStepMasks[(I - Chunk.x) >> 3] >> (((I - Chunk.x) & 7u) * 4u)) & 15u;
+		else Mask = TT_SideMask(C);
+		for (uint K = 0u; K < 4u; K++)
+		{
+			uint Slot = TT_INVALID;
+			if (((Mask >> K) & 1u) != 0u)
+			{
+				if (Index < TTCapSteps)
+				{
+					TTStep[Base + Index] = (I << 2) | K;
+					Slot = Base + Index;
+				}
+				Index++;
+			}
+			TTSlot[(Tile * Cells + I) * 4u + K] = Slot;
+		}
+	}
+	if (Lane == 0u)
+	{
+		TTTileInfo[Tile * TT_INFO + TT_I_STEPS] = min(Scan.y, TTCapSteps);
+		if (Scan.y > TTCapSteps) TT_Flag(Tile, TT_F_STEPS);
+		InterlockedMax(TTCounters[TT_C_NEED_STEPS], Scan.y);
+	}
+}
+
+FTTStep TT_TileStep(uint Tile, uint Index)
+{
+	const uint Key = TTStep[Tile * TTCapSteps + Index];
+	const uint Cell = Key >> 2;
+	return TT_SideStep(int2(TTCtxOrigin.x + int(Cell) % TTS, TTCtxOrigin.y + int(Cell) / TTS), Key & 3u).Step;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 7. Each step's next where that is the tile's too (VectorizeTerraceTile's 2), a thread a step.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTNextCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint I = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Tile >= TTNumTiles || I >= TTTileInfo[Tile * TT_INFO + TT_I_STEPS]) return;
+	TT_SetTile(Tile);
+	const FTTStepOpt N = TT_Next(TT_TileStep(Tile, I), false);
+	uint Next = TT_INVALID;
+	if (N.Ok && TT_Mine(TT_StepCell(N.Step)))
+	{
+		const int2 C = TT_StepCell(N.Step);
+		Next = TTSlot[(Tile * uint(TTS * TTS) + uint((C.y - TTCtxOrigin.y) * TTS + (C.x - TTCtxOrigin.x))) * 4u + TT_StepSide(N.Step)];
+	}
+	TTNext[Tile * TTCapSteps + I] = Next;
+	if (Next != TT_INVALID) TTPrev[Next] = Tile * TTCapSteps + I;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 8. Stretches (VectorizeTerraceTile's 3), a group a tile: pointer jumping over the steps' links (each step's first step and its place);
+// a loop's first is its least step. Open stretches by their first step, then loops by theirs, as the CPU traces them.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_GROUPSHARED uint TTOpenCount;
+
+// One round of jumping: from half Src to the other, each step's ancestor's (x) and the sum of its places (y), or least step (y) with bMin.
+void TT_Jump(uint Lane, uint Base, uint N, uint Src, bool bMin)
+{
+	const uint Half = TTNumTiles * TTCapSteps;
+	const uint From = Src * Half + Base;
+	const uint To = (1u - Src) * Half + Base;
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint4 Here = TTJump[From + I];
+		const uint4 Up = TTJump[From + Here.x];
+		uint4 Then = Here;
+		Then.x = Up.x;
+		Then.y = bMin ? min(Here.y, Up.y) : Here.y + Up.y;
+		TTJump[To + I] = Then;
+	}
+}
+
+TT_ENTRY(TTRankCS, TT_GROUP)
+{
+	const uint Tile = Gid.x;
+	const uint Lane = GTid.x;
+	if (Tile >= TTNumTiles) return;
+	const uint Base = Tile * TTCapSteps;
+	const uint N = TTTileInfo[Tile * TT_INFO + TT_I_STEPS];
+	const uint Half = TTNumTiles * TTCapSteps;
+	uint Rounds = 1u;
+	while (Rounds < 31u && (1u << Rounds) < N) Rounds++;
+	Rounds++;
+	// The least step round each loop.
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint P = TTPrev[Base + I];
+		TTJump[Base + I] = uint4(P == TT_INVALID ? I : P - Base, I, 0u, 0u);
+	}
+	TT_DEVICE_SYNC();
+	uint Src = 0u;
+	for (uint R = 0u; R < Rounds; R++)
+	{
+		TT_Jump(Lane, Base, N, Src, true);
+		TT_DEVICE_SYNC();
+		Src = 1u - Src;
+	}
+	// Each step's place from its stretch's first: a loop broken before its least step.
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint4 J = TTJump[Src * Half + Base + I];
+		const bool bLoop = TTPrev[Base + J.x] != TT_INVALID;
+		const uint P = TTPrev[Base + I];
+		const bool bFirst = P == TT_INVALID || (bLoop && J.y == I);
+		TTStepOf[Base + I] = uint2(bLoop ? 1u : 0u, 0u);
+		TTJump[(1u - Src) * Half + Base + I] = uint4(bFirst ? I : P - Base, bFirst ? 0u : 1u, 0u, 0u);
+	}
+	TT_DEVICE_SYNC();
+	Src = 1u - Src;
+	for (uint R = 0u; R < Rounds; R++)
+	{
+		TT_Jump(Lane, Base, N, Src, false);
+		TT_DEVICE_SYNC();
+		Src = 1u - Src;
+	}
+	// Stretch numbers: open ones by their first step, then loops by theirs.
+	const uint2 Chunk = TT_Chunk(Lane, N);
+	uint Opens = 0u;
+	uint Loops = 0u;
+	for (uint I = Chunk.x; (I < Chunk.x + Chunk.y) && TT_Go(); I++)
+	{
+		const uint4 J = TTJump[Src * Half + Base + I];
+		if (J.x != I) continue;
+		if (TTStepOf[Base + I].x != 0u) Loops++;
+		else Opens++;
+	}
+	const uint2 OpenScan = TT_GroupScan(Lane, Opens);
+	const uint2 LoopScan = TT_GroupScan(Lane, Loops);
+	uint OpenAt = OpenScan.x;
+	uint LoopAt = OpenScan.y + LoopScan.x;
+	for (uint I = Chunk.x; (I < Chunk.x + Chunk.y) && TT_Go(); I++)
+	{
+		const uint4 J = TTJump[Src * Half + Base + I];
+		if (J.x != I) continue;
+		uint S = 0u;
+		if (TTStepOf[Base + I].x != 0u)
+		{
+			S = LoopAt;
+			LoopAt++;
+		}
+		else
+		{
+			S = OpenAt;
+			OpenAt++;
+		}
+		TTStretch[Base + S] = uint4(0u, 0u, TTStepOf[Base + I].x != 0u ? TT_SF_CLOSED : 0u, I);
+	}
+	TT_DEVICE_SYNC();
+	const uint NumStretches = OpenScan.y + LoopScan.y;
+	// Each stretch's first step is kept in TTStretch.w until its steps are listed; the stretch a step is of, through its first.
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint4 J = TTJump[Src * Half + Base + I];
+		TTStepOf[Base + I] = uint2(TT_INVALID, J.y);
+		TTJump[(1u - Src) * Half + Base + I] = uint4(J.x, J.y, 0u, 0u);
+	}
+	TT_DEVICE_SYNC();
+	for (uint S = Lane; (S < NumStretches) && TT_Go(); S += uint(TT_GROUP)) TTStepOf[Base + TTStretch[Base + S].w].x = S;
+	TT_DEVICE_SYNC();
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint4 J = TTJump[(1u - Src) * Half + Base + I];
+		const uint S = TTStepOf[Base + J.x].x;
+		TTJump[Src * Half + Base + I] = uint4(S, J.y, 0u, 0u);
+	}
+	TT_DEVICE_SYNC();
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint4 J = TTJump[Src * Half + Base + I];
+		TTStepOf[Base + I] = uint2(J.x, J.y);
+	}
+	TT_DEVICE_SYNC();
+	// Each stretch's count from its last step: an open one's has no next, a loop's goes on to its first.
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint2 Of = TTStepOf[Base + I];
+		const uint Next = TTNext[Base + I];
+		const uint First = TTStretch[Base + Of.x].w;
+		if (Next == TT_INVALID || Next - Base == First)
+		{
+			uint4 R = TTStretch[Base + Of.x];
+			R.y = Of.y + 1u;
+			TTStretch[Base + Of.x] = R;
+		}
+	}
+	TT_DEVICE_SYNC();
+	// Where each stretch's steps start in TTList and its Q in TTQ (its steps, its two ends and one more for its fitted points).
+	const uint2 SChunk = TT_Chunk(Lane, NumStretches);
+	uint Count = 0u;
+	for (uint S = SChunk.x; (S < SChunk.x + SChunk.y) && TT_Go(); S++) Count += TTStretch[Base + S].y;
+	const uint2 CountScan = TT_GroupScan(Lane, Count);
+	uint At = CountScan.x;
+	for (uint S = SChunk.x; (S < SChunk.x + SChunk.y) && TT_Go(); S++)
+	{
+		uint4 R = TTStretch[Base + S];
+		R.x = At;
+		R.w = At + 3u * S;
+		TTStretch[Base + S] = R;
+		At += R.y;
+	}
+	TT_DEVICE_SYNC();
+	for (uint I = Lane; (I < N) && TT_Go(); I += uint(TT_GROUP))
+	{
+		const uint2 Of = TTStepOf[Base + I];
+		TTList[Base + TTStretch[Base + Of.x].x + Of.y] = I;
+	}
+	if (Lane == 0u)
+	{
+		TTTileInfo[Tile * TT_INFO + TT_I_OPEN] = OpenScan.y;
+		TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES] = NumStretches;
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 9. Each stretch's points (VectorizeTerraceTile's 4), a thread a stretch: an open one's ends at the junction or contact it meets, or where
+// it crosses the tile's border (a thread a crossing: its 8 + 8 steps), then the middles of its steps.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTEndsCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint S = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Tile >= TTNumTiles || S >= TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES]) return;
+	TT_SetTile(Tile);
+	const uint Base = Tile * TTCapSteps;
+	uint4 R = TTStretch[Base + S];
+	const uint QBase = 4u * Base + R.w;
+	const bool bClosed = (R.z & TT_SF_CLOSED) != 0u;
+	const FTTStep Head = TT_TileStep(Tile, TTList[Base + R.x]);
+	const FTTStep Tail = TT_TileStep(Tile, TTList[Base + R.x + R.y - 1u]);
+	uint Q = 0u;
+	float4 Cross = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	if (!bClosed)
+	{
+		const FTTStepOpt Prior = TT_Prev(Head, false);
+		float2 P = TT_Local(Head.From);
+		if (Prior.Ok)
+		{
+			P = TT_CrossAt(Prior.Step, Head);
+			R.z |= TT_SF_CROSS_START;
+			Cross.x = P.x;
+			Cross.y = P.y;
+		}
+		TTQ[QBase + Q] = P;
+		Q++;
+	}
+	for (uint K = 0u; (K < R.y) && TT_Go(); K++)
+	{
+		TTQ[QBase + Q] = TT_StepMiddle(TT_TileStep(Tile, TTList[Base + R.x + K]));
+		Q++;
+	}
+	if (!bClosed)
+	{
+		const FTTStepOpt Later = TT_Next(Tail, false);
+		float2 P = TT_Local(Tail.To);
+		if (Later.Ok)
+		{
+			P = TT_CrossAt(Tail, Later.Step);
+			R.z |= TT_SF_CROSS_END;
+			Cross.z = P.x;
+			Cross.w = P.y;
+		}
+		TTQ[QBase + Q] = P;
+		Q++;
+	}
+	TTStretch[Base + S] = R;
+	TTStretchB[Base + S] = uint4(Q, S, 0u, 0u);
+	TTCross[Base + S] = Cross;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 10. Groups (VectorizeTerraceTile's 5), a thread a tile: the tile's stretches that meet, joined in the CPU's order so that each group's
+// root is the CPU's.
+// ---------------------------------------------------------------------------------------------------------------------
+int TT_Root(uint Base, int I)
+{
+	while ((TTParent[Base + uint(I)] != I) && TT_Go())
+	{
+		TTParent[Base + uint(I)] = TTParent[Base + uint(TTParent[Base + uint(I)])];
+		I = TTParent[Base + uint(I)];
+	}
+	return I;
+}
+
+// Wave 6 X6: a group a tile (one thread), as Square.
+TT_ENTRY(TTGroupsCS, 1)
+{
+	const uint Tile = Gid.x;
+	if (Tile >= TTNumTiles) return;
+	const uint Base = Tile * TTCapSteps;
+	const uint N = TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES];
+	TT_SqRegion(Tile, false, TT_GEN_GROUPS);
+	for (uint L = 0u; (L < N) && TT_Go(); L++) TTParent[Base + L] = int(L);
+	for (uint L = 0u; (L < N) && TT_Go(); L++)
+	{
+		const uint4 R = TTStretch[Base + L];
+		if ((R.z & TT_SF_CLOSED) != 0u) continue;
+		const uint QBase = 4u * Base + R.w;
+		const uint Q = TTStretchB[Base + L].x;
+		for (int Which = 0; Which < 2; Which++)
+		{
+			const float2 End = Which == 0 ? TTQ[QBase] : TTQ[QBase + Q - 1u];
+			const uint Other = TT_HashFind(End, true, L);
+			if (Other == TT_INVALID) continue;
+			const int Into = TT_Root(Base, int(Other));
+			TTParent[Base + uint(TT_Root(Base, int(L)))] = Into;
+		}
+	}
+	for (uint L = 0u; (L < N) && TT_Go(); L++)
+	{
+		uint4 B = TTStretchB[Base + L];
+		B.y = uint(TT_Root(Base, int(L)));
+		TTStretchB[Base + L] = B;
+	}
+	if (TTSqFail != 0u) TT_Flag(Tile, TTSqFail);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 11. Each stretch split and refined, its runs' lines (FitStretches' 4). Wave 6 X6: a group a stretch (TT_FIT_LANES lanes; the tile's
+// stretches shared out over TT_FIT_GROUPS groups, each taking one after another), every fit as a thread did it (TT_FitRange, its points in
+// order: the same floats, so the same decisions as before):
+//  - the greedy split's next run end among candidates tried a batch at a time, a lane each (8, 16, 32, then 64 at once), the least that stops
+//    the run (past the stretch's end, or its fit past Tolerance) found from every lane's answer;
+//  - Refine's boundaries one after another as the CPU's, a boundary's seven places' two fits a lane each, lane 0 taking the best in the CPU's
+//    order; the runs' lines a lane a run; the loop's start and the crossing's rule by lane 0.
+// The loops round a barrier go a fixed number of rounds at the most (the stretch's points, 8 passes), the same in every lane; the fits count
+// against the work cap (FitWorkCapOf).
+// ---------------------------------------------------------------------------------------------------------------------
+#define TT_FIT_LANES 64
+#define TT_FIT_GROUPS 64
+#define TT_FIT_NONE 0x7FFFFFFF
+
+void TT_UseStretch(uint Tile, uint S)
+{
+	const uint Base = Tile * TTCapSteps;
+	const uint4 R = TTStretch[Base + S];
+	const uint4 B = TTStretchB[Base + S];
+	TTFitQ = true;
+	TTFitBase = 4u * Base + R.w;
+	TTFitCount = int(B.x);
+	TTFitClosed = (R.z & TT_SF_CLOSED) != 0u;
+	TTNumRuns = int(B.z);
+}
+
+TT_GROUPSHARED int TTFsStart;
+TT_GROUPSHARED int TTFsNext;
+TT_GROUPSHARED int TTFsRuns;
+TT_GROUPSHARED int TTFsMoved;
+TT_GROUPSHARED int TTFsStop[2 * TT_FIT_LANES];
+TT_GROUPSHARED float TTFsCost[TT_FIT_LANES];
+// Refine's marks: a run's start moved last pass (Prev) and this pass (Cur), a bit a run.
+#define TT_FIT_MARKS 4096
+TT_GROUPSHARED uint TTFsMovedPrev[TT_FIT_MARKS / 32];
+TT_GROUPSHARED uint TTFsMovedCur[TT_FIT_MARKS / 32];
+
+bool TT_FsMark(bool bCur, int B)
+{
+	const uint Word = bCur ? TTFsMovedCur[uint(B) >> 5] : TTFsMovedPrev[uint(B) >> 5];
+	return ((Word >> (uint(B) & 31u)) & 1u) != 0u;
+}
+
+// A loop's start: where it turns most (FitStretches' 4), as a thread did it.
+int TT_LoopStart()
+{
+	const int N = TTFitCount;
+	float Sharpest = -1.0f;
+	int Start = 0;
+	const int Reach = min(3, max(N / 4, 1));
+	for (int I = 0; (I < N) && TT_Go(); I++)
+	{
+		const float2 In = TT_SafeNormal(TT_At(I) - TT_At(I - Reach));
+		const float2 Out = TT_SafeNormal(TT_At(I + Reach) - TT_At(I));
+		const float Turn = 1.0f - TT_Dot(In, Out);
+		if (Turn <= Sharpest + TT_EPS_TURN) continue;
+		Sharpest = Turn;
+		Start = I;
+	}
+	return Start;
+}
+
+// One stretch, the group's lanes together.
+void TT_FitStretch(uint Tile, uint S, uint Lane)
+{
+	TT_UseStretch(Tile, S);
+	const uint Base = Tile * TTCapSteps;
+	const uint4 R = TTStretch[Base + S];
+	const int N = TTFitCount;
+	if (Lane == 0u)
+	{
+		TTFsStart = TTFitClosed ? TT_LoopStart() : 0;
+		TTFsNext = TTFsStart;
+		TTFsRuns = 0;
+	}
+	TT_DEVICE_SYNC();
+	const int Start = TTFsStart;
+	const int End = Start + N;
+	// The split (CSCityTerrace_Split), a run a round: every run takes a point at least.
+	for (int Round = 0; Round <= N; Round++)
+	{
+		const int I = TTFsNext;
+		if (I >= End) break;
+		const int J0 = min(I + 2, End);
+		int Found = TT_FIT_NONE;
+		int Offset = 0;
+		int Width = 8;
+		for (int Batch = 0; Batch <= N / 8 + 1; Batch++)
+		{
+			const int J = J0 + Offset + int(Lane);
+			int Stop = TT_FIT_NONE;
+			if (int(Lane) < Width)
+			{
+				if (J >= End) Stop = J;
+				else if (TT_FitRange(I, J + 1).Worst > TTTolerance + TT_TIE) Stop = J;
+			}
+			TTFsStop[(Batch & 1) * TT_FIT_LANES + Lane] = Stop;
+			TT_GROUP_SYNC();
+			for (int K = 0; K < Width; K++) Found = min(Found, TTFsStop[(Batch & 1) * TT_FIT_LANES + K]);
+			if (Found != TT_FIT_NONE) break;
+			Offset += Width;
+			Width = min(Width * 2, TT_FIT_LANES);
+		}
+		if (Lane == 0u)
+		{
+			// A single point left over goes with this run.
+			int J = min(Found, End);
+			if (End - J == 1) J = End;
+			TTRun[TTFitBase + uint(TTFsRuns)] = I;
+			TTFsRuns++;
+			TTFsNext = J;
+		}
+		TT_DEVICE_SYNC();
+	}
+	if (Lane == 0u)
+	{
+		TTNumRuns = TTFsRuns;
+		if (TTFitClosed && TTNumRuns < 3)
+		{
+			TTNumRuns = 4;
+			for (int Q = 0; Q < 4; Q++) TTRun[TTFitBase + uint(Q)] = Start + Q * TTFitCount / 4;
+		}
+		// A stretch ending at a crossing whose end the split put in with the run before it though off that run's line: a run of its own.
+		if (!TTFitClosed && (R.z & TT_SF_CROSS_END) != 0u && TTNumRuns > 0 && TTFitCount - TT_RunStart(TTNumRuns - 1) >= 4)
+		{
+			const FTTFit Before = TT_FitRange(TT_RunStart(TTNumRuns - 1), N - 1);
+			if (abs(TT_Cross(Before.Line.Dir, TT_At(N - 1) - Before.Line.Point)) > TTTolerance + TT_TIE)
+			{
+				TTRun[TTFitBase + uint(TTNumRuns)] = N - 2;
+				TTNumRuns++;
+			}
+		}
+		TTFsRuns = TTNumRuns;
+	}
+	TT_DEVICE_SYNC();
+	TTNumRuns = TTFsRuns;
+	// Refine (CSCityTerrace_Refine): a boundary's places D = -3 .. 3, lane 2 (D + 3) its run before, the next its run after. After the first
+	// pass a boundary is looked at again only where a start it reads moved since it was last looked at (it would come out the same): its own,
+	// one looked at after it last pass, one before it this pass (with up to TT_FIT_MARKS runs; more, every boundary every pass).
+	const int K = TTNumRuns;
+	for (uint W = Lane; W < uint(TT_FIT_MARKS / 32); W += uint(TT_FIT_LANES))
+	{
+		TTFsMovedPrev[W] = 0u;
+		TTFsMovedCur[W] = 0u;
+	}
+	TT_GROUP_SYNC();
+	for (int Pass = 0; Pass < 8 && K >= 2; Pass++)
+	{
+		if (Lane == 0u) TTFsMoved = 0;
+		for (int B = TTFitClosed ? 0 : 1; B < K; B++)
+		{
+			if (Pass > 0 && K <= TT_FIT_MARKS)
+			{
+				bool bLook = TT_FsMark(false, B);
+				if (B + 1 < K) bLook = bLook || TT_FsMark(false, B + 1);
+				else if (TTFitClosed) bLook = bLook || TT_FsMark(true, 0);
+				if (B >= 1) bLook = bLook || TT_FsMark(true, B - 1);
+				else if (TTFitClosed) bLook = bLook || TT_FsMark(false, K - 1);
+				if (!bLook) continue;
+			}
+			const int BeforeStart = B == 0 ? TT_RunStart(K - 1) - TTFitCount : TT_RunStart(B - 1);
+			const int AfterEnd = TT_RunEnd(B);
+			const int Here = TT_RunStart(B);
+			if (Lane < 14u)
+			{
+				const int D = int(Lane / 2u) - 3;
+				const int At = Here + D;
+				float Cost = 0.0f;
+				if (D == 0 || !(At - BeforeStart < 2 || AfterEnd - At < 2)) Cost = (Lane & 1u) == 0u ? TT_FitRange(BeforeStart, At).Squares : TT_FitRange(At, AfterEnd).Squares;
+				TTFsCost[Lane] = Cost;
+			}
+			TT_GROUP_SYNC();
+			if (Lane == 0u)
+			{
+				float Best = TTFsCost[6] + TTFsCost[7];
+				int BestAt = Here;
+				for (int D = -3; D <= 3; D++)
+				{
+					const int At = Here + D;
+					if (D == 0 || At - BeforeStart < 2 || AfterEnd - At < 2) continue;
+					const float Cost = TTFsCost[2 * (D + 3)] + TTFsCost[2 * (D + 3) + 1];
+					if (Cost >= Best - (TT_EPS_COST + TT_EPS_COST_REL * Best)) continue;
+					Best = Cost;
+					BestAt = At;
+				}
+				if (BestAt != Here)
+				{
+					TTRun[TTFitBase + uint(B)] = BestAt;
+					TTFsMoved = 1;
+					if (B < TT_FIT_MARKS) TTFsMovedCur[uint(B) >> 5] |= 1u << (uint(B) & 31u);
+				}
+			}
+			TT_DEVICE_SYNC();
+		}
+		const bool bMoved = TTFsMoved != 0;
+		TT_GROUP_SYNC();
+		if (!bMoved) break;
+		for (uint W = Lane; W < uint(TT_FIT_MARKS / 32); W += uint(TT_FIT_LANES))
+		{
+			TTFsMovedPrev[W] = TTFsMovedCur[W];
+			TTFsMovedCur[W] = 0u;
+		}
+		TT_GROUP_SYNC();
+	}
+	// The runs' lines, a lane a run.
+	for (int Run = int(Lane); (Run < TTNumRuns) && TT_Go(); Run += TT_FIT_LANES) TT_SetLine(Run, TT_FitRange(TT_RunStart(Run), TT_RunEnd(Run)).Line);
+	if (Lane == 0u)
+	{
+		uint4 BB = TTStretchB[Base + S];
+		BB.z = uint(TTNumRuns);
+		TTStretchB[Base + S] = BB;
+	}
+}
+
+TT_ENTRY(TTFitSplitCS, TT_FIT_LANES)
+{
+	const uint Tile = Gid.y;
+	const uint Lane = GTid.x;
+	if (Tile >= TTNumTiles) return;
+	const uint Count = TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES];
+	for (uint S = Gid.x; S < Count; S += uint(TT_FIT_GROUPS))
+	{
+		TT_FitStretch(Tile, S, Lane);
+		TT_DEVICE_SYNC();
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 12. Each group's main direction (FitStretches' 5), a thread a group (its root stretch), over its stretches in their order.
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTMainDirCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint S = Gid.x * uint(TT_THREADS) + GTid.x;
+	const uint N = Tile < TTNumTiles ? TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES] : 0u;
+	if (Tile >= TTNumTiles || S >= N) return;
+	const uint Base = Tile * TTCapSteps;
+	if (TTStretchB[Base + S].y != S) return;
+	TTMain[Base + S] = TT_MainDirection(Base, N, S, 4u * Base);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 13. Each stretch's lines snapped and merged, its corners, its short edges gone (FitStretches' 5 to 7), and a small piece its fit left
+// with under three edges given its cells' own corners (VectorizeTerraceTile's 6), a thread a stretch: its points as a chain of the tile's
+// squaring, in the pool where its Q lies in TTQ (room for its Q and one more).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_STATIC uint TTOutAt;
+TT_STATIC uint TTOutNum;
+
+void TT_OutPoint(float2 P)
+{
+	TTPool[TTOutAt + TTOutNum] = P;
+	TTOutNum++;
+}
+
+void TT_OutRemove(uint At)
+{
+	for (uint I = At; (I + 1u < TTOutNum) && TT_Go(); I++) TTPool[TTOutAt + I] = TTPool[TTOutAt + I + 1u];
+	TTOutNum--;
+}
+
+float2 TT_OutGet(uint I)
+{
+	return TTPool[TTOutAt + I];
+}
+
+TT_ENTRY(TTFitFinishCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint S = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Tile >= TTNumTiles || S >= TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES]) return;
+	TT_SetTile(Tile);
+	TT_UseStretch(Tile, S);
+	const uint Base = Tile * TTCapSteps;
+	const uint4 R = TTStretch[Base + S];
+	const uint Group = TTStretchB[Base + S].y;
+	const float Main = TTMain[Base + Group];
+	for (int Run = 0; (Run < TTNumRuns) && TT_Go(); Run++) TT_SetLine(Run, TT_Snap(TT_GetLine(Run), Main));
+	// Neighbours nearly in line whose points fit one line become one; a loop keeps three.
+	for (int Guard = 0; Guard < 4096; Guard++)
+	{
+		bool bMerged = false;
+		const int K = TTNumRuns;
+		if (K < (TTFitClosed ? 4 : 2)) break;
+		for (int Run = 0; (Run < (TTFitClosed ? K : K - 1) && !bMerged) && TT_Go(); Run++)
+		{
+			const int Next = (Run + 1) % K;
+			if (TT_AngleBetween(TT_AngleOf(TT_GetLine(Run).Dir), TT_AngleOf(TT_GetLine(Next).Dir), 180.0f) > TTMergeDegrees) continue;
+			const int From = TT_RunStart(Run);
+			const int To = Next == 0 ? TT_RunEnd(0) + TTFitCount : TT_RunEnd(Next);
+			const FTTFit Joined = TT_FitRange(From, To);
+			if (Joined.Worst > TTTolerance + TT_TIE) continue;
+			const FTTLine Line = TT_Snap(Joined.Line, Main);
+			if (Next == 0)
+			{
+				TTRun[TTFitBase] = From - TTFitCount;
+				TT_SetLine(0, Line);
+				TT_RemoveRun(Run);
+			}
+			else
+			{
+				TT_SetLine(Run, Line);
+				TT_RemoveRun(Next);
+			}
+			bMerged = true;
+		}
+		if (!bMerged) break;
+	}
+	// Corners where neighbouring lines meet; an open stretch's lines at its crossings moved to go through them, their directions kept.
+	const int K = TTNumRuns;
+	uint Ends = 0u;
+	if (!TTFitClosed && K > 1)
+	{
+		if ((R.z & TT_SF_CROSS_START) != 0u) Ends |= 1u;
+		if ((R.z & TT_SF_CROSS_END) != 0u) Ends |= 2u;
+	}
+	if ((Ends & 1u) != 0u) TT_SetLine(0, TT_MakeLine(TT_At(0), TT_GetLine(0).Dir));
+	if ((Ends & 2u) != 0u) TT_SetLine(K - 1, TT_MakeLine(TT_At(TTFitCount - 1), TT_GetLine(K - 1).Dir));
+	TT_SqRegion(Tile, false, TT_GEN_GROUPS);
+	TTOutAt = TTSqPool + R.w;
+	TTOutNum = 0u;
+	if (TTFitClosed)
+	{
+		for (int Run = 0; (Run < K) && TT_Go(); Run++) TT_OutPoint(TT_CornerOf(TT_GetLine((Run + K - 1) % K), TT_GetLine(Run), TT_SplitPoint(Run)));
+		// The short edge's line goes: its neighbours meet instead (Lines and the points stay one for one).
+		for (int Guard = 0; Guard < 4096 && TTOutNum > 3u; Guard++)
+		{
+			bool bDropped = false;
+			for (uint P = 0u; (P < TTOutNum) && TT_Go(); P++)
+			{
+				const uint Next = (P + 1u) % TTOutNum;
+				if (TT_Dist(TT_OutGet(P), TT_OutGet(Next)) >= TTMinEdge - TT_TIE) continue;
+				const uint Count = TTOutNum;
+				const float2 Corner = TT_CornerOf(TT_GetLine(int((P + Count - 1u) % Count)), TT_GetLine(int(Next)), (TT_OutGet(P) + TT_OutGet(Next)) * 0.5f);
+				if (Next == 0u)
+				{
+					TTPool[TTOutAt] = Corner;
+					TT_OutRemove(P);
+				}
+				else
+				{
+					TTPool[TTOutAt + P] = Corner;
+					TT_OutRemove(Next);
+				}
+				TT_RemoveRun(int(P));
+				bDropped = true;
+				break;
+			}
+			if (!bDropped) break;
+		}
+	}
+	else
+	{
+		TT_OutPoint(TT_At(0));
+		for (int Run = 1; (Run < K) && TT_Go(); Run++) TT_OutPoint(TT_CornerOf(TT_GetLine(Run - 1), TT_GetLine(Run), TT_SplitPoint(Run)));
+		TT_OutPoint(TT_At(TTFitCount - 1));
+		// The ends stay; a short edge to an end at a crossing stays, on the line moved through it.
+		for (uint P = 1u; (P + 1u < TTOutNum) && TT_Go();)
+		{
+			const bool bShortAfter = TT_Dist(TT_OutGet(P), TT_OutGet(P + 1u)) < TTMinEdge - TT_TIE && !(P + 2u == TTOutNum && (Ends & 2u) != 0u);
+			const bool bShortBefore = TT_Dist(TT_OutGet(P - 1u), TT_OutGet(P)) < TTMinEdge - TT_TIE && !(P == 1u && (Ends & 1u) != 0u);
+			if (bShortAfter || bShortBefore) TT_OutRemove(P);
+			else P++;
+		}
+	}
+	// A piece 3 cells across or less turning half round or more that its fit left with under three edges: its cells' own corners.
+	if (!TTFitClosed && TTOutNum <= 3u)
+	{
+		float4 Box = TT_NoBox();
+		int Turns = 0;
+		int2 Way = int2(0, 0);
+		for (uint I = 0u; (I < R.y) && TT_Go(); I++)
+		{
+			const FTTStep Step = TT_TileStep(Tile, TTList[Base + R.x + I]);
+			Box = TT_BoxAdd(Box, TT_Local(Step.From));
+			Box = TT_BoxAdd(Box, TT_Local(Step.To));
+			const int2 Then = Step.To - Step.From;
+			if (I > 0u)
+			{
+				const int Turn = Way.x * Then.y - Way.y * Then.x;
+				Turns += Turn > 0 ? 1 : (Turn < 0 ? -1 : 0);
+			}
+			Way = Then;
+		}
+		if (abs(Turns) >= 2 && max(Box.z - Box.x, Box.w - Box.y) <= 3.0f)
+		{
+			TTOutNum = 0u;
+			TT_OutPoint(TT_At(0));
+			for (uint I = 1u; (I < R.y) && TT_Go(); I++)
+			{
+				const FTTStep Before = TT_TileStep(Tile, TTList[Base + R.x + I - 1u]);
+				const FTTStep Step = TT_TileStep(Tile, TTList[Base + R.x + I]);
+				const int2 A = Before.To - Before.From;
+				const int2 B = Step.To - Step.From;
+				if (A.x != B.x || A.y != B.y) TT_OutPoint(TT_Local(Step.From));
+			}
+			TT_OutPoint(TT_At(TTFitCount - 1));
+		}
+	}
+	const FTTStep Head = TT_TileStep(Tile, TTList[Base + R.x]);
+	TTChain[TTSqChains + S] = uint4(TTOutAt, TTOutNum, uint(TTFitCount) + 1u, TTFitClosed ? TT_CF_CLOSED : 0u);
+	TTChainLR[TTSqChains + S] = int4(Head.Left, Head.Right, int(Group), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 14. Other tiles' sides in the way of a tile's cuts (VectorizeTerraceTile's 7), a thread a cell of its window: those of the cells within
+// Margin of its cells that are not its own; then (a thread a stretch) those within GoingOn of one of its crossings taken out again, its own
+// outline going on (InterlockedAnd: the order never shows).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTObstacleCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint W = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Tile >= TTNumTiles || W >= TT_WindowCells()) return;
+	TT_SetTile(Tile);
+	const int2 C = int2(TTCtxWinMin.x + int(W) % TTViewSize, TTCtxWinMin.y + int(W) / TTViewSize);
+	uint Sides = 0u;
+	const bool bRound = C.x >= TTCtxOrigin.x - TTMargin && C.y >= TTCtxOrigin.y - TTMargin && C.x < TTCtxOrigin.x + TTS + TTMargin && C.y < TTCtxOrigin.y + TTS + TTMargin;
+	if (bRound && !TT_Mine(C))
+	{
+		for (uint K = 0u; K < 4u; K++) if (TT_SideStep(C, K).Ok) Sides |= 1u << K;
+	}
+	TTAux[Tile * TT_WindowCells() + W] = Sides * TT_AUX_SIDES;
+}
+
+TT_ENTRY(TTObstacleClearCS, TT_THREADS)
+{
+	const uint Tile = Gid.y;
+	const uint S = Gid.x * uint(TT_THREADS) + GTid.x;
+	if (Tile >= TTNumTiles || S >= TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES]) return;
+	TT_SetTile(Tile);
+	const uint Base = Tile * TTCapSteps;
+	const uint Flags = TTStretch[Base + S].z;
+	const float4 X = TTCross[Base + S];
+	for (int Which = 0; Which < 2; Which++)
+	{
+		if ((Flags & (Which == 0 ? TT_SF_CROSS_START : TT_SF_CROSS_END)) == 0u) continue;
+		const float2 P = Which == 0 ? float2(X.x, X.y) : float2(X.z, X.w);
+		const int CX = int(floor(P.x));
+		const int CY = int(floor(P.y));
+		for (int Y = CY - 3; Y <= CY + 3; Y++)
+		{
+			for (int XX = CX - 3; XX <= CX + 3; XX++)
+			{
+				const int W = TT_WindowIndex(int2(XX + TTCtxOrigin.x, Y + TTCtxOrigin.y));
+				if (W < 0) continue;
+				const float FX = float(XX);
+				const float FY = float(Y);
+				uint Clear = 0u;
+				if (TT_DistSq(float2(FX + 1.0f, FY + 0.5f), P) <= TT_GOING_ON * TT_GOING_ON) Clear |= TT_AUX_SIDES;
+				if (TT_DistSq(float2(FX, FY + 0.5f), P) <= TT_GOING_ON * TT_GOING_ON) Clear |= TT_AUX_SIDES << 1;
+				if (TT_DistSq(float2(FX + 0.5f, FY + 1.0f), P) <= TT_GOING_ON * TT_GOING_ON) Clear |= TT_AUX_SIDES << 2;
+				if (TT_DistSq(float2(FX + 0.5f, FY), P) <= TT_GOING_ON * TT_GOING_ON) Clear |= TT_AUX_SIDES << 3;
+				if (Clear != 0u) InterlockedAnd(TTAux[Tile * TT_WindowCells() + uint(W)], ~Clear);
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 15. Each tile's own corners and junctions squared (SquareStretches: FTerraceSquarer::Run against the sides in TTAux, its border and its
+// contacts kept), a thread a tile, in the order the CPU runs them: then its chains left, in order. Wave 6 X6: a group a tile (one thread:
+// the tiles' threads went different ways in one wave, which took them one after another; 11-20, 9 tiles: about the sum of their rounds).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTSquareCS, 1)
+{
+	const uint Tile = Gid.x;
+	if (Tile >= TTNumTiles) return;
+	TT_SetTile(Tile);
+	TT_SqRegion(Tile, false, TT_GEN_SQUARE);
+	const uint Base = Tile * TTCapSteps;
+	const uint N = TTTileInfo[Tile * TT_INFO + TT_I_STRETCHES];
+	TTSqNum = N;
+	TTSqPoolUsed = 4u * TTCapSteps;
+	TTSqSharp = TTSharpDegrees;
+	TTSqWidth = TTSquareWidth;
+	TTSqStretches = Base;
+	TTSqNumStretches = N;
+	TTSqSharedOk = false;
+	if ((TTTileInfo[Tile * TT_INFO + TT_I_FLAGS] & TT_F_STEPS) == 0u && TTSharpDegrees > 0.0f)
+	{
+		TT_MarkShared();
+		TT_Run();
+	}
+	uint Kept = 0u;
+	uint Points = 0u;
+	for (uint C = 0u; (C < TTSqNum) && TT_Go(); C++)
+	{
+		const uint4 R = TTChain[TTSqChains + C];
+		if (R.y == 0u) continue;
+		const int4 LR = TTChainLR[TTSqChains + C];
+		TTChain[TTSqChains + Kept] = R;
+		TTChainLR[TTSqChains + Kept] = LR;
+		Kept++;
+		Points += R.y;
+	}
+	TTTileInfo[Tile * TT_INFO + TT_I_CHAINS] = Kept;
+	TTTileInfo[Tile * TT_INFO + TT_I_POINTS] = Points;
+	TTTileInfo[Tile * TT_INFO + TT_I_POOL] = TTSqPoolUsed;
+	if (TTSqFail != 0u) TT_Flag(Tile, TTSqFail);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 16. Each tile's cells moved (VectorizeTerraceTile's result), a group a tile over its window row by row: squaring's moves wherever they
+// lie, its own cells its cuts moved, and its own specks.
+// ---------------------------------------------------------------------------------------------------------------------
+#define TT_NOT_MOVED 65536
+
+int TT_MovedAt(uint Tile, uint W)
+{
+	const int2 C = int2(TTCtxWinMin.x + int(W) % TTViewSize, TTCtxWinMin.y + int(W) / TTViewSize);
+	const uint Aux = TTAux[Tile * TT_WindowCells() + W];
+	if ((Aux & TT_AUX_MOVED) != 0u) return TT_Level16(Aux);
+	if (!TT_Mine(C)) return TT_NOT_MOVED;
+	const uint M = TTMark[Tile * TT_WindowCells() + W];
+	if (M != 0u) return TT_Level16(M);
+	const int V = TT_Level0(C);
+	return V != TT_Painted(C) ? V : TT_NOT_MOVED;
+}
+
+// Wave 6 X6 tuning: a lane's cells moved between its two loops, a bit a cell.
+#define TT_MOVED_MASK_CELLS 2048u
+TT_STATIC uint TTMovedMasks[TT_MOVED_MASK_CELLS / 32u];
+
+TT_ENTRY(TTMovedCS, TT_GROUP)
+{
+	const uint Tile = Gid.x;
+	const uint Lane = GTid.x;
+	if (Tile >= TTNumTiles) return;
+	TT_SetTile(Tile);
+	const uint2 Chunk = TT_Chunk(Lane, TT_WindowCells());
+	// Wave 6 X6 tuning: which of a lane's cells moved, a bit a cell for the second loop, which works out the level of those alone (a chunk up
+	// to TT_MOVED_MASK_CELLS cells; past that every cell again).
+	const bool bKeep = Chunk.y <= TT_MOVED_MASK_CELLS;
+	uint Mine = 0u;
+	for (uint W = Chunk.x; (W < Chunk.x + Chunk.y) && TT_Go(); W++)
+	{
+		const bool bMoved = TT_MovedAt(Tile, W) != TT_NOT_MOVED;
+		if (bKeep)
+		{
+			const uint At = W - Chunk.x;
+			if ((At & 31u) == 0u) TTMovedMasks[At >> 5] = 0u;
+			if (bMoved) TTMovedMasks[At >> 5] |= 1u << (At & 31u);
+		}
+		if (bMoved) Mine++;
+	}
+	const uint2 Scan = TT_GroupScan(Lane, Mine);
+	uint At = Scan.x;
+	for (uint W = Chunk.x; (W < Chunk.x + Chunk.y) && TT_Go(); W++)
+	{
+		if (bKeep && ((TTMovedMasks[(W - Chunk.x) >> 5] >> ((W - Chunk.x) & 31u)) & 1u) == 0u) continue;
+		const int Level = TT_MovedAt(Tile, W);
+		if (Level == TT_NOT_MOVED) continue;
+		TTMoved[Tile * TT_WindowCells() + At] = uint2(W, uint(Level) & 0xFFFFu);
+		At++;
+	}
+	if (Lane == 0u) TTTileInfo[Tile * TT_INFO + TT_I_MOVED] = Scan.y;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 17. What is read back (a thread): where each tile's record starts, the words in all, what ran out of room. Then each tile's record (a
+// group a tile): its chains (left, right, closed, group, points' count, the points), then its cells moved (x, y, level).
+// ---------------------------------------------------------------------------------------------------------------------
+TT_ENTRY(TTOutScanCS, 1)
+{
+	if (DTid.x != 0u) return;
+	uint At = TT_OUT_HEAD + TT_OUT_TILE * TTNumTiles;
+	uint Flags = 0u;
+	for (uint T = 0u; (T < TTNumTiles) && TT_Go(); T++)
+	{
+		TTTileInfo[T * TT_INFO + TT_I_OUT] = At;
+		At += 5u * TTTileInfo[T * TT_INFO + TT_I_CHAINS] + 2u * TTTileInfo[T * TT_INFO + TT_I_POINTS] + 3u * TTTileInfo[T * TT_INFO + TT_I_MOVED];
+		Flags |= TTTileInfo[T * TT_INFO + TT_I_FLAGS];
+	}
+	// Read after its own loop, which may have gone past the work cap too.
+	Flags |= TTCounters[TT_C_FLAGS];
+	if (At > TTCapOut) Flags |= TT_F_OUT;
+	TTCounters[TT_C_OUT_WORDS] = At;
+	TTOut[0] = Flags;
+	TTOut[1] = TTCounters[TT_C_NEED_STEPS];
+	TTOut[2] = At;
+	TTOut[3] = TTNumTiles;
+}
+
+TT_ENTRY(TTOutWriteCS, TT_GROUP)
+{
+	const uint Tile = Gid.x;
+	const uint Lane = GTid.x;
+	if (Tile >= TTNumTiles || TTCounters[TT_C_OUT_WORDS] > TTCapOut) return;
+	TT_SetTile(Tile);
+	TT_SqRegion(Tile, false, TT_GEN_SQUARE);
+	const uint NumChains = TTTileInfo[Tile * TT_INFO + TT_I_CHAINS];
+	const uint NumMoved = TTTileInfo[Tile * TT_INFO + TT_I_MOVED];
+	const uint At = TTTileInfo[Tile * TT_INFO + TT_I_OUT];
+	const uint MovedAt = At + 5u * NumChains + 2u * TTTileInfo[Tile * TT_INFO + TT_I_POINTS];
+	if (Lane == 0u)
+	{
+		TTOut[TT_OUT_HEAD + TT_OUT_TILE * Tile] = NumChains;
+		TTOut[TT_OUT_HEAD + TT_OUT_TILE * Tile + 1u] = NumMoved;
+		TTOut[TT_OUT_HEAD + TT_OUT_TILE * Tile + 2u] = At;
+		TTOut[TT_OUT_HEAD + TT_OUT_TILE * Tile + 3u] = MovedAt;
+	}
+	const uint2 Chunk = TT_Chunk(Lane, NumChains);
+	uint Words = 0u;
+	for (uint C = Chunk.x; (C < Chunk.x + Chunk.y) && TT_GoOut(); C++) Words += 5u + 2u * TTChain[TTSqChains + C].y;
+	const uint2 Scan = TT_GroupScan(Lane, Words);
+	uint Word = At + Scan.x;
+	for (uint C = Chunk.x; (C < Chunk.x + Chunk.y) && TT_GoOut(); C++)
+	{
+		const uint4 R = TTChain[TTSqChains + C];
+		const int4 LR = TTChainLR[TTSqChains + C];
+		TTOut[Word] = uint(LR.x);
+		TTOut[Word + 1u] = uint(LR.y);
+		TTOut[Word + 2u] = R.w & TT_CF_CLOSED;
+		TTOut[Word + 3u] = uint(LR.z);
+		TTOut[Word + 4u] = R.y;
+		Word += 5u;
+		for (uint I = 0u; (I < R.y) && TT_GoOut(); I++)
+		{
+			const float2 P = TTPool[R.x + I];
+			TTOut[Word] = asuint(P.x);
+			TTOut[Word + 1u] = asuint(P.y);
+			Word += 2u;
+		}
+	}
+	for (uint I = Lane; (I < NumMoved) && TT_GoOut(); I += uint(TT_GROUP))
+	{
+		const uint2 M = TTMoved[Tile * TT_WindowCells() + I];
+		const uint W = M.x;
+		TTOut[MovedAt + 3u * I] = uint(TTCtxWinMin.x + int(W) % TTViewSize);
+		TTOut[MovedAt + 3u * I + 1u] = uint(TTCtxWinMin.y + int(W) / TTViewSize);
+		TTOut[MovedAt + 3u * I + 2u] = uint(TT_Level16(M.y));
+	}
+}

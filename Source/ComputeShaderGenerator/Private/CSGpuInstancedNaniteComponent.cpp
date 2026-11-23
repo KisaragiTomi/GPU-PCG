@@ -8,20 +8,25 @@
 #include "Engine/World.h"                 // FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates
 #include "GlobalShader.h"
 #include "GPUSceneWriter.h"
+#include "HAL/CriticalSection.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/LowLevelMemTracker.h"
 #include "InstanceDataSceneProxy.h"
 #include "InstancedStaticMeshSceneProxyDesc.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/ScopeLock.h"
 #include "NaniteSceneProxy.h"
 #include "PrimitiveSceneDesc.h"
 #include "PrimitiveSceneProxy.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 #include "ProfilingDebugging/RealtimeGPUProfiler.h" // DECLARE_GPU_STAT_NAMED
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RenderUtils.h"                  // UseGPUScene
 #include "SceneInterface.h"
 #include "ShaderParameterStruct.h"
+#include "UObject/UObjectIterator.h"      // TObjectIterator: the SkipUnchangedWrites callback re-decides every stand-in's tick
 
 DEFINE_LOG_CATEGORY_STATIC(LogCSGpuInstancedNanite, Log, All);
 
@@ -29,15 +34,30 @@ DEFINE_LOG_CATEGORY_STATIC(LogCSGpuInstancedNanite, Log, All);
 DECLARE_GPU_STAT_NAMED(CSGpuInstancedNaniteWrite, TEXT("CSGpuInstanced NaniteWrite"));
 
 // 承诺了"改了就通知"的 GPU 源（FCSGpuInstanceSourceGPU::bNotifiesChanges）要不要真的跳过没变的帧。
-// 0 = 不信那份承诺，照旧每帧重写 —— 对照用的基线开关（InstanceCullingOptimization.md §9.3），也是怀疑某个生产者漏通知时的排查手段：
+// 0 = 不信那份承诺，照旧每帧重写 —— 对照用的基线开关（CSGpuInstancedMeshComponent.h），也是怀疑某个生产者漏通知时的排查手段：
 // 设成 0 画面就对了，说明它有一条改 buffer 的路径没通知。
+// Changing it re-decides every stand-in's tick at once (C6: a GPU-fed stand-in ticks only while this is 0 or its source does not notify).
 static TAutoConsoleVariable<int32> CVarCSGpuInstancedNaniteSkipUnchangedWrites(
 	TEXT("r.CSGpuInstanced.Nanite.SkipUnchangedWrites"),
 	1,
 	TEXT("Nanite 路：承诺了改动通知的 GPU 实例源，数据没变的帧不重写 GPU-Scene。\n")
 	TEXT(" 0: 每帧都重写（2026-10-02 以前的行为，对照 / 排查漏通知用）。\n")
 	TEXT(" 1: 只在被通知、图元动了、代理重建或距离带的视点挪动时重写（默认）。"),
+	FConsoleVariableDelegate::CreateStatic(&UCSGpuInstancedNaniteComponent::HandleSkipUnchangedWritesChanged),
 	ECVF_Default);
+
+// The before-render list and the two bindings every stand-in shares (CityEditGpu C6, CSGpuInstancedNaniteComponent.h "When the stand-in
+// runs"). One OnWorldPreSendAllEndOfFrameUpdates handler serves the stand-ins that owe something, instead of one handler per stand-in
+// called on every SendAllEndOfFrameUpdates; one MarkRenderStateDirtyEvent handler tells a stand-in its owner changed, instead of every
+// stand-in pulling every frame. Both are bound while any stand-in is registered, so none outlives this module's code.
+namespace
+{
+	FCriticalSection GCSNaniteStandInAwaitingLock;
+	TArray<TWeakObjectPtr<UCSGpuInstancedNaniteComponent>> GCSNaniteStandInAwaiting;   // guarded by the lock: render-state hooks may run off the game thread
+	int32 GCSNaniteStandInsRegistered = 0;                                              // game thread
+	FDelegateHandle GCSNaniteStandInPreEndOfFrameHandle;
+	FDelegateHandle GCSNaniteStandInOwnerDirtyHandle;
+}
 
 // -----------------------------------------------------------------------------
 // GPU-Scene 写入 pass（Shaders/Private/CSGpuInstancedNaniteWriter.usf）
@@ -230,9 +250,11 @@ UCSGpuInstancedNaniteComponent::UCSGpuInstancedNaniteComponent(const FObjectInit
 	: Super(ObjectInitializer)
 	, Stats(MakeShared<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe>())
 {
-	// GPU 源每帧重抄、渲染设置每帧从本体拉 —— 编辑器里不跑 PIE 也得转。
+	// Ticks only while it has something to do (C6, "When the stand-in runs" in the header): a GPU source rewritten every frame, a
+	// distance band following the view, a sync the owner asked for. Off when idle; UpdateTickState turns it on. When it runs it runs in
+	// the editor too, without PIE.
 	PrimaryComponentTick.bCanEverTick = true;
-	PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.bStartWithTickEnabled = false;
 	PrimaryComponentTick.bTickEvenWhenPaused = true;
 	PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
 	bTickInEditor = true;
@@ -272,9 +294,12 @@ void UCSGpuInstancedNaniteComponent::SyncFromOwner(const UCSGpuInstancedMeshComp
 	}
 
 	// 距离带：原值留给写入 pass 逐实例抖；引擎只拿带的两道最外沿当硬边（见 InstanceMinDrawDistance 的注释）。
+	// A band follows the view, so turning it on or off turns the every-frame tick on or off.
+	const bool bBandWasActive = IsDistanceBandActive();
 	BandStart = FMath::Max(Owner.InstanceStartCullDistance, 0.0f);
 	BandEnd = FMath::Max(Owner.InstanceEndCullDistance, 0.0f);
 	BandFade = FMath::Max(Owner.InstanceCullFadeDistance, 0.0f);
+	if (IsDistanceBandActive() != bBandWasActive) UpdateTickState();
 	const int32 WantedMinDraw = BandStart > 0.0f ? FMath::Max(0, FMath::RoundToInt(BandStart - BandFade)) : 0;
 	int32 WantedEndCull = BandEnd > 0.0f ? FMath::Max(1, FMath::RoundToInt(BandEnd)) : 0;
 	// 引擎只在 End > 0 时才认 Min（Nanite::FSceneProxy::GetInstanceDrawDistanceMinMax）：只有起点的组件（远处组合草）
@@ -358,6 +383,8 @@ void UCSGpuInstancedNaniteComponent::SetFeed(FCSGpuNaniteInstanceFeed&& InFeed, 
 	Feed = MoveTemp(InFeed);
 	NumGpuSceneSlots = NewSlots;
 	InstancesLocalBounds = InInstancesLocalBounds;
+	// Whether every frame needs the tick follows the feed: a GPU source that does not notify is rewritten every frame.
+	UpdateTickState();
 
 	if (bSlotsChanged)
 	{
@@ -388,10 +415,11 @@ bool UCSGpuInstancedNaniteComponent::NeedsWrite() const
 void UCSGpuInstancedNaniteComponent::IssueGpuSceneWrite()
 {
 	// 渲染状态的两个钩子都声明了必须在游戏线程跑（RequiresGameThreadEndOfFrame*），走到别的线程
-	// 只可能是引擎某条没见过的路径 —— 记下欠一次，交给下一帧的 Tick。
+	// 只可能是引擎某条没见过的路径 —— 记下欠一次。Served before the next render (the before-render list; the tick may be off).
 	if (!IsInGameThread())
 	{
 		bWritePending = true;
+		AwaitRender();
 		return;
 	}
 
@@ -401,6 +429,9 @@ void UCSGpuInstancedNaniteComponent::IssueGpuSceneWrite()
 	{
 		// 没代理但有东西要画 = 代理建在后面（批量注册 / 资产还在编译），欠着等它出现。
 		bWritePending = !Proxy && NumGpuSceneSlots > 0 && Feed.IsValid();
+		// Served before each render until the proxy is there (C6). Not while it is kept out of the scene (hidden): showing it again
+		// recreates the render state, and CreateRenderState_Concurrent owes the write anew.
+		if (bWritePending && ShouldComponentAddToScene()) AwaitRender();
 		return;
 	}
 
@@ -459,36 +490,166 @@ void UCSGpuInstancedNaniteComponent::IssueGpuSceneWrite()
 void UCSGpuInstancedNaniteComponent::OnRegister()
 {
 	Super::OnRegister();
-	if (!PreEndOfFrameUpdatesHandle.IsValid())
-	{
-		PreEndOfFrameUpdatesHandle = FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.AddUObject(this, &UCSGpuInstancedNaniteComponent::HandlePreEndOfFrameUpdates);
-	}
+
+	// The first registered stand-in binds the two shared handlers, the last one to go unbinds them (C6). Before the render state is
+	// made: CreateRenderState_Concurrent may already owe a write.
+	if (bCountedRegistered) return;
+	bCountedRegistered = true;
+	if (GCSNaniteStandInsRegistered++ > 0) return;
+	GCSNaniteStandInPreEndOfFrameHandle = FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.AddStatic(&UCSGpuInstancedNaniteComponent::ServeAwaitingRender);
+	GCSNaniteStandInOwnerDirtyHandle = UActorComponent::MarkRenderStateDirtyEvent.AddStatic(&UCSGpuInstancedNaniteComponent::HandleAnyRenderStateDirty);
 }
 
 void UCSGpuInstancedNaniteComponent::OnUnregister()
 {
-	FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.Remove(PreEndOfFrameUpdatesHandle);
-	PreEndOfFrameUpdatesHandle.Reset();
+	// Left on the before-render list if it is there (the service drops what is not registered), but no longer counted as listed:
+	// registering again owes the write anew through CreateRenderState_Concurrent and must be able to list itself, even when the
+	// old entry went with a deletion that an undo brought back. A second entry for one stand-in is harmless (served once, owes nothing).
+	bAwaitingRender = false;
+	if (bCountedRegistered)
+	{
+		bCountedRegistered = false;
+		if (--GCSNaniteStandInsRegistered == 0)
+		{
+			FWorldDelegates::OnWorldPreSendAllEndOfFrameUpdates.Remove(GCSNaniteStandInPreEndOfFrameHandle);
+			UActorComponent::MarkRenderStateDirtyEvent.Remove(GCSNaniteStandInOwnerDirtyHandle);
+			GCSNaniteStandInPreEndOfFrameHandle.Reset();
+			GCSNaniteStandInOwnerDirtyHandle.Reset();
+		}
+	}
 	Super::OnUnregister();
 }
 
-void UCSGpuInstancedNaniteComponent::HandlePreEndOfFrameUpdates(UWorld* InWorld)
+void UCSGpuInstancedNaniteComponent::ServeAwaitingRender(UWorld* InWorld)
 {
-	// 这里还在帧末更新之外（广播早于 bPostTickComponentUpdate 置位），发写入是合法的。
-	if (InWorld == GetWorld() && NeedsWrite()) IssueGpuSceneWrite();
+	// Still outside the end-of-frame update (the broadcast comes before bPostTickComponentUpdate is set): issuing writes and switching
+	// ticks on are both legal here.
+	TArray<TWeakObjectPtr<UCSGpuInstancedNaniteComponent>> Batch;
+	{
+		FScopeLock Lock(&GCSNaniteStandInAwaitingLock);
+		if (GCSNaniteStandInAwaiting.IsEmpty()) return;
+		Swap(Batch, GCSNaniteStandInAwaiting);
+	}
+
+	TArray<TWeakObjectPtr<UCSGpuInstancedNaniteComponent>> OtherWorlds;
+	for (const TWeakObjectPtr<UCSGpuInstancedNaniteComponent>& Weak : Batch)
+	{
+		UCSGpuInstancedNaniteComponent* StandIn = Weak.Get();
+		// Destroyed or collected: nothing to serve.
+		if (!StandIn) continue;
+		// Another world's (PIE beside the editor): kept for that world's broadcast.
+		if (StandIn->GetWorld() != InWorld)
+		{
+			OtherWorlds.Add(Weak);
+			continue;
+		}
+		// Off the list before serving, so that what is still owed afterwards puts it back for the next broadcast.
+		StandIn->bAwaitingRender = false;
+		StandIn->ServeBeforeRender();
+	}
+
+	if (OtherWorlds.IsEmpty()) return;
+	FScopeLock Lock(&GCSNaniteStandInAwaitingLock);
+	GCSNaniteStandInAwaiting.Append(OtherWorlds);
+}
+
+void UCSGpuInstancedNaniteComponent::ServeBeforeRender()
+{
+	// Not registered: dropped. Registering again makes the render state, which owes the write anew.
+	if (!IsRegistered()) return;
+	if (bOwnerSyncRequestedOffGameThread.exchange(false))
+	{
+		bOwnerSyncPending = true;
+		UpdateTickState();
+	}
+	// Still no proxy: IssueGpuSceneWrite puts it back on the list while it should be in the scene.
+	if (NeedsWrite()) IssueGpuSceneWrite();
+}
+
+void UCSGpuInstancedNaniteComponent::AwaitRender()
+{
+	if (bAwaitingRender.exchange(true)) return;
+	FScopeLock Lock(&GCSNaniteStandInAwaitingLock);
+	GCSNaniteStandInAwaiting.Emplace(this);
+}
+
+void UCSGpuInstancedNaniteComponent::HandleAnyRenderStateDirty(UActorComponent& Component)
+{
+	// Fires for every component that is marked dirty: a class check, then only an owner on the Nanite path matters.
+	const UCSGpuInstancedMeshComponent* Owner = Cast<UCSGpuInstancedMeshComponent>(&Component);
+	if (!Owner) return;
+	if (UCSGpuInstancedNaniteComponent* StandIn = Owner->GetNaniteComponent()) StandIn->RequestOwnerSync();
+}
+
+void UCSGpuInstancedNaniteComponent::HandleSkipUnchangedWritesChanged(IConsoleVariable* Variable)
+{
+	// Before the engine runs (the ini sets CVars) there are no components and no game thread to speak of: the owner's
+	// VisibleSourceIndex callback has the same guard.
+	if (!Variable || !GIsRunning || !IsInGameThread()) return;
+	for (TObjectIterator<UCSGpuInstancedNaniteComponent> It; It; ++It) if (IsValid(*It) && It->IsRegistered()) It->UpdateTickState();
+}
+
+void UCSGpuInstancedNaniteComponent::NotifyFeedChanged()
+{
+	bWritePending = true;
+	AwaitRender();
+	// Producers write owner settings directly before a notice-only handover (the ground cover: material, WPO distance, custom
+	// primitive data); the per-frame pull used to catch those.
+	RequestOwnerSync();
+}
+
+void UCSGpuInstancedNaniteComponent::RequestOwnerSync()
+{
+	if (!IsValid(this)) return;
+	if (!IsInGameThread())
+	{
+		bOwnerSyncRequestedOffGameThread = true;
+		AwaitRender();
+		return;
+	}
+	bOwnerSyncPending = true;
+	UpdateTickState();
+}
+
+bool UCSGpuInstancedNaniteComponent::WritesEveryFrame() const
+{
+	// A GPU source that does not notify (the old contract) is rewritten every frame: nobody knows what its producer changed in place.
+	// CPU rows and an empty feed count as notifying (NotifiesChanges is true for them).
+	return !Feed.NotifiesChanges() || (Feed.IsGpu() && CVarCSGpuInstancedNaniteSkipUnchangedWrites.GetValueOnGameThread() == 0);
+}
+
+bool UCSGpuInstancedNaniteComponent::NeedsEveryFrameTick() const
+{
+	// Nothing to write (no slots, no feed): no per-frame write either, whatever the feed's contract.
+	if (NumGpuSceneSlots == 0 || !Feed.IsValid()) return false;
+	return WritesEveryFrame() || IsDistanceBandActive();
+}
+
+void UCSGpuInstancedNaniteComponent::UpdateTickState()
+{
+	// The tick function is game-thread state. Off it, the before-render service decides again (bOwnerSyncRequestedOffGameThread).
+	if (!IsInGameThread()) return;
+	const bool bWanted = bOwnerSyncPending || NeedsEveryFrameTick();
+	if (IsComponentTickEnabled() != bWanted) SetComponentTickEnabled(bWanted);
 }
 
 void UCSGpuInstancedNaniteComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	++DebugTickCount;
+	CSV_CUSTOM_STAT(CSGpuInstanced, NaniteStandInTicks, 1, ECsvCustomStatOp::Accumulate);
 
 	// 替身的 Outer 就是本体（UCSGpuInstancedMeshComponent::UpdateNaniteComponent 建的）。
-	if (const UCSGpuInstancedMeshComponent* Owner = Cast<UCSGpuInstancedMeshComponent>(GetOuter())) SyncFromOwner(*Owner);
+	// Every tick syncs, as the per-frame pull did. An owner still marked dirty can change again this frame without being reported
+	// (MarkRenderStateDirty broadcasts only the first time before the owner's end-of-frame update): sync once more next frame.
+	const UCSGpuInstancedMeshComponent* Owner = Cast<UCSGpuInstancedMeshComponent>(GetOuter());
+	bOwnerSyncPending = Owner && Owner->IsRenderStateDirty();
+	if (Owner) SyncFromOwner(*Owner);
 
 	// 会通知的源（CPU 行、承诺了 bNotifiesChanges 的 GPU 源）平时只在变了时写 —— 变了的那一笔记在 bWritePending 上，
 	// NeedsWrite 会看到。开着距离带时带要跟相机走，视点挪过 10 cm 就重写一次。
 	// 不通知的 GPU 源（老契约）每帧都写：生产者原地改了什么没人知道。
-	const bool bEveryFrame = !Feed.NotifiesChanges() || (Feed.IsGpu() && CVarCSGpuInstancedNaniteSkipUnchangedWrites.GetValueOnGameThread() == 0);
+	const bool bEveryFrame = WritesEveryFrame();
 	bool bBandMoved = false;
 	if (!bEveryFrame && IsDistanceBandActive())
 	{
@@ -497,6 +658,9 @@ void UCSGpuInstancedNaniteComponent::TickComponent(float DeltaTime, ELevelTick T
 	}
 
 	if (bEveryFrame || NeedsWrite() || bBandMoved) IssueGpuSceneWrite();
+
+	// Idle again (nothing every frame, no sync owed): the tick goes off until the owner or the feed says otherwise.
+	UpdateTickState();
 }
 
 bool UCSGpuInstancedNaniteComponent::ResolveCullView(FVector& OutWorldLocation)
@@ -544,7 +708,7 @@ void UCSGpuInstancedNaniteComponent::CreateRenderState_Concurrent(FRegisterCompo
 	// 新代理 = 新分配的实例区间，引擎把每个槽初始化成 HIDDEN（GPUSceneDataManagement.usf 的
 	// GPUSceneSetInstancePrimitiveIdCS）。这一帧不写进去，整族就消失一帧 —— 换槽数、换网格、编辑器里
 	// 改任何属性都会走到这里。写入命令排在 AddPrimitive 之后，同一次场景更新里先分配区间再跑写入 pass。
-	// ⚠️ 帧末批量重建时这里还没有代理（见 HandlePreEndOfFrameUpdates），IssueGpuSceneWrite 只记下欠一次。
+	// ⚠️ 帧末批量重建时这里还没有代理（见 ServeAwaitingRender），IssueGpuSceneWrite 只记下欠一次。It goes on the before-render list.
 	++RenderStateSerial;
 	IssueGpuSceneWrite();
 }

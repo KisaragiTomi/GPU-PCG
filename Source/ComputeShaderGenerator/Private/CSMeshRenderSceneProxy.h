@@ -7,13 +7,11 @@
 class UCSMeshRenderComponent;
 
 /**
- * Scene proxy for UCSMeshRenderComponent: the base's external-streams mode and nothing else.
+ * Scene proxy for UCSMeshRenderComponent: the base, which borrows the bound UCSMesh's resident set
+ * and binds the vertex factory to it, plus the section split. It allocates no buffers and runs no
+ * compute.
  *
- * It allocates no buffers and runs no compute. RegisterStreams()/BuildGeometry() stay
- * pure-virtual on the base because every proxy-owning leaf still needs them; this one
- * implements them as no-ops that the adopt path never calls.
- *
- * What it does add is the section split. The base draws the whole mesh as one batch out of arg
+ * The section split: the base draws the whole mesh as one batch out of arg
  * set 0; this one submits a batch per arg set, each with its own material. Everything that makes
  * that split is decided on the game thread and frozen here — the batch list, the materials, the
  * relevance union — because the render thread may not touch a UObject and a section change is
@@ -32,9 +30,7 @@ public:
 		uint32 VisibilityMap, FMeshElementCollector& Collector) const override;
 
 protected:
-	//~ FCSGpuMeshSceneProxy interface — unused in external mode.
-	virtual void RegisterStreams() override {}
-	virtual void BuildGeometry(FRHICommandListBase& RHICmdList) override {}
+	//~ FCSGpuMeshSceneProxy interface
 	/** BatchMaterials in batch order, so BLAS segment i and card-capture batch i carry the material
 	 *  of arg set i. */
 	virtual void GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const override;

@@ -1,5 +1,18 @@
 #pragma once
 
+// -----------------------------------------------------------------------------
+// 光追与 Lumen（原 Docs/GpuMeshRayTracing.md，2026-11-12 并入此处后删除）：
+//  - 本工程 Lumen 走硬件光追（r.RayTracing=True、r.Lumen.HardwareRayTracing=1），追的是 TLAS，给 GPU mesh 写距离场没用。
+//  - BLAS 的三角数只能来自 CPU（RHI 没有 indirect BLAS build），所以跟着已有的 draw-args 回读镜像按 serial 重建，不新增回读；
+//    Index 流的 access 必须含 SRVMask。只有 BLAS 时只遮挡不反弹：代理另给包围盒六面 card + 只给 card 采集用的静态 batch，
+//    提供 Lumen surface cache。凹面（窗洞内侧、架空房底）六个方向都看不到，仍发黑（可只对这些命中开 Hit Lighting）。
+//  - 2026-11-21（CityEditGpu M1、M4）：泵先比发布 serial 与内容 serial，没变就不收集 args；只改顶点属性（颜色）的编辑
+//    只推进属性 serial，BLAS 不重建（命中着色器现读属性）。规则与计数见 CSMesh.h 开头。
+//  - 待定：BLAS 构建不计帧预算（见插件根 CityEditGpu_Plan.md 4.1）；每次回读落地整份 card 重采，百万三角地面开销未测；
+//    几何超出 card 包围盒换新代理时，新代理的 BLAS 要到帧末才建，这一帧 TLAS 里没有它。
+//  - 复跑 A/B 的坑：r.RayTracing.Visualize 是全局 CVar，逐 SceneCapture 的 show flag 隔离不了，debug 与 lumen 要分两次运行。
+// -----------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "PrimitiveSceneProxy.h"
 #include "LocalVertexFactory.h"
@@ -9,34 +22,34 @@
 
 class UPrimitiveComponent;
 class UMaterialInterface;
-class FRHIGPUBufferReadback;
 class FRayTracingGeometry;
 class FRayTracingInstanceCollector;
 class FMaterialRenderProxy;
 class FCardRepresentationData;
+struct FCSMeshResident;
 
 /**
- * Base scene proxy that draws a GPU-resident mesh directly through the render
- * pipeline: it owns an FLocalVertexFactory over GPU buffers and submits one
- * FMeshBatch per view in GetDynamicMeshElements. Vertex/index data lives only on
- * the GPU — nothing is read back to the CPU (except an explicit, opt-in save) and
- * no UDynamicMesh is involved.
+ * Base scene proxy that draws a GPU-resident mesh directly through the render pipeline: it binds an
+ * FLocalVertexFactory (or a leaf's subclass of it) over the streams of a resident set a UCSMesh owns,
+ * and submits one FMeshBatch per view in GetDynamicMeshElements. Vertex and index data live only on the
+ * GPU; nothing is read back here and no UDynamicMesh is involved.
  *
- * The buffer set is DESCRIPTOR-DRIVEN. A subclass supplies geometry by implementing
- * two hooks:
- *   RegisterStreams()  — push FCSGpuStreamDesc entries (usually AddStandardTriangleStreams())
- *                        and set VertexCapacity/IndexCapacity.
- *   BuildGeometry()    — register the base's pooled buffers into an FRDGBuilder and run
- *                        the leaf's compute passes that fill them (incl. MeshCounters).
- * The base then owns everything shared by every GPU mesh (roads, the compute-shader mesh
- * generator, ...): buffer allocation, vertex-factory binding, the draw path, teardown,
- * and the CPU readback used by save-to-StaticMesh. Adding a new buffer is one more
- * AddStream(...) in RegisterStreams(); the alloc / VF-bind / readback code is untouched.
+ * The proxy BORROWS the set and never allocates or generates anything. It takes the set at construction
+ * and holds a shared reference to it, so either teardown order is safe (the component first, or the mesh
+ * object first); when its render-thread resources are created it adopts the streams it finds there and
+ * binds the vertex factory to them, which makes a render-state recreation a rebind. A reallocation of
+ * the set (capacity, layout, release) gives the buffers a new identity, and the owning component then
+ * replaces the proxy (FCSMeshResident::AllocationGeneration); until it has, the proxy keeps drawing the
+ * buffers it adopted. The two leaves are FCSMeshRenderSceneProxy (UCSMeshRenderComponent: one batch per
+ * section) and FCSGpuInstancedMeshSceneProxy (a per-frame cull into the set's aux streams). Until
+ * 2026-11-21 the base also had a self-hosted mode, in which a leaf registered and generated buffers of
+ * its own through two pure-virtual hooks; it had no user left and is gone (review G3-01).
  *
  * Ray tracing: the base also owns a BLAS over the Position and Index streams, so hardware Lumen,
  * ray traced shadows and reflections see the mesh. It is built from the draw-args mirror the
  * resident set publishes (the only CPU copy of a GPU-decided triangle count) by an end-of-frame
- * pump, and rebuilt whenever a new readback lands. See RefreshRayTracingGeometry for the rules.
+ * pump, and rebuilt whenever a new readback lands or a geometry edit runs (not for a colour-only
+ * one: CSMesh.h, CityEditGpu M1). See RefreshRayTracingGeometry for the rules.
  *
  * Lumen surface cache: a BLAS alone only occludes. Hardware Lumen shades a ray hit by looking the
  * hit primitive up in its surface cache, and a primitive without mesh cards comes back black —
@@ -48,7 +61,9 @@ class FCardRepresentationData;
 class COMPUTESHADERGENERATOR_API FCSGpuMeshSceneProxy : public FPrimitiveSceneProxy
 {
 public:
-	FCSGpuMeshSceneProxy(const UPrimitiveComponent* Component, UMaterialInterface* InMaterial, const char* DebugName);
+	/** InResident: the set to draw, borrowed for the proxy's whole life. Null draws nothing. */
+	FCSGpuMeshSceneProxy(const UPrimitiveComponent* Component, UMaterialInterface* InMaterial, const char* DebugName,
+		TSharedPtr<FCSMeshResident, ESPMode::ThreadSafe> InResident);
 	virtual ~FCSGpuMeshSceneProxy() override;
 
 	// Heap-owned and never copied; the buffer registry (TArray<TUniquePtr<...>>) is move-only,
@@ -110,6 +125,11 @@ public:
 	const FRayTracingGeometry* GetRayTracingGeometryForTest() const { return RayTracingGeometry.Get(); }
 	/** GetDrawArgsPublishSerial() value the current BLAS was built from; 0 = never built. For tests. */
 	uint32 GetRayTracingBuiltSerialForTest() const { return RayTracingBuiltSerial; }
+	uint32 GetRayTracingBuiltContentSerialForTest() const { return RayTracingBuiltContentSerial; }
+	/** BLAS builds this proxy has made, and the times the pump gathered the draw args for one (it gathers only when the
+	 *  publish or content serial moved, CityEditGpu M4). Render thread; for tests. */
+	uint32 GetRayTracingBuildCountForTest() const { return RayTracingBuildCount; }
+	uint32 GetRayTracingGatherCountForTest() const { return RayTracingGatherCount; }
 
 	/** One pass of the end-of-frame BLAS refresh over every live proxy. Production code reaches it
 	 *  only through the OnEndFrameRT pump; tests call it directly because a synchronous test never
@@ -121,21 +141,9 @@ public:
 	static void RegisterRayTracingPump();
 	static void UnregisterRayTracingPump();
 
-	// -------------------------------------------------------------------------
-	// Readback API (used by UCSGpuMeshComponent::ReadbackMeshSync). Render thread only.
-	// -------------------------------------------------------------------------
-
-	/** Snapshots this proxy's stream set as a plain FCSMeshResident so the shared readback
-	 *  (CSMeshReadback::ReadbackResidentSync) can consume it. The proxy keeps owning the
-	 *  buffers; the view only adds references. Render thread only.
-	 *
-	 *  This is what makes readback independent of the proxy: the counter read and the
-	 *  descriptor loop used to be proxy methods, so a GPU mesh that was not being drawn
-	 *  could not be saved. The proxy is now just one possible source of a resident set. */
-	void BuildResidentView(struct FCSMeshResident& OutResident) const;
-
-	/** Submit an indexed GPU-buffer draw for every visible view. This is shared by the base
-	 *  triangle path and leaf-owned debug geometry; it never maps or reads either buffer.
+	/** Submit an indexed GPU-buffer draw for every visible view: the base's one batch, and the section
+	 *  leaf's batch per arg set. It never maps or reads either buffer. NumPrimitives is the direct
+	 *  draw's count, read only when IndirectArgsBuffer is null; the proxies here always pass the args.
 	 *
 	 *  ShadowArgs is the escape hatch for virtual shadow maps and is used for NOTHING else. A VSM
 	 *  refuses to draw from the args buffer this path normally hands it — its non-Nanite raster
@@ -168,9 +176,9 @@ protected:
 	using FPooledVertexBuffer = FCSPooledVertexBuffer;
 	using FPooledIndexBuffer = FCSPooledIndexBuffer;
 
-	// One entry in the descriptor-driven buffer set. Heap-allocated (TUniquePtr in the
-	// Streams array) so &VB / &IB stay stable for the vertex-factory streams even as the
-	// array grows — FVertexStreamComponent stores the FVertexBuffer pointer.
+	// One adopted stream. Heap-allocated (TUniquePtr in the Streams array) so &VB / &IB stay
+	// stable for the vertex-factory streams even as the array grows — FVertexStreamComponent
+	// stores the FVertexBuffer pointer.
 	struct FCSGpuStreamRuntime
 	{
 		FCSGpuStreamDesc Desc;
@@ -180,60 +188,30 @@ protected:
 		FPooledIndexBuffer IB;
 	};
 
-	// Everything GetDynamicMeshElements needs to describe one draw. AllocateStreamsAndBindVF
-	// fills this from the registered streams; the base reads it every frame. Set bValid last.
+	// Everything GetDynamicMeshElements needs to describe one draw, filled by BindStreams from the
+	// adopted streams; the base reads it every frame. bValid is set exactly when IndexBuffer is,
+	// so a draw path tests bValid alone (review G3-08).
 	struct FDrawDesc
 	{
-		// Index buffer to draw with. Null => the base skips the draw (this proxy path
-		// always draws indexed; non-indexed geometry supplies an identity index buffer).
+		// Index buffer to draw with (always indexed). Null leaves bValid false: nothing is drawn.
 		FIndexBuffer* IndexBuffer = nullptr;
-		// When set, the draw uses DrawIndexedIndirect with these args; NumPrimitives is
-		// ignored. When null, the base issues a direct indexed draw of NumPrimitives.
+		// The DrawIndexedIndirect args, arg set i at byte i * 20. Every draw takes its counts from
+		// here; a set with no IndirectArgs stream would draw nothing.
 		FRHIBuffer* IndirectArgsBuffer = nullptr;
-		uint32 IndirectArgsOffset = 0;
-		uint32 NumPrimitives = 0;
-		uint32 FirstIndex = 0;
-		uint32 MinVertexIndex = 0;
 		uint32 MaxVertexIndex = 0;
 		bool bValid = false;
 	};
 
 	// -------------------------------------------------------------------------
-	// Leaf hooks (pure-virtual)
-	// -------------------------------------------------------------------------
-
-	/** Push the buffer descriptors (typically AddStandardTriangleStreams()) and set
-	 *  VertexCapacity / IndexCapacity. Called first from InitGpuGeometry(). */
-	virtual void RegisterStreams() = 0;
-
-	/** Register the base's pooled buffers into an FRDGBuilder and run the compute passes
-	 *  that fill them (positions/tangents/uv/color/indices/indirect args/MeshCounters).
-	 *  Called after the base has allocated the buffers and bound the vertex factory. */
-	virtual void BuildGeometry(FRHICommandListBase& RHICmdList) = 0;
-
-	// -------------------------------------------------------------------------
 	// Base services callable by leaves
 	// -------------------------------------------------------------------------
 
-	/** Bind an externally-owned resident buffer set instead of allocating one.
-	 *
-	 *  Call from a leaf's constructor. It switches InitGpuGeometry from
-	 *  "RegisterStreams -> allocate -> BuildGeometry" to "adopt the given buffers -> bind the
-	 *  vertex factory", so a render-state recreation stops re-running the leaf's generation
-	 *  compute and becomes a rebind. RegisterStreams()/BuildGeometry() are not called at all
-	 *  in this mode; the proxy holds a reference to the set, so the buffers outlive the mesh
-	 *  object being garbage-collected mid-frame. */
-	void SetExternalStreams(TSharedPtr<struct FCSMeshResident, ESPMode::ThreadSafe> InResident);
-
-	/** Register one stream. Call from RegisterStreams(). */
-	void AddStream(const FCSGpuStreamDesc& Desc);
-
-	/** SRV of a registered stream (only streams whose desc set SrvFormat have one). */
+	/** SRV of an adopted stream (only streams whose desc set SrvFormat have one). */
 	FRHIShaderResourceView* GetStreamSRV(ECSGpuStreamRole Role, uint8 Index = 0) const;
 
-	/** One DrawIndexedIndirect arg set as the CPU last saw it; false when it is not known. Only
-	 *  the external-streams mode can have one: it lives on the resident set, refreshed a few
-	 *  frames behind every edit (FCSMeshResident::GetDrawArgs). Feed it to SubmitGpuBufferDraw's
+	/** One DrawIndexedIndirect arg set as the CPU last saw it; false when it is not known. It lives
+	 *  on the resident set, refreshed a few frames behind every edit that rewrites the args and kept
+	 *  up meanwhile (FCSMeshResident::GetShadowDrawArgs). Feed it to SubmitGpuBufferDraw's
 	 *  ShadowArgs and nowhere else — it is stale by construction, and every pass except a virtual
 	 *  shadow map already reads the exact values out of the args buffer. */
 	bool GetShadowDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const;
@@ -247,9 +225,9 @@ protected:
 	 *  streams (the instanced leaf returns one that manual-fetches per-instance transforms). */
 	virtual TUniquePtr<FLocalVertexFactory> CreateVertexFactory(ERHIFeatureLevel::Type InFeatureLevel, const char* InDebugName) const;
 
-	/** Called after every stream's pooled buffer + SRV exists but before the vertex factory is
-	 *  given its data and initialised — the one point where a leaf can hand its own SRVs to
-	 *  the vertex factory it created. */
+	/** Called once every adopted stream has its SRV but before the vertex factory is given its
+	 *  data and initialised — the one point where a leaf can hand its own SRVs to the vertex
+	 *  factory it created. */
 	virtual void OnStreamsAllocated(FRHICommandListBase& RHICmdList) {}
 
 	/** Whether this proxy's geometry is one mesh drawn once, which is what a BLAS instance can
@@ -274,8 +252,7 @@ protected:
 	FMaterialRelevance MaterialRelevance;
 	FDrawDesc DrawDesc;
 
-	// Set by the leaf in RegisterStreams(). Soup: IndexCapacity == VertexCapacity;
-	// indexed (road): independent.
+	// The adopted set's capacities. Soup: IndexCapacity == VertexCapacity; indexed (road): independent.
 	uint32 VertexCapacity = 0;
 	uint32 IndexCapacity = 0;
 
@@ -284,31 +261,32 @@ protected:
 	// CastShadow / the proxy's shadow relevance.
 	bool bBatchCastShadow = true;
 
+	/** The borrowed set, held as the shared reference so either teardown order is safe. The leaves
+	 *  read it too (the instanced cull edits it every frame). Its stream table can move on before the
+	 *  proxy is replaced (a reallocation); what the proxy draws is the streams it adopted. */
+	const TSharedPtr<FCSMeshResident, ESPMode::ThreadSafe> Resident;
+
 private:
-	/** Base orchestrator. Owned mode: RegisterStreams() -> AllocateStreamsAndBindVF() ->
-	 *  BuildGeometry(). External mode: adopt the resident set -> bind only. */
+	/** Adopts the borrowed set's streams and binds the vertex factory to them (BindStreams). */
 	void InitGpuGeometry(FRHICommandListBase& RHICmdList);
-	/** Release SRVs then pooled buffers for every stream (after the VF is released).
-	 *  In external mode this only drops this proxy's references; the set outlives it. */
+	/** Drops this proxy's references to the adopted streams (after the VF is released); the set
+	 *  outlives it. */
 	void ReleaseGpuGeometry();
 
-	/** Create SRVs / render-resource wrappers for every stream, bind the vertex-factory
-	 *  streams, and fill DrawDesc's index/indirect handles. bAllocateBuffers=false expects
-	 *  every stream's pooled buffer to already be set (the adopt path). */
-	void AllocateStreamsAndBindVF(FRHICommandListBase& RHICmdList, bool bAllocateBuffers = true);
+	/** Create SRVs / render-resource wrappers for every adopted stream, bind the vertex-factory
+	 *  streams, and fill DrawDesc's index/indirect handles. */
+	void BindStreams(FRHICommandListBase& RHICmdList);
 
-	/** Externally-owned buffer set, when this proxy borrows instead of allocating. */
-	TSharedPtr<struct FCSMeshResident, ESPMode::ThreadSafe> ExternalResident;
-
-	/** Find a stream runtime by role (+ TexCoord index for the TexCoord role). */
+	/** Find an adopted stream by role (+ slot index). It searches what the proxy adopted rather
+	 *  than asking the set's FindStreamIndex: the set's table may already be a reallocation's. */
 	const FCSGpuStreamRuntime* FindStream(ECSGpuStreamRole Role, uint8 Index = 0) const;
 
 	TArray<TUniquePtr<FCSGpuStreamRuntime>> Streams;
 
-	/** One arg set per draw batch, from the published mirror (external mode) or from the direct
-	 *  draw description (a leaf that draws a CPU-known count). False while nothing is known yet.
-	 *  OutSerial identifies the publication the args came from and is never 0 on success. Shared by
-	 *  the BLAS and the card-capture batches — the two consumers that need a count on the CPU. */
+	/** One arg set per draw batch, from the set's published mirror. False while nothing is known
+	 *  yet. OutSerial identifies the publication the args came from and is never 0 on success.
+	 *  Shared by the BLAS and the card-capture batches — the two consumers that need a count on
+	 *  the CPU. */
 	bool GatherDrawArgs(TArray<FCSGpuDrawArgs, TInlineAllocator<8>>& OutArgs, uint32& OutSerial) const;
 
 	/** Whether this proxy takes part in the Lumen surface cache: the CVar is on, Lumen tracks the
@@ -327,8 +305,9 @@ private:
 	uint32 SurfaceCacheBatchSerial = 0;
 
 #if RHI_RAYTRACING
-	/** Rebuilds the BLAS when the published draw args have advanced since the last build, drops
-	 *  it when ray tracing is off or the mesh is empty, and keeps it while a readback is in flight.
+	/** Rebuilds the BLAS when the published draw args or the geometry content have advanced since
+	 *  the last build, drops it when ray tracing is off or the mesh is empty, and keeps it while a
+	 *  readback is in flight. Compares the two serials before it gathers anything (CityEditGpu M4).
 	 *  Called by the end-of-frame pump on the render thread. */
 	void RefreshRayTracingGeometry(FRHICommandListBase& RHICmdList);
 	void ReleaseRayTracingGeometry();
@@ -337,6 +316,10 @@ private:
 	TUniquePtr<FRayTracingGeometry> RayTracingGeometry;
 	/** Publication the current BLAS (or the current "empty, nothing to build") came from. */
 	uint32 RayTracingBuiltSerial = 0;
+	uint32 RayTracingBuiltContentSerial = 0;
+	/** See GetRayTracingBuildCountForTest. */
+	uint32 RayTracingBuildCount = 0;
+	uint32 RayTracingGatherCount = 0;
 	/** Arg sets the current BLAS was built from, in segment order. The instance's mesh batches
 	 *  must describe these, not whatever the mirror holds by the time the gather runs. */
 	TArray<FCSGpuDrawArgs, TInlineAllocator<8>> RayTracingBuiltArgs;

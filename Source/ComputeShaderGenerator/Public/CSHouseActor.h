@@ -167,7 +167,7 @@ enum class ECSHousePart : uint8
  *
  * ⚠️ **这是一份显式列表，不是"按剩余墙面自动填窗"的规则。** Tiny Glade 的窗 100% 是玩家
  * 手放的（`ui_place_decorator` → 光标射线 → `DecoratorDst{Wall|Roof|…}`），全仓找不到任何
- * 读墙长去分配窗位的系统（`Docs/TinyGlade/Progress_ModuleComparison.md（卷二）` 第二节）。本项目还没有放置 UI，
+ * 读墙长去分配窗位的系统（`Docs/TinyGlade/index.md（卷二）` 第二节）。本项目还没有放置 UI，
  * 而「门洞触发规则」是唯一没拍板的一条 —— 所以窗的来源就停在这份列表上：属性面板、
  * Blueprint、测试脚本都往这里填，将来的 `ACSWindowMarker` 也只是多一个填表的人。
  * **不要在这里发明触发规则。**
@@ -234,7 +234,7 @@ struct COMPUTESHADERGENERATOR_API FCSHouseWindow
 // `ECSVineSeason`（叶子的季节）2026-09-22 挪到了 `CSWallBase.h`：墙的基类要用，房子与样条墙同一个枚举。
 
 /**
- * Tiny Glade 式房屋（Plan_House.md D4/D6/D9 的"房子×地面交互"纵切片）。
+ * Tiny Glade 式房屋（Docs/TinyGlade/index.md D4/D6/D9 的"房子×地面交互"纵切片）。
  *
  * 声明式重求值：任何唤醒（移动 / 改参 / 地面 OnGroundChanged 直推）都走同一条
  * ReevaluateSite() —— ① 落座：房底 Z = max(footprint 全域地面高度) + HeightOffset，
@@ -421,7 +421,7 @@ public:
 	 *
 	 * 默认 13 = `SM_TinyGladeRoofTile` 包围盒的法线向尺寸（TG 板厚 0.1 m + 烘焙进去的 3 cm 瓦端抬升），
 	 * 即按 1:1 画。0.1 m 是 `assemble_rectangular_roof` 写进 `scale_t.z` 的字面常数（2026-09-29 逆向，
-	 * `Roof_TerraceAndRidge.md`「屋面瓦资产」）；此前的 6 cm 配的是 3 cm 板厚的旧烘焙，只有 TG 的三成。
+	 * `Docs/TinyGlade/index.md`「屋面瓦资产」）；此前的 6 cm 配的是 3 cm 板厚的旧烘焙，只有 TG 的三成。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS House|Roof Tile", meta = (ClampMin = "0.0", ClampMax = "100.0"))
 	float RoofTileThickness = 13.0f;
@@ -571,7 +571,7 @@ public:
 	float DoorLeafInset = 0.0f;
 
 	// ⚠️ 下面这组排布默认值是 TG 的真值（2026-09-29 用户贴 TG 实拍「这是正确的屋顶」后逆向
-	// `system_roof::utils::assemble_rectangular_roof`，证据在 `Roof_TerraceAndRidge.md`「屋面瓦资产」）。
+	// `system_roof::utils::assemble_rectangular_roof`，证据在 `Docs/TinyGlade/index.md`「屋面瓦资产」）。
 	// 此前的 16.9 / 27.75 / 1.6 / 1.06 是 08-31 配旧网格（118.8 × 100 × 100 的单位块）试出来的密度，
 	// 排数约为 TG 的 2.6 倍。
 
@@ -972,7 +972,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS House|Frame", meta = (ClampMin = "1.0", ClampMax = "1.5"))
 	float FrameBrickBloat = 1.1f;
 
-	/** 铺装随机种子；同参数同结果（洞的 Tag 与边号参与派生）。 */
+	/** 铺装随机种子：目前不影响任何东西（单条目 palette 下砖路没有随机）。留给将来的多条目 palette，已算进门框哈希，
+	 *  所以那时改它不会被静默跳过。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS House|Frame")
 	int32 FrameSeed = 1;
 
@@ -1080,7 +1081,7 @@ public:
 	 * 唯一的跨房通道（09-16 裁决）。`Contact` = `From` 与我之间现在的接触；空 = 不再接触 / 任一端关着 / `From` 被删。
 	 *
 	 * 验 → 改 → 标脏：先丢掉我手里所有涉及 `From` 的旧接触（顺手丢掉不活的），非空则收下，然后
-	 * `RequestReevaluate()`。**绝不同步重求值、不调 `From` 的 getter** —— `From` 正在遍历它自己的表。
+	 * `RequestUpdate()`。**绝不同步重求值、不调 `From` 的 getter** —— `From` 正在遍历它自己的表。
 	 */
 	void ReceiveContactFrom(ACSHouseActor* From, TSharedPtr<FCSHouseContact> Contact);
 
@@ -1294,7 +1295,7 @@ public:
 	 * 而倾角是相对竖直的**绝对**偏角 ⇒ 取反一次相邻段就折过 `2·|倾角|`，
 	 * `VineMaxLean` 默认 1.15 时上界是 131.8°，症状是**藤在门洞边缘和墙角上"折断"式急拐**。
 	 * 反编译实证：TG 的 `ivy_grower` 里一次镜像/归零都没有，方向是位置的连续函数
-	 * （见 `Docs/TinyGlade/Vine_ObstacleTurning.md`）。
+	 * （见 `Docs/TinyGlade/index.md`）。
 	 *
 	 * ⚠️ **不要调到比 `VineWander` 小**：游走本身就是每段 ±`VineWander` 的转向，
 	 * 预算更小会连**无障碍处**的形状一起改掉。取 0 = 藤笔直不转、撞上就收尾。
@@ -1585,51 +1586,13 @@ public:
 	 */
 	virtual FCSWallVineSettings GetVineSettings() const override;
 
-	/**
-	 * **合批唤醒：只标脏，由本栋房子自己的 `Tick` 兑现。** 一帧里会被同一栋房子收到很多次的
-	 * 那些通知（标记登记 / 注销、地面广播）走这条，不要直接调 `ReevaluateSite()`。
-	 *
-	 * 起因（2026-09-10）：gizmo 多选拖 N 个窗标记时，每个标记**每 tick** 都会
-	 * `RegisterFeatureMarker` 一次，而那里原本直接同步重求值 ⇒ 一帧 N 次完整重建：算门
-	 * （约 340 次镜像双线性）、接缝、砖、藤、瓦、尖顶、门扇、摆件全跑 N 遍，收尾的
-	 * `NotifyMarkersRebuilt` 还要对**每个**标记吸附一次 ⇒ N² 次。而前 N−1 次的结果全部被
-	 * 后一次覆盖 —— 第 k 次跑的时候，第 k+1..N 个标记这一帧的新诉求还没写进来。纯粹是白烧。
-	 *
-	 * 现在一帧里来多少个通知，都只在 `Tick` 里兑现**一次**，与 N 无关。落在本帧还是下一帧，看通知
-	 * 在世界 tick 之前还是之后到：gizmo 拖动走 `PostEditMove`，在世界 tick 之前 ⇒ 本帧；EdMode
-	 * 的画笔在世界 tick 之后 ⇒ 下一帧。**至多延迟一帧**（用户裁决：视觉上无差别，且不经
-	 * 任何 subsystem —— 房子自己决定什么时候更新）。
-	 *
-	 * "改完立刻读得到"不靠时机，靠的是每个派生物 getter 读前的 `FlushPendingReevaluate`：
-	 * 无头脚本与单测整段跑在同一帧里，`Tick` 根本插不进来。
-	 *
-	 * tick 平时关着：这里打开，`Tick` 兑现后自己关掉，闲置的房子零开销。
-	 */
-	void RequestReevaluate();
-
-	/**
-	 * 有待兑现的合批唤醒就地补上。幂等；没有待兑现的就只是一次布尔判断。
-	 *
-	 * **所有读派生状态的入口都先走它**：各族计数、洞表、`Is*Drawable` / `Get*UndrawableReason`、
-	 * GPU 回读、烘焙。`RequestReevaluate` 只标脏、等房子自己的 `Tick` 兑现，而"改完立刻读"
-	 * 那条路不等 tick —— 无头回归、单测、Python 脚本都是改完紧接着读，而且整份脚本跑在同一帧里，
-	 * 根本没有"下一帧"可等。不补票的症状是**读到上一次的账**，且没有任何报错。
-	 *
-	 * ⚠️ 2026-09-10 实测：起初只挂了洞相关的四个，理由是"别的计数只在同步入口之后读"——
-	 * 那句是错的。`TinyGladeDemoRegression.py` 画完路紧接着读 `get_open_door_count()` /
-	 * `get_frame_brick_count()`，读到的是画路**之前**的门数与砖数（188 = 72 角石 + 116 包边，
-	 * 一块拱砖都没有），两条断言当场转红。
-	 *
-	 * **不挂它的只有三类，且都有理由**：`QueryFeatureReject`（标记每 tick 都会调的预判，挂了会让
-	 * N 个标记重新变回 N 次重建；终裁由 `NotifyMarkersRebuilt` 下）、读的不是派生物的
-	 * （`GetFeatureMarkerCount` 是登记表、`GetBrickWallBrickBudget` 是纯配置）、以及
-	 * `GetReevaluateCount`（合批的观测量，挂了就测不到合批）。
-	 *
-	 * 重建途中被调到（`ReevaluateSite` 内部有几处读计数写日志）是安全的：欠账在 `ReevaluateSite`
-	 * 一开头就清了，补票只是一次布尔判断；即便重建途中又来了新通知，`bInReevaluate` 也会让它
-	 * 立刻返回，留给下一次 `Tick`。
-	 */
-	void FlushPendingReevaluate() const;
+	// 合批（标脏后由 Tick 兑现，至多晚一帧）的来由见 CSGpuMeshActor.h。这里只记房子自己的一条：
+	// 每个派生物 getter 读之前都先 `FlushPendingUpdate`，这样无头脚本和单测改完立刻能读到（2026-09-10，
+	// `TinyGladeDemoRegression.py` 画完路紧接着读门数和砖数，读到的是画路之前的账）。只有三类不 flush：
+	// - `QueryFeatureReject`：标记每 tick 都调的预判，flush 了 N 个标记又会变回 N 次重建；
+	// - 读的不是派生物：`GetFeatureMarkerCount`、`GetBrickWallBrickBudget`；
+	// - `GetReevaluateCount`：合批的观测量，flush 了就测不到合批。
+	// 重建途中被调到也安全：欠账在 `ReevaluateSite` 一开头就清了。
 
 	/**
 	 * `ReevaluateSite` 真正跑完的次数。
@@ -1752,7 +1715,7 @@ public:
 	static FCSHouseTerraceChanged OnTerraceChanged;
 
 	UFUNCTION(BlueprintPure, Category = "CS House|Flat Roof")
-	int32 GetTerraceEntranceCount() const { FlushPendingReevaluate(); return CurrentTerraceEntranceCount; }
+	int32 GetTerraceEntranceCount() const { FlushPendingUpdate(); return CurrentTerraceEntranceCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS House|Resize")
 	ACSHouseHeightHandleActor* GetRoofHandle() const;
@@ -1860,9 +1823,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "CS House")
 	int32 GetOpenDoorCount() const;
 
-	/** 当前洞的总数（门 + 窗 + 注入）。读之前补票，理由见 `FlushPendingReevaluate`。 */
+	/** 当前洞的总数（门 + 窗 + 注入）。读之前补票，理由见 `FlushPendingUpdate`。 */
 	UFUNCTION(BlueprintPure, Category = "CS House")
-	int32 GetOpeningCount() const { FlushPendingReevaluate(); return CurrentOpenings.Num(); }
+	int32 GetOpeningCount() const { FlushPendingUpdate(); return CurrentOpenings.Num(); }
 
 	/**
 	 * 稳定身份。subsystem 的注册表以它为 key，D7 的接缝 key 也用它（两房 GUID 的无序对）——
@@ -1961,11 +1924,11 @@ public:
 
 	/** 这一轮真正砌出来的窗洞数（`Windows` 里过了谓词的那些）。读之前补票。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Window")
-	int32 GetWindowCount() const { FlushPendingReevaluate(); return CurrentWindowCount; }
+	int32 GetWindowCount() const { FlushPendingUpdate(); return CurrentWindowCount; }
 
 	/** 这一轮被谓词拒掉的窗诉求数。**必须与上一条一起看** —— 只看前者分不清"没填"与"被拒"。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Window")
-	int32 GetWindowRejectCount() const { FlushPendingReevaluate(); return CurrentWindowRejectCount; }
+	int32 GetWindowRejectCount() const { FlushPendingUpdate(); return CurrentWindowRejectCount; }
 
 	/**
 	 * **诊断 / 验收专用**：窗这一帧到底会不会出现在画面上，不会的话原因是什么。
@@ -1984,23 +1947,23 @@ public:
 
 	/** 这一轮与几个邻居交汇（= 交点数，一个交点一根接缝砖柱）。0 = 没和谁碰上。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
-	int32 GetSeamCornerCount() const { FlushPendingReevaluate(); return CurrentSeamCornerCount; }
+	int32 GetSeamCornerCount() const { FlushPendingUpdate(); return CurrentSeamCornerCount; }
 
 	/** 接缝砖数（含在 `GetFrameBrickCount()` 里 —— 两者共用一个组件与一份容量）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
-	int32 GetSeamBrickCount() const { FlushPendingReevaluate(); return CurrentSeamBrickCount; }
+	int32 GetSeamBrickCount() const { FlushPendingUpdate(); return CurrentSeamBrickCount; }
 
 	/** 这一轮被接缝抹掉的墙段数（clip，不是几何洞）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
-	int32 GetSeamCutCount() const { FlushPendingReevaluate(); return CurrentSeamCuts.Num(); }
+	int32 GetSeamCutCount() const { FlushPendingUpdate(); return CurrentSeamCuts.Num(); }
 
 	/** 我手里的接触数（竖缝 + 横缝）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
-	int32 GetContactCount() const { FlushPendingReevaluate(); return Contacts.Num(); }
+	int32 GetContactCount() const { FlushPendingUpdate(); return Contacts.Num(); }
 
 	/** 我出砖的柱数（聚簇之后）。非出砖方恒为 0 —— 这是"一条缝只砌一次"的观测量。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
-	int32 GetSeamOwnedPostCount() const { FlushPendingReevaluate(); return CurrentSeamOwnedPostCount; }
+	int32 GetSeamOwnedPostCount() const { FlushPendingUpdate(); return CurrentSeamOwnedPostCount; }
 
 	/** 正在被 gizmo / 抓手拖动（接缝冻结期）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
@@ -2010,10 +1973,6 @@ public:
 	UFUNCTION(BlueprintPure, Category = "CS House|Seam")
 	bool IsInGroundDrag() const { return bInGroundDrag; }
 
-	/** 欠着一次重求值（`RequestReevaluate` 之后、`Tick` / getter 补票之前）。 */
-	UFUNCTION(BlueprintPure, Category = "CS House")
-	bool IsReevaluatePending() const { return bReevaluatePending; }
-
 	/**
 	 * 接触表审计（调试与回归用）：每条接触都活着、两端持有同一个对象、两端现在真的接触、同一对没有两条、
 	 * 不在拖拽时没有欠着的提交。返回违反项，空即通过 —— 它把"静默陈旧"变成会红的断言。
@@ -2022,29 +1981,29 @@ public:
 	TArray<FString> AuditContacts() const;
 
 	/** 测试用：当前裁剪段（读前补票）。 */
-	const TArray<FCSWallCut>& DebugGetSeamCuts() const { FlushPendingReevaluate(); return CurrentSeamCuts; }
+	const TArray<FCSWallCut>& DebugGetSeamCuts() const { FlushPendingUpdate(); return CurrentSeamCuts; }
 	/** 测试用：接触表（读前补票）。 */
-	const TArray<TSharedPtr<FCSHouseContact>>& DebugGetContacts() const { FlushPendingReevaluate(); return Contacts; }
+	const TArray<TSharedPtr<FCSHouseContact>>& DebugGetContacts() const { FlushPendingUpdate(); return Contacts; }
 
 	/** 角石砖数（同样含在 `GetFrameBrickCount()` 里 —— 三者共用一个组件与一份容量）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Quoin")
-	int32 GetQuoinBrickCount() const { FlushPendingReevaluate(); return CurrentQuoinBrickCount; }
+	int32 GetQuoinBrickCount() const { FlushPendingUpdate(); return CurrentQuoinBrickCount; }
 
 	/** 本轮实际出砖的角石柱数（= footprint 上转角不超过 90° 的凸角数，矩形恒 4；退化 footprint 或容量耗尽时会少）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Quoin")
-	int32 GetQuoinColumnCount() const { FlushPendingReevaluate(); return CurrentQuoinColumnCount; }
+	int32 GetQuoinColumnCount() const { FlushPendingUpdate(); return CurrentQuoinColumnCount; }
 
 	/** 包边砖数（同样含在 `GetFrameBrickCount()` 里 —— 四者共用一个组件与一份容量）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Trim")
-	int32 GetTrimBrickCount() const { FlushPendingReevaluate(); return CurrentTrimBrickCount; }
+	int32 GetTrimBrickCount() const { FlushPendingUpdate(); return CurrentTrimBrickCount; }
 
 	/** 砖层这一轮实际发出的砖数（**已被容量截断之后**的数）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Brick Wall")
-	int32 GetBrickWallBrickCount() const { FlushPendingReevaluate(); return CurrentBrickWallBrickCount; }
+	int32 GetBrickWallBrickCount() const { FlushPendingUpdate(); return CurrentBrickWallBrickCount; }
 
 	/** 砖层的层数（`PlanCourses` 的结果）。0 = 整层没开或墙高为零。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Brick Wall")
-	int32 GetBrickWallCourseCount() const { FlushPendingReevaluate(); return CurrentBrickWallCourseCount; }
+	int32 GetBrickWallCourseCount() const { FlushPendingUpdate(); return CurrentBrickWallCourseCount; }
 
 	/**
 	 * 砖层**不减洞**的砖数上界（`CSHouseBrickWall::EstimateBricks`）。
@@ -2055,15 +2014,15 @@ public:
 
 	/** 墙顶包边被洞切成了几段（无洞的矩形房恒 4）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Trim")
-	int32 GetTrimTopRunCount() const { FlushPendingReevaluate(); return CurrentTrimTopRunCount; }
+	int32 GetTrimTopRunCount() const { FlushPendingUpdate(); return CurrentTrimTopRunCount; }
 
 	/** 墙脚包边被洞切成了几段。**开一扇门就会多一段**——这正是"包边避开了洞"的可断言证据。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Trim")
-	int32 GetTrimBaseRunCount() const { FlushPendingReevaluate(); return CurrentTrimBaseRunCount; }
+	int32 GetTrimBaseRunCount() const { FlushPendingUpdate(); return CurrentTrimBaseRunCount; }
 
 	/** 阶梯山墙上沿露砖的块数（含在 `GetTrimBrickCount()` 里）。不是阶梯山墙、关了 `bTrimGable` 或开了砖层时为 0。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Trim")
-	int32 GetTrimGableBrickCount() const { FlushPendingReevaluate(); return CurrentTrimGableBrickCount; }
+	int32 GetTrimGableBrickCount() const { FlushPendingUpdate(); return CurrentTrimGableBrickCount; }
 
 	/**
 	 * 阶梯山墙上沿那 46 cm 这一轮是不是由砖砌出来（露砖带，或砖层）。是 ⇒ 灰泥墙板只做到屋面线。
@@ -2087,11 +2046,11 @@ public:
 	FString GetSeamUndrawableReason() const;
 
 	UFUNCTION(BlueprintPure, Category = "CS House")
-	int32 GetPillarCount() const { FlushPendingReevaluate(); return CurrentPillarCount; }
+	int32 GetPillarCount() const { FlushPendingUpdate(); return CurrentPillarCount; }
 
 	/** 当前砌出的门框砖总数。CPU 侧本来就排好了记录，这个数不需要回读 GPU。 */
 	UFUNCTION(BlueprintPure, Category = "CS House")
-	int32 GetFrameBrickCount() const { FlushPendingReevaluate(); return CurrentFrameBrickCount; }
+	int32 GetFrameBrickCount() const { FlushPendingUpdate(); return CurrentFrameBrickCount; }
 
 	/**
 	 * `RebuildFrame` **真的重排过几次砖**（单调递增，不序列化）。
@@ -2104,7 +2063,7 @@ public:
 	 * 哈希短路吸收无效唤醒是**设计**，同一帧被唤醒两次只该重排一次。
 	 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Diagnostics")
-	int32 GetFrameScatterCount() const { FlushPendingReevaluate(); return FrameScatterCount; }
+	int32 GetFrameScatterCount() const { FlushPendingUpdate(); return FrameScatterCount; }
 
 	// -------------------------------------------------------------------------
 	// GPU 侧真值（**诊断 / 验收专用，阻塞**）
@@ -2191,16 +2150,16 @@ public:
 	 * 少一个函数体是**链接错误**而不是编译错误 —— 上一轮在这里栽过一次，只有全量构建照得出来。
 	 */
 	UFUNCTION(BlueprintPure, Category = "CS House")
-	int32 GetPierSpanCount() const { FlushPendingReevaluate(); return CurrentPierSpanCount; }
+	int32 GetPierSpanCount() const { FlushPendingUpdate(); return CurrentPierSpanCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS House|Vine")
-	int32 GetVineSegmentCount() const { FlushPendingReevaluate(); return CurrentVineSegmentCount; }
+	int32 GetVineSegmentCount() const { FlushPendingUpdate(); return CurrentVineSegmentCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS House|Vine")
-	int32 GetVineLeafCount() const { FlushPendingReevaluate(); return CurrentVineLeafCount; }
+	int32 GetVineLeafCount() const { FlushPendingUpdate(); return CurrentVineLeafCount; }
 
 	UFUNCTION(BlueprintPure, Category = "CS House|Vine")
-	int32 GetVineFlowerCount() const { FlushPendingReevaluate(); return CurrentVineFlowerCount; }
+	int32 GetVineFlowerCount() const { FlushPendingUpdate(); return CurrentVineFlowerCount; }
 
 	/**
 	 * **诊断 / 验收专用**：藤蔓这一帧到底会不会被画出来，不会的话原因是什么。
@@ -2236,7 +2195,7 @@ public:
 
 	/** 这一轮铺出来的瓦片数。CPU 侧本来就排好了记录，不需要回读 GPU。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Roof Tile")
-	int32 GetRoofTileCount() const { FlushPendingReevaluate(); return CurrentRoofTileCount; }
+	int32 GetRoofTileCount() const { FlushPendingUpdate(); return CurrentRoofTileCount; }
 
 	/** 画不出来的原因（空串 = 画得出来）。理由逐字见 `GetVineUndrawableReason`。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Roof Tile", meta = (DevelopmentOnly))
@@ -2244,7 +2203,7 @@ public:
 
 	/** 这一轮立起来的尖顶数（矩形 2 根、正方形退化成 1 根、没网格 0 根）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Roof Finial")
-	int32 GetRoofFinialCount() const { FlushPendingReevaluate(); return CurrentRoofFinialCount; }
+	int32 GetRoofFinialCount() const { FlushPendingUpdate(); return CurrentRoofFinialCount; }
 
 	/**
 	 * 当前生效的洞表（门 + 窗 + 第三方注入）。
@@ -2253,11 +2212,11 @@ public:
 	 * 会报 "protected and cannot be read"）。门宽验收要逐洞量宽度与洞心，所以开这个只读口。
 	 */
 	UFUNCTION(BlueprintPure, Category = "CS House")
-	TArray<FCSWallOpening> GetCurrentOpenings() const { FlushPendingReevaluate(); return CurrentOpenings; }
+	TArray<FCSWallOpening> GetCurrentOpenings() const { FlushPendingUpdate(); return CurrentOpenings; }
 
 	/** 当前立着的门扇数（= 有门扇的洞数）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Door Leaf")
-	int32 GetDoorLeafCount() const { FlushPendingReevaluate(); return CurrentDoorLeafCount; }
+	int32 GetDoorLeafCount() const { FlushPendingUpdate(); return CurrentDoorLeafCount; }
 
 	/** 空串 = 画得出来。⚠️ 一律调它，不要调 is_*_drawable（见出图脚本坑 ⑩）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Door Leaf", meta = (DevelopmentOnly))
@@ -2269,11 +2228,11 @@ public:
 
 	/** 当前摆出来的装饰件总数（所有 palette 合计）。CPU 侧本来就排好了记录，不需要回读 GPU。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Decor")
-	int32 GetDecorInstanceCount() const { FlushPendingReevaluate(); return CurrentDecorInstanceCount; }
+	int32 GetDecorInstanceCount() const { FlushPendingUpdate(); return CurrentDecorInstanceCount; }
 
 	/** 这一轮生产出来的锚点个数。**摆件密度就是这个数**（过完填充概率与间距球之后才是上一条）。 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Decor")
-	int32 GetDecorAnchorCount() const { FlushPendingReevaluate(); return CurrentDecorAnchorCount; }
+	int32 GetDecorAnchorCount() const { FlushPendingUpdate(); return CurrentDecorAnchorCount; }
 
 	/**
 	 * 其中门/拱那一家的锚点个数（TG 的 `add_autoclutter_around_gates`）。
@@ -2283,7 +2242,7 @@ public:
 	 * 20 → 20）。拿总数做断言会在那一刻变成空判据。
 	 */
 	UFUNCTION(BlueprintPure, Category = "CS House|Decor")
-	int32 GetDecorGateAnchorCount() const { FlushPendingReevaluate(); return CurrentDecorGateAnchorCount; }
+	int32 GetDecorGateAnchorCount() const { FlushPendingUpdate(); return CurrentDecorGateAnchorCount; }
 
 	/**
 	 * **诊断 / 验收专用**：装饰摆件这一帧到底会不会被画出来，不会的话原因是什么。
@@ -2339,14 +2298,12 @@ public:
 	virtual void Destroyed() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void BeginDestroy() override;
-	/** 只做一件事：兑现 `RequestReevaluate` 攒下的那一次重求值，然后把自己的 tick 关掉。 */
-	virtual void Tick(float DeltaSeconds) override;
-	/**
-	 * 编辑器 world 按 `LEVELTICK_ViewportsOnly` tick，不 override 这个的 actor 在编辑器里一帧都不跑
-	 * ——而本项目的创作全在编辑器里。它与构造里的 `bCanEverTick` 缺一不可，缺哪个都是静默失效：
-	 * 读派生结果的路会补票，所以单测照绿，只有编辑器画面停在旧洞上。
-	 */
-	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
+	/** 房体之外，柱也参与冻结。 */
+	virtual void GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const override;
+	/** 拖动兜底：松手事件没来时按超时当作松手（见实现）。还在拖就留着 tick。 */
+	virtual bool TickWork(float DeltaSeconds) override;
+	/** 重求值途中（直接调的也算）补票只是一次布尔判断。 */
+	virtual bool IsUpdateRunning() const override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditMove(bool bFinished) override;
@@ -2361,7 +2318,7 @@ protected:
 
 private:
 	/**
-	 * 当前的拉尺寸抓手（计划 D5）：每条边一个锥子 + 檐口框 + 房底框。
+	 * 当前的拉尺寸抓手（计划 D5）：每条边一个锥子 + 檐口框 + 房底框 + 屋顶框，矩形房子再加两只脊长箭头。
 	 *
 	 * `Transient` 且刻意**不进任何 desc 哈希**：抓手是纯编辑设施，房子的几何与它无关 ——
 	 * 混进哈希的症状是"一进拉尺寸模式整栋房子重建一次"，而那正是零阻塞纪律要挡的东西。
@@ -2424,7 +2381,7 @@ private:
 	/** 落座目标：max(footprint 全域地面高度) + HeightOffset。无地面时返回当前 Z（不动）。 */
 	double ComputeSeatZ() const;
 
-	/** 边缘线段分割 + 采样点亮（滞回），产出 CurrentDoors。返回房体**形状**哈希（不含世界变换）。 */
+	/** 边缘线段分割 + 采样点亮（滞回），产出 `CurrentOpenings` 里的门。返回房体**形状**哈希（不含世界变换）。 */
 	uint32 ComputeDoors();
 
 	/** `Windows` 列表 + 标记登记表 → 候选洞（尚未过谓词）。身份派生见实现里那两段。 */
@@ -2601,7 +2558,7 @@ private:
 	/** 墙矩形（世界空间）—— 与房体面板同一份 `CSHouse_GetEdge`，不另起一套口径。 */
 	void BuildVineStrips(TArray<CSHouseVine::FWallStrip>& OutStrips) const;
 
-	/** 规划 + 录一趟打包 pass；返回这次的形态哈希（喂幂等短路）。 */
+	/** 规划 + 录一趟打包 pass；这次的形态哈希记在 `VineDescHash`，相同时幂等短路、不重打包。 */
 	void RebuildVine();
 
 	/** 屋面瓦：组件/容量/交接一次付清（同 EnsureVineComponents），交互期只剩录 pass。
@@ -2723,8 +2680,6 @@ private:
 	 * 两个消费者读同一份数，才不会出现"墩砌到 A、角石剔到 B"。序号与 `CSHouse_GetCorner` 同号。
 	 */
 	TArray<float> CornerPierTopZ;
-	/** 这一轮立起来的转角墩数（0..角数）。 */
-	int32 CurrentCornerPierCount = 0;
 
 	/**
 	 * 房体（基类主网格）与柱的网格槽簿记：两级哈希（形状变 → 全量重建；只有摆位变 → 一个变换
@@ -2931,9 +2886,4 @@ private:
 	/** `GetReevaluateCount` 读。 */
 	int64 ReevaluateCount = 0;
 
-	/**
-	 * 欠着一次重求值。`RequestReevaluate` 置位，`ReevaluateSite` **一开头**就清 ——
-	 * 放在结尾清的话，重建途中新到的通知会被这一行一起抹掉（它读的输入已经过了那一步）。
-	 */
-	bool bReevaluatePending = false;
 };

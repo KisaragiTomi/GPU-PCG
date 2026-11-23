@@ -1,0 +1,132 @@
+// The road tiles' dirty detection on the GPU (CityEditGpu B1; CSRoadTileFingerprint.h).
+//
+// TileFingerprintCS: a thread group a candidate tile. It sums a term a road the tile's mesh is made from (its own roads and every road at their
+// nodes, TfpReads): the road's output, that is its key and its three compositions as the CPU gives them (TfpRoads), then, every word in order,
+// its edge geometry and both edge-node geometries as the geometry passes of its sub-graph left them (CSRoadGeometry.usf), two 32-bit lanes each
+// (a 64-bit fingerprint); and a term of the tile's key and the seed (what the meshes are made from besides the roads). A sum, so that the roads'
+// order never shows. G3's compaction (CSCityGroundFingerprint.usf's GpuDirtyCompactCS) then compares it with a copy of the table.
+//
+// TileFingerprintStoreCS: the fingerprints a build committed, into the table, a thread an entry (its slot, the fingerprint).
+
+#include "/Engine/Public/Platform.ush"
+
+// Each entry its own parameters (the C++ sets TILE_FINGERPRINT_STORE for the store).
+#if TILE_FINGERPRINT_STORE
+
+StructuredBuffer<uint4> TfpStores;             // an entry: the slot, the fingerprint's low and high words, 0
+RWStructuredBuffer<uint> TfpTable;             // 2 a slot (one lane), as CSCityGpuDirty.h's tables
+uint TfpNumStores;
+uint TfpTableSlots;                            // the slots the table holds
+
+[numthreads(64, 1, 1)]
+void TileFingerprintStoreCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x >= TfpNumStores) return;
+	const uint4 Store = TfpStores[DispatchThreadId.x];
+	if (Store.x >= TfpTableSlots) return;
+	TfpTable[Store.x * 2u] = Store.y;
+	TfpTable[Store.x * 2u + 1u] = Store.z;
+}
+
+#else
+
+#define TFP_THREADS 64u
+// CSRoadTypes.ush's EdgeGeometry (two Segments and a Bounds3) and EdgeNodeGeometry (two Segments, a Bezier4x3, a Bounds3, two float4s and a
+// float), as their words (the C++ asserts the sizes).
+#define TFP_EDGE_WORDS 58u
+#define TFP_NODE_WORDS 79u
+// What a term is of.
+#define TFP_SALT_ROAD 41u
+#define TFP_SALT_TILE 42u
+
+struct FTfpEdge
+{
+	uint Words[TFP_EDGE_WORDS];
+};
+
+struct FTfpEdgeNode
+{
+	uint Words[TFP_NODE_WORDS];
+};
+
+StructuredBuffer<uint4> TfpCandidates;             // a candidate: its key x, y (int), its slot, its flags (CSCityGpuDirty.h's)
+StructuredBuffer<uint2> TfpRanges;                 // a candidate: its first read, how many
+StructuredBuffer<uint> TfpReads;                   // a read: the road it is (TfpRoads)
+StructuredBuffer<uint4> TfpRoads;                  // 3 a road: (entity, key low, key high, 0), (edge composition low, high, start's low, high), (end's low, high, 0, 0)
+StructuredBuffer<FTfpEdge> TfpEdgeGeometry;        // by entity, as the geometry passes left them
+StructuredBuffer<FTfpEdgeNode> TfpStartNodeGeometry;
+StructuredBuffer<FTfpEdgeNode> TfpEndNodeGeometry;
+uint4 TfpSeed;                                     // the seed's low and high words, 0, 0
+uint TfpNumCandidates;
+uint TfpGroupsX;                                   // groups a row of the dispatch
+RWStructuredBuffer<uint> TfpFingerprints;          // 2 a candidate: the fingerprint's low and high words
+
+groupshared uint GsTfpPrint[2];
+
+// As CSCityGroundFingerprint.usf's FpHash, FpMix and FpStart.
+uint TfpHash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+// A word into a term's two lanes, each a chain of its own.
+uint2 TfpMix(uint2 H, uint V)
+{
+	return uint2(TfpHash(H.x ^ V) + 0x9E3779B9u, TfpHash((H.y + V) * 0x85EBCA6Bu) ^ 0xC2B2AE35u);
+}
+
+uint2 TfpStart(uint Salt)
+{
+	return TfpMix(uint2(0x243F6A88u, 0x13198A2Eu), Salt);
+}
+
+[numthreads(64, 1, 1)]
+void TileFingerprintCS(uint3 GroupId : SV_GroupID, uint GroupThread : SV_GroupIndex)
+{
+	const uint C = GroupId.y * TfpGroupsX + GroupId.x;
+	if (C >= TfpNumCandidates) return;
+	if (GroupThread == 0u)
+	{
+		GsTfpPrint[0] = 0u;
+		GsTfpPrint[1] = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// A road a thread: its key and compositions, then its geometry word by word.
+	const uint2 Range = TfpRanges[C];
+	uint2 Sum = uint2(0u, 0u);
+	for (uint I = GroupThread; I < Range.y; I += TFP_THREADS)
+	{
+		const uint Road = TfpReads[Range.x + I];
+		const uint4 Head = TfpRoads[Road * 3u];
+		const uint4 Compositions = TfpRoads[Road * 3u + 1u];
+		const uint4 Tail = TfpRoads[Road * 3u + 2u];
+		uint2 H = TfpMix(TfpMix(TfpStart(TFP_SALT_ROAD), Head.y), Head.z);
+		H = TfpMix(TfpMix(TfpMix(TfpMix(H, Compositions.x), Compositions.y), Compositions.z), Compositions.w);
+		H = TfpMix(TfpMix(H, Tail.x), Tail.y);
+		const uint Entity = Head.x;
+		for (uint EdgeWord = 0u; EdgeWord < TFP_EDGE_WORDS; EdgeWord++) H = TfpMix(H, TfpEdgeGeometry[Entity].Words[EdgeWord]);
+		for (uint StartWord = 0u; StartWord < TFP_NODE_WORDS; StartWord++) H = TfpMix(H, TfpStartNodeGeometry[Entity].Words[StartWord]);
+		for (uint EndWord = 0u; EndWord < TFP_NODE_WORDS; EndWord++) H = TfpMix(H, TfpEndNodeGeometry[Entity].Words[EndWord]);
+		Sum += H;
+	}
+	InterlockedAdd(GsTfpPrint[0], Sum.x);
+	InterlockedAdd(GsTfpPrint[1], Sum.y);
+	GroupMemoryBarrierWithGroupSync();
+	if (GroupThread != 0u) return;
+
+	// The tile's own term: its key and the seed.
+	const uint4 Candidate = TfpCandidates[C];
+	uint2 Print = uint2(GsTfpPrint[0], GsTfpPrint[1]) + TfpMix(TfpMix(TfpMix(TfpMix(TfpStart(TFP_SALT_TILE), TfpSeed.x), TfpSeed.y), Candidate.x), Candidate.y);
+	// Never 0: a fingerprint of 0 reads as none written.
+	if (all(Print == 0u)) Print.x = 1u;
+	TfpFingerprints[C * 2u] = Print.x;
+	TfpFingerprints[C * 2u + 1u] = Print.y;
+}
+
+#endif

@@ -11,6 +11,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"             // NaniteIdleTick: r.CSGpuInstanced.Nanite.SkipUnchangedWrites
 #include "MaterialDomain.h"                  // MD_Surface（unity 构建下靠邻居带进来，-SingleFile 会露馅）
 #include "Materials/Material.h"
 #include "RenderGraphBuilder.h"
@@ -20,6 +21,7 @@
 #include "Tests/AutomationEditorCommon.h"
 #include "TextureResource.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectIterator.h"         // NaniteIdleTick: every stand-in of the level
 
 namespace
 {
@@ -414,7 +416,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
  *    这样画面上缺的每一个都只能是写入 pass 藏的。
  * ② 影子副本（bClassicShadowOnNanitePath）：开着时本体自己也建一份经典代理、替身不投影；
  *    关投影 / 关开关时那份代理与常驻缓冲都要退掉。这里只验 CPU 能证明的那一半（代理在不在、替身投不投影），
- *    "只进阴影、不进主通道"由代理的相关性保证，画面判据见 Docs/TinyGlade/Ground_Cover.md 的出图。
+ *    "只进阴影、不进主通道"由代理的相关性保证，画面判据见 Docs/TinyGlade/index.md 的出图。
  */
 bool FCSGpuInstancedMeshNaniteDistanceBandAutomationTest::RunTest(const FString& Parameters)
 {
@@ -514,7 +516,7 @@ bool FCSGpuInstancedMeshNaniteDistanceBandAutomationTest::RunTest(const FString&
 	TestNotNull(TEXT("[影子副本] 本体自己也进场景（只投影的经典代理）"), Instanced->GetSceneProxy());
 	if (Nanite)
 	{
-		Nanite->SyncFromOwner(*Instanced);   // 替身每帧在 Tick 里从本体抄设置；测试体里没有 Tick
+		Nanite->SyncFromOwner(*Instanced);   // the stand-in copies settings in the tick after the owner reports a change (CityEditGpu C6); no world tick here
 		TestFalse(TEXT("[影子副本] 替身不投影（影子归经典副本，免得 VSM 里再落一份）"), Nanite->CastShadow);
 	}
 	// 画面上仍是同一族：主通道由替身画，副本不进主通道也不改变深度。
@@ -546,7 +548,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 /**
- * Nanite 路的 GPU 源"改了就通知"（InstanceCullingOptimization.md §7，FCSGpuInstanceSourceGPU::bNotifiesChanges）。
+ * Nanite 路的 GPU 源"改了就通知"（CSGpuInstancedMeshComponent.h，FCSGpuInstanceSourceGPU::bNotifiesChanges）。
  *
  * 老契约是生产者原地重写 buffer、从不通知，所以替身每帧把整份源重抄进 GPU-Scene —— 数据一个字没变也抄，
  * VSM 跟着每帧把这批实例的缓存页作废。承诺了通知的源只在被通知时重写。这里守的是验收里的那几条：
@@ -703,6 +705,300 @@ bool FCSGpuInstancedMeshNaniteNotifyAutomationTest::RunTest(const FString& Param
 		Instanced->SetDistanceCullViewOverride(Centre + FVector(80.0, 0.0, 0.0));
 		TestTrue(TEXT("[距离带] 视点挪了 80 cm：重写"), RunFrames(1) >= 1u);
 		TestEqual(TEXT("[距离带] 之后又安静下来"), RunFrames(2), 0u);
+	}
+
+	Host->Destroy();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSGpuInstancedMeshNaniteIdleTickAutomationTest,
+	"PCGPlugins.ComputeShaderGenerator.GpuInstancedMesh.NaniteIdleTick",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+/**
+ * CityEditGpu C6 (CSGpuInstancedNaniteComponent.h, "When the stand-in runs"): an idle level's stand-ins do not tick and owe nothing
+ * before a render, and a change still reaches the picture within a frame or two.
+ *
+ * A frame here is a real one: ++GFrameCounter (a tick function runs once per frame counter, and the whole test is one engine frame),
+ * the editor world ticked as the editor ticks it (LEVELTICK_ViewportsOnly), then a render (a depth capture, which runs the end-of-frame
+ * updates and the before-render service first). Three families 40 m apart, out of each other's captures:
+ *   Cpu        CPU instances, the cross                         idle once settled
+ *   Notifying  a GPU source promising change notices, all nine  idle once settled
+ *   Silent     a GPU source that does not (the old contract)    ticks and rewrites every frame: the positive control, without which
+ *                                                               "no tick" could only mean that the frames ticked nothing at all
+ * Then each change lands within two frames and the stand-in is idle again after: a notified in-place change (the corners hidden),
+ * the owner hidden and shown (taken at once; the picture empty, then back), the owner's shadow switched by its setter, with no
+ * handover or notice (taken in the next tick; the picture never drops while the stand-in's proxy is remade), SkipUnchangedWrites 0
+ * (the notifying family ticks and rewrites every frame; back to 1, idle at once), and the whole host moved (rewritten, no tick).
+ */
+bool FCSGpuInstancedMeshNaniteIdleTickAutomationTest::RunTest(const FString& Parameters)
+{
+	if (!UseNanite(GMaxRHIShaderPlatform))
+	{
+		AddWarning(TEXT("This machine / RHI does not support Nanite: the Nanite path cannot be checked (skipped, not a pass)."));
+		return true;
+	}
+
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	UStaticMesh* NaniteCube = CSNaniteTest_MakeNaniteCube();
+	if (!TestNotNull(TEXT("Nanite cube"), NaniteCube) || !NaniteCube->HasValidNaniteData()) return false;
+
+	const FVector Origin(0.0, 0.0, 20000.0);
+	FActorSpawnParameters SpawnParameters;
+	SpawnParameters.ObjectFlags = RF_Transient;
+	AActor* Host = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, SpawnParameters);
+	if (!TestNotNull(TEXT("Host actor"), Host)) return false;
+	USceneComponent* Root = NewObject<USceneComponent>(Host, TEXT("Root"));
+	Host->SetRootComponent(Root);
+	Root->RegisterComponent();
+	Root->SetWorldLocation(Origin);
+
+	const FVector CpuOffset(0.0, 0.0, 0.0);
+	const FVector NotifyingOffset(4000.0, 0.0, 0.0);
+	const FVector SilentOffset(8000.0, 0.0, 0.0);
+	auto MakeFamily = [Host, Root, NaniteCube](const FVector& Offset)
+	{
+		UCSGpuInstancedMeshComponent* Family = NewObject<UCSGpuInstancedMeshComponent>(Host, NAME_None, RF_Transient);
+		Family->SetupAttachment(Root);
+		Family->SetRelativeLocation(Offset);
+		Family->RegisterComponent();
+		// The engine's default material has shaders for every usage: no material compile to wait for.
+		Family->InstanceMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
+		Family->SetBaseMesh(NaniteCube);
+		return Family;
+	};
+	UCSGpuInstancedMeshComponent* Cpu = MakeFamily(CpuOffset);
+	UCSGpuInstancedMeshComponent* Notifying = MakeFamily(NotifyingOffset);
+	UCSGpuInstancedMeshComponent* Silent = MakeFamily(SilentOffset);
+
+	const TArray<FVector> Cross = CSNaniteTest_CrossPositions();
+	const TArray<FVector> Corners = CSNaniteTest_CornerPositions();
+	TArray<FVector> AllNine = Cross;
+	AllNine.Append(Corners);
+
+	{
+		TArray<FTransform> Transforms;
+		for (const FVector& P : Cross) Transforms.Add(FTransform(P));
+		Cpu->SetInstances(Transforms);
+	}
+	TArray<FVector4f> Rows;
+	for (int32 Index = 0; Index < AllNine.Num(); ++Index) CSNaniteTest_AppendRow(Rows, AllNine[Index], 0.1f * float(Index));
+	const FBox SourceBounds(FVector(-CSNaniteTest_Spacing - 100.0, -CSNaniteTest_Spacing - 100.0, -100.0), FVector(CSNaniteTest_Spacing + 100.0, CSNaniteTest_Spacing + 100.0, 100.0));
+	FCSGpuInstanceSourceGPU NotifyingSource = CSNaniteTest_MakeGpuSource(Rows, /*LiveCount*/ 9u, SourceBounds);
+	NotifyingSource.bNotifiesChanges = true;
+	Notifying->SetInstanceSourceGPU(NotifyingSource);
+	// Buffers of its own: the in-place change below must not reach the control.
+	Silent->SetInstanceSourceGPU(CSNaniteTest_MakeGpuSource(Rows, /*LiveCount*/ 9u, SourceBounds));
+
+	UCSGpuInstancedNaniteComponent* CpuStandIn = Cpu->GetNaniteComponent();
+	UCSGpuInstancedNaniteComponent* NotifyingStandIn = Notifying->GetNaniteComponent();
+	UCSGpuInstancedNaniteComponent* SilentStandIn = Silent->GetNaniteComponent();
+	if (!TestTrue(TEXT("every family is drawn by a Nanite stand-in"), CpuStandIn && NotifyingStandIn && SilentStandIn)) return false;
+
+	const FVector CpuAt = Origin + CpuOffset;
+	const FVector NotifyingAt = Origin + NotifyingOffset;
+	const FVector SilentAt = Origin + SilentOffset;
+
+	// One frame: the world ticked, then a render centred on At (the picture is returned).
+	auto Frame = [World](const FVector& At)
+	{
+		++GFrameCounter;
+		World->Tick(LEVELTICK_ViewportsOnly, 1.0f / 30.0f);
+		return CSNaniteTest_CaptureDepth(World, At);
+	};
+	auto Matches = [](const TArray<float>& Depth, const TArray<FVector>& Present, const TArray<FVector>& Absent)
+	{
+		for (const FVector& P : Present) if (!CSNaniteTest_HasGeometry(Depth, CSNaniteTest_Project(P), /*bRequireAll*/ true)) return false;
+		for (const FVector& P : Absent) if (CSNaniteTest_HasGeometry(Depth, CSNaniteTest_Project(P), /*bRequireAll*/ false)) return false;
+		return true;
+	};
+	auto ExpectPicture = [this](const FString& Stage, const TArray<float>& Depth, const TArray<FVector>& Present, const TArray<FVector>& Absent)
+	{
+		for (const FVector& P : Present) TestTrue(FString::Printf(TEXT("[%s] an instance drawn at (%.0f, %.0f) from the capture's centre"), *Stage, P.X, P.Y), CSNaniteTest_HasGeometry(Depth, CSNaniteTest_Project(P), /*bRequireAll*/ true));
+		for (const FVector& P : Absent) TestFalse(FString::Printf(TEXT("[%s] something drawn at (%.0f, %.0f) from the capture's centre, where nothing should be"), *Stage, P.X, P.Y), CSNaniteTest_HasGeometry(Depth, CSNaniteTest_Project(P), /*bRequireAll*/ false));
+	};
+	// Up to two frames until the picture at At is the expected one: the frame it took, or 0 (and the last picture checked spot by spot).
+	auto WithinTwoFrames = [&](const FString& Stage, const FVector& At, const TArray<FVector>& Present, const TArray<FVector>& Absent)
+	{
+		TArray<float> Depth;
+		for (int32 FrameIndex = 1; FrameIndex <= 2; ++FrameIndex)
+		{
+			Depth = Frame(At);
+			if (!Matches(Depth, Present, Absent)) continue;
+			AddInfo(FString::Printf(TEXT("[%s] landed in frame %d"), *Stage, FrameIndex));
+			return FrameIndex;
+		}
+		ExpectPicture(Stage + TEXT(", two frames on"), Depth, Present, Absent);
+		return 0;
+	};
+	auto IsIdle = [](const UCSGpuInstancedNaniteComponent* StandIn) { return !StandIn->IsComponentTickEnabled() && !StandIn->DebugIsAwaitingRender(); };
+	// Frames (at most MaxFrames) until the stand-in is idle: how many it took, or -1.
+	auto IdleWithin = [&](const UCSGpuInstancedNaniteComponent* StandIn, const FVector& At, int32 MaxFrames)
+	{
+		int32 Frames = 0;
+		while (!IsIdle(StandIn) && Frames < MaxFrames)
+		{
+			Frame(At);
+			++Frames;
+		}
+		return IsIdle(StandIn) ? Frames : -1;
+	};
+	// The level's stand-ins: how many, how many with their tick on, how many owing something before the next render.
+	auto CountLevel = [World](int32& OutStandIns, int32& OutTicking, int32& OutAwaiting)
+	{
+		OutStandIns = OutTicking = OutAwaiting = 0;
+		for (TObjectIterator<UCSGpuInstancedNaniteComponent> It; It; ++It)
+		{
+			if (!IsValid(*It) || !It->IsRegistered() || It->GetWorld() != World) continue;
+			++OutStandIns;
+			OutTicking += It->IsComponentTickEnabled() ? 1 : 0;
+			OutAwaiting += It->DebugIsAwaitingRender() ? 1 : 0;
+		}
+	};
+
+	// ---------------------------------------------------------------------------
+	// Settled: the handovers asked for syncs and writes; two frames serve them, then the idle two have their ticks off.
+	// ---------------------------------------------------------------------------
+	Frame(CpuAt);
+	Frame(CpuAt);
+	{
+		const int32 CpuFrames = IdleWithin(CpuStandIn, CpuAt, 3);
+		const int32 NotifyingFrames = IdleWithin(NotifyingStandIn, CpuAt, 3);
+		TestTrue(FString::Printf(TEXT("[settled] CPU family's stand-in idle, tick off and nothing owed (%d more frames; -1 = not within 3)"), CpuFrames), CpuFrames >= 0);
+		TestTrue(FString::Printf(TEXT("[settled] notifying family's stand-in idle (%d more frames; -1 = not within 3)"), NotifyingFrames), NotifyingFrames >= 0);
+		TestTrue(TEXT("[settled] silent family's stand-in keeps its tick (its source does not notify: rewritten every frame)"), SilentStandIn->IsComponentTickEnabled());
+	}
+	ExpectPicture(TEXT("settled: CPU family"), CSNaniteTest_CaptureDepth(World, CpuAt), Cross, Corners);
+	ExpectPicture(TEXT("settled: notifying family"), CSNaniteTest_CaptureDepth(World, NotifyingAt), AllNine, {});
+	ExpectPicture(TEXT("settled: silent family"), CSNaniteTest_CaptureDepth(World, SilentAt), AllNine, {});
+
+	// ---------------------------------------------------------------------------
+	// Idle: three frames with no tick and no GPU-Scene write for the idle two; the control ticks and rewrites in each.
+	// ---------------------------------------------------------------------------
+	{
+		const uint32 CpuTicks = CpuStandIn->DebugGetTickCount();
+		const uint32 NotifyingTicks = NotifyingStandIn->DebugGetTickCount();
+		const uint32 SilentTicks = SilentStandIn->DebugGetTickCount();
+		const uint32 CpuWrites = CpuStandIn->DebugGetDispatchedWriteCount();
+		const uint32 NotifyingWrites = NotifyingStandIn->DebugGetDispatchedWriteCount();
+		const uint32 SilentWrites = SilentStandIn->DebugGetDispatchedWriteCount();
+		for (int32 FrameIndex = 0; FrameIndex < 3; ++FrameIndex) Frame(CpuAt);
+		TestEqual(TEXT("[idle] CPU family's stand-in: ticks in 3 frames"), CpuStandIn->DebugGetTickCount() - CpuTicks, 0u);
+		TestEqual(TEXT("[idle] notifying family's stand-in: ticks in 3 frames"), NotifyingStandIn->DebugGetTickCount() - NotifyingTicks, 0u);
+		TestEqual(TEXT("[idle] silent family's stand-in (control): ticks in 3 frames, one a frame"), SilentStandIn->DebugGetTickCount() - SilentTicks, 3u);
+		TestEqual(TEXT("[idle] CPU family's stand-in: GPU-Scene writes in 3 frames"), CpuStandIn->DebugGetDispatchedWriteCount() - CpuWrites, 0u);
+		TestEqual(TEXT("[idle] notifying family's stand-in: GPU-Scene writes in 3 frames"), NotifyingStandIn->DebugGetDispatchedWriteCount() - NotifyingWrites, 0u);
+		const uint32 SilentWritten = SilentStandIn->DebugGetDispatchedWriteCount() - SilentWrites;
+		TestTrue(FString::Printf(TEXT("[idle] silent family (control) rewritten every frame (%u writes in 3 frames)"), SilentWritten), SilentWritten >= 3u);
+
+		int32 StandIns = 0;
+		int32 Ticking = 0;
+		int32 Awaiting = 0;
+		CountLevel(StandIns, Ticking, Awaiting);
+		TestEqual(TEXT("[idle] stand-ins in the level"), StandIns, 3);
+		TestEqual(TEXT("[idle] stand-ins with their tick on (only the silent family's)"), Ticking, 1);
+		TestEqual(TEXT("[idle] stand-ins owing something before the next render"), Awaiting, 0);
+	}
+
+	// ---------------------------------------------------------------------------
+	// An instance source changed in place and said so: the corners hidden within two frames, then idle again.
+	// ---------------------------------------------------------------------------
+	{
+		CSNaniteTest_WriteCounter(NotifyingSource, 5u);
+		const uint32 Writes = NotifyingStandIn->DebugGetDispatchedWriteCount();
+		Notifying->NotifyInstanceSourceChanged();
+		TestTrue(TEXT("[notified] a write is owed before the next render"), NotifyingStandIn->DebugIsAwaitingRender());
+		TestTrue(TEXT("[notified] 5 of 9 live within two frames"), WithinTwoFrames(TEXT("notified: 5 of 9 live"), NotifyingAt, Cross, Corners) > 0);
+		TestTrue(TEXT("[notified] a GPU-Scene write went out"), NotifyingStandIn->DebugGetDispatchedWriteCount() > Writes);
+		TestTrue(TEXT("[notified] idle again within two frames"), IdleWithin(NotifyingStandIn, NotifyingAt, 2) >= 0);
+	}
+
+	// ---------------------------------------------------------------------------
+	// Visibility: taken at once by the owner's hooks; the picture empty within two frames, then back; idle again after.
+	// ---------------------------------------------------------------------------
+	{
+		Cpu->SetVisibility(false);
+		TestFalse(TEXT("[hidden] the stand-in took the owner's visibility at once"), CpuStandIn->GetVisibleFlag());
+		TestTrue(TEXT("[hidden] the picture empty within two frames"), WithinTwoFrames(TEXT("hidden"), CpuAt, {}, AllNine) > 0);
+		TestFalse(TEXT("[hidden] a hidden stand-in owes nothing before a render (showing it remakes its proxy)"), CpuStandIn->DebugIsAwaitingRender());
+		Cpu->SetVisibility(true);
+		TestTrue(TEXT("[shown] the stand-in took it back at once"), CpuStandIn->GetVisibleFlag());
+		TestTrue(TEXT("[shown] the cross back within two frames"), WithinTwoFrames(TEXT("shown"), CpuAt, Cross, Corners) > 0);
+		TestTrue(TEXT("[shown] idle again within three frames"), IdleWithin(CpuStandIn, CpuAt, 3) >= 0);
+
+		Cpu->SetHiddenInGame(true);
+		TestTrue(TEXT("[hidden in game] the stand-in took it at once"), CpuStandIn->bHiddenInGame);
+		Cpu->SetHiddenInGame(false);
+		TestFalse(TEXT("[hidden in game] and took it back at once"), CpuStandIn->bHiddenInGame);
+		TestTrue(TEXT("[hidden in game] idle again within three frames"), IdleWithin(CpuStandIn, CpuAt, 3) >= 0);
+	}
+
+	// ---------------------------------------------------------------------------
+	// A render setting changed through the owner's setter, with no handover and no notice: the stand-in follows in the next tick,
+	// the picture does not drop in the frame its proxy is remade, and it is idle again after.
+	// ---------------------------------------------------------------------------
+	{
+		TestTrue(TEXT("[shadow] the stand-in casts to begin with"), CpuStandIn->CastShadow);
+		Cpu->SetCastShadow(false);
+		TestTrue(TEXT("[shadow off] the owner's render state marked dirty turned the stand-in's tick on"), CpuStandIn->IsComponentTickEnabled());
+		ExpectPicture(TEXT("shadow off: the frame it is taken"), Frame(CpuAt), Cross, Corners);
+		TestFalse(TEXT("[shadow off] the stand-in stopped casting in the next frame"), CpuStandIn->CastShadow);
+		TestTrue(TEXT("[shadow off] idle again within three frames"), IdleWithin(CpuStandIn, CpuAt, 3) >= 0);
+		Cpu->SetCastShadow(true);
+		Frame(CpuAt);
+		TestTrue(TEXT("[shadow on] the stand-in casts again in the next frame"), CpuStandIn->CastShadow);
+		TestTrue(TEXT("[shadow on] idle again within three frames"), IdleWithin(CpuStandIn, CpuAt, 3) >= 0);
+	}
+
+	// ---------------------------------------------------------------------------
+	// r.CSGpuInstanced.Nanite.SkipUnchangedWrites 0: a GPU-fed stand-in rewrites every frame again, so it ticks; back, idle at once.
+	// ---------------------------------------------------------------------------
+	if (IConsoleVariable* Skip = IConsoleManager::Get().FindConsoleVariable(TEXT("r.CSGpuInstanced.Nanite.SkipUnchangedWrites")))
+	{
+		const int32 Was = Skip->GetInt();
+		Skip->Set(0, ECVF_SetByCode);
+		if (Skip->GetInt() != 0) AddWarning(TEXT("r.CSGpuInstanced.Nanite.SkipUnchangedWrites is held at a higher priority than code: the SkipUnchangedWrites part was skipped."));
+		else
+		{
+			TestTrue(TEXT("[SkipUnchangedWrites 0] the notifying family's stand-in ticks again, at once"), NotifyingStandIn->IsComponentTickEnabled());
+			TestFalse(TEXT("[SkipUnchangedWrites 0] the CPU family's does not (CPU rows are rewritten only when they change)"), CpuStandIn->IsComponentTickEnabled());
+			const uint32 Ticks = NotifyingStandIn->DebugGetTickCount();
+			const uint32 Writes = NotifyingStandIn->DebugGetDispatchedWriteCount();
+			Frame(NotifyingAt);
+			Frame(NotifyingAt);
+			TestEqual(TEXT("[SkipUnchangedWrites 0] notifying family's stand-in: ticks in 2 frames"), NotifyingStandIn->DebugGetTickCount() - Ticks, 2u);
+			const uint32 Written = NotifyingStandIn->DebugGetDispatchedWriteCount() - Writes;
+			TestTrue(FString::Printf(TEXT("[SkipUnchangedWrites 0] notifying family rewritten every frame (%u writes in 2 frames)"), Written), Written >= 2u);
+		}
+		Skip->Set(Was, ECVF_SetByCode);
+		TestFalse(TEXT("[SkipUnchangedWrites back] the notifying family's stand-in idle again, at once"), NotifyingStandIn->IsComponentTickEnabled());
+	}
+	else AddError(TEXT("r.CSGpuInstanced.Nanite.SkipUnchangedWrites is not registered"));
+
+	// ---------------------------------------------------------------------------
+	// The whole host moved: every family rewritten through its transform update, with no tick for it.
+	// ---------------------------------------------------------------------------
+	{
+		const uint32 CpuTicks = CpuStandIn->DebugGetTickCount();
+		const uint32 NotifyingTicks = NotifyingStandIn->DebugGetTickCount();
+		const uint32 CpuWrites = CpuStandIn->DebugGetDispatchedWriteCount();
+		const FVector Shift(0.0, 6000.0, 0.0);
+		Root->SetWorldLocation(Origin + Shift);
+		ExpectPicture(TEXT("moved: the CPU family's new place"), Frame(CpuAt + Shift), Cross, Corners);
+		ExpectPicture(TEXT("moved: the notifying family's new place"), CSNaniteTest_CaptureDepth(World, NotifyingAt + Shift), Cross, Corners);
+		ExpectPicture(TEXT("moved: the CPU family's old place"), CSNaniteTest_CaptureDepth(World, CpuAt), {}, AllNine);
+		TestTrue(TEXT("[moved] the CPU family rewritten"), CpuStandIn->DebugGetDispatchedWriteCount() > CpuWrites);
+		TestEqual(TEXT("[moved] CPU family's stand-in: ticks for it"), CpuStandIn->DebugGetTickCount() - CpuTicks, 0u);
+		TestEqual(TEXT("[moved] notifying family's stand-in: ticks for it"), NotifyingStandIn->DebugGetTickCount() - NotifyingTicks, 0u);
+
+		int32 StandIns = 0;
+		int32 Ticking = 0;
+		int32 Awaiting = 0;
+		CountLevel(StandIns, Ticking, Awaiting);
+		TestEqual(TEXT("[moved] stand-ins with their tick on (only the silent family's)"), Ticking, 1);
+		TestEqual(TEXT("[moved] stand-ins owing something before the next render"), Awaiting, 0);
 	}
 
 	Host->Destroy();

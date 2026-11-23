@@ -1,7 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "GameFramework/Actor.h"
+#include "CSGpuMeshActor.h"
 #include "CSTinyGlade.generated.h"
 
 class UCSGpuInstancedMeshComponent;
@@ -60,7 +60,7 @@ struct FCSInstancedFamily
 };
 
 /**
- * Tiny Glade 交互对象的共同基类（Plan_House.md）：地面 / 房屋 / 塑形物 / 样条块
+ * Tiny Glade 交互对象的共同基类（Docs/TinyGlade/index.md）：地面 / 房屋 / 塑形物 / 样条块
  * 都是"CPU 权威数据 → FCSGpuMeshCPUData 快照 → UCSMesh"的同构 actor，这里收敛三件事：
  *
  *  1. 网格槽：渲染组件 + transient UCSMesh 的上传、材质绑定、在途只留最新、摆位增量、撤槽。
@@ -72,6 +72,10 @@ struct FCSInstancedFamily
  *  3. 实例族清单（GetInstancedFamilies）：GPU 实例路产物的诊断与烘焙都按这张表走。派生类只报
  *     "有哪几族"，循环只写一遍 —— 两份手写清单曾各自漏过族。
  *
+ * 「标脏 → 下一帧兑现一次」与「GPU 网格 / Nanite 两态切换的节奏」不在这里，在父类 ACSGpuMeshActor（与城市路网同一个父类）：
+ * 派生类用 RequestUpdate 标脏、getter 先 FlushPendingUpdate，兑现时父类调 RunUpdate（本类转给 ReevaluateSite）；
+ * 冻结开关是父类的 bBakeNanite，参与冻结的是主网格（GetFreezableComponents，房屋另加柱，地面不参与）。
+ *
  * 显存各归各，删除时谁都不替别人收拾：gpumesh 那一份（实例组件手上的实例源与它自己的常驻网格、
  * 渲染组件拥有的槽网格）由组件在 OnComponentDestroyed 里自己放；actor 只放自己分配的生产者缓冲
  * （ReleaseInstancedBuffers，EndPlay / Destroyed 各调一次）。
@@ -80,7 +84,7 @@ struct FCSInstancedFamily
  * 不给网格加碰撞体。
  */
 UCLASS(Abstract)
-class COMPUTESHADERGENERATOR_API ACSTinyGlade : public AActor
+class COMPUTESHADERGENERATOR_API ACSTinyGlade : public ACSGpuMeshActor
 {
 	GENERATED_BODY()
 
@@ -91,6 +95,8 @@ public:
 	 * 声明式重求值：从权威源重导出目标状态 → 哈希比对 → 变了才重建。
 	 * 必须幂等——直推架构下它会被高频、重复、甚至自发地调用，重复调用必须收敛为零成本。
 	 * CallInEditor 按钮兼作调试入口：怀疑状态不同步时手动点一次即对齐。
+	 * 通知一律走父类的 `RequestUpdate`（本帧标脏、下一次 tick 兑现一次，父类调 `RunUpdate` → 这里）；
+	 * 直接调它的派生类要在开头 `ConsumeUpdateRequest()`，重建途中新到的通知才留给下一次。
 	 */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "CS TinyGlade")
 	virtual void ReevaluateSite() {}
@@ -199,8 +205,14 @@ protected:
 	 * 返回是否已把几何搬到位；false = 这一次没送出去（在途 / 被拒），调用方不许推进摆位哈希，
 	 * 否则这次移动就永远丢了 —— 增量始终相对 BuiltAt 算，下一次重试自然算出更大的那个增量，
 	 * 天然自愈、绝不会累加两次。OnSettled 同 `SubmitMeshSlotAsync`。
+	 *
+	 * 冻结态没有 GPU 网格可搬：把渲染组件画着的那份烘焙结果整体挪过去（UCSMeshRenderComponent::MoveFrozen），当场到位。
 	 */
-	bool ApplyMeshSlotPlacement(UCSMesh* Mesh, FCSMeshSlotState& Slot, const FTransform& NewWorld, TFunction<void()> OnSettled);
+	bool ApplyMeshSlotPlacement(UCSMeshRenderComponent* Component, UCSMesh* Mesh, FCSMeshSlotState& Slot, const FTransform& NewWorld, TFunction<void()> OnSettled);
+
+	//~ ACSGpuMeshActor：兑现标脏 = 重求值；参与冻结的默认只有主网格（派生类把自己的其它槽加进来，地面整个不参与）。
+	virtual bool RunUpdate() override;
+	virtual void GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const override;
 
 	/**
 	 * 重求值里的两级哈希分派：bRebuild 或形状变了 ⇒ Rebuild() 并把两个哈希都推到新值；

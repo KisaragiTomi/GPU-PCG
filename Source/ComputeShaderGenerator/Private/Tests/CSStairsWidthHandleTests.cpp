@@ -111,7 +111,7 @@ bool FCSStairsWidthHandleTransformTest::RunTest(const FString& Parameters)
 	// 故意不先 tick/rebuild：attach 搬动不能被记作用户拖拽。
 	TestTrue(TEXT("Parent transform alone is not a width drag"), FMath::IsNearlyZero(Handle->ConsumeDragToHost(false),0.01f));
 	TestTrue(TEXT("Parent transform leaves width intact"), FMath::IsNearlyEqual(Stairs->Width,150.0f));
-	Stairs->FlushPendingReevaluate();
+	Stairs->FlushPendingUpdate();
 	FVector Center, Right;
 	float WidthScale;
 	TestTrue(TEXT("Resolved frame is available"), Stairs->GetWidthHandleFrame(Center,Right,WidthScale));

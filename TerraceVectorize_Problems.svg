@@ -1,0 +1,385 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 1460" width="1400" height="1460">
+<style>
+text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif}
+.h{font-size:22px;font-weight:bold;fill:#1f2937}
+.sub{font-size:13px;fill:#4b5563}
+.pt{font-size:16px;font-weight:bold;fill:#1f2937}
+.t{font-size:13.5px;font-weight:bold;fill:#1f2937}
+.bt{font-size:13px;font-weight:bold;fill:#1f2937}
+.s{font-size:12.5px;fill:#374151}
+.n{font-size:12px;fill:#6b7280}
+.tag{font-size:12.5px;font-weight:bold;fill:#b45309}
+.box{fill:#f8fafc;stroke:#94a3b8;stroke-width:1.2}
+.card{fill:#ffffff;stroke:#cbd5e1;stroke-width:1}
+.legacy{fill:url(#legacy-hatch);stroke:#64748b;stroke-width:1.2}
+.tile-grid{fill:url(#tile-grid-bg);stroke:#16a34a;stroke-width:1.2}
+.lv0{fill:#f1f5e9}
+.lv1{fill:#cfe2b4}
+.lv2{fill:#a9cc83}
+.bitten{fill:url(#bite-hatch);stroke:#dc2626;stroke-width:1.2}
+.step{stroke:#e08a7e;stroke-width:1.1;fill:none}
+.fit{stroke:#1f4e9c;stroke-width:2.4;fill:none;stroke-linejoin:round}
+.fit2{stroke:#ea580c;stroke-width:2.4;fill:none;stroke-dasharray:7 4;stroke-linejoin:round}
+.ghost{stroke:#64748b;stroke-width:1.6;fill:none;stroke-dasharray:4 3}
+.cut{stroke:#dc2626;stroke-width:2.4;fill:none}
+.border{stroke:#6b7280;stroke-width:1.3;stroke-dasharray:6 4;fill:none}
+.dim{stroke:#b45309;stroke-width:1.4;fill:none;marker-start:url(#ad);marker-end:url(#ad)}
+.flow{stroke:#64748b;stroke-width:1.6;fill:none;marker-end:url(#af)}
+.dot{fill:#111827}
+.vb{fill:#1f4e9c}
+.va{fill:#ea580c}
+.jn{fill:#ea580c;stroke:#fff;stroke-width:1}
+.ct{fill:#7c3aed;stroke:#fff;stroke-width:1}
+.pipe{fill:#ffffff;stroke:#94a3b8;stroke-width:1.1}
+.pipehot{fill:#fff7ed;stroke:#ea580c;stroke-width:1.3}
+.t0{fill:#ffffff;stroke:#d1d5db;stroke-width:1}
+.tw{fill:#fed7aa;stroke:#d1d5db;stroke-width:1}
+.tng{fill:#e5e7eb;stroke:#d1d5db;stroke-width:1}
+.tb{fill:none;stroke:#111827;stroke-width:2.2}
+.ring{fill:#e7f6ec}
+.dirty{fill:#86c99a}
+.white{fill:#ffffff}
+</style>
+<defs>
+<marker id="af" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#64748b"/></marker>
+<marker id="ad" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="#b45309"/></marker>
+<pattern id="legacy-hatch" patternUnits="userSpaceOnUse" width="10" height="10" patternTransform="rotate(45)">
+  <rect width="10" height="10" fill="#f1f5f9"/>
+  <rect x="0" y="0" width="10" height="2" fill="#64748b" opacity="0.361702"/>
+</pattern>
+<pattern id="tile-grid-bg" patternUnits="userSpaceOnUse" width="12" height="12">
+  <rect width="12" height="12" fill="#dcfce7"/>
+  <path d="M0 6H12" stroke="#16a34a" stroke-width="1" opacity="0.257576"/>
+  <path d="M6 0V12" stroke="#16a34a" stroke-width="1" opacity="0.257576"/>
+</pattern>
+<pattern id="bite-hatch" patternUnits="userSpaceOnUse" width="6" height="6" patternTransform="rotate(45)">
+  <rect width="6" height="6" fill="#fee2e2"/>
+  <rect width="6" height="1.6" fill="#dc2626" opacity="0.271277"/>
+</pattern>
+</defs>
+<rect width="1400" height="1460" fill="#ffffff"/>
+<text x="20.0" y="40.0" class="h">台地矢量化：当前的问题（2026-11-19）</text>
+<text x="20.0" y="66.0" class="sub">在用的是整图版 VectorizeTerraces；按 tile 版（CSCityTerraceTiles）已写好、测试全过，还没接线。下面 ①② 是现在每一笔都会碰到的，③④ 是按 tile 版，⑤ 是还没做的。</text>
+<rect x="20.0" y="84.0" width="900.0" height="400.0" rx="6" class="box"/>
+<text x="36.0" y="112.0" class="pt">① 整图版不局部：画一小笔，远处的边跟着变</text>
+<rect x="604.0" y="94.0" width="300.0" height="28.0" rx="5" class="legacy"/>
+<text x="616.0" y="113.0" class="bt">整图版 VectorizeTerraces（在用）</text>
+<rect x="44" y="140" width="832" height="194" class="lv0"/>
+<path d="M44.0 172.0 L52.0 172.0 L52.0 180.0 L60.0 180.0 L68.0 180.0 L76.0 180.0 L76.0 188.0 L84.0 188.0 L92.0 188.0 L100.0 188.0 L100.0 196.0 L108.0 196.0 L108.0 212.0 L116.0 212.0 L124.0 212.0 L132.0 212.0 L132.0 220.0 L140.0 220.0 L148.0 220.0 L148.0 204.0 L156.0 204.0 L156.0 212.0 L164.0 212.0 L172.0 212.0 L180.0 212.0 L180.0 220.0 L188.0 220.0 L196.0 220.0 L204.0 220.0 L212.0 220.0 L212.0 228.0 L220.0 228.0 L228.0 228.0 L236.0 228.0 L244.0 228.0 L244.0 236.0 L252.0 236.0 L260.0 236.0 L268.0 236.0 L268.0 244.0 L276.0 244.0 L284.0 244.0 L292.0 244.0 L300.0 244.0 L308.0 244.0 L308.0 252.0 L316.0 252.0 L324.0 252.0 L332.0 252.0 L340.0 252.0 L340.0 260.0 L348.0 260.0 L356.0 260.0 L364.0 260.0 L372.0 260.0 L380.0 260.0 L380.0 268.0 L388.0 268.0 L396.0 268.0 L404.0 268.0 L412.0 268.0 L420.0 268.0 L420.0 276.0 L428.0 276.0 L436.0 276.0 L444.0 276.0 L452.0 276.0 L460.0 276.0 L460.0 284.0 L468.0 284.0 L476.0 284.0 L484.0 284.0 L492.0 284.0 L500.0 284.0 L508.0 284.0 L508.0 292.0 L516.0 292.0 L524.0 292.0 L532.0 292.0 L540.0 292.0 L548.0 292.0 L556.0 292.0 L564.0 292.0 L564.0 300.0 L572.0 300.0 L580.0 300.0 L588.0 300.0 L596.0 300.0 L604.0 300.0 L612.0 300.0 L620.0 300.0 L628.0 300.0 L636.0 300.0 L636.0 308.0 L644.0 308.0 L652.0 308.0 L660.0 308.0 L668.0 308.0 L676.0 308.0 L684.0 308.0 L692.0 308.0 L700.0 308.0 L708.0 308.0 L716.0 308.0 L724.0 308.0 L732.0 308.0 L740.0 308.0 L740.0 316.0 L748.0 316.0 L756.0 316.0 L764.0 316.0 L772.0 316.0 L780.0 316.0 L788.0 316.0 L796.0 316.0 L804.0 316.0 L812.0 316.0 L820.0 316.0 L828.0 316.0 L836.0 316.0 L844.0 316.0 L852.0 316.0 L860.0 316.0 L868.0 316.0 L876.0 316.0 L876.0 334.0 L44.0 334.0 Z" class="lv1"/>
+<rect x="108" y="196" width="8" height="16" class="bitten"/>
+<rect x="116" y="196" width="8" height="16" class="bitten"/>
+<rect x="124" y="196" width="8" height="16" class="bitten"/>
+<rect x="132" y="204" width="8" height="16" class="bitten"/>
+<rect x="140" y="204" width="8" height="16" class="bitten"/>
+<path d="M44.0 172.0 L52.0 172.0 L52.0 180.0 L60.0 180.0 L68.0 180.0 L76.0 180.0 L76.0 188.0 L84.0 188.0 L92.0 188.0 L100.0 188.0 L100.0 196.0 L108.0 196.0 L116.0 196.0 L124.0 196.0 L132.0 196.0 L132.0 204.0 L140.0 204.0 L148.0 204.0 L156.0 204.0 L156.0 212.0 L164.0 212.0 L172.0 212.0 L180.0 212.0 L180.0 220.0 L188.0 220.0 L196.0 220.0 L204.0 220.0 L212.0 220.0 L212.0 228.0 L220.0 228.0 L228.0 228.0 L236.0 228.0 L244.0 228.0 L244.0 236.0 L252.0 236.0 L260.0 236.0 L268.0 236.0 L268.0 244.0 L276.0 244.0 L284.0 244.0 L292.0 244.0 L300.0 244.0 L308.0 244.0 L308.0 252.0 L316.0 252.0 L324.0 252.0 L332.0 252.0 L340.0 252.0 L340.0 260.0 L348.0 260.0 L356.0 260.0 L364.0 260.0 L372.0 260.0 L380.0 260.0 L380.0 268.0 L388.0 268.0 L396.0 268.0 L404.0 268.0 L412.0 268.0 L420.0 268.0 L420.0 276.0 L428.0 276.0 L436.0 276.0 L444.0 276.0 L452.0 276.0 L460.0 276.0 L460.0 284.0 L468.0 284.0 L476.0 284.0 L484.0 284.0 L492.0 284.0 L500.0 284.0 L508.0 284.0 L508.0 292.0 L516.0 292.0 L524.0 292.0 L532.0 292.0 L540.0 292.0 L548.0 292.0 L556.0 292.0 L564.0 292.0 L564.0 300.0 L572.0 300.0 L580.0 300.0 L588.0 300.0 L596.0 300.0 L604.0 300.0 L612.0 300.0 L620.0 300.0 L628.0 300.0 L636.0 300.0 L636.0 308.0 L644.0 308.0 L652.0 308.0 L660.0 308.0 L668.0 308.0 L676.0 308.0 L684.0 308.0 L692.0 308.0 L700.0 308.0 L708.0 308.0 L716.0 308.0 L724.0 308.0 L732.0 308.0 L740.0 308.0 L740.0 316.0 L748.0 316.0 L756.0 316.0 L764.0 316.0 L772.0 316.0 L780.0 316.0 L788.0 316.0 L796.0 316.0 L804.0 316.0 L812.0 316.0 L820.0 316.0 L828.0 316.0 L836.0 316.0 L844.0 316.0 L852.0 316.0 L860.0 316.0 L868.0 316.0 L876.0 316.0" class="step"/>
+<path d="M44.0 172.0 L150.0 206.4 L262.0 237.6 L380.0 264.8 L504.0 287.2 L634.0 303.8 L766.0 313.5 L876.0 316.0" class="fit"/>
+<path d="M44.0 172.0 L104.0 200.0 L150.0 214.4 L210.0 223.7 L318.0 251.2 L438.0 276.1 L566.0 296.0 L698.0 309.4 L826.0 315.5 L876.0 316.0" class="fit2"/>
+<circle cx="150.0" cy="206.4" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="262.0" cy="237.6" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="380.0" cy="264.8" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="504.0" cy="287.2" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="634.0" cy="303.8" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="766.0" cy="313.5" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<circle cx="104.0" cy="200.0" r="3.6" class="va"/>
+<circle cx="150.0" cy="214.4" r="3.6" class="va"/>
+<circle cx="210.0" cy="223.7" r="3.6" class="va"/>
+<circle cx="318.0" cy="251.2" r="3.6" class="va"/>
+<circle cx="438.0" cy="276.1" r="3.6" class="va"/>
+<circle cx="566.0" cy="296.0" r="3.6" class="va"/>
+<circle cx="698.0" cy="309.4" r="3.6" class="va"/>
+<circle cx="826.0" cy="315.5" r="3.6" class="va"/>
+<line x1="128.0" y1="214.0" x2="128.0" y2="270.0" class="ghost"/>
+<text x="98.0" y="286.0" class="bt">这里咬掉一块</text>
+<text x="98.0" y="303.0" class="s">（测试里 4 m）</text>
+<line x1="210.0" y1="156.0" x2="846.0" y2="156.0" class="dim"/>
+<text x="528.0" y="150.0" class="tag" text-anchor="middle">这一整段的角点都换了位置（测试：27 个角点，最远 99 m）</text>
+<rect x="630" y="174" width="238" height="74" rx="5" fill="#ffffff" fill-opacity="0.85" stroke="#cbd5e1"/>
+<line x1="640.0" y1="186.0" x2="670.0" y2="186.0" class="fit"/>
+<circle cx="655" cy="186" r="4.5" fill="#ffffff" stroke="#1f4e9c" stroke-width="2"/>
+<text x="678.0" y="190.0" class="s">咬之前拟合的折线和角点</text>
+<line x1="640.0" y1="208.0" x2="670.0" y2="208.0" class="fit2"/>
+<circle cx="655.0" cy="208.0" r="3.6" class="va"/>
+<text x="678.0" y="212.0" class="s">咬之后（示意）</text>
+<line x1="640.0" y1="230.0" x2="670.0" y2="230.0" class="step"/>
+<text x="678.0" y="234.0" class="s">格子的台阶边（0.5 m 一格）</text>
+<rect x="36.0" y="346.0" width="281.0" height="124.0" rx="6" class="card"/>
+<text x="48.0" y="370.0" class="t">① 贪心分段从链的起点开始</text>
+<text x="48.0" y="394.0" class="s">从起点往后拟合，偏离超过容差才断开；</text>
+<text x="48.0" y="413.0" class="s">起点附近一改，后面每个分界都跟着挪。</text>
+<rect x="329.0" y="346.0" width="281.0" height="124.0" rx="6" class="card"/>
+<text x="341.0" y="370.0" class="t">② 闭合环从「拐得最急」处起头</text>
+<text x="341.0" y="394.0" class="s">起点取整个环上拐得最急的角；</text>
+<text x="341.0" y="413.0" class="s">环上别处一改，起点就可能换，</text>
+<text x="341.0" y="432.0" class="s">整个环重新分段。</text>
+<rect x="622.0" y="346.0" width="281.0" height="124.0" rx="6" class="card"/>
+<text x="634.0" y="370.0" class="t">③ 整组按长度加权求主方向</text>
+<text x="634.0" y="394.0" class="s">经交汇点连通的线算一组；一条线变，</text>
+<text x="634.0" y="413.0" class="s">主方向就变，3° 内吸附过去的线全跟着转。</text>
+<rect x="940.0" y="84.0" width="440.0" height="400.0" rx="6" class="box"/>
+<text x="956.0" y="112.0" class="pt">② 后果：现在每一笔都这样</text>
+<rect x="956" y="128" width="22" height="22" class="t0"/>
+<rect x="978" y="128" width="22" height="22" class="t0"/>
+<rect x="1000" y="128" width="22" height="22" class="t0"/>
+<rect x="1022" y="128" width="22" height="22" class="t0"/>
+<rect x="1044" y="128" width="22" height="22" class="t0"/>
+<rect x="1066" y="128" width="22" height="22" class="t0"/>
+<rect x="1088" y="128" width="22" height="22" class="t0"/>
+<rect x="1110" y="128" width="22" height="22" class="t0"/>
+<rect x="1132" y="128" width="22" height="22" class="t0"/>
+<rect x="1154" y="128" width="22" height="22" class="t0"/>
+<rect x="956" y="150" width="22" height="22" class="tw"/>
+<rect x="978" y="150" width="22" height="22" class="tw"/>
+<rect x="1000" y="150" width="22" height="22" class="tw"/>
+<rect x="1022" y="150" width="22" height="22" class="tw"/>
+<rect x="1044" y="150" width="22" height="22" class="tw"/>
+<rect x="1066" y="150" width="22" height="22" class="tw"/>
+<rect x="1088" y="150" width="22" height="22" class="tw"/>
+<rect x="1110" y="150" width="22" height="22" class="tw"/>
+<rect x="1132" y="150" width="22" height="22" class="tw"/>
+<rect x="1154" y="150" width="22" height="22" class="tw"/>
+<rect x="956" y="172" width="22" height="22" class="tw"/>
+<rect x="978" y="172" width="22" height="22" class="tw"/>
+<rect x="1000" y="172" width="22" height="22" class="tw"/>
+<rect x="1022" y="172" width="22" height="22" class="tw"/>
+<rect x="1044" y="172" width="22" height="22" class="tw"/>
+<rect x="1066" y="172" width="22" height="22" class="tw"/>
+<rect x="1088" y="172" width="22" height="22" class="tw"/>
+<rect x="1110" y="172" width="22" height="22" class="tw"/>
+<rect x="1132" y="172" width="22" height="22" class="tw"/>
+<rect x="1154" y="172" width="22" height="22" class="tw"/>
+<rect x="956" y="194" width="22" height="22" class="tw"/>
+<rect x="978" y="194" width="22" height="22" class="tw"/>
+<rect x="1000" y="194" width="22" height="22" class="tw"/>
+<rect x="1022" y="194" width="22" height="22" class="tw"/>
+<rect x="1044" y="194" width="22" height="22" class="tw"/>
+<rect x="1066" y="194" width="22" height="22" class="tw"/>
+<rect x="1088" y="194" width="22" height="22" class="tw"/>
+<rect x="1110" y="194" width="22" height="22" class="tw"/>
+<rect x="1132" y="194" width="22" height="22" class="tw"/>
+<rect x="1154" y="194" width="22" height="22" class="tw"/>
+<rect x="956" y="216" width="22" height="22" class="tw"/>
+<rect x="978" y="216" width="22" height="22" class="tw"/>
+<rect x="1000" y="216" width="22" height="22" class="tw"/>
+<rect x="1022" y="216" width="22" height="22" class="tw"/>
+<rect x="1044" y="216" width="22" height="22" class="tw"/>
+<rect x="1066" y="216" width="22" height="22" class="tw"/>
+<rect x="1088" y="216" width="22" height="22" class="tw"/>
+<rect x="1110" y="216" width="22" height="22" class="tw"/>
+<rect x="1132" y="216" width="22" height="22" class="tw"/>
+<rect x="1154" y="216" width="22" height="22" class="t0"/>
+<rect x="956" y="238" width="22" height="22" class="t0"/>
+<rect x="978" y="238" width="22" height="22" class="t0"/>
+<rect x="1000" y="238" width="22" height="22" class="t0"/>
+<rect x="1022" y="238" width="22" height="22" class="t0"/>
+<rect x="1044" y="238" width="22" height="22" class="t0"/>
+<rect x="1066" y="238" width="22" height="22" class="t0"/>
+<rect x="1088" y="238" width="22" height="22" class="t0"/>
+<rect x="1110" y="238" width="22" height="22" class="t0"/>
+<rect x="1132" y="238" width="22" height="22" class="tng"/>
+<rect x="1154" y="238" width="22" height="22" class="tng"/>
+<rect x="1022" y="172" width="44" height="44" class="tb"/>
+<rect x="1192" y="134" width="14" height="14" fill="#ffffff" class="tb"/>
+<text x="1212.0" y="146.0" class="s">笔刷碰到 3–4 个</text>
+<rect x="1192" y="158" width="14" height="14" class="tw"/>
+<text x="1212.0" y="170.0" class="s">重写了 39 个</text>
+<rect x="1192" y="182" width="14" height="14" class="t0"/>
+<text x="1212.0" y="194.0" class="s">没动</text>
+<rect x="1192" y="206" width="14" height="14" class="tng"/>
+<text x="1212.0" y="218.0" class="s">不是地面</text>
+<text x="956.0" y="278.0" class="n">L_NCCornerTest 的 58 个地面 tile（11-18、11-19 实测都是 39 个）</text>
+<rect x="956.0" y="316.0" width="196.0" height="46.0" rx="5" class="pipe"/>
+<text x="966.0" y="336.0" class="bt">收笔：这一帧 8.6–10.4 ms</text>
+<text x="966.0" y="354.0" class="s">格子从 GPU 读回 CPU</text>
+<rect x="1168.0" y="316.0" width="196.0" height="46.0" rx="5" class="pipehot"/>
+<text x="1178.0" y="336.0" class="bt">两帧后：整图 TerraceChains</text>
+<text x="1178.0" y="354.0" class="s">67–81 ms，整张图重算</text>
+<line x1="1152.0" y1="339.0" x2="1168.0" y2="339.0" class="flow"/>
+<rect x="1168.0" y="382.0" width="196.0" height="46.0" rx="5" class="pipe"/>
+<text x="1178.0" y="402.0" class="bt">上传台地边和切角格子</text>
+<text x="1178.0" y="420.0" class="s">整份</text>
+<line x1="1266.0" y1="362.0" x2="1266.0" y2="382.0" class="flow"/>
+<rect x="956.0" y="382.0" width="196.0" height="46.0" rx="5" class="pipehot"/>
+<text x="966.0" y="402.0" class="bt">G3：58 个 tile 都要比</text>
+<text x="966.0" y="420.0" class="s">判脏 39 个，也写 39 个</text>
+<line x1="1168.0" y1="405.0" x2="1152.0" y2="405.0" class="flow"/>
+<text x="956.0" y="456.0" class="s">11-19 实测：收笔到出网格 124–171 ms（3–4 个 tile 变了），</text>
+<text x="956.0" y="474.0" class="s">比 11-18 的 94–127 ms 慢：多了两帧读回和判脏往返。</text>
+<rect x="20.0" y="500.0" width="900.0" height="344.0" rx="6" class="box"/>
+<text x="36.0" y="528.0" class="pt">③ 按 tile 版：已写好、测试全过，还没接线</text>
+<rect x="604.0" y="510.0" width="300.0" height="28.0" rx="5" class="tile-grid"/>
+<text x="616.0" y="529.0" class="bt">按 tile 版 CSCityTerraceTiles（未接线）</text>
+<rect x="40" y="556" width="66" height="66" class="ring"/>
+<rect x="106" y="556" width="66" height="66" class="ring"/>
+<rect x="172" y="556" width="66" height="66" class="ring"/>
+<rect x="238" y="556" width="66" height="66" class="white"/>
+<rect x="40" y="622" width="66" height="66" class="ring"/>
+<rect x="106" y="622" width="66" height="66" class="dirty"/>
+<rect x="172" y="622" width="66" height="66" class="ring"/>
+<rect x="238" y="622" width="66" height="66" class="white"/>
+<rect x="40" y="688" width="66" height="66" class="ring"/>
+<rect x="106" y="688" width="66" height="66" class="ring"/>
+<rect x="172" y="688" width="66" height="66" class="ring"/>
+<rect x="238" y="688" width="66" height="66" class="white"/>
+<path d="M60.0 580.0 L140.0 570.0 L186.0 588.0 L212.0 628.0 L200.0 672.0 L158.0 700.0 L92.0 696.0 L52.0 656.0 Z" class="lv1"/>
+<path d="M186.0 588.0 L244.0 582.0 L256.0 632.0 L212.0 628.0 Z" class="lv2"/>
+<path d="M60.0 580.0 L140.0 570.0 L186.0 588.0 L212.0 628.0 L200.0 672.0 L158.0 700.0 L92.0 696.0 L52.0 656.0 Z" class="fit"/>
+<path d="M186.0 588.0 L244.0 582.0 L256.0 632.0 L212.0 628.0 Z" class="fit"/>
+<line x1="40.0" y1="556.0" x2="40.0" y2="754.0" class="border"/>
+<line x1="106.0" y1="556.0" x2="106.0" y2="754.0" class="border"/>
+<line x1="172.0" y1="556.0" x2="172.0" y2="754.0" class="border"/>
+<line x1="238.0" y1="556.0" x2="238.0" y2="754.0" class="border"/>
+<line x1="304.0" y1="556.0" x2="304.0" y2="754.0" class="border"/>
+<line x1="40.0" y1="556.0" x2="304.0" y2="556.0" class="border"/>
+<line x1="40.0" y1="622.0" x2="304.0" y2="622.0" class="border"/>
+<line x1="40.0" y1="688.0" x2="304.0" y2="688.0" class="border"/>
+<line x1="40.0" y1="754.0" x2="304.0" y2="754.0" class="border"/>
+<circle cx="106.0" cy="574.2" r="3.2" class="dot"/>
+<circle cx="172.0" cy="582.5" r="3.2" class="dot"/>
+<circle cx="208.1" cy="622.0" r="3.2" class="dot"/>
+<circle cx="172.0" cy="690.7" r="3.2" class="dot"/>
+<circle cx="176.0" cy="688.0" r="3.2" class="dot"/>
+<circle cx="106.0" cy="696.8" r="3.2" class="dot"/>
+<circle cx="84.0" cy="688.0" r="3.2" class="dot"/>
+<circle cx="55.6" cy="622.0" r="3.2" class="dot"/>
+<circle cx="238.0" cy="582.6" r="3.2" class="dot"/>
+<circle cx="253.6" cy="622.0" r="3.2" class="dot"/>
+<circle cx="238.0" cy="630.4" r="3.2" class="dot"/>
+<circle cx="208.1" cy="622.0" r="3.2" class="dot"/>
+<circle cx="212.0" cy="628.0" r="4.5" class="jn"/>
+<circle cx="186.0" cy="588.0" r="4.5" class="jn"/>
+<path d="M252.0 700.0 L272.0 700.0 L272.0 720.0 L252.0 720.0 Z" class="lv1"/>
+<path d="M252.0 700.0 L272.0 700.0 L272.0 720.0 L252.0 720.0 Z" class="fit"/>
+<path d="M272.0 720.0 L292.0 720.0 L292.0 740.0 L272.0 740.0 Z" class="lv1"/>
+<path d="M272.0 720.0 L292.0 720.0 L292.0 740.0 L272.0 740.0 Z" class="fit"/>
+<circle cx="272.0" cy="720.0" r="4.5" class="ct"/>
+<rect x="40" y="767" width="13" height="13" class="dirty"/>
+<text x="58.0" y="778.0" class="s">改动碰到的</text>
+<rect x="132" y="767" width="13" height="13" class="ring"/>
+<text x="150.0" y="778.0" class="s">连同一圈重算，共 9 个</text>
+<circle cx="46.0" cy="793.0" r="3.5" class="dot"/>
+<text x="58.0" y="797.0" class="s">tile 边界上的断点：两个 tile 停在同一点</text>
+<circle cx="46.0" cy="811.0" r="4.5" class="jn"/>
+<text x="58.0" y="815.0" class="s">三层交汇点：在这里断开</text>
+<circle cx="46.0" cy="829.0" r="4.5" class="ct"/>
+<text x="58.0" y="833.0" class="s">斜对角接触点：两块各自闭合，不切不并</text>
+<text x="356.0" y="566.0" class="t">怎么做到局部</text>
+<text x="356.0" y="588.0" class="s">· 每个 tile 只读自己和周围 8 个 tile 的格子，只写自己的结果。</text>
+<text x="356.0" y="607.0" class="s">· 链在三种地方断开：tile 边界、三层交汇点、斜对角接触点。</text>
+<text x="356.0" y="626.0" class="s">· 分段、环的起点、方向吸附、合并、切角，都只用本 tile 的链。</text>
+<text x="356.0" y="645.0" class="s">· 跨边界的尖角先在格子上按整图规则切（3 m 宽）：碰到它的</text>
+<text x="367.0" y="664.0" class="s">每个 tile 用同一批格子算，切出来是同一刀。</text>
+<text x="356.0" y="683.0" class="s">· 改一处只重算碰到的 tile 加一圈，结果和全部重算逐链相同。</text>
+<text x="356.0" y="718.0" class="t">测试里的数（11-19）</text>
+<text x="356.0" y="740.0" class="s">· 圆盘边咬掉 4 m：重算 9 个 tile，结果变了的只有 1 个</text>
+<text x="367.0" y="759.0" class="s">（整图版：27 个角点动了，最远 99 m）</text>
+<text x="356.0" y="778.0" class="s">· 在 tile 角上画一个 2 m 方块：16 个里变 4 个；跨边界画一笔：12 个里变 2 个</text>
+<text x="356.0" y="797.0" class="s">· 台地 10 条、地面 13 条测试全过，整图版的输出没变</text>
+<rect x="940.0" y="500.0" width="440.0" height="344.0" rx="6" class="box"/>
+<text x="956.0" y="528.0" class="pt">⑤ 还没做的和待定的</text>
+<text x="956.0" y="556.0" class="t">1  接线（要动属性场和地面）</text>
+<text x="966.0" y="576.0" class="s">· 写格子时标脏 tile，只重算脏 tile 加一圈</text>
+<text x="966.0" y="594.0" class="s">· 地面在 tile 边界把两边的链端接起来</text>
+<text x="966.0" y="612.0" class="s">· G3 只拿变了的台地 tile 外扩 4 格当候选</text>
+<text x="956.0" y="638.0" class="t">2  GPU 版（估 3–4 天）</text>
+<text x="966.0" y="658.0" class="s">· 逐格找台阶边 → 指针倍增排链 →</text>
+<text x="977.0" y="676.0" class="s">一组线程拟合一条链 → 尖角并行切</text>
+<text x="966.0" y="694.0" class="s">· 和 CPU 按 tile 版逐链对拍：最大的风险</text>
+<text x="956.0" y="720.0" class="t">3  台地边斜着碰到路时切不切（11-13 待定）</text>
+<text x="956.0" y="748.0" class="t">4  还在 CPU 上逐格写台地的两处</text>
+<text x="966.0" y="768.0" class="s">· FillEmptyTerraceCells（Fill Ground Height Map 按钮）</text>
+<text x="966.0" y="786.0" class="s">· SetTerraceInPolygon（C++ 里只有测试调用）</text>
+<rect x="20.0" y="860.0" width="1360.0" height="566.0" rx="6" class="box"/>
+<text x="36.0" y="888.0" class="pt">④ 按 tile 版接上以后，和现在的整图版不一样的地方</text>
+<text x="470.0" y="888.0" class="n">（规则见 CSCityTerraceTiles.h 开头；示意图里的角度和偏移都放大了）</text>
+<rect x="36.0" y="904.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="50.0" y="928.0" class="t">a. 跨边界的直边变成两段</text>
+<text x="266.0" y="960.0" class="s">主方向按一个 tile 的链求，</text>
+<text x="266.0" y="979.0" class="s">一条直边过边界就成了</text>
+<text x="266.0" y="998.0" class="s">两段，在交界点相接，</text>
+<text x="266.0" y="1017.0" class="s">夹角约 1°。</text>
+<text x="266.0" y="1138.0" class="tag">常见，差约 1°</text>
+<path d="M56.0 1094.0 L56.0 1064.0 L150.0 1042.0 L246.0 1008.0 L246.0 1094.0 Z" class="lv1"/>
+<line x1="150.0" y1="950.0" x2="150.0" y2="1104.0" class="border"/>
+<path d="M56.0 1064.0 L246.0 1020.0" class="ghost"/>
+<path d="M56.0 1064.0 L150.0 1042.0 L246.0 1008.0" class="fit"/>
+<circle cx="150.0" cy="1042.0" r="3.5" class="dot"/>
+<text x="60.0" y="964.0" class="n">tile A</text>
+<text x="160.0" y="964.0" class="n">tile B</text>
+<text x="60.0" y="1120.0" class="n">虚线：整图版的一条直线</text>
+<rect x="484.0" y="904.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="498.0" y="928.0" class="t">b. 穿过交界点的长边偏离格子</text>
+<text x="714.0" y="960.0" class="s">吸附到轴向或组的主方向</text>
+<text x="714.0" y="979.0" class="s">后，线被平移到穿过交界</text>
+<text x="714.0" y="998.0" class="s">点。整图版绕中点转，</text>
+<text x="714.0" y="1017.0" class="s">这里绕交界点转，远端最多</text>
+<text x="714.0" y="1036.0" class="s">偏 长度 × sin 3°。</text>
+<text x="714.0" y="1138.0" class="tag">近轴向的长边才有；20 m 约 1 m</text>
+<path d="M504.0 1056.0 L536.0 1056.0 L536.0 1050.0 L568.0 1050.0 L568.0 1044.0 L600.0 1044.0 L600.0 1038.0 L632.0 1038.0 L632.0 1032.0 L664.0 1032.0 L664.0 1026.0 L696.0 1026.0 L696.0 1094.0 L504.0 1094.0 Z" class="lv1"/>
+<line x1="522.0" y1="950.0" x2="522.0" y2="1104.0" class="border"/>
+<path d="M504.0 1056.0 L536.0 1056.0 L536.0 1050.0 L568.0 1050.0 L568.0 1044.0 L600.0 1044.0 L600.0 1038.0 L632.0 1038.0 L632.0 1032.0 L664.0 1032.0 L664.0 1026.0 L696.0 1026.0" class="step"/>
+<path d="M522.0 1050.0 L696.0 1050.0" class="fit"/>
+<circle cx="522.0" cy="1050.0" r="3.5" class="dot"/>
+<line x1="684.0" y1="1048.0" x2="684.0" y2="1028.0" class="dim"/>
+<text x="590.0" y="1014.0" class="tag">远端偏离</text>
+<text x="528.0" y="1120.0" class="n">格子在慢慢抬高，线被吸附成水平</text>
+<rect x="932.0" y="904.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="946.0" y="928.0" class="t">c. tile 角上 2×2 格的小块变菱形</text>
+<text x="1162.0" y="960.0" class="s">每个 tile 只分到四分之一，</text>
+<text x="1162.0" y="979.0" class="s">只剩一个拐角；拟合时斜着</text>
+<text x="1162.0" y="998.0" class="s">切过去，四块拼起来是菱形。</text>
+<text x="1162.0" y="1138.0" class="tag">少见：小块正好压在 tile 角上</text>
+<path d="M1018.0 1012.0 L1074.0 1012.0 L1074.0 1068.0 L1018.0 1068.0 Z" class="lv1"/>
+<line x1="1046.0" y1="950.0" x2="1046.0" y2="1104.0" class="border"/>
+<line x1="950.0" y1="1040.0" x2="1142.0" y2="1040.0" class="border"/>
+<path d="M1018.0 1012.0 L1074.0 1012.0 L1074.0 1068.0 L1018.0 1068.0 Z" class="ghost"/>
+<path d="M1046.0 1012.0 L1074.0 1040.0 L1046.0 1068.0 L1018.0 1040.0 Z" class="fit2"/>
+<text x="956.0" y="1120.0" class="n">虚线：格子；橙：按 tile 版的轮廓</text>
+<rect x="36.0" y="1170.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="50.0" y="1194.0" class="t">d. 细长尖跨边界：只由尖头所在 tile 切</text>
+<text x="266.0" y="1226.0" class="s">尖于约 14° 的细长尖、</text>
+<text x="266.0" y="1245.0" class="s">或边长不到约 4 m 的尖，</text>
+<text x="266.0" y="1264.0" class="s">切口要跨边界时，只由</text>
+<text x="266.0" y="1283.0" class="s">尖头所在的 tile 自己切：</text>
+<text x="266.0" y="1302.0" class="s">切口不到 3 m 宽；尖头正好</text>
+<text x="266.0" y="1321.0" class="s">压在边界上就不切。</text>
+<text x="266.0" y="1404.0" class="tag">少见</text>
+<path d="M58.0 1280.0 L242.0 1302.0 L58.0 1324.0 Z" class="lv1"/>
+<path d="M58.0 1280.0 L242.0 1302.0 L58.0 1324.0" class="fit"/>
+<line x1="170.0" y1="1216.0" x2="170.0" y2="1370.0" class="border"/>
+<line x1="122.0" y1="1279.7" x2="122.0" y2="1324.3" class="ghost"/>
+<line x1="178.0" y1="1294.3" x2="178.0" y2="1309.7" class="cut"/>
+<text x="80.0" y="1246.0" class="n">整图版在</text>
+<text x="80.0" y="1262.0" class="n">3 m 宽处切</text>
+<text x="176.0" y="1360.0" class="n">按 tile：</text>
+<text x="176.0" y="1376.0" class="n">不到 3 m</text>
+<rect x="484.0" y="1170.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="498.0" y="1194.0" class="t">e. 交界点上 86.5°–89.5° 的角不切</text>
+<text x="714.0" y="1226.0" class="s">正好落在交界点上、</text>
+<text x="714.0" y="1245.0" class="s">86.5° 到 89.5° 之间的角，</text>
+<text x="714.0" y="1264.0" class="s">按 tile 版留着；整图版会</text>
+<text x="714.0" y="1283.0" class="s">再切掉几厘米。</text>
+<text x="714.0" y="1302.0" class="s">差得极小，肉眼看不出。</text>
+<text x="714.0" y="1404.0" class="tag">少见，看不出</text>
+<path d="M508.0 1330.0 L598.0 1330.0 L594.5 1230.0 L508.0 1230.0 Z" class="lv1"/>
+<line x1="598.0" y1="1216.0" x2="598.0" y2="1370.0" class="border"/>
+<path d="M508.0 1330.0 L598.0 1330.0 L594.5 1230.0" class="fit"/>
+<circle cx="598.0" cy="1330.0" r="3.5" class="dot"/>
+<path d="M582.0 1330.0 A16 16 0 0 1 597.4 1314.0" class="ghost"/>
+<text x="548.0" y="1310.0" class="tag">约 88°</text>
+<text x="508.0" y="1386.0" class="n">黑点：轮廓过边界的交界点</text>
+<rect x="932.0" y="1170.0" width="432.0" height="252.0" rx="6" class="card"/>
+<text x="946.0" y="1194.0" class="t">f. 斜对角接触点：不切，两块各自闭合</text>
+<text x="1162.0" y="1226.0" class="s">两块只在一个角相接时，</text>
+<text x="1162.0" y="1245.0" class="s">各自闭合，这个点不切也</text>
+<text x="1162.0" y="1264.0" class="s">不并。旧版在这里一律往</text>
+<text x="1162.0" y="1283.0" class="s">最左转：两个只碰一个角的</text>
+<text x="1162.0" y="1302.0" class="s">洞会连成一个 8 字形的环。</text>
+<text x="1162.0" y="1404.0" class="tag">设计如此，不是缺陷</text>
+<path d="M998.0 1250.0 L1046.0 1250.0 L1046.0 1298.0 L998.0 1298.0 Z" class="lv1"/>
+<path d="M998.0 1250.0 L1046.0 1250.0 L1046.0 1298.0 L998.0 1298.0 Z" class="fit"/>
+<path d="M1046.0 1298.0 L1094.0 1298.0 L1094.0 1346.0 L1046.0 1346.0 Z" class="lv1"/>
+<path d="M1046.0 1298.0 L1094.0 1298.0 L1094.0 1346.0 L1046.0 1346.0 Z" class="fit"/>
+<circle cx="1046.0" cy="1298.0" r="5" class="ct"/>
+<text x="956.0" y="1386.0" class="n">紫点：斜对角接触点</text>
+<text x="20.0" y="1446.0" class="n">依据：11-18 实测（L_NCCornerTest）；11-19 测试 City.TerraceTileLocality / TileShapes / TileCorners；规则见 CSCityTerraceTiles.h、CSCityTerrace.h 开头。整图版现在的流程见 TerraceVectorize_Flow.svg。</text>
+</svg>

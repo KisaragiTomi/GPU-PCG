@@ -1,8 +1,9 @@
 // Road surface meshes from the GPU geometry: BatchDataHelpers.CalculateEdge/NodeParameters per
 // road (the CompositionParameters CS2 hands its deforming vertex shader), RoadLab's junction seam
 // matching (RoadJunctionSurface.Create) and node mesh refinement (RoadMeshRefinement, in
-// CSRoadRefine.ush), then every vertex deformed onto those curves (RoadMeshes.Deform,
-// CSRoadDeform.ush) and written into a UCSMesh resident stream set.
+// CSRoadRefine.ush: level by level, RefineRootCS to RefineEmitCS; the depth-first RefineCS is kept
+// for the test that compares the two), then every vertex deformed onto those curves
+// (RoadMeshes.Deform, CSRoadDeform.ush) and written into a UCSMesh resident stream set.
 // Geometry is computed in Unity metres (y up) and converted at the write: UE = (x, -z, y) * 100,
 // a proper rotation. Unity's front faces have cross(B - A, C - A) along the normal, UE's against
 // it, so the index writer swaps corners 1 and 2.
@@ -42,7 +43,8 @@ RWBuffer<uint> RW_MaterialIds;
 RWStructuredBuffer<float> DebugVertices;
 
 // Refinement: RefineInstances lists the refined instances (MeshInstances indices), one group each.
-// RefineMode 0 counts per base triangle item (leaves, midpoints, unconverged), 1 emits.
+// RefineMode 0 counts per base triangle item (leaves, midpoints, unconverged), 1 emits (RefineCS,
+// depth first); 2: WriteIndicesCS copies the refined instances' leaves (level by level).
 uint NumRefineInstances;
 uint RefineGroupsX;
 uint RefineMode;
@@ -54,9 +56,43 @@ RWStructuredBuffer<uint2> RefineOffsetsRW;
 // Per refine instance: leaves, midpoints, unconverged leaves.
 RWStructuredBuffer<uint4> RefineTotalsRW;
 
+// CityEditGpu B2: an input drawn from the composition meshes kept on the GPU (FCompositionMeshCache's pool) holds each triangle's atlas, a
+// code of the pool's, where an input of its own holds its material slot (MeshTriangleMaterials, a base triangle's flags, a leaf's w);
+// AtlasSlots takes the codes to this input's slots, a code it has no slot for (a triangle no material group covers) to slot 0, as an
+// input of its own leaves that triangle. NumAtlasSlots 0: the value is the slot already.
+uint NumAtlasSlots;
+StructuredBuffer<uint> AtlasSlots;
+
+uint RM_Slot(uint material)
+{
+	if (NumAtlasSlots == 0u) return material;
+	return material < NumAtlasSlots ? AtlasSlots[material] : 0u;
+}
+
 #include "CSRoadRefine.ush"
 
 StructuredBuffer<FRefineTriangle> RefineTriangles;
+
+// Level by level (CityEditGpu B8). The count graph: RefineRootCS, RefineSplitCS a depth at a time,
+// RefineGatherCS back up, RefineScanCS. The split triangles go into RefineNodesRW, RefineRoom of
+// them at most; RefineNodeCountsRW holds 3 a node: its subtree's leaves, midpoints and unconverged
+// leaves, until RefineEmitCS writes the first two over with its offsets in its item. The passes
+// over a depth stride a grid of RefineGridThreads over its nodes (RefineLevel: the depth).
+uint RefineRoom;
+uint RefineLevel;
+uint RefineGridThreads;
+RWStructuredBuffer<FRefineNode> RefineNodesRW;
+RWStructuredBuffer<uint> RefineNodeCountsRW;
+RWStructuredBuffer<uint> RefineLevelsRW;
+// Per refine instance: its first item (MeshInstances[...].RefineItemOffset), for an item's instance.
+StructuredBuffer<uint> RefineItemStarts;
+// The graph that draws first (RefineEmitRootCS, RefineEmitCS): per refine instance its first
+// midpoint (in RefinedVerticesRW) and first leaf (in RefinedLeavesRW). A leaf: its corners as local
+// indices in UE's winding, and its material slot.
+StructuredBuffer<uint2> RefineLayout;
+RWStructuredBuffer<uint4> RefinedLeavesRW;
+// WriteIndicesCS, RefineMode 2: per instance, a refined one's first leaf in RefinedLeavesRW.
+StructuredBuffer<uint> RefinedLeafOffsets;
 
 // ---------------------------------------------------------------------------------------------
 // BatchDataHelpers
@@ -329,7 +365,9 @@ void DeformVerticesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupInde
 	}
 }
 
-// One group per instance: indices offset to the instance's vertices, one material slot per triangle.
+// One group per instance: indices offset to the instance's vertices, one material slot per triangle
+// (RM_Slot). A refined instance's leaves are written by RefineCS (RefineMode 1), or copied here from its
+// refinement's (RefineMode 2). OutputMode 1 (the tests) writes only the refined instances'.
 [numthreads(THREADGROUP_SIZE, 1, 1)]
 void WriteIndicesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
@@ -337,8 +375,24 @@ void WriteIndicesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	if (instanceIndex >= NumInstances) return;
 	FMeshInstance instance = MeshInstances[instanceIndex];
 	FMeshRange range = MeshRanges[instance.Mesh];
-	// A refined instance's leaves come from RefineCS.
-	uint numTriangles = instance.RefinedTriangleCount > 0u ? 0u : range.IndexCount / 3u;
+	bool bRefined = instance.RefinedTriangleCount > 0u;
+	if (bRefined ? RefineMode != 2u : OutputMode == 1u) return;
+	if (bRefined)
+	{
+		uint first = RefinedLeafOffsets[instanceIndex];
+		for (uint leaf = GroupIndex; leaf < instance.RefinedTriangleCount; leaf += THREADGROUP_SIZE)
+		{
+			uint dst = instance.IndexOffset + leaf * 3u;
+			if (dst + 2u >= IndexCapacity) continue;
+			uint4 corners = RefinedLeavesRW[first + leaf];
+			RW_Indices[dst + 0u] = instance.VertexOffset + corners.x;
+			RW_Indices[dst + 1u] = instance.VertexOffset + corners.y;
+			RW_Indices[dst + 2u] = instance.VertexOffset + corners.z;
+			RW_MaterialIds[dst / 3u] = RM_Slot(corners.w);
+		}
+		return;
+	}
+	uint numTriangles = range.IndexCount / 3u;
 	for (uint tri = GroupIndex; tri < numTriangles; tri += THREADGROUP_SIZE)
 	{
 		uint dst = instance.IndexOffset + tri * 3u;
@@ -347,7 +401,7 @@ void WriteIndicesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 		RW_Indices[dst + 0u] = instance.VertexOffset + MeshIndices[src + 0u];
 		RW_Indices[dst + 1u] = instance.VertexOffset + MeshIndices[src + 2u];
 		RW_Indices[dst + 2u] = instance.VertexOffset + MeshIndices[src + 1u];
-		RW_MaterialIds[dst / 3u] = MeshTriangleMaterials[src / 3u];
+		RW_MaterialIds[dst / 3u] = RM_Slot(MeshTriangleMaterials[src / 3u]);
 	}
 }
 
@@ -398,8 +452,18 @@ void RefineCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 
 groupshared uint2 RefineScanShared[THREADGROUP_SIZE];
 
+// Level by level: bit 31 when a split triangle found no room (the counts are short: count again with
+// more), the rest how many split triangles were asked for. Zero for the depth-first counts.
+uint RefineRoomWord()
+{
+	uint asked = 0u;
+	for (uint d = 0u; d < RMR_LEVELS; d++) asked += RefineLevelsRW[d];
+	return (RefineLevelsRW[RMR_LEVELS] != 0u ? 0x80000000u : 0u) | min(asked, 0x7FFFFFFFu);
+}
+
 // Exclusive scan of a refined instance's per-base-triangle (leaves, midpoints), in item order, and
-// the instance totals (with the unconverged leaves) for the CPU to lay the output out.
+// the instance totals (with the unconverged leaves and RefineRoomWord) for the CPU to lay the output
+// out.
 [numthreads(THREADGROUP_SIZE, 1, 1)]
 void RefineScanCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
@@ -434,7 +498,331 @@ void RefineScanCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	{
 		uint total = 0u;
 		for (uint i = 0u; i < THREADGROUP_SIZE; i++) total += RefineScanShared[i].x;
-		RefineTotalsRW[refineIndex] = uint4(carry, total, 0u);
+		RefineTotalsRW[refineIndex] = uint4(carry, total, RefineRoomWord());
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Level by level (CityEditGpu B8)
+// ---------------------------------------------------------------------------------------------
+
+// What Refine needs of refine instance refineIndex's base triangle t (its item: the instance's
+// RefineItemOffset + t), as RefineCS sets it up. MidpointLocal: the local index of the instance's
+// first midpoint (RefineEmitCS adds the item's offset); VertexBase: its first vertex.
+FRefineContext RefineContextOf(uint refineIndex, uint t)
+{
+	FMeshInstance instance = MeshInstances[RefineInstances[refineIndex]];
+	FMeshRange range = MeshRanges[instance.Mesh];
+	FRefineTriangle base = RefineTriangles[range.RefineOffset + t];
+	FRefineContext c;
+	c.ParameterSlot = instance.Parameters;
+	c.JunctionSlot = instance.JunctionSlot;
+	c.Translation = RM_LoadTranslation(instance.Parameters);
+	c.Corner[0] = base.A;
+	c.Corner[1] = base.B;
+	c.Corner[2] = base.C;
+	for (uint i = 0u; i < 3u; i++)
+	{
+		FCompositionVertex corner = MeshVertices[range.VertexOffset + c.Corner[i]];
+		c.Position[i] = corner.Position;
+		c.Color[i] = corner.Color;
+		c.Tangent[i] = corner.Tangent;
+		c.Normal[i] = corner.Normal;
+		c.UV[i] = corner.UV0;
+	}
+	c.MaterialSlot = base.Flags & 0x1FFFFFFFu;
+	c.Flips = base.Flags >> 29;
+	c.MidpointStorage = 0u;
+	c.VertexBase = instance.VertexOffset;
+	c.MidpointLocal = range.VertexCount;
+	c.IndexBase = 0u;
+	return c;
+}
+
+// The refine instance an item belongs to: the last whose first item is not past it.
+uint RefineIndexOfItem(uint item)
+{
+	uint lo = 0u;
+	uint hi = NumRefineInstances;
+	while (hi - lo > 1u)
+	{
+		uint mid = (lo + hi) >> 1;
+		if (RefineItemStarts[mid] <= item) lo = mid;
+		else hi = mid;
+	}
+	return lo;
+}
+
+// Depth d's nodes sit after all those asked for at the depths before it; those past the room were
+// not stored.
+uint RefineLevelBase(uint d)
+{
+	uint base = 0u;
+	for (uint j = 0u; j < d; j++) base += RefineLevelsRW[j];
+	return base;
+}
+
+uint RefineLevelStored(uint base, uint d)
+{
+	return base >= RefineRoom ? 0u : min(RefineLevelsRW[d], RefineRoom - base);
+}
+
+// Node's corners and flips, from its base triangle down, each step as RMR_Split and RMR_Child take
+// it. bNumbered: the ancestors' midpoints numbered from their offsets (RefineNodeCountsRW once
+// RefineEmitCS has passed their depth), so the corners' refs are those the depth-first refinement
+// gives them; else from 0 (the split decisions read only positions and sources). Also the item, its
+// refine instance and its context.
+void RefineWalk(uint node, bool bNumbered, out uint item, out uint refineIndex, out FRefineContext c, out FRefineVertex v[3], out uint flips)
+{
+	uint chain[RMR_MAX_DEPTH];
+	uint n = 0u;
+	uint at = node;
+	item = 0u;
+	for (uint guard = 0u; guard < RMR_MAX_DEPTH; guard++)
+	{
+		chain[n++] = at;
+		FRefineNode x = RefineNodesRW[at];
+		if (RMR_NodeDepth(x.Info) == 0u)
+		{
+			item = x.Parent;
+			break;
+		}
+		at = x.Parent;
+	}
+	refineIndex = RefineIndexOfItem(item);
+	c = RefineContextOf(refineIndex, item - RefineItemStarts[refineIndex]);
+	RMR_BaseCorners(c, v);
+	flips = c.Flips;
+	for (int i = int(n) - 1; i > 0; i--)
+	{
+		uint info = RefineNodesRW[chain[i]].Info;
+		uint midpoints = (bNumbered && RMR_NodeDepth(info) > 0u) ? RefineNodeCountsRW[chain[i] * 3u + 1u] : 0u;
+		FRefineFrame f = RMR_Split(c, v, flips, RMR_NodeMask(info), midpoints, false);
+		RMR_Child(c, f, RMR_NodeChild(RefineNodesRW[chain[i - 1]].Info), v, flips);
+	}
+}
+
+// The count graph's first pass: each base triangle's split decision, one group per refined node
+// instance and a thread per base triangle. One that splits becomes a node of depth 0 where an atomic
+// add put it (RefineCountsRW.w: its node; RefineGatherCS fills in its counts); one that does not is a
+// leaf.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RefineRootCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	uint refineIndex = RefineInstanceIndex(GroupId);
+	if (refineIndex >= NumRefineInstances) return;
+	FMeshInstance instance = MeshInstances[RefineInstances[refineIndex]];
+	uint count = MeshRanges[instance.Mesh].RefineCount;
+	for (uint t = GroupIndex; t < count; t += THREADGROUP_SIZE)
+	{
+		uint item = instance.RefineItemOffset + t;
+		FRefineContext c = RefineContextOf(refineIndex, t);
+		FRefineVertex v[3];
+		RMR_BaseCorners(c, v);
+		uint mask = RMR_SplitMask(c, v, c.Flips);
+		if (mask == 0u)
+		{
+			RefineCountsRW[item] = uint4(1u, 0u, 0u, RMR_NO_NODE);
+			continue;
+		}
+		uint node;
+		InterlockedAdd(RefineLevelsRW[0], 1u, node);
+		if (node < RefineRoom)
+		{
+			FRefineNode x;
+			x.Parent = item;
+			x.Info = RMR_NodeInfo(mask, 0u, 0u);
+			x.FirstChild = RMR_NO_NODE;
+			RefineNodesRW[node] = x;
+			RefineNodeCountsRW[node * 3u + 0u] = 0u;
+			RefineNodeCountsRW[node * 3u + 1u] = 0u;
+			RefineNodeCountsRW[node * 3u + 2u] = 0u;
+		}
+		else
+		{
+			InterlockedOr(RefineLevelsRW[RMR_LEVELS], 1u);
+			node = RMR_NO_NODE;
+		}
+		RefineCountsRW[item] = uint4(0u, 0u, 0u, node);
+	}
+}
+
+// Then a depth at a time (RefineLevel = d, 0 to 18), every split triangle of depth d at once, a thread
+// each: its children as RMR_Split and RMR_Child make them, and each child's split decision. Children
+// that split become nodes of depth d + 1, side by side in child order where one atomic add put them;
+// the others are leaves, unconverged when they would split at depth 19, where Refine gives up.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RefineSplitCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint d = RefineLevel;
+	uint base = RefineLevelBase(d);
+	uint stored = RefineLevelStored(base, d);
+	uint next = base + RefineLevelsRW[d];
+	for (uint i = DispatchThreadId.x; i < stored; i += RefineGridThreads)
+	{
+		uint node = base + i;
+		uint item, refineIndex, flips;
+		FRefineContext c;
+		FRefineVertex v[3];
+		RefineWalk(node, false, item, refineIndex, c, v, flips);
+		uint info = RefineNodesRW[node].Info;
+		uint mask = RMR_NodeMask(info);
+		uint midpoints = 0u;
+		FRefineFrame f = RMR_Split(c, v, flips, mask, midpoints, false);
+		uint children = RMR_ChildCount(mask);
+		uint split = 0u;
+		uint masks = 0u;
+		uint unconverged = 0u;
+		for (uint k = 0u; k < children; k++)
+		{
+			FRefineVertex corners[3];
+			uint childFlips;
+			RMR_Child(c, f, k, corners, childFlips);
+			uint childMask = RMR_SplitMask(c, corners, childFlips);
+			if (childMask == 0u) continue;
+			if (d + 1u < RMR_MAX_DEPTH)
+			{
+				split |= 1u << k;
+				masks |= childMask << (3u * k);
+			}
+			else unconverged++;
+		}
+		uint first = RMR_NO_NODE;
+		uint numSplit = countbits(split);
+		if (numSplit > 0u)
+		{
+			uint at;
+			InterlockedAdd(RefineLevelsRW[d + 1u], numSplit, at);
+			if (next + at + numSplit <= RefineRoom)
+			{
+				first = next + at;
+				uint j = 0u;
+				for (uint k = 0u; k < children; k++)
+				{
+					if ((split & (1u << k)) == 0u) continue;
+					FRefineNode x;
+					x.Parent = node;
+					x.Info = RMR_NodeInfo((masks >> (3u * k)) & 7u, k, d + 1u);
+					x.FirstChild = RMR_NO_NODE;
+					RefineNodesRW[first + j] = x;
+					RefineNodeCountsRW[(first + j) * 3u + 0u] = 0u;
+					RefineNodeCountsRW[(first + j) * 3u + 1u] = 0u;
+					RefineNodeCountsRW[(first + j) * 3u + 2u] = 0u;
+					j++;
+				}
+			}
+			else InterlockedOr(RefineLevelsRW[RMR_LEVELS], 1u);
+		}
+		RefineNodesRW[node].Info = info | (split << 10) | (unconverged << 14);
+		RefineNodesRW[node].FirstChild = first;
+	}
+}
+
+// Back up the trees a depth at a time (RefineLevel = d, 18 to 0): a node's subtree counts are what its
+// split children added at depth d + 1 and its own (its leaf children, its midpoints, its unconverged
+// leaves); added to its parent's in turn (integer sums: the order the atomics take does not show), or
+// at depth 0 they are its item's.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RefineGatherCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint d = RefineLevel;
+	uint base = RefineLevelBase(d);
+	uint stored = RefineLevelStored(base, d);
+	for (uint i = DispatchThreadId.x; i < stored; i += RefineGridThreads)
+	{
+		uint node = base + i;
+		FRefineNode x = RefineNodesRW[node];
+		uint mask = RMR_NodeMask(x.Info);
+		uint leaves = RefineNodeCountsRW[node * 3u + 0u] + RMR_ChildCount(mask) - countbits(RMR_NodeSplitChildren(x.Info));
+		uint midpoints = RefineNodeCountsRW[node * 3u + 1u] + countbits(mask);
+		uint unconverged = RefineNodeCountsRW[node * 3u + 2u] + RMR_NodeUnconverged(x.Info);
+		RefineNodeCountsRW[node * 3u + 0u] = leaves;
+		RefineNodeCountsRW[node * 3u + 1u] = midpoints;
+		RefineNodeCountsRW[node * 3u + 2u] = unconverged;
+		if (d == 0u)
+		{
+			RefineCountsRW[x.Parent] = uint4(leaves, midpoints, unconverged, node);
+			continue;
+		}
+		InterlockedAdd(RefineNodeCountsRW[x.Parent * 3u + 0u], leaves);
+		InterlockedAdd(RefineNodeCountsRW[x.Parent * 3u + 1u], midpoints);
+		InterlockedAdd(RefineNodeCountsRW[x.Parent * 3u + 2u], unconverged);
+	}
+}
+
+// The first graph that draws a refinement writes its midpoints and leaves (into RefinedVerticesRW and
+// RefinedLeavesRW, from RefineLayout and the items' offsets): first the base triangles that did not
+// split, a leaf each.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RefineEmitRootCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	uint refineIndex = RefineInstanceIndex(GroupId);
+	if (refineIndex >= NumRefineInstances) return;
+	FMeshInstance instance = MeshInstances[RefineInstances[refineIndex]];
+	FMeshRange range = MeshRanges[instance.Mesh];
+	uint first = RefineLayout[refineIndex].y;
+	for (uint t = GroupIndex; t < range.RefineCount; t += THREADGROUP_SIZE)
+	{
+		uint item = instance.RefineItemOffset + t;
+		if (RefineCountsRW[item].w != RMR_NO_NODE) continue;
+		FRefineTriangle base = RefineTriangles[range.RefineOffset + t];
+		// RMR_WriteLeaf's corners 0, 2, 1 (UE's winding), local.
+		RefinedLeavesRW[first + RefineOffsetsRW[item].x] = uint4(base.A, base.C, base.B, base.Flags & 0x1FFFFFFFu);
+	}
+}
+
+// Then a depth at a time (RefineLevel = d, 0 to 18), every split triangle of depth d at once: its own
+// midpoints (RMR_Split writes them as the depth-first refinement does, at its offset), its split
+// children's offsets after them in child order, each child's subtree after the one before it, and its
+// leaf children. Its offsets in its item: depth 0 starts the item; deeper ones were written by its
+// parent at the depth before. So each leaf and midpoint lands once, where the depth-first walk would
+// have put it, whatever order the nodes were stored in.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void RefineEmitCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint d = RefineLevel;
+	uint base = RefineLevelBase(d);
+	uint stored = RefineLevelStored(base, d);
+	for (uint i = DispatchThreadId.x; i < stored; i += RefineGridThreads)
+	{
+		uint node = base + i;
+		uint item, refineIndex, flips;
+		FRefineContext c;
+		FRefineVertex v[3];
+		RefineWalk(node, true, item, refineIndex, c, v, flips);
+		uint2 layout = RefineLayout[refineIndex];
+		uint2 itemOffsets = RefineOffsetsRW[item];
+		c.MidpointStorage = layout.x + itemOffsets.y;
+		c.MidpointLocal += itemOffsets.y;
+		uint firstLeaf = layout.y + itemOffsets.x;
+		FRefineNode x = RefineNodesRW[node];
+		uint mask = RMR_NodeMask(x.Info);
+		uint leaf = d == 0u ? 0u : RefineNodeCountsRW[node * 3u + 0u];
+		uint midpoints = d == 0u ? 0u : RefineNodeCountsRW[node * 3u + 1u];
+		FRefineFrame f = RMR_Split(c, v, flips, mask, midpoints, true);
+		uint split = RMR_NodeSplitChildren(x.Info);
+		uint children = RMR_ChildCount(mask);
+		uint j = 0u;
+		for (uint k = 0u; k < children; k++)
+		{
+			if ((split & (1u << k)) != 0u)
+			{
+				uint child = x.FirstChild + j;
+				j++;
+				uint childLeaves = RefineNodeCountsRW[child * 3u + 0u];
+				uint childMidpoints = RefineNodeCountsRW[child * 3u + 1u];
+				RefineNodeCountsRW[child * 3u + 0u] = leaf;
+				RefineNodeCountsRW[child * 3u + 1u] = midpoints;
+				leaf += childLeaves;
+				midpoints += childMidpoints;
+				continue;
+			}
+			FRefineVertex corners[3];
+			uint childFlips;
+			RMR_Child(c, f, k, corners, childFlips);
+			RefinedLeavesRW[firstLeaf + leaf] = uint4(RMR_LocalIndex(c, corners[0]), RMR_LocalIndex(c, corners[2]), RMR_LocalIndex(c, corners[1]), c.MaterialSlot);
+			leaf++;
+		}
 	}
 }
 

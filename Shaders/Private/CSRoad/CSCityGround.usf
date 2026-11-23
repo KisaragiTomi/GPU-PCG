@@ -1,77 +1,108 @@
-// The city's ground, a tile at a time (CSCityGround.h): a thread per 12 m of the tile. It works out the ground's height, fills its square with
-// slabs, puts walls where the ground drops, and looks for free ground for planters and cart shops. It runs twice with the same logic:
-// GROUND_PASS_COUNT only counts what each slot gets (the CPU reads that back and sizes the buffers), GROUND_PASS_WRITE writes the instances.
+// The city's ground, a tile at a time (CSCityGround.h): the user's height map and nothing else (CSCityGround.h). The map is the field's
+// 0.5 m cells, each an absolute height (a whole number of TerraceStep; none where nothing is painted), its edges turned into straight lines
+// (CSCityTerrace.h). GroundStairCS: a thread per piece of path; it finds where the ground jumps along it and lists a stair there, and where the
+// stair is cut into the higher side, its well. GroundCellCS: CELL_JOBS threads per 36 m of the tile, 16 that fill its square with the map's levels,
+// cut where the roads' surfaces are (as their meshes lie), and one per 6 m square of it that looks for free ground for planters and cart shops
+// (CSCityGround.h). GroundEdgeCS: a thread per edge of the
+// map's levels, per piece of the roads' outer edges, per piece of path and per listed stair; it stands walls where the levels step and where
+// the map's ground stands off a road's edge, paving along paths, the stairs and their wells' walls. All but the first run twice with the same
+// logic: GROUND_PASS_COUNT only counts what each slot gets (the CPU reads that back and sizes the buffers), GROUND_PASS_WRITE writes them; the
+// stairs are listed again before each. GroundQueryCS (GROUND_PASS_QUERY) gives the height at points.
 //
-// The height (GroundJoin_Plan.md 5.1), at a point of the world:
-// 1. what the roads around want: their heights weighted by distance, so that the ground between two roads at different heights slopes from one
-//    to the other; plus what the field raises or lowers there, fading out towards the roads;
-// 2. a plot's own level on the plot, coming back to the above within PlotBlend of it: what stands there stands on it;
-// 3. the road, which has the last word: under its mesh by its side, and back to the above within RoadShoulder.
+// The ground's inputs and the queries on them, GroundAt above all (the map's height at a point and how far it is from the roads,
+// the plots and the levels' edges), are in CSCityGroundQuery.ush; the passes' own inputs, the slots and the gap styles are here.
+//
+// The roads come in as their surfaces as their meshes lie and those surfaces' outer edges (CSCityGround.h): the ground is cut where they
+// are, and where the map's ground stands off a road's edge a wall closes the step. Nothing else of them bears on the ground.
+//
+// The ground is the simplest mesh of the map (CSCityGround.h): its tops flat, each cell cut along every line that reaches into it (the
+// roads' outer edges, the levels' edges, the stairs' wells' sides) and each piece drawn at the map's height in its middle; on each such line where
+// the heights either side differ, one vertical face from the lower top up to the higher. The faces and the tops are one mesh a tile, one layer,
+// its pieces joined at their vertices (GROUND_PASS_MESH, CSCityGround.h): no blocks, no sides under the tops, nothing overlapping.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSPackedVertex.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityGroundQuery.ush"
 
 #define GROUND_PASS_COUNT 1
 #define GROUND_PASS_WRITE 2
+#define GROUND_PASS_QUERY 3
+#define GROUND_PASS_STAIRS 4
+#define GROUND_PASS_MESH 5
 
-// As CSCity::EGroundSlot and ECSCityGapStyle.
+// As CSCity::EGroundSlot and ECSCityGapStyle: what is placed as instances (the ground itself is the mesh).
 #define GROUND_SLOTS 6
-#define SLOT_SLAB 0u
-#define SLOT_WALL 1u
-#define SLOT_PLANTER 2u
-#define SLOT_PLANTER2 3u
-#define SLOT_CART 4u
-#define SLOT_CART2 5u
+#define SLOT_PLANTER 0u
+#define SLOT_PLANTER2 1u
+#define SLOT_CART 2u
+#define SLOT_CART2 3u
+#define SLOT_STAIR 4u
+#define SLOT_PATH 5u
 #define GAP_AUTO 0u
 #define GAP_PLANTER 1u
 #define GAP_MARKET 2u
 #define GAP_EMPTY 3u
-// As ACSCityFieldActor's cells.
-#define FIELD_CELL 400.0
-#define FIELD_HEIGHT_STEP 50.0
 
-// The cells: 12 m, split where the ground is not flat enough, down to 3 m.
-#define CELL_SIZE 1200.0
-// How far from flat a slab's corners may be.
-#define FLAT_ENOUGH 2.0
-// How far slabs reach over each other.
-#define SLAB_OVERLAP 1.01
+// The cells: 36 m, split in four while more than CUT_LINES lines reach into one (GroundCellCS), down to 28 cm.
+#define CELL_SIZE 3600.0
+#define TERRACE_MIN_CELL 28.125
+// Free ground is looked at for a planter or a cart in squares this wide, so many to a cell's side.
+#define PROP_SQUARE 600.0
+#define PROP_SQUARES 6u
+// A cell's threads (GroundCellCS, CSCityGround.h): CELL_ROOTS for its top, one a quarter of a quarter of it, then one per square of its
+// free ground. As the C++'s CSCityGround_CellJobs.
+#define CELL_ROOTS 16u
+#define CELL_JOBS (CELL_ROOTS + PROP_SQUARES * PROP_SQUARES)
+// A cell's top is cut along at most this many lines (GroundEmitCuts); with more reaching into it, it is split, down to TERRACE_MIN_CELL. A
+// convex piece of a square cut by that many lines has at most CUT_VERTS corners.
+#define CUT_LINES 4u
+#define CUT_VERTS 8u
+// Along a road's outer edge the map's ground beside it is looked at this often, this far off the edge; a stretch of it standing off the road's
+// edge by more than OUTLINE_WALL_MIN gets a wall (GroundOutlineWall).
+#define OUTLINE_WALL_STEP 50.0
+#define OUTLINE_SIDE 5.0
+#define OUTLINE_WALL_MIN 1.0
+// A jump in height this big from one sample to the next along a path is a step: a stair goes there.
+#define STEP_FIND 30.0
+// How far past the tile a stair is still listed: its well may reach in.
+#define STAIR_LIST_REACH 1000.0
+// How far either side of where a path's middle crosses a step its sides are looked for.
+#define STAIR_CROSS_REACH 300.0
+// The ground's mesh: after the slots' counts, how many faces and pieces of the tops (as CSCity::GroundCounts); a piece is EDGE_FLOAT4S float4s.
+#define COUNT_EDGE_WALLS GROUND_SLOTS
+#define COUNT_EDGE_SURFACES (GROUND_SLOTS + 1u)
+#define EDGE_FLOAT4S 3u
+// A face whose lower side is a road goes this far under the road's edge: the road is a mesh of its own, and no crack is to show between them.
+// Where the lower side is the ground the face ends exactly on its top, sharing its vertices.
+#define ROAD_SINK 5.0
+// A face whose higher side is a road (the road over the ground) leans its top back under the road's edge by this much a cm of its height, at most
+// ROAD_LEAN: the road's mesh has a side of its own on the same line, and a face in the same plane would fight it for the depth (CSCityGround.h
+// 19.11).
+#define ROAD_LEAN 1.0
+#define ROAD_LEAN_SLOPE 0.1
+// The mesh's material slots: the faces, the tops.
+#define MESH_WALL 0u
+#define MESH_TOP 1u
 
-StructuredBuffer<float4> GroundRoads;       // 2 per piece: (a xyz relative to the origin, half width), (b xyz, 0)
-StructuredBuffer<float4> GroundLots;        // 3 per plot: (middle xy, front xy), (half width, half depth, base, drop), (drop per x, drop per y, 1 if the ground follows it, 0)
-StructuredBuffer<uint> GroundFieldTable;    // as FacadeFieldTable
-StructuredBuffer<uint> GroundFieldPages;    // as FacadeFieldPages
-StructuredBuffer<uint> GroundFieldHeights;  // the same cells' heights, half metres, signed
-int4 GroundFieldBox;
-uint GroundFieldOn;
-uint GroundFieldHeightsOn;
-float4 GroundOrigin;                        // world position everything is relative to
-float4 GroundTile;                          // the tile's corner xy, its size, 0
-uint GroundNumX;
-uint GroundNumRoads;
-uint GroundNumLots;
 uint GroundNumThreads;
-float4 GroundSlotMin[GROUND_SLOTS];         // the slot's module box once turned: min, .w quarter turns
-float4 GroundSlotSize[GROUND_SLOTS];        // its size, .w 1 when the slot has a mesh
+uint GroundNumEdgeThreads;
+float4 GroundSlotMin[GROUND_SLOTS];            // the slot's module box once turned: min, .w quarter turns
+float4 GroundSlotSize[GROUND_SLOTS];           // its size, .w 1 when the slot has a mesh
 float GroundReach;
-float GroundEdgeSink;
-float GroundRoadMargin;
-float GroundRoadShoulder;
-float GroundPlotBlend;
-float GroundMaxSlope;
-float GroundWallMinStep;
 float GroundBuildingClearance;
 float GroundRoadClearance;
 float GroundMaxPropSlope;
 float GroundAutoPlanterChance;
 float GroundPlanterChance;
 float GroundCartChance;
+float GroundStairRise;
 
 #if GROUND_PASS == GROUND_PASS_COUNT
 RWStructuredBuffer<uint> GroundCounts;
-#else
-uint4 GroundCapacityLo;
-uint4 GroundCapacityHi;
+#elif GROUND_PASS == GROUND_PASS_WRITE
+uint4 GroundCapacityA;                         // the slots' room: 0 to 3
+uint4 GroundCapacityB;                         // 4 and 5 (.xy)
 RWBuffer<float4> GroundRows0;
 RWBuffer<float4> GroundRows1;
 RWBuffer<float4> GroundRows2;
@@ -84,22 +115,39 @@ RWBuffer<uint> GroundCounter2;
 RWBuffer<uint> GroundCounter3;
 RWBuffer<uint> GroundCounter4;
 RWBuffer<uint> GroundCounter5;
+RWStructuredBuffer<float4> GroundEdges;        // the mesh's pieces: faces from the start, tops from GroundEdgeWallCap (GroundEdgeFace, GroundEdgeSurface)
+RWStructuredBuffer<uint> GroundEdgeCounter;    // faces, tops written
+uint GroundEdgeWallCap;
+uint GroundEdgeSurfaceCap;
+#elif GROUND_PASS == GROUND_PASS_STAIRS
+RWStructuredBuffer<float4> GroundStairsOut;
+RWStructuredBuffer<uint> GroundStairCountOut;
+#elif GROUND_PASS == GROUND_PASS_MESH
+StructuredBuffer<float4> MeshEdges;            // as GroundEdges
+StructuredBuffer<uint> MeshEdgeCounter;        // as GroundEdgeCounter
+uint MeshWallCap;
+uint MeshSurfaceCap;
+float4 MeshOrigin;                             // the world position the pieces are relative to: textures go by the world's
+float4 MeshBins;                               // the bins over the tile: their corner (xy, relative to the origin), a bin's size, bins a side
+uint MeshVertexCapacity;
+uint MeshIndexCapacity;
+RWStructuredBuffer<float4> MeshCorners;        // four a piece: where (xyz), its kind (asuint .w; MESH_NONE: the piece was not written)
+RWStructuredBuffer<uint> MeshNext;             // a corner each: the next in its bin's list
+RWStructuredBuffer<uint> MeshHead;             // a bin each: the first corner in its list
+RWStructuredBuffer<uint> MeshRep;              // a corner each: the first corner at its place of its kind
+RWStructuredBuffer<uint> MeshVertexOf;         // a corner each that is its own Rep: its vertex
+RWBuffer<float> MeshPositions;
+RWBuffer<uint> MeshTangents;
+RWBuffer<float> MeshTexCoords;
+RWBuffer<uint> MeshColors;
+RWBuffer<uint> MeshIndices;
+RWBuffer<uint> MeshMaterialIds;
+RWBuffer<uint> MeshCounters;                   // vertices, indices written
+#else
+StructuredBuffer<float4> GroundQueryPoints;    // relative to the origin
+RWStructuredBuffer<float> GroundQueryHeights;
+uint GroundNumQuery;
 #endif
-
-uint GroundHash(uint X)
-{
-	X ^= X >> 16;
-	X *= 0x7feb352du;
-	X ^= X >> 15;
-	X *= 0x846ca68bu;
-	X ^= X >> 16;
-	return X;
-}
-
-float GroundUnit(uint X)
-{
-	return float(GroundHash(X) >> 8) * (1.0 / 16777216.0);
-}
 
 bool GroundHas(uint Slot)
 {
@@ -109,45 +157,6 @@ bool GroundHas(uint Slot)
 // ---------------------------------------------------------------------------------------------------------------------
 // The field.
 // ---------------------------------------------------------------------------------------------------------------------
-
-// The cell at a place in the table, or -1 outside any page.
-int GroundFieldIndex(int CellX, int CellY)
-{
-	if (GroundFieldOn == 0u) return -1;
-	const int PageX = (CellX >> 4) - GroundFieldBox.x;
-	const int PageY = (CellY >> 4) - GroundFieldBox.y;
-	if (PageX < 0 || PageY < 0 || PageX >= GroundFieldBox.z || PageY >= GroundFieldBox.w) return -1;
-	const uint Entry = GroundFieldTable[uint(PageY * GroundFieldBox.z + PageX)];
-	if (Entry == 0u) return -1;
-	return int((Entry - 1u) * 256u + uint((CellY & 15) * 16 + (CellX & 15)));
-}
-
-uint GroundFieldByte(int Index)
-{
-	return (GroundFieldPages[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
-}
-
-// How far a cell is raised (cm).
-float GroundCellHeight(int CellX, int CellY)
-{
-	if (GroundFieldHeightsOn == 0u) return 0.0;
-	const int Index = GroundFieldIndex(CellX, CellY);
-	if (Index < 0) return 0.0;
-	const int Byte = int((GroundFieldHeights[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u);
-	return float(Byte >= 128 ? Byte - 256 : Byte) * FIELD_HEIGHT_STEP;
-}
-
-// How far the field raises the ground at a point: between the four cells round it.
-float GroundFieldElevation(float2 P)
-{
-	if (GroundFieldHeightsOn == 0u) return 0.0;
-	const float2 World = (GroundOrigin.xy + P) / FIELD_CELL - 0.5;
-	const float2 Floor = floor(World);
-	const float2 F = World - Floor;
-	const int X = int(Floor.x);
-	const int Y = int(Floor.y);
-	return lerp(lerp(GroundCellHeight(X, Y), GroundCellHeight(X + 1, Y), F.x), lerp(GroundCellHeight(X, Y + 1), GroundCellHeight(X + 1, Y + 1), F.x), F.y);
-}
 
 // The gap style at a point: the one on at least half of the four cells round it, else Auto.
 uint GroundGapStyle(float2 P)
@@ -178,91 +187,6 @@ uint GroundGapStyle(float2 P)
 		}
 	}
 	return Best;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// The height.
-// ---------------------------------------------------------------------------------------------------------------------
-
-struct FGroundPoint
-{
-	float Height;       // the ground's height, under a road's mesh too
-	float SlabHeight;   // what a slab reaching here should take: on a road's edge rather than under its mesh
-	float RoadDist;     // to the nearest road's edge (negative under it)
-	float2 ToRoad;      // the way to its middle
-	float PlotDist;     // to the nearest thing standing (negative on it)
-	bool bOnPlot;       // on a plot whose level the ground follows
-};
-
-FGroundPoint GroundAt(float2 P)
-{
-	FGroundPoint Out;
-	// 1. What the roads around want.
-	float Near = 1e9;
-	float NearHeight = 0.0;
-	float2 ToRoad = float2(0.0, 1.0);
-	float Weights = 0.0;
-	float Weighted = 0.0;
-	for (uint R = 0u; R < GroundNumRoads; R++)
-	{
-		const float4 A = GroundRoads[R * 2u];
-		const float3 B = GroundRoads[R * 2u + 1u].xyz;
-		const float2 AB = B.xy - A.xy;
-		const float T = saturate(dot(P - A.xy, AB) / max(dot(AB, AB), 1.0));
-		const float2 Q = A.xy + AB * T;
-		const float Middle = length(P - Q);
-		const float Edge = Middle - A.w;
-		const float Z = lerp(A.z, B.z, T);
-		if (Edge < Near)
-		{
-			Near = Edge;
-			NearHeight = Z;
-			ToRoad = Middle > 1.0 ? (Q - P) / Middle : float2(0.0, 1.0);
-		}
-		// By the fourth power: the road next to it counts, and how many pieces a far one is cut into does not.
-		const float D = max(Edge, 100.0);
-		const float W = 1.0 / (D * D * D * D);
-		Weights += W;
-		Weighted += W * Z;
-	}
-	float Height = Weights > 0.0 ? Weighted / Weights : 0.0;
-	Height += GroundFieldElevation(P) * smoothstep(GroundRoadMargin, GroundRoadMargin + GroundRoadShoulder, Near);
-
-	// 2. A plot's level.
-	float Standing = 1e9;
-	float LevelDist = 1e9;
-	float LevelHeight = 0.0;
-	for (uint L = 0u; L < GroundNumLots; L++)
-	{
-		const float4 L0 = GroundLots[L * 3u];
-		const float4 L1 = GroundLots[L * 3u + 1u];
-		const float4 L2 = GroundLots[L * 3u + 2u];
-		const float2 AxisX = float2(L0.w, -L0.z);
-		const float2 Local = float2(dot(P - L0.xy, AxisX), dot(P - L0.xy, L0.zw));
-		const float2 Q = abs(Local) - L1.xy;
-		const float Dist = length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
-		Standing = min(Standing, Dist);
-		if (L2.z > 0.5 && Dist < LevelDist)
-		{
-			LevelDist = Dist;
-			const float2 Clamped = clamp(Local, -L1.xy, L1.xy);
-			LevelHeight = L1.z - (L1.w + L2.x * Clamped.x + L2.y * Clamped.y);
-		}
-	}
-	if (LevelDist <= 0.0) Height = LevelHeight;
-	else if (LevelDist < GroundPlotBlend) Height = lerp(LevelHeight, Height, smoothstep(0.0, GroundPlotBlend, LevelDist));
-
-	// 3. The road.
-	const float EdgeHeight = NearHeight - GroundEdgeSink;
-	Out.SlabHeight = Height;
-	if (Near <= GroundRoadMargin) Out.SlabHeight = EdgeHeight;
-	else if (Near < GroundRoadMargin + GroundRoadShoulder && LevelDist > 0.0) Out.SlabHeight = lerp(EdgeHeight, Height, smoothstep(GroundRoadMargin, GroundRoadMargin + GroundRoadShoulder, Near));
-	Out.Height = Near <= 0.0 ? NearHeight - 30.0 : Out.SlabHeight;
-	Out.RoadDist = Near;
-	Out.ToRoad = ToRoad;
-	Out.PlotDist = Standing;
-	Out.bOnPlot = LevelDist <= 0.0;
-	return Out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -302,7 +226,7 @@ void GroundEmit(uint Slot, float3 Point, float3 X, float3 Y, float3 Z, float3 An
 	if (!GroundHas(Slot)) return;
 #if GROUND_PASS == GROUND_PASS_COUNT
 	InterlockedAdd(GroundCounts[Slot], 1u);
-#else
+#elif GROUND_PASS == GROUND_PASS_WRITE
 	const float3 Min = GroundSlotMin[Slot].xyz;
 	const float3 Size = max(GroundSlotSize[Slot].xyz, 1e-3);
 	const uint Turns = uint(GroundSlotMin[Slot].w + 0.5);
@@ -322,126 +246,313 @@ void GroundEmit(uint Slot, float3 Point, float3 X, float3 Y, float3 Z, float3 An
 	const float4 Row2 = float4(Axis[2], 0.0);
 	const float4 Row3 = float4(Origin, GroundUnit(Key ^ (Slot * 0x1000193u)));
 	const float4 Row4 = float4(Centre, Radius);
-	if (Slot == 0u) GROUND_APPEND(0, GroundCapacityLo.x)
-	else if (Slot == 1u) GROUND_APPEND(1, GroundCapacityLo.y)
-	else if (Slot == 2u) GROUND_APPEND(2, GroundCapacityLo.z)
-	else if (Slot == 3u) GROUND_APPEND(3, GroundCapacityLo.w)
-	else if (Slot == 4u) GROUND_APPEND(4, GroundCapacityHi.x)
-	else GROUND_APPEND(5, GroundCapacityHi.y)
+	if (Slot == 0u) GROUND_APPEND(0, GroundCapacityA.x)
+	else if (Slot == 1u) GROUND_APPEND(1, GroundCapacityA.y)
+	else if (Slot == 2u) GROUND_APPEND(2, GroundCapacityA.z)
+	else if (Slot == 3u) GROUND_APPEND(3, GroundCapacityA.w)
+	else if (Slot == 4u) GROUND_APPEND(4, GroundCapacityB.x)
+	else GROUND_APPEND(5, GroundCapacityB.y)
 #endif
 }
 
-// A square of ground: its slab's plane from its corners, and whether it needs splitting.
-struct FGroundCell
+// ---------------------------------------------------------------------------------------------------------------------
+// The mesh's pieces, as the write lists them: the passes of GROUND_PASS_MESH join them into one layer (CSCityGround.h).
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A face of the ground (CSCityGround.h): the quad on P0 -> P1 from Bottom0 and Bottom1 up to Top0 and Top1, facing Facing (out of it,
+// towards the lower side); its top edge Lean0, Lean1 back from the line, away from Facing (a face under a road's edge, 19.11), else upright.
+// What a wall is now: one quad, no coping, no thickness.
+void GroundEdgeFace(float2 P0, float2 P1, float Top0, float Top1, float Bottom0, float Bottom1, float2 Facing, float Lean0, float Lean1)
 {
-	float Height;       // at its middle
-	float2 Slope;       // per cm along x and y; 0 when it is too steep to follow, and stays level
-	bool bFlat;         // its corners on one plane, and none of it across a road's edge
-	bool bAny;          // anything of it to draw: within reach of a road, and not all under one
-	bool bOnPlot;       // its middle on a plot, whose building hides its edges
+#if GROUND_PASS == GROUND_PASS_COUNT
+	InterlockedAdd(GroundCounts[COUNT_EDGE_WALLS], 1u);
+#elif GROUND_PASS == GROUND_PASS_WRITE
+	uint Index;
+	InterlockedAdd(GroundEdgeCounter[0], 1u, Index);
+	if (Index >= GroundEdgeWallCap) return;
+	const uint At = Index * EDGE_FLOAT4S;
+	GroundEdges[At] = float4(P0, P1);
+	GroundEdges[At + 1u] = float4(Top0, Top1, Bottom0, Bottom1);
+	GroundEdges[At + 2u] = float4(Facing, Lean0, Lean1);
+#endif
+}
+
+// A piece of the ground's top: four corners round it (a triangle has its last two the same) at heights Z, convex. Only the top: the mesh's passes
+// join it to the pieces and faces round it at their vertices. In the kit's top material, its texture by the world.
+void GroundEdgeSurface(float2 P0, float2 P1, float2 P2, float2 P3, float4 Z)
+{
+#if GROUND_PASS == GROUND_PASS_COUNT
+	InterlockedAdd(GroundCounts[COUNT_EDGE_SURFACES], 1u);
+#elif GROUND_PASS == GROUND_PASS_WRITE
+	uint Index;
+	InterlockedAdd(GroundEdgeCounter[1], 1u, Index);
+	if (Index >= GroundEdgeSurfaceCap) return;
+	const uint At = (GroundEdgeWallCap + Index) * EDGE_FLOAT4S;
+	GroundEdges[At] = float4(P0, P1);
+	GroundEdges[At + 1u] = float4(P2, P3);
+	GroundEdges[At + 2u] = Z;
+#endif
+}
+
+// The stretches of From -> To in no stair's well, as fractions along it: up to four.
+uint GroundOutsideWells(float2 From, float2 To, out float2 Left[4])
+{
+	uint NumLeft = 1u;
+	Left[0] = float2(0.0, 1.0);
+	for (uint I = 1u; I < 4u; I++) Left[I] = float2(0.0, 0.0);
+	const uint Count = GroundNumStairs();
+	for (uint S = 0u; S < Count; S++)
+	{
+		const FGroundStair W = GroundStairAt(S);
+		if (!W.bWell) continue;
+		// Where it is in the well's box, by its sides in turn.
+		const float2 Across = float2(-W.Up.y, W.Up.x);
+		const float2 A = float2(dot(From - W.O, W.Up), dot(From - W.O, Across));
+		const float2 D = float2(dot(To - From, W.Up), dot(To - From, Across));
+		const float2 Lo = float2(W.Near - 1.0, -W.HalfWidth);
+		const float2 Hi = float2(W.Top, W.HalfWidth);
+		float T0 = 0.0;
+		float T1 = 1.0;
+		for (uint Axis = 0u; Axis < 2u; Axis++)
+		{
+			if (abs(D[Axis]) < 1e-4)
+			{
+				if (A[Axis] < Lo[Axis] || A[Axis] > Hi[Axis]) T1 = -1.0;
+				continue;
+			}
+			const float Ta = (Lo[Axis] - A[Axis]) / D[Axis];
+			const float Tb = (Hi[Axis] - A[Axis]) / D[Axis];
+			T0 = max(T0, min(Ta, Tb));
+			T1 = min(T1, max(Ta, Tb));
+		}
+		if (T0 >= T1) continue;
+		float2 Kept[4];
+		uint NumKept = 0u;
+		for (uint I = 0u; I < NumLeft; I++)
+		{
+			const float2 Span = Left[I];
+			if (Span.x < T0 && NumKept < 4u) Kept[NumKept++] = float2(Span.x, min(Span.y, T0));
+			if (Span.y > T1 && NumKept < 4u) Kept[NumKept++] = float2(max(Span.x, T1), Span.y);
+		}
+		NumLeft = NumKept;
+		for (uint I = 0u; I < NumKept; I++) Left[I] = Kept[I];
+	}
+	return NumLeft;
+}
+
+// A face along From -> To between the higher side's top (Top0 at From to Top1 at To: along a road's edge it slopes) and the lower side's (Bottom0,
+// Bottom1), Sink under that (ROAD_SINK where the lower side is a road, else none), facing the lower side, Facing; with bWells none of it in a
+// stair's well (the well has faces of its own, and a stair comes up through its mouth). In the kit's face material. bUnderRoad: the higher side is
+// a road, whose mesh has a side of its own on that line; its top leans back under the road (ROAD_LEAN), so that the road's side is in front of it
+// where there is one and the two never fight, and it closes the step where there is none. Its foot stays on the ground's top.
+void GroundEmitFace(float2 From, float2 To, float Top0, float Top1, float Bottom0, float Bottom1, float2 Facing, bool bWells, float Sink, bool bUnderRoad)
+{
+	const float Length = length(To - From);
+	if (Length < 1.0) return;
+	float2 Spans[4];
+	uint NumSpans = 1u;
+	Spans[0] = float2(0.0, 1.0);
+	if (bWells) NumSpans = GroundOutsideWells(From, To, Spans);
+	for (uint I = 0u; I < NumSpans; I++)
+	{
+		const float2 T = Spans[I];
+		if ((T.y - T.x) * Length < 1.0) continue;
+		const float2 Top = lerp(Top0.xx, Top1.xx, T);
+		const float2 Bottom = lerp(Bottom0.xx, Bottom1.xx, T) - Sink;
+		const float2 Lean = bUnderRoad ? min(ROAD_LEAN, ROAD_LEAN_SLOPE * max(Top - Bottom, 0.0)) : float2(0.0, 0.0);
+		GroundEdgeFace(lerp(From, To, T.x), lerp(From, To, T.y), Top.x, Top.y, Bottom.x, Bottom.y, Facing, Lean.x, Lean.y);
+	}
+}
+
+// The lines a cell of the ground's top is cut along (CSCityGround.h): every piece of the roads' outer edges, of the map's levels' edges and
+// of the stairs' wells' sides that reaches into it, each as its whole line, those along one line once. Where a piece ends in the cell, cutting on
+// past its end parts ground of one height from itself, which changes nothing. bMore: more than CUT_LINES reach into it.
+struct FGroundCuts
+{
+	float2 Point[CUT_LINES];
+	float2 Way[CUT_LINES];
+	uint Count;
+	bool bMore;
 };
 
-FGroundCell GroundCellAt(float2 Min, float Size)
+// Whether the segment A -> B reaches into the box Lo to Hi (Liang-Barsky).
+bool GroundSegmentInBox(float2 A, float2 B, float2 Lo, float2 Hi)
 {
-	FGroundCell Out;
-	// Its four corners, then its middle.
-	float H[5];
-	float Nearest = 1e9;
-	float Farthest = -1e9;
-	float MiddleRoad = 0.0;
-	Out.bOnPlot = false;
-	for (uint I = 0u; I < 5u; I++)
+	const float2 D = B - A;
+	float T0 = 0.0;
+	float T1 = 1.0;
+	for (uint Axis = 0u; Axis < 2u; Axis++)
 	{
-		float2 P = Min + 0.5 * Size;
-		if (I < 4u) P = Min + float2(float(I & 1u), float(I >> 1u)) * Size;
-		const FGroundPoint G = GroundAt(P);
-		H[I] = G.SlabHeight;
-		Nearest = min(Nearest, G.RoadDist);
-		Farthest = max(Farthest, G.RoadDist);
-		MiddleRoad = G.RoadDist;
-		Out.bOnPlot = G.bOnPlot;
+		if (abs(D[Axis]) < 1e-4)
+		{
+			if (A[Axis] < Lo[Axis] || A[Axis] > Hi[Axis]) return false;
+			continue;
+		}
+		const float Ta = (Lo[Axis] - A[Axis]) / D[Axis];
+		const float Tb = (Hi[Axis] - A[Axis]) / D[Axis];
+		T0 = max(T0, min(Ta, Tb));
+		T1 = min(T1, max(Ta, Tb));
 	}
-	Out.bAny = Nearest <= GroundReach && Farthest >= -1.0;
-	Out.Height = H[4];
-	const float Sx = ((H[1] + H[3]) - (H[0] + H[2])) * 0.5 / Size;
-	const float Sy = ((H[2] + H[3]) - (H[0] + H[1])) * 0.5 / Size;
-	// How far the corners and the middle are off the plane through their average.
-	const float Average = (H[0] + H[1] + H[2] + H[3]) * 0.25;
-	const float Off = max(abs(Average - H[4]), abs((H[0] + H[3]) - (H[1] + H[2])) * 0.5);
-	// A road's edge may pass between the samples: anything it could lie in is split, whatever its samples say.
-	Out.bFlat = Off < FLAT_ENOUGH && MiddleRoad > 0.71 * Size + GroundRoadMargin;
-	Out.Slope = float2(Sx, Sy);
-	if (max(abs(Sx), abs(Sy)) > GroundMaxSlope)
-	{
-		Out.Slope = float2(0.0, 0.0);
-		Out.bFlat = Size <= 300.0;
-	}
-	return Out;
+	return T0 <= T1;
 }
 
-// The slab over a cell, turned to its plane, and walls on its edges that stand high over what is beyond them.
-void GroundEmitCell(float2 Min, float Size, FGroundCell Cell, uint Key)
+void GroundAddCut(inout FGroundCuts Cuts, float2 A, float2 B, float2 Lo, float2 Hi)
 {
-	const float2 Middle = Min + 0.5 * Size;
-	const float3 N = normalize(float3(-Cell.Slope.x, -Cell.Slope.y, 1.0));
-	const float3 X = normalize(float3(1.0, 0.0, Cell.Slope.x));
-	const float3 Y = normalize(cross(N, X));
-	const float3 Box = max(GroundSlotSize[SLOT_SLAB].xyz, 1e-3);
-	// A slab is a rectangle on its plane, no shear: on a slope both ways its Y leans off the world's by this, which it covers by reaching further.
-	const float Lean = abs(Cell.Slope.x * Cell.Slope.y) / (1.0 + Cell.Slope.x * Cell.Slope.x);
-	const float StretchX = Size * sqrt(1.0 + Cell.Slope.x * Cell.Slope.x) * (SLAB_OVERLAP + Lean) / Box.x;
-	const float StretchY = Size * sqrt(1.0 + Cell.Slope.y * Cell.Slope.y) * SLAB_OVERLAP / Box.y;
-	GroundEmit(SLOT_SLAB, float3(Middle, Cell.Height), X * StretchX, Y * StretchY, N, float3(0.5, 0.5, 1.0), Key);
-	if (!GroundHas(SLOT_WALL) || Cell.bOnPlot) return;
-	const float3 WallBox = max(GroundSlotSize[SLOT_WALL].xyz, 1e-3);
-	for (uint Side = 0u; Side < 4u; Side++)
+	if (dot(B - A, B - A) < 1.0 || !GroundSegmentInBox(A, B, Lo, Hi)) return;
+	const float2 Way = normalize(B - A);
+	for (uint K = 0u; K < Cuts.Count; K++)
 	{
-		// Out of the side, and along it from its start.
-		float2 Out = float2(0.0, 1.0);
-		float2 Along = float2(1.0, 0.0);
-		float2 Start = Min + float2(0.0, Size);
-		if (Side == 1u)
+		const float2 W = Cuts.Way[K];
+		if (abs(Way.x * W.y - Way.y * W.x) < 1e-3 && abs(W.x * (A.y - Cuts.Point[K].y) - W.y * (A.x - Cuts.Point[K].x)) < 0.5) return;
+	}
+	if (Cuts.Count >= CUT_LINES)
+	{
+		Cuts.bMore = true;
+		return;
+	}
+	Cuts.Point[Cuts.Count] = A;
+	Cuts.Way[Cuts.Count] = Way;
+	Cuts.Count++;
+}
+
+FGroundCuts GroundCutsIn(float2 Min, float Size)
+{
+	FGroundCuts Cuts;
+	Cuts.Count = 0u;
+	Cuts.bMore = false;
+	for (uint K = 0u; K < CUT_LINES; K++)
+	{
+		Cuts.Point[K] = float2(0.0, 0.0);
+		Cuts.Way[K] = float2(1.0, 0.0);
+	}
+	const float2 Lo = Min - 0.5;
+	const float2 Hi = Min + Size + 0.5;
+	for (uint E = 0u; E < GroundNumBorders; E++) GroundAddCut(Cuts, GroundBorders[E * 2u].xy, GroundBorders[E * 2u + 1u].xy, Lo, Hi);
+	for (uint E = 0u; E < GroundNumTerraceEdges; E++)
+	{
+		const float4 AB = GroundTerraceEdges[E * 3u];
+		GroundAddCut(Cuts, AB.xy, AB.zw, Lo, Hi);
+	}
+	const uint NumStairs = GroundNumStairs();
+	for (uint S = 0u; S < NumStairs; S++)
+	{
+		const FGroundStair W = GroundStairAt(S);
+		if (!W.bWell) continue;
+		const float2 Side = float2(-W.Up.y, W.Up.x) * W.HalfWidth;
+		const float2 Near = W.O + W.Up * W.Near;
+		const float2 End = W.O + W.Up * W.Top;
+		GroundAddCut(Cuts, Near + Side, End + Side, Lo, Hi);
+		GroundAddCut(Cuts, Near - Side, End - Side, Lo, Hi);
+		GroundAddCut(Cuts, End - Side, End + Side, Lo, Hi);
+	}
+	return Cuts;
+}
+
+// One convex piece of a cell's top, its N corners round it: off the roads and on the map by its middle, drawn level at the map's height there, in
+// fans of up to four corners (GroundEdgeSurface).
+void GroundEmitPiece(float2 V[CUT_VERTS], uint N)
+{
+	float2 Middle = float2(0.0, 0.0);
+	float Twice = 0.0;
+	for (uint K = 0u; K < N; K++)
+	{
+		const uint J = (K + 1u) % N;
+		Middle += V[K];
+		Twice += V[K].x * V[J].y - V[J].x * V[K].y;
+	}
+	if (abs(Twice) < 1.0) return;
+	Middle /= float(N);
+	const FGroundPoint G = GroundAt(Middle, true);
+	if (!G.bGround || G.RoadDist <= 0.0) return;
+	for (uint K = 1u; K + 1u < N; K += 2u) GroundEdgeSurface(V[0], V[K], V[K + 1u], K + 2u < N ? V[K + 2u] : V[K + 1u], G.Height.xxxx);
+}
+
+// A cell of the ground's top cut along Cuts' lines (CSCityGround.h): the square parted by each line in turn into convex pieces, each
+// then drawn by itself (GroundEmitPiece). A stack of pieces still to part, each with the next line to part it by.
+void GroundEmitCuts(float2 Min, float Size, FGroundCuts Cuts)
+{
+	float2 Poly[CUT_LINES + 1u][CUT_VERTS];
+	uint PolyCount[CUT_LINES + 1u];
+	uint PolyNext[CUT_LINES + 1u];
+	for (uint K = 0u; K < CUT_VERTS; K++) Poly[0][K] = Min;
+	Poly[0][1] = Min + float2(Size, 0.0);
+	Poly[0][2] = Min + float2(Size, Size);
+	Poly[0][3] = Min + float2(0.0, Size);
+	PolyCount[0] = 4u;
+	PolyNext[0] = 0u;
+	int Top = 1;
+	[loop] while (Top > 0)
+	{
+		Top--;
+		float2 V[CUT_VERTS];
+		for (uint K = 0u; K < CUT_VERTS; K++) V[K] = Poly[Top][K];
+		const uint N = PolyCount[Top];
+		const uint Next = PolyNext[Top];
+		if (Next >= Cuts.Count)
 		{
-			Out = float2(1.0, 0.0);
-			Along = float2(0.0, -1.0);
-			Start = Min + float2(Size, Size);
+			GroundEmitPiece(V, N);
+			continue;
 		}
-		else if (Side == 2u)
+		// Parted by line Next: what is on its left and what is on its right (a corner on it goes to both).
+		const float2 Point = Cuts.Point[Next];
+		const float2 Way = Cuts.Way[Next];
+		float Side[CUT_VERTS];
+		for (uint K = 0u; K < CUT_VERTS; K++) Side[K] = K < N ? Way.x * (V[K].y - Point.y) - Way.y * (V[K].x - Point.x) : 0.0;
+		float2 L[CUT_VERTS];
+		float2 R[CUT_VERTS];
+		for (uint K = 0u; K < CUT_VERTS; K++)
 		{
-			Out = float2(0.0, -1.0);
-			Along = float2(-1.0, 0.0);
-			Start = Min + float2(Size, 0.0);
+			L[K] = V[0];
+			R[K] = V[0];
 		}
-		else if (Side == 3u)
+		uint NL = 0u;
+		uint NR = 0u;
+		for (uint K = 0u; K < N; K++)
 		{
-			Out = float2(-1.0, 0.0);
-			Along = float2(0.0, 1.0);
-			Start = Min;
+			const uint J = (K + 1u) % N;
+			if (Side[K] >= -0.01 && NL < CUT_VERTS) L[NL++] = V[K];
+			if (Side[K] <= 0.01 && NR < CUT_VERTS) R[NR++] = V[K];
+			if ((Side[K] > 0.01 && Side[J] < -0.01) || (Side[K] < -0.01 && Side[J] > 0.01))
+			{
+				const float2 X = lerp(V[K], V[J], Side[K] / (Side[K] - Side[J]));
+				if (NL < CUT_VERTS) L[NL++] = X;
+				if (NR < CUT_VERTS) R[NR++] = X;
+			}
 		}
-		const float2 EdgeMiddle = Start + Along * (0.5 * Size);
-		const float EdgeHeight = Cell.Height + dot(Cell.Slope, EdgeMiddle - Middle);
-		// What is beyond it: a neighbour's middle, if it is one as big; near enough if not.
-		const FGroundPoint Beyond = GroundAt(EdgeMiddle + Out * (0.5 * Size));
-		if (Beyond.RoadDist <= GroundRoadMargin) continue;
-		const float Step = EdgeHeight - Beyond.SlabHeight;
-		if (Step < GroundWallMinStep) continue;
-		GroundEmit(SLOT_WALL, float3(Start, EdgeHeight), float3(Along * (Size / WallBox.x), 0.0), float3(Out, 0.0), float3(0.0, 0.0, (Step + 30.0) / WallBox.z), float3(0.0, 1.0, 1.0), Key + 0x51u + Side);
+		if (NR >= 3u)
+		{
+			for (uint K = 0u; K < CUT_VERTS; K++) Poly[Top][K] = R[K];
+			PolyCount[Top] = NR;
+			PolyNext[Top] = Next + 1u;
+			Top++;
+		}
+		if (NL >= 3u)
+		{
+			for (uint K = 0u; K < CUT_VERTS; K++) Poly[Top][K] = L[K];
+			PolyCount[Top] = NL;
+			PolyNext[Top] = Next + 1u;
+			Top++;
+		}
 	}
 }
 
-// What stands on a 6 m square of free ground, if it is free: well away from anything standing and from the roads, near level.
+// What stands on a 6 m square of free ground, if it is free: well away from anything standing, from the roads and from paths, near level.
 void GroundProp(float2 Min, uint Key)
 {
 	const float2 Jitter = float2(GroundUnit(Key ^ 0x11u), GroundUnit(Key ^ 0x22u)) * 200.0;
 	const float2 P = Min + 200.0 + Jitter;
-	const FGroundPoint G = GroundAt(P);
-	if (G.PlotDist < GroundBuildingClearance || G.RoadDist < GroundRoadClearance || G.RoadDist > GroundReach) return;
+	// A tile's last cell may reach past it (a tile is a whole number of cells but in a test): the next tile has it.
+	if (!GroundInTile(P)) return;
+	const FGroundPoint G = GroundAt(P, true);
+	if (!G.bGround || G.PlotDist < GroundBuildingClearance || G.RoadDist < GroundRoadClearance || G.RoadDist > GroundReach) return;
+	if (GroundNumPaths > 0u && GroundPathDist(P) < 150.0) return;
 	float Lowest = G.Height;
 	float Highest = G.Height;
-	for (uint I = 0u; I < 4u; I++)
+	// A loop, not four copies of GroundAt: the shader's size is what the driver takes its time over the first time it is used.
+	[loop] for (uint I = 0u; I < 4u; I++)
 	{
 		const float2 Round = float2(float(I & 1u) * 2.0 - 1.0, float(I >> 1u) * 2.0 - 1.0) * 200.0;
-		const float Height = GroundAt(P + Round).Height;
+		const float Height = GroundAt(P + Round, true).Height;
 		Lowest = min(Lowest, Height);
 		Highest = max(Highest, Height);
 	}
@@ -460,46 +571,966 @@ void GroundProp(float2 Min, uint Key)
 	GroundEmit(Slot, float3(P, G.Height), X, Y, float3(0.0, 0.0, 1.0), float3(0.5, 0.5, 0.0), Key);
 }
 
-[numthreads(16, 1, 1)]
+// Whether a square of a cell's top is split in four rather than cut along its lines (GroundEmitCuts): more than CUT_LINES lines reach into it,
+// and it is not yet down to TERRACE_MIN_CELL.
+bool GroundSplits(FGroundCuts Cuts, float Size)
+{
+	return Cuts.bMore && Size > TERRACE_MIN_CELL * 1.5;
+}
+
+// The cells, CELL_JOBS threads each (CSCityGround.h): a thread to each quarter of a quarter of its top, then one to each 6 m square of
+// its free ground. A cell's top is a 36 m square, else four of half that, on down to TERRACE_MIN_CELL while more than CUT_LINES lines reach into
+// one; each cut along the lines that do. Every thread of the top decides the cell and its quarter as the others do; the first under one that is
+// not split draws it, and below a quarter of a quarter a thread goes on alone. One thread used to do a whole cell, its top and then 36 squares.
+[numthreads(64, 1, 1)]
 void GroundCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
 	const uint Thread = DispatchThreadId.x;
 	if (Thread >= GroundNumThreads) return;
-	const int I = int(Thread % GroundNumX);
-	const int J = int(Thread / GroundNumX);
-	const float2 Min = GroundTile.xy + float2(I, J) * CELL_SIZE;
-	// What makes a cell's random: where it is in the world, whichever tile it falls in.
-	const int WorldX = int(floor((GroundOrigin.x + Min.x) / CELL_SIZE + 0.5));
-	const int WorldY = int(floor((GroundOrigin.y + Min.y) / CELL_SIZE + 0.5));
-	const uint Key = GroundHash(uint(WorldX) * 0x1000193u + uint(WorldY));
-
-	// A 12 m slab if it can be, else four of 6 m, each else four of 3 m. The tree laid flat: node 0 the whole, 1..4 its quarters, 5..20 theirs, each
-	// looked at only if the one over it split. One loop rather than three nested keeps the height function inlined once here.
-	uint Split = 0u;
-	for (uint N = 0u; N < 21u; N++)
+	const uint Cells = GroundNumX * GroundNumX;
+	const uint Cell = Thread % Cells;
+	const uint Job = Thread / Cells;
+	const float2 Min = GroundTile.xy + float2(float(Cell % GroundNumX), float(Cell / GroundNumX)) * CELL_SIZE;
+	if (Job >= CELL_ROOTS)
 	{
-		float2 At = Min;
-		float Size = CELL_SIZE;
-		if (N >= 5u)
+		// Free ground: every 6 m, each square looked at once, from the world's grid. What makes a cell's random: where it is in the world,
+		// whichever tile it falls in.
+		const int WorldX = int(floor((GroundOrigin.x + Min.x) / CELL_SIZE + 0.5));
+		const int WorldY = int(floor((GroundOrigin.y + Min.y) / CELL_SIZE + 0.5));
+		const uint Key = GroundHash(uint(WorldX) * 0x1000193u + uint(WorldY));
+		const uint B = Job - CELL_ROOTS;
+		GroundProp(Min + float2(float(B % PROP_SQUARES), float(B / PROP_SQUARES)) * PROP_SQUARE, GroundHash(Key + B * 0x20001u + 7u));
+		return;
+	}
+	// This thread's quarter of a quarter of the cell; a stack rather than recursion, one place GroundCutsIn and GroundEmitCuts are called from.
+	const uint2 Sub = uint2(Job % 4u, Job / 4u);
+	float3 Stack[24];
+	Stack[0] = float3(Min, CELL_SIZE);
+	int Top = 1;
+	[loop] while (Top > 0)
+	{
+		Top--;
+		const float2 At = Stack[Top].xy;
+		const float Size = Stack[Top].z;
+		// The cell, or a quarter of it: every thread of the top comes through it. Split, only the part this thread's own square is in goes on;
+		// not, the first thread under it draws it.
+		const bool bCell = Size > CELL_SIZE * 0.75;
+		const bool bShared = Size > CELL_SIZE * 0.375;
+		const FGroundCuts Cuts = GroundCutsIn(At, Size);
+		if (GroundSplits(Cuts, Size) && Top <= 20)
 		{
-			const uint M = N - 5u;
-			if (((Split >> (1u + (M >> 2u))) & 1u) == 0u) continue;
-			Size = CELL_SIZE * 0.25;
-			At += float2(float((M >> 2u) & 1u), float(M >> 3u)) * (CELL_SIZE * 0.5) + float2(float(M & 1u), float((M >> 1u) & 1u)) * Size;
+			if (bShared)
+			{
+				const uint2 C = (bCell ? Sub >> 1u : Sub) & 1u;
+				Stack[Top++] = float3(At + float2(float(C.x), float(C.y)) * (Size * 0.5), Size * 0.5);
+				continue;
+			}
+			for (uint C = 0u; C < 4u; C++) Stack[Top++] = float3(At + float2(float(C & 1u), float(C >> 1u)) * (Size * 0.5), Size * 0.5);
+			continue;
 		}
-		else if (N >= 1u)
+		if (!bShared || all((Sub & (bCell ? 3u : 1u)) == 0u)) GroundEmitCuts(At, Size, Cuts);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The map's levels' sides, the walls along the roads' edges, stairs and paths.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Along an edge of the map's levels (CSCityGround.h), what of it is in the tile: where its two sides' levels differ, a face from the
+// lower up to the higher, facing the lower; parted where it crosses the roads' outer edges, none of it over a road (their own faces stand on their
+// edges), and none where the map ends (nothing past it).
+void GroundTerraceSide(uint E)
+{
+	const float4 AB = GroundTerraceEdges[E * 3u];
+	const float4 Tops = GroundTerraceEdges[E * 3u + 2u];
+	if (!GroundIsTerrace(Tops.x) || !GroundIsTerrace(Tops.y) || abs(Tops.x - Tops.y) < 0.5) return;
+	const float2 A = AB.xy;
+	const float2 D = AB.zw - AB.xy;
+	const float Length = length(D);
+	if (Length < 1.0) return;
+	// What of it is in the tile (Liang-Barsky).
+	float TA = 0.0;
+	float TB = 1.0;
+	for (uint Axis = 0u; Axis < 2u; Axis++)
+	{
+		const float Lo = GroundTile[Axis] - A[Axis];
+		const float Hi = GroundTile[Axis] + GroundTile.z - A[Axis];
+		if (abs(D[Axis]) < 1e-4)
 		{
-			if ((Split & 1u) == 0u) continue;
-			const uint M = N - 1u;
-			Size = CELL_SIZE * 0.5;
-			At += float2(float(M & 1u), float(M >> 1u)) * Size;
+			if (Lo > 0.0 || Hi < 0.0) return;
+			continue;
 		}
-		const FGroundCell Cell = GroundCellAt(At, Size);
-		if (!Cell.bAny) continue;
-		if (N >= 5u || Cell.bFlat) GroundEmitCell(At, Size, Cell, GroundHash(Key + N * 0x10001u + 1u));
-		else Split |= 1u << N;
+		const float Ta = Lo / D[Axis];
+		const float Tb = Hi / D[Axis];
+		TA = max(TA, min(Ta, Tb));
+		TB = min(TB, max(Ta, Tb));
+	}
+	if ((TB - TA) * Length < 1.0) return;
+	// Where it crosses the roads' outer edges, in order.
+	float Cross[8];
+	uint NumCross = 0u;
+	for (uint K = 0u; K < 8u; K++) Cross[K] = TB;
+	for (uint B = 0u; B < GroundNumBorders && NumCross < 8u; B++)
+	{
+		const float2 C = GroundBorders[B * 2u].xy;
+		const float2 F = GroundBorders[B * 2u + 1u].xy - C;
+		const float Den = D.x * F.y - D.y * F.x;
+		if (abs(Den) < 1e-6) continue;
+		const float2 AC = C - A;
+		const float T = (AC.x * F.y - AC.y * F.x) / Den;
+		const float U = (AC.x * D.y - AC.y * D.x) / Den;
+		if (T <= TA || T >= TB || U < 0.0 || U > 1.0) continue;
+		uint At = NumCross;
+		while (At > 0u && Cross[At - 1u] > T)
+		{
+			Cross[At] = Cross[At - 1u];
+			At--;
+		}
+		Cross[At] = T;
+		NumCross++;
+	}
+	const float2 Left = float2(-D.y, D.x) / Length;
+	const float High = max(Tops.x, Tops.y);
+	const float Low = min(Tops.x, Tops.y);
+	const float2 Facing = Tops.x < Tops.y ? Left : -Left;
+	float From = TA;
+	for (uint K = 0u; K <= NumCross; K++)
+	{
+		const float To = K < NumCross ? Cross[K] : TB;
+		if ((To - From) * Length >= 1.0 && GroundRoadDist(A + D * (0.5 * (From + To))) > 0.0) GroundEmitFace(A + D * From, A + D * To, High, High, Low, Low, Facing, true, 0.0, false);
+		From = To;
+	}
+}
+
+// A stretch of a road's outer edge from T0 to T1 along A -> B (Off: out of the road), the map's ground beside it at Ground, all of it on one side
+// of the road's edge: a face on the edge where they differ by more than OUTLINE_WALL_MIN (CSCityGround.h). The ground higher: from the
+// road's edge up to the ground, facing the road. The road higher: from the ground up to the road's edge, facing the ground.
+void GroundOutlinePart(float3 A, float3 B, float T0, float T1, float2 Off, float Ground)
+{
+	const float2 P0 = lerp(A.xy, B.xy, T0);
+	const float2 P1 = lerp(A.xy, B.xy, T1);
+	if (length(P1 - P0) < 1.0) return;
+	const float Z0 = lerp(A.z, B.z, T0);
+	const float Z1 = lerp(A.z, B.z, T1);
+	const float Over = Ground - min(Z0, Z1);
+	const float Under = max(Z0, Z1) - Ground;
+	if (Over >= Under)
+	{
+		if (Over > OUTLINE_WALL_MIN) GroundEmitFace(P0, P1, Ground, Ground, Z0, Z1, -Off, true, ROAD_SINK, false);
+		return;
+	}
+	if (Under > OUTLINE_WALL_MIN) GroundEmitFace(P0, P1, Z0, Z1, Ground, Ground, Off, true, 0.0, true);
+}
+
+// A stretch of one height of the map's ground along a road's outer edge (GroundOutlineWall): parted where the road's edge, which slopes, passes
+// the ground's height, the ground over it on one side of that and under it on the other.
+void GroundOutlineRun(float3 A, float3 B, float T0, float T1, float2 Off, float Ground)
+{
+	const float Z0 = lerp(A.z, B.z, T0);
+	const float Z1 = lerp(A.z, B.z, T1);
+	float TPass = T1;
+	if ((Z0 - Ground) * (Z1 - Ground) < 0.0) TPass = lerp(T0, T1, (Ground - Z0) / (Z1 - Z0));
+	GroundOutlinePart(A, B, T0, TPass, Off, Ground);
+	if (TPass < T1) GroundOutlinePart(A, B, TPass, T1, Off, Ground);
+}
+
+// The map's ground beside a road's outer edge at T along A -> B (Off: out of the road), OUTLINE_SIDE off it: whether there is any off the
+// roads there, and its height.
+bool GroundOutlineGround(float3 A, float3 B, float2 Off, float T, out float Height)
+{
+	const FGroundPoint G = GroundAt(lerp(A.xy, B.xy, T) + Off * OUTLINE_SIDE, true);
+	Height = G.Height;
+	return G.bGround && G.RoadDist > 0.0;
+}
+
+// Where between T0 and T1 the map's ground beside the edge stops being as it is at T0 (bGround0, at Height0): by halving.
+float GroundOutlineChange(float3 A, float3 B, float2 Off, float T0, float T1, bool bGround0, float Height0)
+{
+	float Lo = T0;
+	float Hi = T1;
+	for (uint K = 0u; K < 12u; K++)
+	{
+		const float Mid = 0.5 * (Lo + Hi);
+		float Height;
+		const bool bGround = GroundOutlineGround(A, B, Off, Mid, Height);
+		if (bGround == bGround0 && (!bGround || abs(Height - Height0) <= 0.5)) Lo = Mid;
+		else Hi = Mid;
+	}
+	return 0.5 * (Lo + Hi);
+}
+
+// The edge of the map's levels nearest P, if it passes within 10 cm of it: its way.
+bool GroundLevelEdgeAt(float2 P, out float2 Way)
+{
+	Way = float2(1.0, 0.0);
+	float Best = 10.0;
+	bool bFound = false;
+	for (uint E = 0u; E < GroundNumTerraceEdges; E++)
+	{
+		const float4 AB = GroundTerraceEdges[E * 3u];
+		const float2 D = AB.zw - AB.xy;
+		const float T = saturate(dot(P - AB.xy, D) / max(dot(D, D), 1e-3));
+		const float Dist = length(P - (AB.xy + D * T));
+		if (Dist >= Best) continue;
+		Best = Dist;
+		Way = D / max(length(D), 1e-3);
+		bFound = true;
+	}
+	return bFound;
+}
+
+// Along a piece of the roads' outer edge (CSCityGround.h), what of it is in the tile (each tile its own, from what it has of the map): the
+// map's ground beside it, OUTLINE_WALL_STEP at a time, a wall on each stretch of one height that stands off the road's edge (GroundOutlineRun).
+// Where the ground beside it changes, the stretch ends exactly there (GroundOutlineChange; CSCityGround.h).
+void GroundOutlineWall(uint E)
+{
+	const float3 A = GroundBorders[E * 2u].xyz;
+	const float3 B = GroundBorders[E * 2u + 1u].xyz;
+	const float Length = length(B.xy - A.xy);
+	if (Length < 1.0) return;
+	// The piece clipped to the tile (Liang-Barsky).
+	const float2 D = B.xy - A.xy;
+	float TA = 0.0;
+	float TB = 1.0;
+	for (uint Axis = 0u; Axis < 2u; Axis++)
+	{
+		const float Lo = GroundTile[Axis] - A[Axis];
+		const float Hi = GroundTile[Axis] + GroundTile.z - A[Axis];
+		if (abs(D[Axis]) < 1e-4)
+		{
+			if (Lo > 0.0 || Hi < 0.0) return;
+			continue;
+		}
+		const float Ta = Lo / D[Axis];
+		const float Tb = Hi / D[Axis];
+		TA = max(TA, min(Ta, Tb));
+		TB = min(TB, max(Ta, Tb));
+	}
+	if ((TB - TA) * Length < 1.0) return;
+	const float2 Dir = D / Length;
+	const float2 Mid = A.xy + D * (0.5 * (TA + TB));
+	float2 Off = float2(-Dir.y, Dir.x);
+	if (GroundRoadDist(Mid + Off * 10.0) < GroundRoadDist(Mid - Off * 10.0)) Off = -Off;
+	const uint Steps = max(1u, uint(ceil((TB - TA) * Length / OUTLINE_WALL_STEP)));
+	bool bRun = false;
+	float RunStart = TA;
+	float RunHeight = 0.0;
+	bool bLast = false;
+	float LastHeight = 0.0;
+	float LastT = TA;
+	for (uint S = 0u; S < Steps; S++)
+	{
+		const float T = lerp(TA, TB, (float(S) + 0.5) / float(Steps));
+		float Height;
+		const bool bGround = GroundOutlineGround(A, B, Off, T, Height);
+		if (S == 0u)
+		{
+			bRun = bGround;
+			RunHeight = Height;
+		}
+		else if (bGround != bLast || (bGround && abs(Height - LastHeight) > 0.5))
+		{
+			// Exactly where; where a level's edge passes there, on the road's edge itself.
+			float TChange = GroundOutlineChange(A, B, Off, LastT, T, bLast, LastHeight);
+			float2 Way;
+			if (GroundLevelEdgeAt(lerp(A.xy, B.xy, TChange) + Off * OUTLINE_SIDE, Way))
+			{
+				const float Den = Dir.x * Way.y - Dir.y * Way.x;
+				// Off the samples' line onto the edge itself it may move past the last sample: not past the last change.
+				if (abs(Den) > 0.02) TChange = clamp(TChange + OUTLINE_SIDE * (Off.x * Way.y - Off.y * Way.x) / Den / Length, RunStart, TB);
+			}
+			if (bRun) GroundOutlineRun(A, B, RunStart, TChange, Off, RunHeight);
+			bRun = bGround;
+			RunStart = TChange;
+			RunHeight = Height;
+		}
+		bLast = bGround;
+		LastHeight = Height;
+		LastT = T;
+	}
+	if (bRun) GroundOutlineRun(A, B, RunStart, TB, Off, RunHeight);
+}
+
+// Where the ground jumps between two points, from HA at A to HB at B: found by halving; with bWells, the stairs' wells cut in it.
+float2 GroundFindJump(float2 A, float2 B, float HA, float HB, bool bWells)
+{
+	float Lo = 0.0;
+	float Hi = 1.0;
+	for (uint K = 0u; K < 10u; K++)
+	{
+		const float Mid = 0.5 * (Lo + Hi);
+		const float H = GroundAt(lerp(A, B, Mid), bWells).Height;
+		if (abs(H - HA) < abs(H - HB)) Lo = Mid;
+		else Hi = Mid;
+	}
+	return lerp(A, B, 0.5 * (Lo + Hi));
+}
+
+// A listed stair, in the tile it crosses its step in: its flights down from its top end, each its own height and depth, the last into the lower
+// ground (CSCityGround.h), as wide as the path. Cut into the higher side, its well's faces: both sides from where the step crosses them
+// to the top end, and across the top end where what is past it stands over the floor, facing in.
+void GroundStairPiece(uint S)
+{
+	if (S >= GroundNumStairs()) return;
+	const FGroundStair W = GroundStairAt(S);
+	if (!GroundInTile(W.O)) return;
+	const float2 Down = -W.Up;
+	const float2 TopEnd = W.O + W.Up * W.Top;
+	if (GroundHas(SLOT_STAIR))
+	{
+		const float3 Box = max(GroundSlotSize[SLOT_STAIR].xyz, 1e-3);
+		const float Rise = max(GroundStairRise, 1.0);
+		const uint Flights = clamp(uint(ceil((W.High - W.Low) / Rise - 0.05)), 1u, 32u);
+		const float2 Across = float2(Down.y, -Down.x);
+		// Half a centimetre under the top: not to flicker with the ground it meets.
+		for (uint F = 0u; F < Flights; F++) GroundEmit(SLOT_STAIR, float3(TopEnd + Down * (float(F) * Box.y), W.High - 0.5 - float(F) * Rise), float3(Across * (2.0 * W.HalfWidth / Box.x), 0.0), float3(Down, 0.0), float3(0.0, 0.0, 1.0), float3(0.5, 0.0, 1.0), W.Key + F * 0x9E37u);
+	}
+	if (!W.bWell) return;
+	const float2 Across = float2(-W.Up.y, W.Up.x);
+	const float2 Side = Across * W.HalfWidth;
+	GroundEmitFace(W.O + Side + W.Up * W.CrossLeft, W.O + Side + W.Up * W.Top, W.High, W.High, W.Floor, W.Floor, -Across, false, 0.0, false);
+	GroundEmitFace(W.O - Side + W.Up * W.CrossRight, W.O - Side + W.Up * W.Top, W.High, W.High, W.Floor, W.Floor, Across, false, 0.0, false);
+	const float Past = GroundAt(TopEnd + W.Up * 20.0, true).Height;
+	if (Past - W.Floor > 0.5) GroundEmitFace(TopEnd - Side, TopEnd + Side, Past, Past, W.Floor, W.Floor, -W.Up, false, 0.0, false);
+}
+
+// A piece of paving from S to E, the ground's heights at its ends, as wide as the path, a little over the ground.
+void GroundEmitPaving(float2 S, float2 E, float HS, float HE, float HalfWidth, uint Key)
+{
+	const float Length = length(E - S);
+	if (Length < 1.0) return;
+	const float3 Box = max(GroundSlotSize[SLOT_PATH].xyz, 1e-3);
+	const float2 Dir = (E - S) / Length;
+	const float2 Left = float2(-Dir.y, Dir.x);
+	const float Slope = (HE - HS) / Length;
+	const float3 X = float3(Dir, Slope) * (Length / Box.x);
+	const float3 Y = float3(Left, 0.0) * (2.0 * HalfWidth / Box.y);
+	const float3 Z = normalize(float3(-Dir * Slope, 1.0));
+	GroundEmit(SLOT_PATH, float3(0.5 * (S + E), 0.5 * (HS + HE) + 2.0), X, Y, Z, float3(0.5, 0.5, 1.0), Key);
+}
+
+// Whether any of a paving's middle and its two sides at T along S -> E is on a road's surface, or within PAVING_ROAD_GAP of it (the pieces the
+// ground takes a road as lie a few cm inside its mesh).
+#define PAVING_ROAD_GAP 6.0
+bool GroundPavingOnRoad(float2 S, float2 E, float2 Side, float T)
+{
+	const float2 P = lerp(S, E, T);
+	return GroundRoadDist(P) < PAVING_ROAD_GAP || GroundRoadDist(P + Side) < PAVING_ROAD_GAP || GroundRoadDist(P - Side) < PAVING_ROAD_GAP;
+}
+
+// A stretch of paving S -> E, HalfWidth either side, off the roads' surfaces: its ends moved in to where it leaves them (by halving), whether any
+// is left. Paving stops at a road's edge, where the ground is cut (15.12): over a sidewalk that slopes, a level piece stands out of it.
+bool GroundPavingOffRoads(inout float2 S, inout float2 E, float HalfWidth)
+{
+	const float2 Dir = normalize(E - S);
+	const float2 Side = float2(-Dir.y, Dir.x) * HalfWidth;
+	const bool bOnS = GroundPavingOnRoad(S, E, Side, 0.0);
+	const bool bOnE = GroundPavingOnRoad(S, E, Side, 1.0);
+	if (GroundPavingOnRoad(S, E, Side, 0.5)) return false;
+	const float2 S0 = S;
+	const float2 E0 = E;
+	if (bOnS)
+	{
+		float Lo = 0.0;
+		float Hi = 0.5;
+		for (uint K = 0u; K < 10u; K++)
+		{
+			const float Mid = 0.5 * (Lo + Hi);
+			if (GroundPavingOnRoad(S0, E0, Side, Mid)) Lo = Mid;
+			else Hi = Mid;
+		}
+		S = lerp(S0, E0, Hi);
+	}
+	if (bOnE)
+	{
+		float Lo = 0.5;
+		float Hi = 1.0;
+		for (uint K = 0u; K < 10u; K++)
+		{
+			const float Mid = 0.5 * (Lo + Hi);
+			if (GroundPavingOnRoad(S0, E0, Side, Mid)) Hi = Mid;
+			else Lo = Mid;
+		}
+		E = lerp(S0, E0, Lo);
+	}
+	return length(E - S) >= 1.0;
+}
+
+// A piece of path: paving, in pieces of up to 1.5 m each on its stretch of ground (in a well, its floor, under the stair); one across a step is
+// cut at it, a part each side. None on a road, none where the map has no ground.
+void GroundPathPiece(uint I)
+{
+	if (!GroundHas(SLOT_PATH)) return;
+	const float4 AB = GroundPaths[I * 2u];
+	const float HalfWidth = GroundPaths[I * 2u + 1u].x;
+	const float2 A = AB.xy;
+	const float2 B = AB.zw;
+	const float Length = length(B - A);
+	if (Length < 1.0) return;
+	const float2 Dir = (B - A) / Length;
+	const uint Key = GroundHash(I * 0xC2B2AE35u + 17u);
+	const uint Count = max(1u, uint(ceil(Length / 150.0)));
+	for (uint K = 0u; K < Count; K++)
+	{
+		float2 S = lerp(A, B, float(K) / float(Count));
+		float2 E = lerp(A, B, float(K + 1u) / float(Count));
+		if (!GroundInTile(0.5 * (S + E)) || !GroundPavingOffRoads(S, E, HalfWidth)) continue;
+		const float2 M = 0.5 * (S + E);
+		const FGroundPoint GS = GroundAt(S + Dir * 2.0, true);
+		const FGroundPoint GM = GroundAt(M, true);
+		const FGroundPoint GE = GroundAt(E - Dir * 2.0, true);
+		if (!GS.bGround || !GM.bGround || !GE.bGround) continue;
+		const float HS = GS.Height;
+		const float HM = GM.Height;
+		const float HE = GE.Height;
+		const uint PieceKey = Key + K * 0x9E37u;
+		// The map's ground is level: a jump between the ends and the middle is a step.
+		if (abs(HM - 0.5 * (HS + HE)) <= 3.0 && abs(HS - HM) <= STEP_FIND && abs(HM - HE) <= STEP_FIND)
+		{
+			GroundEmitPaving(S, E, HS, HE, HalfWidth, PieceKey);
+			continue;
+		}
+		const float2 C = abs(HS - HM) > abs(HM - HE) ? GroundFindJump(S, M, HS, HM, true) : GroundFindJump(M, E, HM, HE, true);
+		GroundEmitPaving(S, C, HS, HS, HalfWidth, PieceKey);
+		GroundEmitPaving(C, E, HE, HE, HalfWidth, PieceKey + 1u);
+	}
+}
+
+[numthreads(64, 1, 1)]
+void GroundEdgeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint Thread = DispatchThreadId.x;
+	if (Thread >= GroundNumEdgeThreads) return;
+	if (Thread < GroundNumTerraceEdges)
+	{
+		GroundTerraceSide(Thread);
+		return;
+	}
+	Thread -= GroundNumTerraceEdges;
+	if (Thread < GroundNumBorders)
+	{
+		GroundOutlineWall(Thread);
+		return;
+	}
+	Thread -= GroundNumBorders;
+	if (Thread < GroundNumPaths)
+	{
+		GroundPathPiece(Thread);
+		return;
+	}
+	GroundStairPiece(Thread - GroundNumPaths);
+}
+
+#if GROUND_PASS == GROUND_PASS_STAIRS
+// Where, along a line through P the way of Up, the step from Low up to High is: how far along Up from P; 0 where it is not seen there.
+float GroundStepAlong(float2 P, float2 Up, float High, float Low)
+{
+	const float2 A = P - Up * STAIR_CROSS_REACH;
+	const float2 B = P + Up * STAIR_CROSS_REACH;
+	const FGroundPoint GA = GroundAt(A, false);
+	const FGroundPoint GB = GroundAt(B, false);
+	if (!GA.bGround || !GB.bGround) return 0.0;
+	const float HA = GA.Height;
+	const float HB = GB.Height;
+	if (abs(HA - Low) > abs(HA - High) || abs(HB - High) > abs(HB - Low)) return 0.0;
+	return dot(GroundFindJump(A, B, Low, High, false) - P, Up);
+}
+
+// A step a path crosses at C, Up the way up it: where its stair goes, into the list. It is cut into the higher side, so that it stays within
+// what it climbs onto, unless that is within a metre of a road or under a plot, and unless it does not fit there (the higher side does not go on
+// at its height as far as the flights reach). Otherwise it goes down from the step into the lower side. Piece and Sample: where along the paths
+// it was found, its place in the list once GroundStairSortCS has put it in order (CityEditGpu G3).
+void GroundListStair(float2 C, float2 Up, float High, float Low, float HalfWidth, uint Key, uint Piece, uint Sample)
+{
+	const float2 Across = float2(-Up.y, Up.x);
+	const float CrossLeft = GroundStepAlong(C + Across * HalfWidth, Up, High, Low);
+	const float CrossRight = GroundStepAlong(C - Across * HalfWidth, Up, High, Low);
+	const float Inner = max(max(CrossLeft, CrossRight), 0.0);
+	const float Near = min(min(CrossLeft, CrossRight), 0.0) - 1.0;
+	const float2 PH = C + Up * 30.0;
+	const FGroundPoint GH = GroundAt(PH, false);
+	bool bWell = GH.bGround && GH.RoadDist > 100.0 && GH.PlotDist > 0.0;
+	const float Depth = max(GroundSlotSize[SLOT_STAIR].y, 1.0);
+	const float Rise = max(GroundStairRise, 1.0);
+	float Top = Inner + (High - Low) / Rise * Depth;
+	if (bWell && abs(GroundAt(C + Up * (Top + 40.0), false).Height - High) > 5.0) bWell = false;
+	if (!bWell) Top = Inner;
+	uint Index;
+	InterlockedAdd(GroundStairCountOut[0], 1u, Index);
+	if (Index >= GroundStairCapacity) return;
+	GroundStairsOut[Index * STAIR_FLOAT4S] = float4(C, Up);
+	GroundStairsOut[Index * STAIR_FLOAT4S + 1u] = float4(HalfWidth, Near, Top, Low);
+	GroundStairsOut[Index * STAIR_FLOAT4S + 2u] = float4(High, Low, bWell ? 1.0 : 0.0, float(Key & 0xFFFFFFu));
+	GroundStairsOut[Index * STAIR_FLOAT4S + 3u] = float4(CrossLeft, CrossRight, float(Piece), float(Sample));
+}
+
+// A piece of path: a sample every 20 cm; a jump between two is a step, each counted by the piece it ends in. Listed if near enough the tile
+// for its well to reach in: the tile's inputs reach that far.
+[numthreads(64, 1, 1)]
+void GroundStairCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= GroundNumPaths) return;
+	const float4 AB = GroundPaths[I * 2u];
+	const float HalfWidth = GroundPaths[I * 2u + 1u].x;
+	const float2 A = AB.xy;
+	const float2 B = AB.zw;
+	const float Length = length(B - A);
+	if (Length < 1.0) return;
+	const float2 Dir = (B - A) / Length;
+	const uint Key = GroundHash(I * 0xC2B2AE35u + 17u);
+	const uint Samples = max(1u, uint(ceil(Length / 20.0)));
+	const FGroundPoint First = GroundAt(A, false);
+	float Last = First.Height;
+	bool bLast = First.bGround;
+	for (uint S = 1u; S <= Samples; S++)
+	{
+		const float2 P0 = lerp(A, B, float(S - 1u) / float(Samples));
+		const float2 P1 = lerp(A, B, float(S) / float(Samples));
+		const FGroundPoint G = GroundAt(P1, false);
+		const float H = G.Height;
+		// Only between the map's ground: where it ends there is nothing to climb onto.
+		if (G.bGround && bLast && abs(H - Last) > STEP_FIND)
+		{
+			const float2 C = GroundFindJump(P0, P1, Last, H, false);
+			const float2 FromMiddle = abs(C - (GroundTile.xy + 0.5 * GroundTile.z));
+			if (max(FromMiddle.x, FromMiddle.y) < 0.5 * GroundTile.z + STAIR_LIST_REACH) GroundListStair(C, H < Last ? -Dir : Dir, max(H, Last), min(H, Last), HalfWidth, Key + S * 0x51u, I, S);
+		}
+		Last = H;
+		bLast = G.bGround;
+	}
+}
+
+// The stairs GroundStairCS listed, put in the order of the pieces of path they were found on and of the samples along each (CityEditGpu G3):
+// its atomic lists them in whatever order the threads come, and the cells' cuts (GroundCutsIn) and the wells' spans take them in the list's
+// order, so that the ground's pieces came out cut another way each run. A thread a stair: its place is how many come before it by (piece,
+// sample), which no two share; the count stays as listed. GroundStairs and GroundStairCount here are the list as listed, the output the list read
+// from then on.
+[numthreads(64, 1, 1)]
+void GroundStairSortCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	const uint Count = GroundNumStairs();
+	if (I >= Count) return;
+	const float2 Mine = GroundStairs[I * STAIR_FLOAT4S + 3u].zw;
+	uint Rank = 0u;
+	for (uint J = 0u; J < Count; J++)
+	{
+		const float2 Other = GroundStairs[J * STAIR_FLOAT4S + 3u].zw;
+		const bool bBefore = Other.x < Mine.x || (Other.x == Mine.x && (Other.y < Mine.y || (Other.y == Mine.y && J < I)));
+		Rank += bBefore ? 1u : 0u;
+	}
+	for (uint R = 0u; R < STAIR_FLOAT4S; R++) GroundStairsOut[Rank * STAIR_FLOAT4S + R] = GroundStairs[I * STAIR_FLOAT4S + R];
+}
+#endif
+
+#if GROUND_PASS == GROUND_PASS_QUERY
+[numthreads(64, 1, 1)]
+void GroundQueryCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (DispatchThreadId.x >= GroundNumQuery) return;
+	const FGroundPoint G = GroundAt(GroundQueryPoints[DispatchThreadId.x].xy, false);
+	GroundQueryHeights[DispatchThreadId.x] = G.bGround ? G.Height : -1e9;
+}
+#endif
+
+#if GROUND_PASS == GROUND_PASS_MESH
+// ---------------------------------------------------------------------------------------------------------------------
+// The ground's mesh (CSCityGround.h): one layer a tile, its pieces joined at their vertices. The write lists the pieces as each was made
+// (GroundEdgeFace, GroundEdgeSurface), each on its own; these passes put them together:
+//   GroundMeshLinkCS   each corner of each piece into the list of the bin of the tile it is in;
+//   GroundMeshWeldCS   each corner to the first corner (MeshBefore) of its kind at its place. The tops are one kind, the faces a kind a facing:
+//                      a top and a face meeting at an edge keep a vertex each there (their normals differ), and so do two faces at a corner;
+//   GroundMeshVertexCS a vertex for each such first corner;
+//   GroundMeshEmitCS   each piece's triangles, each of its sides parted at every vertex of the mesh lying on it (a small top's corner on a big
+//                      one's side, a top's corner on a face's top or bottom, a face's end on a top's side): no T-joints. A fan from a corner
+//                      whose two sides are whole, else round a vertex of its own in its middle;
+//   GroundMeshFinishCS the counts kept within the room there is.
+// Vertices and triangles go where atomics put them; the material sort orders the triangles after.
+// The same pieces make the same mesh whatever order the write listed them in (CityEditGpu G3, 2026-11-19): a corner is welded to the first
+// of its kind at its place by where it is (MeshBefore), not by its index, which the write's atomics made another each run (and with it where
+// the vertex stood, within the weld, and which corners were found on a side); what lies on a side is the same list whichever order the bins'
+// lists are walked in; and every triangle a piece takes room for is written. A fan used to leave one unwritten where a vertex past the second
+// was the apex's own (a sliver piece whose ends weld): that slot kept whatever the buffer held before, a stray triangle, another each run.
+// ---------------------------------------------------------------------------------------------------------------------
+#define MESH_NONE 0xFFFFFFFFu
+// Corners this close are one (cm); a vertex this close to a side, and further than MESH_WELD from its ends, lies on it.
+#define MESH_WELD 0.05
+#define MESH_ON 0.05
+#define MESH_KIND_TOP 0u
+// A face's kind: 1 + its facing in this many steps round.
+#define MESH_FACINGS 4096u
+// The most vertices put on one side of a piece; past that the rest of them are left off it.
+#define MESH_ON_SIDE 24u
+// A bin's list is never this long; a guard all the same.
+#define MESH_LIST_GUARD 65536u
+
+uint MeshPieces()
+{
+	return MeshWallCap + MeshSurfaceCap;
+}
+
+bool MeshWritten(uint E)
+{
+	if (E < MeshWallCap) return E < min(MeshEdgeCounter[0], MeshWallCap);
+	return E - MeshWallCap < min(MeshEdgeCounter[1], MeshSurfaceCap);
+}
+
+// Corner K of piece E, round it: a face's bottom from P0 to P1, then its top back from P1 to P0 (leant back from its facing as listed, under a
+// road's edge); a top's as listed.
+float3 MeshCorner(uint E, uint K)
+{
+	const float4 R0 = MeshEdges[E * EDGE_FLOAT4S];
+	const float4 R1 = MeshEdges[E * EDGE_FLOAT4S + 1u];
+	const float4 R2 = MeshEdges[E * EDGE_FLOAT4S + 2u];
+	if (E < MeshWallCap)
+	{
+		const float2 Back = -R2.xy / max(length(R2.xy), 1e-6);
+		if (K == 0u) return float3(R0.xy, R1.z);
+		if (K == 1u) return float3(R0.zw, R1.w);
+		if (K == 2u) return float3(R0.zw + Back * R2.w, R1.y);
+		return float3(R0.xy + Back * R2.z, R1.x);
+	}
+	if (K == 0u) return float3(R0.xy, R2.x);
+	if (K == 1u) return float3(R0.zw, R2.y);
+	if (K == 2u) return float3(R1.xy, R2.z);
+	return float3(R1.zw, R2.w);
+}
+
+float2 MeshFacing(uint E)
+{
+	const float2 F = MeshEdges[E * EDGE_FLOAT4S + 2u].xy;
+	return F / max(length(F), 1e-6);
+}
+
+uint MeshKind(uint E)
+{
+	if (E >= MeshWallCap) return MESH_KIND_TOP;
+	const float2 F = MeshFacing(E);
+	const float Turn = atan2(F.y, F.x) * (0.5 / 3.14159265) + 0.5;
+	return 1u + uint(round(Turn * float(MESH_FACINGS))) % MESH_FACINGS;
+}
+
+int2 MeshBinOf(float2 P)
+{
+	const int Side = int(MeshBins.w);
+	return clamp(int2(floor((P - MeshBins.xy) / MeshBins.z)), int2(0, 0), int2(Side - 1, Side - 1));
+}
+
+uint MeshBin(int2 B)
+{
+	return uint(B.y) * uint(MeshBins.w) + uint(B.x);
+}
+
+// Whether corner A (at PA) goes before corner B (at PB) of the same kind: by where it is, x, then y, then z; at the very same place by its
+// piece's facing (a face's frame is its piece's), and only then by index, which changes nothing that is drawn.
+bool MeshBefore(uint A, float3 PA, uint B, float3 PB)
+{
+	if (PA.x != PB.x) return PA.x < PB.x;
+	if (PA.y != PB.y) return PA.y < PB.y;
+	if (PA.z != PB.z) return PA.z < PB.z;
+	const float2 FA = MeshEdges[(A >> 2u) * EDGE_FLOAT4S + 2u].xy;
+	const float2 FB = MeshEdges[(B >> 2u) * EDGE_FLOAT4S + 2u].xy;
+	if (FA.x != FB.x) return FA.x < FB.x;
+	if (FA.y != FB.y) return FA.y < FB.y;
+	return A < B;
+}
+
+// The first corner (MeshBefore) of Kind within MESH_WELD of P, or MESH_NONE.
+uint MeshFind(float3 P, uint Kind)
+{
+	uint Best = MESH_NONE;
+	float3 BestAt = float3(0.0, 0.0, 0.0);
+	const int2 Lo = MeshBinOf(P.xy - MESH_WELD);
+	const int2 Hi = MeshBinOf(P.xy + MESH_WELD);
+	for (int Y = Lo.y; Y <= Hi.y; Y++)
+	{
+		for (int X = Lo.x; X <= Hi.x; X++)
+		{
+			uint C = MeshHead[MeshBin(int2(X, Y))];
+			[loop] for (uint Guard = 0u; C != MESH_NONE && Guard < MESH_LIST_GUARD; Guard++)
+			{
+				const float4 Q = MeshCorners[C];
+				if (Q.w == float(Kind) && all(abs(Q.xyz - P) <= MESH_WELD) && (Best == MESH_NONE || MeshBefore(C, Q.xyz, Best, BestAt)))
+				{
+					Best = C;
+					BestAt = Q.xyz;
+				}
+				C = MeshNext[C];
+			}
+		}
+	}
+	return Best;
+}
+
+// Where a corner was welded to, followed until it is its own (corners chained a weld apart).
+uint MeshRoot(uint C)
+{
+	uint R = MeshRep[C];
+	[loop] for (uint K = 0u; K < 8u && R != MESH_NONE && MeshRep[R] != R; K++) R = MeshRep[R];
+	return R;
+}
+
+// A kind's normal and tangent: up, and along X, for the tops; for a face its facing, and along it.
+void MeshFrame(uint Kind, uint E, out float3 N, out float3 T)
+{
+	N = float3(0.0, 0.0, 1.0);
+	T = float3(1.0, 0.0, 0.0);
+	if (Kind == MESH_KIND_TOP) return;
+	const float2 F = MeshFacing(E);
+	N = float3(F, 0.0);
+	T = float3(-F.y, F.x, 0.0);
+}
+
+// Vertex V at P (relative to the origin). Textures by the world, a metre a unit: on a top by x and y, on a face along it and up.
+void MeshVertex(uint V, float3 P, float3 N, float3 T)
+{
+	const float3 World = P + MeshOrigin.xyz;
+	const float2 UV = (N.z > 0.5 ? World.xy : float2(dot(World.xy, T.xy), World.z)) * 0.01;
+	MeshPositions[V * 3u] = P.x;
+	MeshPositions[V * 3u + 1u] = P.y;
+	MeshPositions[V * 3u + 2u] = P.z;
+	MeshTangents[V * 2u] = PackSnorm8888(float4(T, 0.0));
+	MeshTangents[V * 2u + 1u] = PackSnorm8888(float4(N, 1.0));
+	MeshTexCoords[V * 2u] = UV.x;
+	MeshTexCoords[V * 2u + 1u] = UV.y;
+	MeshColors[V] = 0xFFFFFFFFu;
+}
+
+// A new vertex of Kind (piece E's frame) at P, or MESH_NONE when there is no room.
+uint MeshNewVertex(float3 P, uint Kind, uint E)
+{
+	uint V;
+	InterlockedAdd(MeshCounters[0], 1u, V);
+	if (V >= MeshVertexCapacity) return MESH_NONE;
+	float3 N;
+	float3 T;
+	MeshFrame(Kind, E, N, T);
+	MeshVertex(V, P, N, T);
+	return V;
+}
+
+// The vertex of Kind at P for piece E: the one of a corner of that kind there, else one of its own.
+uint MeshVertexAt(float3 P, uint Kind, uint E)
+{
+	const uint Found = MeshFind(P, Kind);
+	const uint Root = Found == MESH_NONE ? MESH_NONE : MeshRoot(Found);
+	if (Root != MESH_NONE) return MeshVertexOf[Root];
+	return MeshNewVertex(P, Kind, E);
+}
+
+// Triangle T: A, B, C round it, or C, B with bFlip; in the kind's material slot.
+void MeshTriangle(uint T, uint A, uint B, uint C, bool bFlip, uint Kind)
+{
+	MeshIndices[T * 3u] = A;
+	MeshIndices[T * 3u + 1u] = bFlip ? C : B;
+	MeshIndices[T * 3u + 2u] = bFlip ? B : C;
+	MeshMaterialIds[T] = Kind == MESH_KIND_TOP ? MESH_TOP : MESH_WALL;
+}
+
+[numthreads(64, 1, 1)]
+void GroundMeshLinkCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint C = DispatchThreadId.x;
+	if (C >= MeshPieces() * 4u) return;
+	const uint E = C >> 2u;
+	if (!MeshWritten(E))
+	{
+		MeshCorners[C] = float4(0.0, 0.0, 0.0, -1.0);
+		return;
+	}
+	const float3 P = MeshCorner(E, C & 3u);
+	MeshCorners[C] = float4(P, float(MeshKind(E)));
+	uint Was;
+	InterlockedExchange(MeshHead[MeshBin(MeshBinOf(P.xy))], C, Was);
+	MeshNext[C] = Was;
+}
+
+[numthreads(64, 1, 1)]
+void GroundMeshWeldCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint C = DispatchThreadId.x;
+	if (C >= MeshPieces() * 4u) return;
+	const float4 Q = MeshCorners[C];
+	MeshRep[C] = Q.w < 0.0 ? MESH_NONE : MeshFind(Q.xyz, uint(Q.w));
+}
+
+[numthreads(64, 1, 1)]
+void GroundMeshVertexCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint C = DispatchThreadId.x;
+	if (C >= MeshPieces() * 4u || MeshRep[C] != C) return;
+	const float4 Q = MeshCorners[C];
+	MeshVertexOf[C] = MeshNewVertex(Q.xyz, uint(Q.w), C >> 2u);
+}
+
+[numthreads(64, 1, 1)]
+void GroundMeshEmitCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint E = DispatchThreadId.x;
+	if (E >= MeshPieces() || !MeshWritten(E)) return;
+	const uint Kind = MeshKind(E);
+	// Its corners round it, those welded into one taken once.
+	uint Corner[4];
+	float3 At[4];
+	uint N = 0u;
+	for (uint K = 0u; K < 4u; K++)
+	{
+		const uint Root = MeshRoot(E * 4u + K);
+		if (Root == MESH_NONE) return;
+		if ((N > 0u && Root == Corner[N - 1u]) || (K == 3u && N > 0u && Root == Corner[0])) continue;
+		Corner[N] = Root;
+		At[N] = MeshCorners[Root].xyz;
+		N++;
+	}
+	if (N < 3u) return;
+
+	// What lies on each side (side S from corner S to the next): the mesh's first corners strictly between its ends, in order along it, once a
+	// place; looked for bin by bin along it, half a bin at a time. The same list whichever order the bins' lists come in (CityEditGpu G3): each
+	// corner once, the first MESH_ON_SIDE of them by where along the side they are (then MeshBefore), and only then those within a weld of the
+	// one before them left out.
+	uint OnV[4][MESH_ON_SIDE];
+	float OnT[4][MESH_ON_SIDE];
+	uint OnN[4] = { 0u, 0u, 0u, 0u };
+	[loop] for (uint S = 0u; S < N; S++)
+	{
+		const float3 A = At[S];
+		const float3 D = At[(S + 1u) % N] - A;
+		const float Len2 = dot(D, D);
+		if (Len2 < MESH_WELD * MESH_WELD) continue;
+		const float Len = sqrt(Len2);
+		const uint Steps = max(1u, uint(ceil(length(D.xy) / (0.5 * MeshBins.z))));
+		[loop] for (uint Step = 0u; Step < Steps; Step++)
+		{
+			const float2 P0 = A.xy + D.xy * (float(Step) / float(Steps));
+			const float2 P1 = A.xy + D.xy * (float(Step + 1u) / float(Steps));
+			const int2 Lo = MeshBinOf(min(P0, P1) - MESH_ON);
+			const int2 Hi = MeshBinOf(max(P0, P1) + MESH_ON);
+			for (int Y = Lo.y; Y <= Hi.y; Y++)
+			{
+				for (int X = Lo.x; X <= Hi.x; X++)
+				{
+					uint C = MeshHead[MeshBin(int2(X, Y))];
+					[loop] for (uint Guard = 0u; C != MESH_NONE && Guard < MESH_LIST_GUARD; Guard++)
+					{
+						const uint Next = MeshNext[C];
+						const float3 Q = MeshCorners[C].xyz;
+						const float T = dot(Q - A, D) / Len2;
+						if (MeshRep[C] == C && T * Len > MESH_WELD && (1.0 - T) * Len > MESH_WELD && length(A + D * T - Q) <= MESH_ON)
+						{
+							// Where it goes among those found so far (none twice: neighbouring steps' bins overlap); past the last kept, nowhere.
+							bool bHave = false;
+							uint I = 0u;
+							[loop] for (uint K = 0u; K < OnN[S]; K++)
+							{
+								bHave = bHave || OnV[S][K] == C;
+								const bool bAfter = OnT[S][K] < T || (OnT[S][K] == T && MeshBefore(OnV[S][K], MeshCorners[OnV[S][K]].xyz, C, Q));
+								I += bAfter ? 1u : 0u;
+							}
+							if (!bHave && I < MESH_ON_SIDE)
+							{
+								uint J = min(OnN[S], MESH_ON_SIDE - 1u);
+								[loop] for (; J > I; J--)
+								{
+									OnT[S][J] = OnT[S][J - 1u];
+									OnV[S][J] = OnV[S][J - 1u];
+								}
+								OnT[S][I] = T;
+								OnV[S][I] = C;
+								OnN[S] = min(OnN[S] + 1u, MESH_ON_SIDE);
+							}
+						}
+						C = Next;
+					}
+				}
+			}
+		}
+		// Once a place: those within a weld of the one kept before them left out.
+		uint Kept = 0u;
+		[loop] for (uint K = 0u; K < OnN[S]; K++)
+		{
+			if (Kept > 0u && abs(OnT[S][K] - OnT[S][Kept - 1u]) * Len <= MESH_WELD) continue;
+			OnT[S][Kept] = OnT[S][K];
+			OnV[S][Kept] = OnV[S][K];
+			Kept++;
+		}
+		OnN[S] = Kept;
 	}
 
-	// Free ground: every 6 m, each square looked at once, from the world's grid.
-	for (uint B = 0u; B < 4u; B++) GroundProp(Min + float2(float(B & 1u), float(B >> 1u)) * (CELL_SIZE * 0.5), GroundHash(Key + B * 0x20001u + 7u));
+	// The vertices: the corners' own, and for what lies on the sides this piece's kind's vertex there (the same place's, or one of its own).
+	uint V[4];
+	for (uint K = 0u; K < N; K++)
+	{
+		V[K] = MeshVertexOf[Corner[K]];
+		if (V[K] == MESH_NONE) return;
+	}
+	uint Total = N;
+	[loop] for (uint S = 0u; S < N; S++)
+	{
+		[loop] for (uint I = 0u; I < OnN[S]; I++)
+		{
+			OnV[S][I] = MeshVertexAt(MeshCorners[OnV[S][I]].xyz, Kind, E);
+			if (OnV[S][I] == MESH_NONE) return;
+		}
+		Total += OnN[S];
+	}
+
+	// A fan from a corner whose two sides have nothing on them; else round a vertex of its own in the middle.
+	int Apex = -1;
+	for (uint K = 0u; K < N && Apex < 0; K++) if (OnN[K] == 0u && OnN[(K + N - 1u) % N] == 0u) Apex = int(K);
+	uint Pivot;
+	if (Apex >= 0) Pivot = V[uint(Apex)];
+	else
+	{
+		float3 Sum = float3(0.0, 0.0, 0.0);
+		for (uint K = 0u; K < N; K++) Sum += At[K];
+		Pivot = MeshNewVertex(Sum / float(N), Kind, E);
+		if (Pivot == MESH_NONE) return;
+	}
+	const uint Triangles = Apex >= 0 ? Total - 2u : Total;
+	// Facing the kind's normal: (A, B, C) is seen from the side cross(C - A, B - A) points to (checked 11-10 by flipping it).
+	float3 Normal;
+	float3 Tangent;
+	MeshFrame(Kind, E, Normal, Tangent);
+	float3 Round = float3(0.0, 0.0, 0.0);
+	for (uint K = 1u; K + 1u < N; K++) Round += cross(At[K] - At[0], At[K + 1u] - At[0]);
+	const bool bFlip = dot(Round, Normal) > 0.0;
+	uint Base;
+	InterlockedAdd(MeshCounters[1], Triangles * 3u, Base);
+	if (Base + Triangles * 3u > MeshIndexCapacity)
+	{
+		// No room: what of it there is room for, no triangles.
+		[loop] for (uint I = Base; I < MeshIndexCapacity && I < Base + Triangles * 3u; I++) MeshIndices[I] = 0u;
+		[loop] for (uint T = Base / 3u; T * 3u < MeshIndexCapacity && T < Base / 3u + Triangles; T++) MeshMaterialIds[T] = MESH_TOP;
+		return;
+	}
+	// Round it once from the apex (or from corner 0, round the middle): each vertex after the first makes a triangle with the one before, but
+	// for the apex's next (its triangle would be the apex twice). Counted, not told by the vertex (CityEditGpu G3): every slot taken is written,
+	// a degenerate triangle where a vertex further on is the apex's own.
+	const uint Start = Apex >= 0 ? uint(Apex) : 0u;
+	uint Tri = Base / 3u;
+	uint Prev = MESH_NONE;
+	uint First = MESH_NONE;
+	uint Visited = 0u;
+	[loop] for (uint Step = 0u; Step < N; Step++)
+	{
+		const uint K = (Start + Step) % N;
+		[loop] for (uint I = 0u; I <= OnN[K]; I++)
+		{
+			const uint Cur = I == 0u ? V[K] : OnV[K][I - 1u];
+			if (Visited == 0u) First = Cur;
+			else if (Apex < 0 || Visited >= 2u) MeshTriangle(Tri++, Pivot, Prev, Cur, bFlip, Kind);
+			Prev = Cur;
+			Visited++;
+		}
+	}
+	if (Apex < 0) MeshTriangle(Tri, Pivot, Prev, First, bFlip, Kind);
 }
+
+[numthreads(1, 1, 1)]
+void GroundMeshFinishCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	MeshCounters[0] = min(MeshCounters[0], MeshVertexCapacity);
+	MeshCounters[1] = min(MeshCounters[1], MeshIndexCapacity) / 3u * 3u;
+}
+#endif

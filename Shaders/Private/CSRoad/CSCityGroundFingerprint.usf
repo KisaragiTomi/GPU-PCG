@@ -1,0 +1,351 @@
+// Dirty detection on the GPU (CityEditGpu G3; CSCityGpuDirty.h, CSCityGroundFingerprint.h).
+//
+// GroundFingerprintCS: a thread group a candidate ground tile. It sums, over everything that tile's passes read (CSCityGround.usf), a term a
+// thing read, two 32-bit lanes each (a 64-bit fingerprint): the terrace cells of its window (the tile and GroundTileMargin round it, as the
+// passes read them), the field's gap bits within FieldReach of it, and its slices of the inputs kept on the GPU (CSCityGroundResident.h), each
+// entry by its place in the slice, its record's constants and the column and row values the pack would move for this tile; the counts and the
+// ground's seed (the kit, the tile size, the terrace step) too. The props' fingerprint is the ground's and, within PropReach, the prop layers'
+// cells and the field's building styles, and the props' seed. Sums of terms, so that the threads' order never shows; a term is a chain of
+// mixes of what it reads, its place included where the order matters (not the plots': the passes only take the nearest). It also gives the
+// window's lowest and highest levels (the tile's bounds).
+//
+// GpuDirtyCompactCS: any consumer's (CSCityGpuDirty.h): a thread a candidate compares each lane it compares with the table, stores the new
+// fingerprint and, where one changed, lists the candidate.
+
+#include "/Engine/Public/Platform.ush"
+
+// Each entry its own parameters (the C++ sets GPU_DIRTY_COMPACT for the compaction).
+#if !GPU_DIRTY_COMPACT
+
+// As CSCity::TerraceCellCm, ACSCityFieldActor::CellCm, CSCity::PropCellCm.
+#define FP_TERRACE_CELL 50
+#define FP_FIELD_CELL 400
+#define FP_PROP_CELL 400
+#define FP_THREADS 64u
+// As CSCityTerraceGpu.h's: a page all one level, a page's cells.
+#define FP_TERRACE_PAGE_UNIFORM 0x80000000u
+#define FP_TERRACE_PAGE_SIZE 16384u
+#define FP_TERRACE_NONE (-32768)
+// What a term is of.
+#define FP_SALT_KIND 1u
+#define FP_SALT_COUNT 8u
+#define FP_SALT_TERRACE 16u
+#define FP_SALT_GAP 17u
+#define FP_SALT_PROP 18u
+#define FP_SALT_STYLE 21u
+#define FP_SALT_SEED 22u
+
+StructuredBuffer<uint4> FpCandidates;          // a candidate: its key x, y (int), its slot, its flags
+StructuredBuffer<uint4> FpSlices;              // 3 a candidate: (surfaces first, count, borders first, count), (plots, edges), (paths, 0, 0)
+StructuredBuffer<uint4> FpData0;               // each kind's set (CSCityGroundResident.h): records and values,
+StructuredBuffer<uint4> FpData1;
+StructuredBuffer<uint4> FpData2;
+StructuredBuffer<uint4> FpData3;
+StructuredBuffer<uint4> FpData4;
+StructuredBuffer<uint> FpEntries0;             // and its index: a record's offset an entry
+StructuredBuffer<uint> FpEntries1;
+StructuredBuffer<uint> FpEntries2;
+StructuredBuffer<uint> FpEntries3;
+StructuredBuffer<uint> FpEntries4;
+uint4 FpStrides;                               // each kind's record (uint4s): surfaces, borders, plots, edges
+uint FpStride4;                                // paths
+StructuredBuffer<uint> FpTerraceTable;         // the terraces' copy (CSCityTerraceGpu.h), as CSCityGroundQuery.ush's GroundTerrace*
+StructuredBuffer<uint> FpTerracePool;
+int4 FpTerracePages;
+uint FpTerraceOn;
+StructuredBuffer<uint> FpFieldTable;           // the field's copy (CSCityGpuWrite.h), as GroundField*
+StructuredBuffer<uint> FpFieldPages;
+StructuredBuffer<uint> FpFieldStyles;
+int4 FpFieldBox;
+uint FpFieldOn;
+uint FpFieldStylesOn;
+StructuredBuffer<uint> FpPropTable;            // the prop layers (CSCityFieldProps.h), as CSCityGroundProps.usf's PropField*
+StructuredBuffer<float4> FpPropCells;
+int4 FpPropBox;
+uint FpPropOn;
+int FpTileCm;                                  // a tile's side, cm (a whole number of 36 m)
+int FpWindowMargin;                            // GroundTileMargin
+int FpFieldReach;                              // how far past the tile the field's gap bits are hashed
+int FpPropReach;                               // how far past it the props' cells are
+uint4 FpSeeds;                                 // the ground's lanes, the props'
+uint FpNumCandidates;
+uint FpGroupsX;                                // groups a row of the dispatch
+RWStructuredBuffer<uint> FpFingerprints;       // 4 a candidate: the ground's lanes, the props'
+RWStructuredBuffer<uint4> FpPayloads;          // a candidate: its window's lowest and highest levels (as int; -32768 none), 0, 0
+
+groupshared uint GsGround[2];
+groupshared uint GsProps[2];
+groupshared int GsLow;
+groupshared int GsHigh;
+
+uint FpHash(uint X)
+{
+	X ^= X >> 16;
+	X *= 0x7feb352du;
+	X ^= X >> 15;
+	X *= 0x846ca68bu;
+	X ^= X >> 16;
+	return X;
+}
+
+// A word into a term's two lanes, each a chain of its own.
+uint2 FpMix(uint2 H, uint V)
+{
+	return uint2(FpHash(H.x ^ V) + 0x9E3779B9u, FpHash((H.y + V) * 0x85EBCA6Bu) ^ 0xC2B2AE35u);
+}
+
+uint2 FpStart(uint Salt)
+{
+	return FpMix(uint2(0x243F6A88u, 0x13198A2Eu), Salt);
+}
+
+uint2 FpMix4(uint2 H, uint4 V)
+{
+	return FpMix(FpMix(FpMix(FpMix(H, V.x), V.y), V.z), V.w);
+}
+
+int FpFloorDiv(int A, int B)
+{
+	return A >= 0 ? A / B : -((-A + B - 1) / B);
+}
+
+// A terrace cell's level in the copy (world cells): -32768 where none.
+int FpTerraceLevel(int2 Cell)
+{
+	if (FpTerraceOn == 0u) return FP_TERRACE_NONE;
+	const int2 Page = (Cell >> 7) - FpTerracePages.xy;
+	if (Page.x < 0 || Page.y < 0 || Page.x >= FpTerracePages.z || Page.y >= FpTerracePages.w) return FP_TERRACE_NONE;
+	const uint Entry = FpTerraceTable[uint(Page.y * FpTerracePages.z + Page.x)];
+	if (Entry == 0u) return FP_TERRACE_NONE;
+	uint Bits = Entry & 0xFFFFu;
+	if ((Entry & FP_TERRACE_PAGE_UNIFORM) == 0u)
+	{
+		const uint I = (Entry - 1u) * FP_TERRACE_PAGE_SIZE + uint(Cell.y & 127) * 128u + uint(Cell.x & 127);
+		Bits = (FpTerracePool[I >> 1u] >> ((I & 1u) * 16u)) & 0xFFFFu;
+	}
+	return Bits >= 32768u ? int(Bits) - 65536 : int(Bits);
+}
+
+// A field cell's place in the copy's pages, or -1.
+int FpFieldIndex(int X, int Y)
+{
+	if (FpFieldOn == 0u) return -1;
+	const int PageX = (X >> 4) - FpFieldBox.x;
+	const int PageY = (Y >> 4) - FpFieldBox.y;
+	if (PageX < 0 || PageY < 0 || PageX >= FpFieldBox.z || PageY >= FpFieldBox.w) return -1;
+	const uint Entry = FpFieldTable[uint(PageY * FpFieldBox.z + PageX)];
+	if (Entry == 0u) return -1;
+	return int((Entry - 1u) * 256u + uint((Y & 15) * 16 + (X & 15)));
+}
+
+uint FpFieldByte(StructuredBuffer<uint> Bytes, int Index)
+{
+	return (Bytes[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
+}
+
+// A cell of the prop layers: type, density, dirt (-1 unset).
+float3 FpPropCell(int X, int Y)
+{
+	if (FpPropOn == 0u) return float3(-1.0, -1.0, -1.0);
+	const int PageX = (X >> 4) - FpPropBox.x;
+	const int PageY = (Y >> 4) - FpPropBox.y;
+	if (PageX < 0 || PageY < 0 || PageX >= FpPropBox.z || PageY >= FpPropBox.w) return float3(-1.0, -1.0, -1.0);
+	const uint Entry = FpPropTable[uint(PageY * FpPropBox.z + PageX)];
+	if (Entry == 0u) return float3(-1.0, -1.0, -1.0);
+	return FpPropCells[(Entry - 1u) * 256u + uint((Y & 15) * 16 + (X & 15))].xyz;
+}
+
+// This thread's share of a kind's slice: each entry by its place (bPlaced: the passes read the kind in order, ties and cuts going to the first;
+// the plots only by the nearest, so not theirs), its record's constants, and the column and row values the pack moves for the tile
+// (CSCityGroundResident.usf).
+uint2 FpKind(uint Kind, StructuredBuffer<uint4> Data, StructuredBuffer<uint> Entries, uint First, uint Count, uint Stride, int2 Key, uint Thread, bool bPlaced)
+{
+	uint2 Sum = uint2(0u, 0u);
+	for (uint I = Thread; I < Count; I += FP_THREADS)
+	{
+		const uint Record = Entries[First + I];
+		const uint4 Head = Data[Record];
+		uint2 H = FpMix(FpMix(FpStart(FP_SALT_KIND + Kind), bPlaced ? I : 0u), Stride);
+		for (uint C = 1u; C < Stride; C++) H = FpMix4(H, Data[Record + C]);
+		H = FpMix4(H, Data[Head.z + uint(Key.x - asint(Head.x))]);
+		H = FpMix4(H, Data[Head.w + uint(Key.y - asint(Head.y))]);
+		Sum += H;
+	}
+	return Sum;
+}
+
+[numthreads(64, 1, 1)]
+void GroundFingerprintCS(uint3 GroupId : SV_GroupID, uint GroupThread : SV_GroupIndex)
+{
+	const uint C = GroupId.y * FpGroupsX + GroupId.x;
+	if (C >= FpNumCandidates) return;
+	const int2 Key = asint(FpCandidates[C].xy);
+	if (GroupThread == 0u)
+	{
+		GsGround[0] = 0u;
+		GsGround[1] = 0u;
+		GsProps[0] = 0u;
+		GsProps[1] = 0u;
+		GsLow = 32767;
+		GsHigh = -32768;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint2 Ground = uint2(0u, 0u);
+	uint2 Props = uint2(0u, 0u);
+	int Low = 32767;
+	int High = -32768;
+	const int2 Min = Key * FpTileCm;
+	const int2 Max = Min + FpTileCm;
+
+	// Its slices of the inputs kept on the GPU, and their counts.
+	const uint4 S0 = FpSlices[C * 3u];
+	const uint4 S1 = FpSlices[C * 3u + 1u];
+	const uint4 S2 = FpSlices[C * 3u + 2u];
+	Ground += FpKind(0u, FpData0, FpEntries0, S0.x, S0.y, FpStrides.x, Key, GroupThread, true);
+	Ground += FpKind(1u, FpData1, FpEntries1, S0.z, S0.w, FpStrides.y, Key, GroupThread, true);
+	Ground += FpKind(2u, FpData2, FpEntries2, S1.x, S1.y, FpStrides.z, Key, GroupThread, false);
+	Ground += FpKind(3u, FpData3, FpEntries3, S1.z, S1.w, FpStrides.w, Key, GroupThread, true);
+	Ground += FpKind(4u, FpData4, FpEntries4, S2.x, S2.y, FpStride4, Key, GroupThread, true);
+	if (GroupThread == 0u)
+	{
+		Ground += FpMix4(FpMix(FpStart(FP_SALT_COUNT), S2.y), uint4(S0.y, S0.w, S1.y, S1.w));
+		Ground += FpMix(FpMix(FpStart(FP_SALT_SEED), FpSeeds.x), FpSeeds.y);
+	}
+
+	// The terrace cells of its window, as the passes read them (CSCityGroundQuery.ush's GroundTerraceCellTop): the cells over the tile and the
+	// margin round it, the far sides' own included.
+	{
+		const int2 First = int2(FpFloorDiv(Min.x - FpWindowMargin, FP_TERRACE_CELL), FpFloorDiv(Min.y - FpWindowMargin, FP_TERRACE_CELL));
+		const int2 Last = int2(FpFloorDiv(Max.x + FpWindowMargin, FP_TERRACE_CELL), FpFloorDiv(Max.y + FpWindowMargin, FP_TERRACE_CELL));
+		const uint Across = uint(Last.x - First.x + 1);
+		const uint Cells = Across * uint(Last.y - First.y + 1);
+		if (FpTerraceOn != 0u)
+		{
+			for (uint I = GroupThread; I < Cells; I += FP_THREADS)
+			{
+				const int2 Cell = First + int2(int(I % Across), int(I / Across));
+				const int Level = FpTerraceLevel(Cell);
+				if (Level == FP_TERRACE_NONE) continue;
+				Ground += FpMix(FpMix(FpMix(FpStart(FP_SALT_TERRACE), uint(Cell.x)), uint(Cell.y)), uint(Level));
+				Low = min(Low, Level);
+				High = max(High, Level);
+			}
+		}
+	}
+
+	// The field's gap bits round it (a cell with none, or no page, is the same as nothing painted).
+	{
+		const int2 First = int2(FpFloorDiv(Min.x - FpFieldReach, FP_FIELD_CELL), FpFloorDiv(Min.y - FpFieldReach, FP_FIELD_CELL));
+		const int2 Last = int2(FpFloorDiv(Max.x + FpFieldReach, FP_FIELD_CELL), FpFloorDiv(Max.y + FpFieldReach, FP_FIELD_CELL));
+		const uint Across = uint(Last.x - First.x + 1);
+		const uint Cells = Across * uint(Last.y - First.y + 1);
+		if (FpFieldOn != 0u)
+		{
+			for (uint I = GroupThread; I < Cells; I += FP_THREADS)
+			{
+				const int2 Cell = First + int2(int(I % Across), int(I / Across));
+				const int Index = FpFieldIndex(Cell.x, Cell.y);
+				if (Index < 0) continue;
+				const uint Gap = (FpFieldByte(FpFieldPages, Index) >> 5) & 3u;
+				if (Gap != 0u) Ground += FpMix(FpMix(FpMix(FpStart(FP_SALT_GAP), uint(Cell.x)), uint(Cell.y)), Gap);
+			}
+		}
+	}
+
+	// Its props' own: the prop layers' cells and the building styles within their reach (an unset value, or none, is nothing).
+	{
+		const int2 First = int2(FpFloorDiv(Min.x - FpPropReach, FP_PROP_CELL), FpFloorDiv(Min.y - FpPropReach, FP_PROP_CELL));
+		const int2 Last = int2(FpFloorDiv(Max.x + FpPropReach, FP_PROP_CELL), FpFloorDiv(Max.y + FpPropReach, FP_PROP_CELL));
+		const uint Across = uint(Last.x - First.x + 1);
+		const uint Cells = FpPropOn != 0u || FpFieldStylesOn != 0u ? Across * uint(Last.y - First.y + 1) : 0u;
+		for (uint I = GroupThread; I < Cells; I += FP_THREADS)
+		{
+			const int2 Cell = First + int2(int(I % Across), int(I / Across));
+			const float3 Value = FpPropCell(Cell.x, Cell.y);
+			for (uint Layer = 0u; Layer < 3u; Layer++)
+			{
+				if (Value[Layer] < 0.0) continue;
+				Props += FpMix(FpMix(FpMix(FpStart(FP_SALT_PROP + Layer), uint(Cell.x)), uint(Cell.y)), asuint(Value[Layer]));
+			}
+			if (FpFieldStylesOn == 0u) continue;
+			const int Index = FpFieldIndex(Cell.x, Cell.y);
+			const uint Style = Index < 0 ? 0u : FpFieldByte(FpFieldStyles, Index);
+			if (Style != 0u) Props += FpMix(FpMix(FpMix(FpStart(FP_SALT_STYLE), uint(Cell.x)), uint(Cell.y)), Style);
+		}
+	}
+
+	InterlockedAdd(GsGround[0], Ground.x);
+	InterlockedAdd(GsGround[1], Ground.y);
+	InterlockedAdd(GsProps[0], Props.x);
+	InterlockedAdd(GsProps[1], Props.y);
+	InterlockedMin(GsLow, Low);
+	InterlockedMax(GsHigh, High);
+	GroupMemoryBarrierWithGroupSync();
+	if (GroupThread != 0u) return;
+	uint2 GroundPrint = uint2(GsGround[0], GsGround[1]);
+	// Never 0: a fingerprint of 0 reads as none written.
+	if (all(GroundPrint == 0u)) GroundPrint.x = 1u;
+	uint2 PropsPrint = FpMix(FpMix(FpMix(FpMix(FpStart(FP_SALT_SEED + 1u), FpSeeds.z), FpSeeds.w), GroundPrint.x), GroundPrint.y) + uint2(GsProps[0], GsProps[1]);
+	if (all(PropsPrint == 0u)) PropsPrint.x = 1u;
+	FpFingerprints[C * 4u] = GroundPrint.x;
+	FpFingerprints[C * 4u + 1u] = GroundPrint.y;
+	FpFingerprints[C * 4u + 2u] = PropsPrint.x;
+	FpFingerprints[C * 4u + 3u] = PropsPrint.y;
+	const bool bAny = GsLow <= GsHigh;
+	FpPayloads[C] = uint4(asuint(bAny ? GsLow : FP_TERRACE_NONE), asuint(bAny ? GsHigh : FP_TERRACE_NONE), 0u, 0u);
+}
+
+#else
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Any consumer's compaction (CSCityGpuDirty.h).
+// ---------------------------------------------------------------------------------------------------------------------
+
+StructuredBuffer<uint4> DirtyCandidates;       // key x, y, slot, flags (bit 0: the slot is fresh)
+StructuredBuffer<uint> DirtyFingerprints;      // DirtyLanes x 2 a candidate
+StructuredBuffer<uint4> DirtyPayloads;         // a candidate
+RWStructuredBuffer<uint> DirtyTable;           // DirtyLanes x 2 a slot: the last fingerprints
+RWStructuredBuffer<uint> DirtyList;            // the count, then an entry a candidate that changed: it, the lanes, the payload, the fingerprints
+uint DirtyNumCandidates;
+uint DirtyLanes;
+uint DirtyLaneMask;
+
+[numthreads(64, 1, 1)]
+void GpuDirtyCompactCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint C = DispatchThreadId.x;
+	if (C >= DirtyNumCandidates) return;
+	const uint4 Candidate = DirtyCandidates[C];
+	const bool bFresh = (Candidate.w & 1u) != 0u;
+	uint Mask = 0u;
+	for (uint Lane = 0u; Lane < DirtyLanes; Lane++)
+	{
+		// A fresh slot compares every lane: what the table holds there is anyone's.
+		if (!bFresh && (DirtyLaneMask & (1u << Lane)) == 0u) continue;
+		const uint At = (Candidate.z * DirtyLanes + Lane) * 2u;
+		const uint F0 = DirtyFingerprints[(C * DirtyLanes + Lane) * 2u];
+		const uint F1 = DirtyFingerprints[(C * DirtyLanes + Lane) * 2u + 1u];
+		if (bFresh || DirtyTable[At] != F0 || DirtyTable[At + 1u] != F1) Mask |= 1u << Lane;
+		DirtyTable[At] = F0;
+		DirtyTable[At + 1u] = F1;
+	}
+	if (Mask == 0u) return;
+	uint Index;
+	InterlockedAdd(DirtyList[0], 1u, Index);
+	const uint Stride = 6u + 2u * DirtyLanes;
+	const uint At = 1u + Index * Stride;
+	const uint4 Payload = DirtyPayloads[C];
+	DirtyList[At] = C;
+	DirtyList[At + 1u] = Mask;
+	DirtyList[At + 2u] = Payload.x;
+	DirtyList[At + 3u] = Payload.y;
+	DirtyList[At + 4u] = Payload.z;
+	DirtyList[At + 5u] = Payload.w;
+	for (uint Lane = 0u; Lane < DirtyLanes; Lane++)
+	{
+		DirtyList[At + 6u + Lane * 2u] = DirtyFingerprints[(C * DirtyLanes + Lane) * 2u];
+		DirtyList[At + 7u + Lane * 2u] = DirtyFingerprints[(C * DirtyLanes + Lane) * 2u + 1u];
+	}
+}
+
+#endif

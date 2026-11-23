@@ -146,10 +146,10 @@ FVector ACSGroundActor::GetGroundCoverViewCenter() const
 	return FVector(XY.X, XY.Y, GetActorLocation().Z);
 }
 
-void ACSGroundActor::Tick(float DeltaSeconds)
+bool ACSGroundActor::TickWork(float DeltaSeconds)
 {
-	Super::Tick(DeltaSeconds);
 	UpdateGroundCoverView();
+	return true;
 }
 
 void ACSGroundActor::UpdateGroundCoverView()
@@ -1484,7 +1484,7 @@ bool ACSGroundActor::EnsureRockShellMesh(int32 NeededCells, bool& bOutRebuilt)
 	const float Scale = Pattern.PatternScale();
 
 	// 绘制材质 = RockShellMaterial 的动态子实例，只多带 RockShellPatternScale（假倒角把 TG 原生的
-	// 图案口径换算到世界用，见 Docs/TinyGlade/RockShell_EdgeBevel.md）。父材质换了才重建实例，
+	// 图案口径换算到世界用，见 Docs/TinyGlade/index.md）。父材质换了才重建实例，
 	// 缩放变了只改标量（值没变时 SetScalarParameterValue 自己早退）。
 	UMaterialInterface* DrawMaterial = RockShellMaterial;
 	if (RockShellMaterial)
@@ -1938,14 +1938,14 @@ bool ACSGroundActor::EnsureSkirtDecorComponents(bool& bOutHandedOver)
 	if (!bSkirtDecorBaseMeshReady) return false;
 
 	// 容量按**配置上限**一次付清，之后永不扩容（零阻塞纪律）。
-	// ⚠️ **必须再走一次 `CSShaperSteps::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
+	// ⚠️ **必须再走一次 `UCSMesh::ReserveCount` 的台阶**，不能把上限直接喂给 ReserveCapacity：
 	// 上限是半径的**连续函数**（周长 / 间距），而 ReserveCapacity 只对齐到 64 —— 拖半径时
 	// 每涨过一个间距就重新分配一次。藤蔓那轮正是漏了这一步，实测一段拖动 21 次阻塞刷新。
 	CSGroundDecor::FSite Site;
 	BuildSkirtDecorSite(Site);
 	const CSHouseDecor::FParams Params = MakeSkirtDecorParams();
 	const uint32 MaxRecords = uint32(FMath::Clamp(
-		CSShaperSteps::ReserveCount(CSGroundDecor::MaxRecordsBound(Site, Params)), 64, 1 << 16));
+		UCSMesh::ReserveCount(CSGroundDecor::MaxRecordsBound(Site, Params)), 64, 1 << 16));
 	CSShaperSteps::ReserveCapacity(SkirtDecorGpuBuffers, MaxRecords);
 
 	// 交接包围盒：量化 + 只涨不缩，理由与门框砖 / 藤蔓 / 房子摆件那三段逐字相同

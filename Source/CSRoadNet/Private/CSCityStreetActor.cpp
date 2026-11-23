@@ -1,9 +1,12 @@
 #include "CSCityStreetActor.h"
 
+#include "CSCityAirLots.h"
+#include "CSCityAirLotsGpu.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
 #include "CSCityFieldActor.h"
+#include "CSCityGround.h"
 #include "CSCityLayout.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSRoadNet.h"
@@ -27,6 +30,15 @@ struct FCSCityStreetActor_Layout
 	bool bWritten = false;
 	TArray<CSCity::FLot> Lots;
 	TArray<CSCity::FPolygon> Reservations;
+	// What stands on the plots and over the street as last laid out: the buildings and air blocks to write, the box of field cells each one's
+	// passes read, and their hash without those cells; Plots' lines, and each building's line (DescribeMassing adds to them).
+	TArray<CSCity::FFacadeBuilding> Buildings;
+	TArray<FBox2D> Cells;
+	uint64 BuildingsHash = 0;
+	TArray<FString> Lines;
+	TArray<int32> BuildingLines;
+	// The layouts started: only the latest's air blocks land (CSCityAirLotsGpu.h).
+	uint32 AirRun = 0;
 };
 
 namespace
@@ -46,6 +58,20 @@ uint64 CSCityStreet_Mix(uint64 A, uint64 B)
 double CSCityStreet_Unit(uint64 Hash)
 {
 	return double(Hash >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// What is written of the buildings but the field's cells their passes read (WriteModules adds those).
+uint64 CSCityStreet_BuildingsHash(const TArray<CSCity::FFacadeBuilding>& Buildings)
+{
+	FXxHash64Builder Signature;
+	for (const CSCity::FFacadeBuilding& Building : Buildings)
+	{
+		Signature.Update(&Building.Block, sizeof(Building.Block));
+		for (const uint32 Value : { Building.Seed, uint32(Building.Shape), uint32(Building.Stack), uint32(Building.Overhang), uint32(Building.CornerStyle), uint32(Building.bLockMassing),
+			uint32(Building.bAirborne), uint32(Building.AirStorey) }) Signature.Update(&Value, sizeof(Value));
+		for (const double Value : { Building.DoorAt, Building.Drop, Building.DropX, Building.DropY, Building.FrontRoom }) Signature.Update(&Value, sizeof(Value));
+	}
+	return Signature.Finalize().Hash;
 }
 
 // A spline's points about 2 m apart, world space, from From to To along it (cm).
@@ -155,8 +181,14 @@ void ACSCityStreetActor::Rebuild()
 		Layout->FollowedWidth = 0.0;
 	}
 	Relayout();
-	if (Network) Network->RequestRebuild();
-	else RelayoutStreets(GetLevel(), this);
+	LayoutAfter(*this, this);
+}
+
+void ACSCityStreetActor::LayoutAfter(const AActor& Changed, const ACSCityStreetActor* After)
+{
+	if (ACSRoadNetworkActor* Network = ACSRoadNetworkActor::NetworkOf(&Changed)) Network->RequestRebuild();
+	// With no network the streets make way themselves: those after a street (by name), all of them after anything else.
+	else RelayoutStreets(Changed.GetLevel(), After);
 }
 
 bool ACSCityStreetActor::UpdateFromNetwork(const TArray<CSCity::FRoadLine>& Roads, double FollowedWidth)
@@ -241,15 +273,19 @@ bool ACSCityStreetActor::Relayout()
 		for (CSCity::FPolygon& Plot : Other->PlotCorners()) if (Plot.Num() >= 3) Reserved.Add(MoveTemp(Plot));
 	}
 
-	// Each building stands level. With a plinth, its base at the top of what is along its front: the road it follows, else
-	// the ground (or, with none under it, the street). Without one, half a metre into the ground at its lowest, so that
-	// nothing shows under it.
+	// Each building stands level. Never over a path or across a terrace's side, and wholly on a terrace on its top, as every building on
+	// the ground (CSCity::SiteLot). Else with a plinth, its base at the top of what is along its front: the road it follows, else the
+	// ground (or, with none under it, the street); without one, half a metre into the ground at its lowest, so that nothing shows under it.
 	FCollisionQueryParams Query(SCENE_QUERY_STAT(CSCityStreetGround), false, this);
 	if (Road) Query.AddIgnoredActor(Road);
 	const bool bPlinth = Used && Used->Plinth.Mesh;
 	const bool bFollowsRoad = Road != nullptr;
-	auto Place = [this, World, &Query, bPlinth, bFollowsRoad](CSCity::FLot& Lot)
+	const CSCity::FLotObstacles Obstacles = CSCity::GroundLotObstacles(World);
+	auto Place = [this, World, &Query, bPlinth, bFollowsRoad, &Obstacles](CSCity::FLot& Lot)
 	{
+		bool bSeated = false;
+		if (!CSCity::SiteLot(Lot, Obstacles, bPlinth, bSeated)) return false;
+		if (bSeated) return true;
 		const double NearBase = Lot.Base;
 		auto Trace = [&](const FVector2D& Point, double& OutHeight)
 		{
@@ -303,16 +339,12 @@ bool ACSCityStreetActor::Relayout()
 	const double Median = FMath::Max(double(MedianStoreys), 1.0);
 	const double Spread = FMath::Loge(FMath::Max(double(P90Storeys) / Median, 1.0)) / 1.2815516;
 	const uint64 Salt = CSCityStreet_Mix(uint64(uint32(Seed)), 0x57EE7ull);
-	TArray<CSCity::FFacadeBuilding> Buildings;
-	Plots.Reset();
-	// Each building's line in Plots, for what the GPU draws of it.
-	TArray<int32> BuildingPlots;
-	const ACSCityFieldActor* Field = ACSCityFieldActor::Find(World);
-	FXxHash64Builder Signature;
-	const uint64 KitHash = Used ? CSCity::KitHash(*Used) : 0;
-	Signature.Update(&KitHash, sizeof(KitHash));
-	const FVector Origin = GetActorLocation();
-	Signature.Update(&Origin, sizeof(Origin));
+	TArray<CSCity::FFacadeBuilding>& Buildings = State.Buildings;
+	Buildings.Reset();
+	State.Cells.Reset();
+	State.Lines.Reset();
+	// Each building's line in Plots, for what the GPU draws of it (DescribeMassing).
+	State.BuildingLines.Reset();
 	for (CSCity::FLot& Lot : State.Lots)
 	{
 		const TPair<ECSCityStreetSide, int32>* Key = Slots.Find(Lot.Id);
@@ -322,7 +354,7 @@ bool ACSCityStreetActor::Relayout()
 		const bool bOpen = Override ? Override->bEmpty : CSCityStreet_Unit(CSCityStreet_Mix(Draw, 1)) < double(Vacancy);
 		if (bOpen || !Used)
 		{
-			Plots.Add(FString::Printf(TEXT("%s: open, %.1f x %.1f m"), *Name, Lot.Width * 0.01, Lot.Depth * 0.01));
+			State.Lines.Add(FString::Printf(TEXT("%s: open, %.1f x %.1f m"), *Name, Lot.Width * 0.01, Lot.Depth * 0.01));
 			continue;
 		}
 		int32 Storeys = Override && Override->Storeys > 0 ? Override->Storeys : 0;
@@ -360,27 +392,15 @@ bool ACSCityStreetActor::Relayout()
 			}
 			else Building.Stack = Storeys >= 4 && CSCityStreet_Unit(CSCityStreet_Mix(Draw, 6)) < double(SetbackChance) ? ECSCityMassStack::Setback : ECSCityMassStack::None;
 		}
-		BuildingPlots.Add(Plots.Add(FString::Printf(TEXT("%s: %d storeys, %.1f x %.1f m"), *Name, Storeys, Lot.Width * 0.01, Lot.Depth * 0.01)));
-		Signature.Update(&Building.Block, sizeof(Building.Block));
-		Signature.Update(&Building.Seed, sizeof(Building.Seed));
-		Signature.Update(&Building.DoorAt, sizeof(Building.DoorAt));
-		Signature.Update(&Building.Shape, sizeof(Building.Shape));
-		Signature.Update(&Building.Stack, sizeof(Building.Stack));
-		Signature.Update(&Building.Overhang, sizeof(Building.Overhang));
-		Signature.Update(&Building.bLockMassing, sizeof(Building.bLockMassing));
-		Signature.Update(&Building.CornerStyle, sizeof(Building.CornerStyle));
+		State.BuildingLines.Add(State.Lines.Add(FString::Printf(TEXT("%s: %d storeys, %.1f x %.1f m"), *Name, Storeys, Lot.Width * 0.01, Lot.Depth * 0.01)));
 		// The cells it may read: it is written again when they change.
-		if (Field)
-		{
-			FBox2D Around(ForceInit);
-			for (const FVector2D& Corner : Lot.Corners) Around += Corner;
-			const uint64 Cells = Field->HashBox(Around.ExpandBy(400.0));
-			Signature.Update(&Cells, sizeof(Cells));
-		}
-		for (const double Value : { Building.Drop, Building.DropX, Building.DropY, Building.FrontRoom }) Signature.Update(&Value, sizeof(Value));
+		State.Cells.Add(FBox2D(Lot.Corners).ExpandBy(ACSCityFieldActor::CellCm));
 		Buildings.Add(Building);
 	}
 	NumBuildings = Buildings.Num();
+
+	State.BuildingsHash = CSCityStreet_BuildingsHash(Buildings);
+	Plots = State.Lines;
 
 	// The ground it keeps: its strip on each side it builds on, in pieces about 8 m along, from the street's edge back as
 	// deep as a plot may be and a Gap; and its plots, which a curve may carry past the strip.
@@ -405,40 +425,127 @@ bool ACSCityStreetActor::Relayout()
 	}
 	for (const CSCity::FLot& Lot : State.Lots) if (Lot.Corners.Num() >= 3) State.Reservations.Add(Lot.Corners);
 
+	// Boxes over the street, an object of their own: clear of the plots (its own and those in its way) and of the roads it does not follow,
+	// laid out on the GPU (CityEditGpu C2); the modules are written once they are back, with them.
+	NumAirBlocks = 0;
+	const uint32 Run = ++State.AirRun;
+	if (!AirBlocks.bEnabled || !Used || Anchor.Points.Num() < 2) return WriteModules();
+	TArray<CSCity::FPolygon> Standing = Reserved;
+	for (const CSCity::FLot& Lot : State.Lots) if (Lot.Corners.Num() >= 3) Standing.Add(Lot.Corners);
+	CSCity::StartAirLotsRun({ Anchor }, State.Roads, Standing, CSCity::AirLotSettings(AirBlocks, Settings.Setback, StoreyHeight), [Self = TWeakObjectPtr<ACSCityStreetActor>(this), Run](TArray<CSCity::FAirLot>&& Air)
+	{
+		ACSCityStreetActor* Landed = Self.Get();
+		if (Landed && Landed->Layout && Landed->Layout->AirRun == Run) Landed->LandAirBlocks(MoveTemp(Air));
+	});
+	return true;
+}
+
+void ACSCityStreetActor::LandAirBlocks(TArray<CSCity::FAirLot>&& Air)
+{
+	FCSCityStreetActor_Layout& State = *Layout;
+	for (const CSCity::FAirLot& One : Air)
+	{
+		// The cells its vote reads.
+		State.Cells.Add(FBox2D(One.Footprint).ExpandBy(ACSCityFieldActor::CellCm));
+		State.Buildings.Add(CSCity::AirBuilding(One));
+	}
+	NumAirBlocks = Air.Num();
+	State.BuildingsHash = CSCityStreet_BuildingsHash(State.Buildings);
+	WriteModules();
+}
+
+bool ACSCityStreetActor::WriteModules()
+{
+	FCSCityStreetActor_Layout& State = *Layout;
+	UWorld* World = GetWorld();
+	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	const TArray<CSCity::FFacadeBuilding>& Buildings = State.Buildings;
+	// The kits' tables (CityEditGpu A5): while a mesh one's attachments need is on its way, what was written last stays, and it looks again
+	// once they are in.
+	TArray<TSharedRef<const CSCity::FFacadeKitTables>> Banks;
+	if (Used && Buildings.Num() > 0)
+	{
+		TArray<const UCSCityFacadeKit*> Styles;
+		for (const TObjectPtr<UCSCityFacadeKit>& Style : StyleKits) Styles.Add(Style.Get());
+		const bool bReady = CSCity::FindKitBanks(*Used, Styles, Banks, this, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]()
+		{
+			if (ACSCityStreetActor* Waiting = Self.Get()) Waiting->Relayout();
+		});
+		if (!bReady) return false;
+	}
+	// What the modules are written from: the kits, where it stands, what stands on the plots and over the street, and the field's cells
+	// the passes read round each of them (a building is written again when they change; no field is the same as nothing painted).
+	FXxHash64Builder Signature;
+	for (const TSharedRef<const CSCity::FFacadeKitTables>& Tables : Banks) Signature.Update(&Tables->Hash, sizeof(Tables->Hash));
+	const FVector Origin = GetActorLocation();
+	Signature.Update(&Origin, sizeof(Origin));
+	Signature.Update(&State.BuildingsHash, sizeof(State.BuildingsHash));
+	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(World))
+	{
+		for (const FBox2D& Box : State.Cells)
+		{
+			const uint64 Cells = Field->HashBox(Box, ECSCityFieldLayers::Facade);
+			Signature.Update(&Cells, sizeof(Cells));
+		}
+	}
 	const uint64 Value = Signature.Finalize().Hash;
 	bool bComponents = Buildings.Num() == 0 || CSCity::FacadeWritePending(FacadeGpu);
 	for (const UCSGpuInstancedMeshComponent* Component : Facade) bComponents |= IsValid(Component);
 	if (State.bWritten && State.Signature == Value && bComponents) return false;
 	State.Signature = Value;
 	State.bWritten = true;
+	Writes++;
 	if (!Used || Buildings.Num() == 0)
 	{
 		CSCity::ReleaseFacade(Facade, FacadeGpu);
 		return true;
 	}
-	CSCity::WriteFacade(*this, Street, TEXT("Facade"), Origin, *Used, Buildings, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]() { return Self.IsValid() ? &Self->Facade : nullptr; }, FacadeGpu, /*bFollowParent*/ true,
-		[Self = TWeakObjectPtr<ACSCityStreetActor>(this), BuildingPlots = MoveTemp(BuildingPlots)](TConstArrayView<CSCity::FFacadeMassing> Massing)
-		{
-			ACSCityStreetActor* Street = Self.Get();
-			if (!Street) return;
-			// As the GPU drew it.
-			for (int32 I = 0; I < Massing.Num() && I < BuildingPlots.Num(); I++)
-			{
-				if (!Street->Plots.IsValidIndex(BuildingPlots[I])) continue;
-				Street->Plots[BuildingPlots[I]] += FString::Printf(TEXT(", %s%s"), CSCityStreet_ShapeName(Massing[I].Shape), CSCityStreet_StackName(Massing[I].Stack));
-			}
-		});
+	// What the GPU draws of them is not read back with the write (CityEditGpu A7): DescribeMassing adds it to Plots on demand.
+	CSCity::WriteFacade(*this, Street, TEXT("Facade"), Origin, Banks, Buildings, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]() { return Self.IsValid() ? &Self->Facade : nullptr; }, FacadeGpu,
+		/*bFollowParent*/ true);
 	return true;
 }
 
-void ACSCityStreetActor::FieldChanged()
+void ACSCityStreetActor::DescribeMassing()
 {
-	Relayout();
+	if (!Layout || !GetWorld()) return;
+	const FCSCityStreetActor_Layout& State = *Layout;
+	Plots = State.Lines;
+	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	if (!Used || State.Buildings.Num() == 0) return;
+	// The banks of its write, waiting for any load: a button's, never an edit's.
+	TArray<TSharedRef<const CSCity::FFacadeKitTables>> Banks;
+	Banks.Add(CSCity::KitTablesNow(*Used));
+	for (int32 Style = 0; Style < FMath::Min(StyleKits.Num(), ACSCityFieldActor::MaxBuildingStyle); Style++) Banks.Add(StyleKits[Style] ? CSCity::KitTablesNow(*StyleKits[Style]) : Banks[0]);
+	const ACSCityFieldActor* Field = ACSCityFieldActor::Find(GetWorld());
+	const TSharedPtr<CSCity::FFacadeFieldGpu> FieldGpu = Field ? Field->GpuField() : nullptr;
+	// Each bank tells of the buildings it draws (a building of another bank's style has no tiers in it).
+	for (int32 Bank = 0; Bank < Banks.Num(); Bank++)
+	{
+		const TArray<CSCity::FFacadeMassing> Massing = CSCity::MassFacades(Banks[Bank]->Shape, State.Buildings, FieldGpu, Bank, Banks.Num() - 1);
+		for (int32 I = 0; I < Massing.Num() && I < State.BuildingLines.Num(); I++)
+		{
+			if (!Plots.IsValidIndex(State.BuildingLines[I]) || Massing[I].Tiers.Num() == 0) continue;
+			FString& Line = Plots[State.BuildingLines[I]];
+			Line += FString::Printf(TEXT(", %s%s"), CSCityStreet_ShapeName(Massing[I].Shape), CSCityStreet_StackName(Massing[I].Stack));
+			if (Massing[I].Style > 0) Line += FString::Printf(TEXT(", style %d"), Massing[I].Style);
+		}
+	}
+}
+
+void ACSCityStreetActor::FieldChanged(const FBox2D& Box)
+{
+	// What it builds reads the field, the paths and the terraces over its strips (every plot it may lay out lies in them) and the street
+	// between them (its air blocks): a change clear of all that changes nothing here.
+	FBox2D Mine(ForceInit);
+	for (const TArray<FVector2D>& Piece : Reservations()) for (const FVector2D& Point : Piece) Mine += Point;
+	for (const FVector& Point : CentreLine()) Mine += FVector2D(Point);
+	if (!Mine.bIsValid || !Box.bIsValid || Mine.ExpandBy(double(StreetWidth) * 50.0).Intersect(Box)) Relayout();
 }
 
 void ACSCityStreetActor::ApplyFabric(ECSCityFabric Preset)
 {
-	// From the fabrics' plot coverage and roof heights (median and nine in ten, 4 m storeys) in NightCity_BuildingKit.md.
+	// From the fabrics' plot coverage and roof heights (median and nine in ten, 4 m storeys) as Scripts/NightCity/nc_fabric.py measured them.
 	struct FFabric
 	{
 		float Frontage, Gap, Setback, MinDepth, MaxDepth, Vacancy, Median, P90;
@@ -522,8 +629,7 @@ void ACSCityStreetActor::Destroyed()
 		Layout->Reservations.Reset();
 		Layout->bWritten = false;
 	}
-	if (ACSRoadNetworkActor* Network = ACSRoadNetworkActor::NetworkOf(this)) Network->RequestRebuild();
-	else RelayoutStreets(GetLevel(), this);
+	LayoutAfter(*this, this);
 	Super::Destroyed();
 }
 

@@ -1,5 +1,25 @@
 #pragma once
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Attachments (the NightCity_* attachment, placement and simple-prop documents, folded in here and deleted on 2026-11-12):
+//  - Two kinds of data: a building surface's placement regions (UCSCityPlacementProfile on the source mesh, CSCityPlacementProfile.h)
+//    answer "where may something be mounted"; an attachment's UCSCityAttachmentProfile answers "which interfaces does this
+//    device have, where, facing where" (SurfaceMount / Plug / Socket / Peer anchors, each with a contact patch). Neither writes
+//    back into the source mesh.
+//  - Props: 37 vertex-coloured simple meshes in /PCGPlugins/CSRoadNet/Props (RGB colour; A = matte / metal / emissive, one
+//    material, no UVs, no textures; Scripts/NightCity/MakeNCSimpleProps.py, level L_NCProps), picked by how often Night City
+//    places them. Their profiles DA_Attachment_NCProp_* (Scripts/NightCity/MakeNCSimpleAttachmentAssets.py): 47 anchors, 356
+//    contact triangles, 36 Ready, the food cart PendingReview. Air conditioners mount a bracket first, then the unit.
+//  - On facades (11-12): each part's preferred height band lives in its own DA_Attachment_NCProp_* (signs low, air conditioners
+//    anywhere); the kit's Attachments list gives density x weight = attempts per m2. While the GPU writes a building, an
+//    attempt is kept only if its whole footprint lands on an allowed region of the simple module's placement profile, and
+//    attempts are made mutually exclusive by their boxes in 8 rounds (CSCityFacade). Seven DA_NCSimple_* kits carry 3 air
+//    conditioners and 5 signs; review level L_NCFacadeAttachments.
+//  - Limits: exclusion and "not into another building" only within one write (one road tile, one street actor); the other
+//    building is its whole box; only wall bays and outer corners grow parts (no columns, parapets, roof units); rounded walls
+//    with windows have no room; no classification of walls hidden by a neighbour; no stable identity of GPU results.
+// ---------------------------------------------------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
@@ -37,6 +57,16 @@ struct CSROADNET_API FCSCityAttachmentAnchor
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment")
 	FTransform LocalFrame = FTransform::Identity;
 
+	/** Optional contact surface in the anchor's YZ plane (cm): FVector2D(X,Y) means local (0,X,Y).
+	 * Disconnected patches are allowed. This is required support, not the object's collision/clearance footprint. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment|Contact")
+	TArray<FVector2D> ContactVertices;
+
+	/** Own topology, counter-clockwise in YZ so cross(P1-P0,P2-P0) faces local +X, toward the mate.
+	 * Empty arrays keep legacy point anchors valid; a surface placement solver must require contact data. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment|Contact")
+	TArray<FIntVector> ContactTriangles;
+
 	/** Exact interface family, e.g. AirConditioner.D_F. Does not imply collision clearance. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment")
 	FName InterfaceType;
@@ -47,6 +77,48 @@ struct CSROADNET_API FCSCityAttachmentAnchor
 	/** Capacity per (instance, anchor), enforced by the future scene connection graph. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment", meta = (ClampMin = "1"))
 	int32 MaxConnections = 1;
+};
+
+class UCSCityAttachmentProfile;
+
+/** How a piece goes on the walls of the buildings a facade kit puts together (UCSCityFacadeKit::Attachments): what the wall
+ * must allow, at what height the piece is most at home, and how much room it keeps. The facade's GPU passes read it
+ * (CSCityFacade.h); heights are of the mount anchor above the building's base. */
+USTRUCT(BlueprintType)
+struct CSROADNET_API FCSCityAttachmentPlacement
+{
+	GENERATED_BODY()
+
+	/** What a wall region must allow (FCSCityPlacementRegion::AllowedCategories), e.g. AirConditioner, Sign; spaces,
+	 * underscores and case aside. None: the piece is never put on a facade. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement")
+	FName Category;
+
+	/** The height it is most at home at: its wall mount anchor above the building's base. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement", meta = (Units = "cm"))
+	float PreferredHeight = 0.0f;
+
+	/** How far from PreferredHeight it still goes, a normal distribution's spread: one spread away it is kept 61% of the
+	 * times it is tried, two 14%, three 1%. 0: any height between MinHeight and MaxHeight alike. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement", meta = (ClampMin = "0", Units = "cm"))
+	float HeightSpread = 0.0f;
+
+	/** Never with its anchor lower than this above the base. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement", meta = (ClampMin = "0", Units = "cm"))
+	float MinHeight = 0.0f;
+
+	/** Never higher; 0: no limit. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement", meta = (ClampMin = "0", Units = "cm"))
+	float MaxHeight = 0.0f;
+
+	/** The gap its bounds keep from any other piece's (the larger of the two pieces' clearances). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement", meta = (ClampMin = "0", Units = "cm"))
+	float Clearance = 10.0f;
+
+	/** For a piece that does not go on the wall itself (an air conditioner on its bracket): the piece that holds it. That
+	 * piece's SurfaceMount anchor goes on the wall and a Socket of it takes one of this piece's Plugs; both are drawn. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement")
+	TObjectPtr<UCSCityAttachmentProfile> Support;
 };
 
 /** Object-side connections. Building-side placement permissions belong to the assembled building. */
@@ -80,6 +152,10 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment")
 	TArray<FCSCityAttachmentAnchor> Anchors;
+
+	/** Where the facade puts it (a kit's Attachments): its category, preferred height and clearance. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Placement")
+	FCSCityAttachmentPlacement Placement;
 
 	/** Structural validation only; does not load the source or recheck its current fingerprint. */
 	UFUNCTION(BlueprintCallable, Category = "Attachment")

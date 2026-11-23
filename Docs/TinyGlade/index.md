@@ -1,135 +1,67 @@
-# Tiny Glade 复刻：文档索引
+# Tiny Glade 复刻：摘要
 
-本目录集中存放 Tiny Glade 式交互房屋系统（`ACSGroundActor` / `ACSHouseActor` / `ACSGroundShaperActor` / `ACSStairsActor` / `ACSWallActor` 一族）的全部设计、对照与逆向文档。
+Tiny Glade 式交互房屋与地面的唯一一份文档。2026-11-12 起，已落地或已放弃的设计、对照、逆向与审查文档全部删除，各模块的口径以源码注释为准；这里只留架构、裁决编号（源码注释里的「D6」「裁决三」等指的就是下表）、用户裁决和没做完的事。
 
-## 命名规则
+删掉的原文（`Plan_House.md`、`Plan_Wall.md`、`Progress_ModuleComparison.md`、`House_Window.md`、`RE_*`、`Review_*` 等 26 份）可从 git 取回：`git show 46b57a0:Docs/TinyGlade/<文件名>`；工作区当时的版本另备份在工程 `Saved/DeletedDocs_20261112/`。
 
-文件名一律 `前缀_主题.md`（英文 PascalCase，不带 `TinyGlade` 前缀、不带日期；日期写在正文里）。配图与所属文档同前缀。
+## 架构
 
-| 前缀 | 含义 |
-| --- | --- |
-| `Plan_` | 设计裁决与计划 |
-| `Progress_` | 进度与模块对照（自监督循环的状态文件） |
-| `Review_` | 审查与对比评审报告；`Review_Structure_{A,B,C}_*` 是结构审查的子代理报告 |
-| `RE_` | TG 逆向子代理报告（附录 D、E、F） |
-| `House_` / `Ground_` / `RockShell_` / `Roof_` / `Stairs_` / `Tree_` / `Vine_` / `Asset_` | 按模块的专题文档 |
+- **公共基类 `ACSTinyGlade`**（`CSTinyGlade.h`）：地面、房屋、墙、塑形物、楼梯都是「CPU 权威数据 → `FCSGpuMeshCPUData` 快照 → `UCSMesh`」的同构 actor。基类收敛网格槽（渲染组件 + transient `UCSMesh`、在途只留最新一份、形状 / 摆位两级哈希）、声明式重求值入口 `ReevaluateSite()` 和实例族清单。gpumesh 全线无碰撞，拾取一律解析（地面镜像高度场、参数化 OBB）。
+- **地面 `ACSGroundActor`**：规则网格 + CPU 权威镜像（高度、顶点色，UPROPERTY 存盘）；GPU 只是镜像的投影，查询不回读。一个 actor 一张网格，不分块。
+- **通知**：v1 不用 CSSceneDirty3D，全部直推 —— 地面经 `OnGroundChanged`（带世界脏盒，消费者目前无视它）广播，房子 / 窗由根组件 `TransformUpdated` 标脏；一律本帧标脏、下一帧在房子自己的 Tick 里重建（编辑器后台时 actor 不 Tick）。
+- **房屋 = 声明式重求值**：门洞、柱、接触段等目标状态由「自身参数 + 地面镜像 + 邻居 + 特征标记」只读推导，变了才重建；整栋一次 `EditMeshAsync`，交互热路径零阻塞（`UCSMesh::GetBlockingFlushCount` 断言）。
+- **墙统一**：房子与样条墙共用 `CSWall` 核心与 `ACSWallBase`（2026-09-22）。
 
-## 从哪读起
+## 裁决编号
 
-- **要改代码** → 先读 [`Plan_House.md`](Plan_House.md)：唯一的裁决记录。
-- **要接着推进** → 读 [`Progress_ModuleComparison.md` 卷零](Progress_ModuleComparison.md#vol-0)：模块状态表、证据来源、已定裁决、验收门与「踩过的坑」；卷一～卷五是历史对照，不能直接作为当前待办。
-- **墙化重构 / 样条墙** → [`Plan_Wall.md`](Plan_Wall.md)；世界级登记处与 dirty 通道那一半在 [`../cs-scene-dirty-3d-design.md`](../cs-scene-dirty-3d-design.md)。
-- **要动任何"砖"** → [卷五](Progress_ModuleComparison.md#vol-5)：门框 / 拱圈石 / 转角 / 墙裙 / 承重柱 / 接缝 / 垛口 / 上沿在 TG 里是不是一套。
-- **要动窗（D8）** → 只读 [`House_Window.md`](House_Window.md)，原文各处只剩存根。
-- **要动接缝 / 摞房（D7）** → 计划 D7「接触记录 `FCSHouseContact` 与派生」；TG 侧证据在 `evidence/inter-shape-stitches*.asm`。⚠️ 横缝只判定、不出产物 —— 2026-09-17 照反汇编加的承托梁已被用户判「TG 中没有这个结构」退回，别再加。
-- **要动玩家楼梯 / 屋顶** → [`Stairs_PlayerStairs.md`](Stairs_PlayerStairs.md)、[`Roof_TerraceAndRidge.md`](Roof_TerraceAndRidge.md)；逆向依据 [附录 D](RE_PlayerStairs.md)（楼梯）、[附录 F](RE_RoofRidgeGable.md)（脊长、双坡与山墙）。
-- **要动草 / 花** → [`Ground_Cover.md`](Ground_Cover.md)：Nanite 路、WPO 距离淡出、花的聚散、白花的颜色与三个配置脚本；默认值的调参记录在 [`Ground_Tuning.md`](Ground_Tuning.md)。
-- **要重构编排层** → 先读 [`Review_Structure.md`](Review_Structure.md) 顶部的后续变化，再按当前代码复核历史条目；房子与样条墙已统一的部分见 [`Plan_Wall.md`](Plan_Wall.md)。
-- **想翻某条已定结论** → 先查 [`Review_ReverseComparison.md`](Review_ReverseComparison.md) 的「被否条目」与「看似该抄其实不该抄」，别重复推翻。
-
-## 文档清单
-
-| 文件 | 内容 |
-| --- | --- |
-| [`Plan_House.md`](Plan_House.md) | 设计裁决主文档：D1–D14、阶段计划 P0–P9、风险、开放问题 |
-| [`Plan_Wall.md`](Plan_Wall.md) | 墙化重构计划（2026-09-22）：TG 墙模型证据（`InnerWalls` → `PublicWalls`、屋顶另挂）、`CSWall` 核心与 `ACSWallActor`、房子各模块的去向、六步计划与各步验证 |
-| [`Progress_ModuleComparison.md`](Progress_ModuleComparison.md) | 六卷合卷：完成进度（卷零）+ 模块对照（卷一～卷五） |
-| [`Review_ReverseComparison.md`](Review_ReverseComparison.md) | 两卷合卷：两轮多 agent 对比逆向评审的原始报告，含被否条目 |
-| [`Review_Structure.md`](Review_Structure.md) | 2026-09-06 整体结构审查：编排层复制、`ReevaluateSite` 隐式数据流与哈希缺口、矩形假设、两套墙体；模块交互 / 冗余代码（8–20）、GPU 基座与打包契约（21–25）、生命周期与持久化（26–30）；09-11 全文复核（新发现 31–38），09-18 补记子系统删除与接触记录之后的现状 |
-| [`Review_Structure_A_WallProfile.md`](Review_Structure_A_WallProfile.md) | 子代理报告 A（深挖 C）：洞曲线消费者对照、`CLIP_HLSL` 逐语句对照、矩形假设清单；结论已并入结构审查大问题 3、4 |
-| [`Review_Structure_B_GpuBase.md`](Review_Structure_B_GpuBase.md) | 子代理报告 B：GPU 基座与九条打包路、31 处阻塞点、容量 / 确定性契约；结论已并入第 21–25 条 |
-| [`Review_Structure_C_Lifecycle.md`](Review_Structure_C_Lifecycle.md) | 子代理报告 C（深挖 G）：状态分类、生命周期路径矩阵、钩子对称性矩阵（行号是 09-07 的）；结论已并入第 26–30 条并订正第 12 条 |
-| [`RE_PlayerStairs.md`](RE_PlayerStairs.md) | 附录 D：玩家绘制楼梯（§4.1）的数据模型、踏步算法与常量、支撑、穿墙洞、栏杆，门前踏步（§4.0），资产清单；`ACSStairsActor` 照它实现 |
-| [`RE_WindowToDoor.md`](RE_WindowToDoor.md) | 附录 E：`snap_balcony_door` 的判据与吸附、`DecoratorSubtype` 派生、门与窗的档位 / 洞 / 件、门铃 / 花环；`ACSWindowMarker` 门形态照它实现 |
-| [`RE_RoofRidgeGable.md`](RE_RoofRidgeGable.md) | 附录 F：`ridge_length_01` 与脊长抓手、`Roof::is_gable` 判据、山墙时屋面的改写（两种 `GableRoofStyle`）、山墙墙顶 / 砖层收口 / 角石 / 抹灰、新建默认值、常量表；本项目的落法与有意偏离 |
-| [`House_Window.md`](House_Window.md) | 窗户（D8）专卷：现状速查表 + 计划 D8 整章 + TG 侧对照 + 时间线 + 已作废结论 + 未完成事项 |
-| [`House_MaterialAudit.md`](House_MaterialAudit.md) | 房屋材质与模型修正（2026-09-12）：转角覆盖、支撑柱截面、墙面法线与贴图配对、屋顶尖饰、草材质 |
-| [`Roof_TerraceAndRidge.md`](Roof_TerraceAndRidge.md) | 屋顶：2026-10-02 脊长可调、脊长 = 房长时四坡变双坡 + 三角形山墙（阶梯 / 悬挑两种）；2026-09-29 屋面瓦资产按 TG 真值重做（用户确认的 TG 实拍 + `assemble_rectangular_roof` 逆向：瓦 45 × 64 × 10 cm、排距 / 列距 45、瓦长随机、水平屋脊平躺厚板）；2026-09-20 瓦片错排、高度框、低屋顶露台与垛口、屋脊收口、瓦片 VSM |
-| [`Stairs_PlayerStairs.md`](Stairs_PlayerStairs.md) | 玩家样条楼梯（2026-09-20）：栏杆与木梯、侧面拱墙、砖石材质、露台接合、宽度把手、样条实时重建 |
-| [`Ground_Shaper.md`](Ground_Shaper.md) | 地形塑形物（D9）：Houdini 原型 → UE 的逐节点对照与算法替换 |
-| [`Ground_Tuning.md`](Ground_Tuning.md) | 地面派生链（地被 / 石阶 / 石阶材质 / 岩壳）的默认值与调参记录，含 2026-09-22 草的近 / 远两档 |
-| [`Ground_Cover.md`](Ground_Cover.md) | 地被（2026-09-29）：草与花改走 Nanite（距离带在 GPU-Scene 写入时抖、花的影子留在 CSM 的经典副本）、WPO 在近 / 远交界前淡出只留法线风、花的聚散、白花改淡黄 |
-| [`Ground_Material.md`](Ground_Material.md) | 地面三层材质（草地 / 深色土 / 浅色土路，2026-09-12）：反编译混合公式、高度噪声露土斑块；`M_TinyGladeGround` |
-| [`RockShell_Pattern.md`](RockShell_Pattern.md) | TG 原件的历史通道契约与五条实测订正；当前运行时图案改见 `RockShell_Sparse.md` |
-| [`RockShell_EdgeBevel.md`](RockShell_EdgeBevel.md) | 岩壳假倒角：运行时壳 = v3（邻接进 UV，`M_TG_Texture` 静态开关 `RockShellBevel`）；直摆资产 = v2（顶点色，legacy） |
-| [`RockShell_Sparse.md`](RockShell_Sparse.md) | 稀疏岩壳（2026-09-30 用户定程序化、M = 16，P1 已落地）：程序化胞腔、按裙边环带激活、定长槽位池 + 作业表；TG 位移公式修正与盖裙陡沟的未解决项见「八」；P2 增量 / P3 分页待做 |
-| [`Tree_CanopyShading.md`](Tree_CanopyShading.md) | 树冠着色：叶卡片 VS 变形、紧凑 G-buffer、专用延迟光照、深度浮雕；2026-09-09 落地为 `M_TinyGladeCanopy`。几何侧在 `build_tree.py` / `Tree.hip` |
-| [`Vine_ObstacleTurning.md`](Vine_ObstacleTurning.md) | 藤蔓遇墙洞 / 墙角的转向（2026-09-12）：绝对倾角改为预算内转向；证据 `evidence/ivy-*-20260912.asm` |
-| [`Asset_MeshMaterialRepair.md`](Asset_MeshMaterialRepair.md) | 提取网格的材质槽修正（2026-09-12）：483 个静态网格逐一检查，重绑 21 个网格的 23 个槽 |
-
-合卷各卷的入口锚点：
-
-| 锚点 | 卷 |
-| --- | --- |
-| [`#vol-0`](Progress_ModuleComparison.md#vol-0) | 卷零 · 完成进度与循环协议 |
-| [`#vol-1`](Progress_ModuleComparison.md#vol-1) | 卷一 · 拉尺寸（D5）与接缝角柱（D7） |
-| [`#vol-2`](Progress_ModuleComparison.md#vol-2) | 卷二 · 装饰／藤蔓（D12/D13）；窗那半已迁到 [`House_Window.md`](House_Window.md) |
-| [`#vol-3`](Progress_ModuleComparison.md#vol-3) | 卷三 · 楼梯模块 |
-| [`#vol-4`](Progress_ModuleComparison.md#vol-4) | 卷四 · 渲染与光照（D14） |
-| [`#vol-5`](Progress_ModuleComparison.md#vol-5) | 卷五 · 砖构件：门框 / 转角 / 垛口 / 接缝 / 上沿 |
-| [`#round-1`](Review_ReverseComparison.md#round-1) | 逆向评审第一轮：门洞机制与改进清单 |
-| [`#round-2`](Review_ReverseComparison.md#round-2) | 逆向评审第二轮：未覆盖维度 |
-
-模块完成进度与证据来源（PDB 符号、反汇编用法、提取资产等）只在 [卷零](Progress_ModuleComparison.md#vol-0) 维护，这里不再复述。
-
-## 图索引
-
-| 图 | 说明 | 被谁引用 |
+| 编号 | 内容 | 状态 |
 | --- | --- | --- |
-| [`House_ChangeFlows.svg`](House_ChangeFlows.svg) | 地面变化 vs 房子移动各自改什么：一律只标脏、房子自己的 Tick 合批兑现；Colors / Heights 两支分别改门洞与落座 + 柱；接触记录拖动期冻结、松手提交、对端只标脏；楼梯按变更盒过滤。2026-09-18 按代码重画（旧版的 subsystem 分发、中立链接墙 actor、布尔重切都已不存在） | 计划 D3 |
-| [`House_DecorPlacementFlow.svg`](House_DecorPlacementFlow.svg) | 摆件／植被放置流程：场在 GPU、异步回读、diff 应用。⚠️ **是 D12「复杂度场」那一半的设计稿、尚未实施**（C2 裁决五：保留自有设计、暂不做）；已落地的锚点层（房子四家 + 地面裙边一家）不在图里，图顶横幅有说明 | 计划 D12 |
-| [`Review_Structure_ReevaluateDataflow.svg`](Review_Structure_ReevaluateDataflow.svg) | `ReevaluateSite` 的隐式数据流：12 步靠成员变量传中间结果，写 / 读 / 读写逐一标出，顺序约束只在注释里。09-18 按代码更新：新增「② 锚点重表达」列（09-11 版的 ②–⑪ 顺延为 ③–⑫）、接缝一步改为读写 `Contacts` 并由对端从外部写入、加冻结标志总线 | 结构审查 大问题 2 |
-| [`Review_Structure_ModuleInteraction.svg`](Review_Structure_ModuleInteraction.svg) | 模块交互图：房子 / 地面 / `UCSHouseLibrary` / 接触记录 / 标记 / 抓手 / 塑形物 / 玩家楼梯 / 编辑器模块 / 遗留藤蔓之间的同步调用、委托广播、世界扫描三种边，圈码对应审查小节，✔ 标出已修的条目；09-18 按代码更新（子系统已删，右上角列出 09-11 以来的结构变化） | 结构审查 深挖 D（8–19） |
-| [`Review_Structure_UndoChain.svg`](Review_Structure_UndoChain.svg) | 撤销链路：一次细节面板改 `FootprintSize` 的记录期、`FTransaction::Apply` 四步（`PreEditUndo` → 全部 `Restore` → 组件优先排序 → 逐个 `PostEditUndo`）、插件钩子的扇出（同一次 Ctrl+Z 三次进 `ReevaluateSite`；09-07 时是四次，09-10 起标记那次只置脏），底栏是事务看不见的状态（09-18 补接触记录与 `HouseId` 查重）；09-18 按代码更新行号 | 结构审查 深挖 G（27） |
-| [`Ground_Stairs_Logic.svg`](Ground_Stairs_Logic.svg) | 石阶的 GPU 逻辑：marching squares、100% GPU 决策、零回读；单格早退是四道（09-06 加了矮包与台顶两道门控），S3 = 删旧路。09-18 按代码核对 | 合卷卷零「石阶 S1」 |
-| [`House_Door_Logic.svg`](House_Door_Logic.svg) | 门洞的当前逻辑：闭环求解、弦长即门宽、转角配成墩；09-18 按斜接折线重画 ③（采样环 = 外皮折线，600×400 时周长 2000、80 个采样点、步长 25），补窗变门走同一张洞表；末栏「已修 / 仍开着」逐条对过代码，示例数字是离线复现 | 计划 D6 |
-| [`RockShell_EdgeBevel_Logic.svg`](RockShell_EdgeBevel_Logic.svg) | 缺口法线的生成，两条链路并排：左 **v3**（运行时壳，现役：每趟披挂重写 UV1..UV6 → `M_TG_Texture` 静态开关 `RockShellBevel`）、右 **v2**（直摆资产，legacy：顶点色 → `M_TinyGladeRockShell`，09-11 已删、重跑脚本即重建）→ 折痕截面按 v3 默认档画；09-18 按代码核对 | `RockShell_EdgeBevel.md` |
-| [`RockShell_EdgeBevel_TGNormals.svg`](RockShell_EdgeBevel_TGNormals.svg) | TG 原版法线流转：逐三角 SSBO 字段，CS 每帧重算写回、PS 按 id 查自己与邻面；末栏「本项目 UE 版」09-18 改为 v3 的自身 + 三邻面法线（UV3..UV6） | `RockShell_EdgeBevel.md` |
-| [`Tree_CanopyShading_Pipeline.svg`](Tree_CanopyShading_Pipeline.svg) | 树冠着色链路：资产层 → VS 八段 → PS 四段 → G-buffer/深度 → 专用延迟光照；橙块与橙线是贯穿三处的深度浮雕 | `Tree_CanopyShading.md` |
-| [`Tree_CanopyShading_DepthRelief.svg`](Tree_CanopyShading_DepthRelief.svg) | 深度浮雕的入门解释：平卡片相交是直线 → 按厚度图谎报深度 → 交线沿叶簇轮廓弯曲；末栏是「只有深度是假的」这条代价 | `Tree_CanopyShading.md` |
-| [`RockShell_Pattern.preview.png`](RockShell_Pattern.preview.png) | 岩壳原件碎裂图案（TG `rocky_terrain_shell.glb`，609 胞腔） | `RockShell_Pattern.md` |
-| [`img/RockShell_Sparse_PatternCompare.png`](img/RockShell_Sparse_PatternCompare.png) | 同一 24 m 窗口、同一比例尺：左 TG 原件 ×0.35（旧做法），右 程序化胞腔默认档（抖动 1.0、扭曲 A=0.5 L=3、M=16） | `RockShell_Sparse.md` |
-| [`img/RockShell_Sparse_ExposureBA.png`](img/RockShell_Sparse_ExposureBA.png) | 露出前后对照（同机位近景）：左 竖向 × PatternScale、右 竖向世界 cm；上 关卡胞腔 361 cm、下 默认 193.6 cm | `RockShell_Sparse.md` |
-| [`img/RockShell_Sparse_GapEngine.png`](img/RockShell_Sparse_GapEngine.png) | 引擎出图（2026-09-30 缝隙修正后）：`L_TerrainOpsDemo` 土台北面，左中景、右近景；`Scripts/TinyGladeShotRockShellGaps.py` 产出 | `RockShell_Sparse.md` |
-| [`img/RockShell_SkirtFormula_Before.png`](img/RockShell_SkirtFormula_Before.png) / [`After`](img/RockShell_SkirtFormula_After.png) | `L_HouseGroundDemo` 同机位公式调整前后：胀缩与浮高共用随机数，保留 TG 位移向量长度衰减；深沟仍可见 | `RockShell_Sparse.md`「八」 |
-| [`img/TG_continuous_arches.png`](img/TG_continuous_arches.png) | 连续拱之间没有「墙」这个表面的实拍裁决 | 计划 D6、`CSHouseProfile.h` |
-| `img/tiny-glade-ref-*.jpg` | 五张 TG 实拍参考：拱间墩／角柱／垛口／双拱墩／深度融合无缝 | 计划 D6/D7 |
-| [`img/tiny-glade-ref-overhang-beam-post.png`](img/tiny-glade-ref-overhang-beam-post.png) | 上房悬挑实拍：悬挑底下是斜撑与落地木柱，竖缝处出砖柱 ⇒ **接缝是「接触」的派生之一**。⚠️ 09-17 照反汇编（`construct_rect_bottom_layer`）给上房加的一圈承托梁被用户判「TG 中没有这个结构」已退回；横缝至今只判定、不出产物 | 计划 D7「接触基类与派生」 |
-| [`img/house-bottom-face-20260917-on.png`](img/house-bottom-face-20260917-on.png) | 房体底面启用后的最新专项结果：悬挑下方为连续灰泥底面 | 计划 D4「房体底面」 |
-| `img/tiny-glade-ref-{ground-three-layers,corner-quoin,roof-tiles}.png` | 09-12 那轮的三张 TG 实拍：地面三层 / 转角角石 / 屋面瓦 | `Ground_Material.md`、合卷 |
-| [`img/tiny-glade-ref-roof-top-20260929.png`](img/tiny-glade-ref-roof-top-20260929.png) | 用户 09-29 确认的「正确的 TG 屋顶」俯视：四坡、大块木瓦错缝叠铺、瓦厚与楔形缝、斜脊两坡瓦端相接、短正脊上厚扁脊瓦 ⇒ 当时工程用的瓦资产是按旧密度压扁的薄片 | `Roof_TerraceAndRidge.md`「屋面瓦资产」 |
-| [`屋顶俯视`](img/roof-reference-20260930-top.png)、[`原关卡近景`](img/roof-reference-20260930-demo.png) | 09-30 第二轮修改并重载后的窄斜脊、逐瓦裁剪与 Grey 配色 | `Roof_TerraceAndRidge.md` |
-| `img/house-audit-20260912-support-after.png`、`img/quoin-reference-20260912-after.png`、`img/mesh-materials-{after,extended}.jpg` | 支撑柱、包角石及材质样本的最终专项结果 | `House_MaterialAudit.md`、合卷、`Asset_MeshMaterialRepair.md` |
-| [`脊长六档`](img/roof-ridge-20261002-sheet.png)、[`端墙正视`](img/roof-ridge-20261002-gable-front.png)、[`俯视`](img/roof-ridge-20261002-top.png)、[`脊端箭头`](img/roof-ridge-20261002-handles.png) | 10-02 脊长可调：同机位从等坡度四坡到双坡 + 山墙、两种山墙样式、换脊向；`Scripts/TinyGladeRoofRidgeQA.py` 的出图拼成 | `Roof_TerraceAndRidge.md`「脊长可调与双坡山墙」 |
-| [`img/tiny-glade-ref-door-in-arch.png`](img/tiny-glade-ref-door-in-arch.png) | 门在拱里的实拍：轮廓严丝合缝贴着拱圈石内缘 ⇒ **门是比洞更大的矩形，被墙切出剪影**，不是拱形网格 | 卷零「D6 续」③ |
-| [`img/tiny-glade-ref-corner-arch-passage.png`](img/tiny-glade-ref-corner-arch-passage.png) | 转角实拍：**两道拱共用一根角柱，没有木门** | 卷零「D6 续」④ |
-| [`img/tiny-glade-ref-freehand-wall-20260922.jpg`](img/tiny-glade-ref-freehand-wall-20260922.jpg) | TG 样条墙参考；最新结果见 [墙文档](Plan_Wall.md)，L 形与 S 形统一引用 `../Result/` 中的图片 | 墙化计划 §二、§八 |
-| [`img/tiny-glade-ref-edit-mode-handles.png`](img/tiny-glade-ref-edit-mode-handles.png) | 编辑态标识实拍（09-22 用户贴）：虚线包围盒、每面墙一只平箭头、右侧竖线串两个六边形钮（高度）、顶上屋顶箭头、底部平移四向箭头与转角旋转弧箭头 | 计划 D5「标识 = TG 原版」 |
-| [`img/tiny-glade-ref-flower-clusters-20260929.png`](img/tiny-glade-ref-flower-clusters-20260929.png) | TG 的花（09-29 用户贴）：低矮的花一片一片地密、片间零星几朵，风信子三五株一丛 | `Ground_Cover.md`「花的聚散」 |
-| `img/cover-nanite-20260929-{usercam,top,wpo-depth-moved}.png` | 地被改走 Nanite 之后的离屏验收：同机位花色、俯视看聚散、两张深度对比看 WPO 在交界外停下 | `Ground_Cover.md`「验证」 |
+| D1 | 地面 `ACSGroundActor` | 已落地 |
+| D2 | 顶点色笔刷（3D 球，脚本落笔要自己贴地） | 已落地 |
+| D3 | 通知：全量直推，不用 CSSceneDirty3D | 已落地 |
+| D4 | 房屋：落座（footprint 全域取 max、升降对称）、屋面四坡 + 瓦、露台、底面 `bBottomFace` | 已落地 |
+| D5 | 拉尺寸：实体抓手 actor + 标准 gizmo，不做自定义 EdMode / HitProxy | 已落地 |
+| D6 | 门洞：道路驱动，拱宽 = 路在墙上截出的弦长，过宽切成拱廊；离地越高门越窄直至消失 | 已落地 |
+| D7 | 接缝：两房 footprint 相交才生；共享接触记录、一条缝只砌一次、柱逐接触出不跨接触合并 | 已落地（横缝只判定不出产物） |
+| D8 | 特征标记（窗）：自动 attach、无宿主自毁；窗贴墙脚变门；不做转角窗 | 已落地 |
+| D9 | 承重柱 + 地形塑形物（mask + SDF + 圆滑，台顶 = actor 高度） | 已落地 |
+| D10 | `UCSHouseSubsystem` | 2026-09-16 删除（名单 = `TActorRange`，找宿主 / 放窗在 `UCSHouseLibrary`） |
+| D11 | 样条块排布 `SolveBlockLayout` | 已落地，石阶与门框复用 |
+| D12 | 摆件：锚点层 | 已落地；复杂度场那一半有意不做（裁决五） |
+| D13 | 藤蔓：房面 target + 地面 source，GPU 管子 + 生长动画 | 第一档落地 |
+| D14 | 渲染与光照：VSM 关、观感一轮、代理不许有真洞 | 已落地 |
 
-TG 原件预览 `RockShell_Pattern.preview.png` 是 `Scripts/VerifyRockShellGlb.py` 的输出；当前图案对比 `img/RockShell_Sparse_PatternCompare.png` 是 `Scripts/PrototypeRockShellSparse.py` 的输出。后备脚本生成的旧方案预览不再收录到图索引。
+其它编号：裁决一 删旧石阶路、门框改用块排布；裁决二 两房交汇只产生接缝砖，其余完全独立；裁决三 避免一切真几何洞，一律在材质 / 渲染层挖；裁决五 D12 保留自有场；裁决六 `M_TG_Texture` 改 DefaultLit；裁决七 塑形物二次抬升留 2% 溢出（09-29 起台顶 = actor 高度，已推翻）；C1 窗户谓词降成一维 S 区间。
 
-## 相关但不在本目录
+## 用户裁决（别再推翻）
 
-| 位置 | 内容 |
-| --- | --- |
-| `Plugins/PCGPlugins/Scripts/TinyGlade*.py` | 演示搭建 / 出图 / 回归脚本（回归入口 `TinyGladeDemoRegression.py`） |
-| `Plugins/PCGPlugins/Source/ComputeShaderGenerator/` | `CSHouse*` / `CSGround*` / `CSStairs*` / `CSWall*` 的类注释；逐字段口径以源码注释为准，MD 不复述 |
-| `/PCGPlugins/HouseTest/` | 演示关卡：`L_HouseGroundDemo`、`L_TerrainOpsDemo`，以及屋顶 / 楼梯各轮的专用验证关卡 |
-| [`../index.md`](../index.md) | PCGPlugins 全部文档的索引 |
+- 拉尺寸的高度控件仍是四条框，不按 TG 改成竖箭头；推墙 / 楼梯用 TG 箭头（09-22）。
+- 承托梁（照 `construct_rect_bottom_layer` 加的）TG 里没有这个结构，已退回，别再加（09-17）。
+- 屋顶瓦不要随机起伏、不要檐口起翘，只留瓦端抬高与水平抖动（09-15）；瓦按 TG 真值：45 × 64 × 10 cm、排距 / 列距 45（09-29）。
+- 脊长可调，脊长 = 房长时四坡变双坡 + 三角形山墙（阶梯 / 悬挑两种）（10-02）。
+- 折线 footprint 不做凹形，使用时取凸包、不回写；锥子数 = 凸包边数（09-14）。
+- 房屋更新由房子自己 Tick 兑现，不要 subsystem（09-11 / 09-16）。
+- 附属物用资产自带材质（覆盖属性为空 = 资产材质）（09-15）。
+- 窗不出框砖，门照旧出（09-06）；永久放弃转角窗（09-05）。
+- 岩壳用程序化胞腔、M = 16；竖向厚度 / 基准偏移 / 起伏用世界厘米，不随胞腔缩（09-30）。
+- 草和花不投影（花走 CSM 的经典副本）；VSM 关掉。
+- 地被、石阶散布全在 GPU 上；摆件与藤蔓只在编辑提交时重生成，拖拽期间完全不动。
 
-## 目录里的非文档文件
+## 没做 / 待定
 
-```text
-Docs/TinyGlade/
-├─ *.svg                                # 流程／算法图，逐张见「图索引」
-├─ RockShell_Pattern.preview.png        # TG 原件参考图案
-├─ TinyGlade.hip / Tree.hip             # Houdini 原型：地形塑形物 / 树；backup/ 是 TinyGlade.hip 的自动备份
-├─ build_tree.py / measure_cards.py     # 在 Houdini 里生成 TG 式树、按资产口径量叶卡朝向
-├─ lextab.py / yacctab.py               # pycparser（PLY）自动生成的解析表缓存
-├─ geo/                                 # 壳与树的源数据：rocky_terrain.json / *.glb / *.FBX；bevel/ 下为倒角烘焙件
-├─ out/                                 # build_tree.py 的输出：树与树冠卡片的 .obj / .bgeo.sc、渲染图
-├─ evidence/                            # 反汇编 / 着色器摘录等证据（文件名带日期）
-└─ img/                                 # 实拍参考 + 出图对照
-```
+- 地面不分块：单 actor 单网格；道路语义固定在顶点色 R，多种地表会争通道。分块的做法（原 `TiledMeshDirty_Plan.md` 1.3，2026-11-18 并入这里）：镜像仍是一整张，网格按格切进一个 `UCSTiledMeshSet`，`OnGroundChanged` 带的脏盒按格标脏、只重写碰到的格；用户 11-12 定激活带冗余，脏盒先外扩一圈（笔刷半径 + 法线 / 平滑要看的邻域）再按格标脏，格边顶点的法线从整张镜像取邻格高度算，两边算出同一个值、不出光照接缝。镜像的序列化（257² 的增量基准）保持一整张不动。改动最大，放最后。
+- 冻结（`ACSGpuMeshActor` 的 `bBakeNanite`，Tiny Glade 默认关；11-13 房体、柱、样条墙已接上，测试 `TiledMesh.TinyGladeFreeze`）：没在编辑器里看过冻结后的房子画面（房体靠 UV1 裁剪场挖洞，Masked，Nanite 下更贵）；藤蔓管、楼梯、样条块不参与冻结；冻结后第一次改动要同步给 GPU 网格重新分配显存（几毫秒），没改成异步。
+- D7 横缝只判定、不出产物；角柱截面与叠块随机度按目视调。
+- D12 复杂度场；D13 花、三季、上屋顶、wall_jump。
+- 玩家楼梯：挂墙托架、穿墙洞、分叉图。
+- 岩壳稀疏化 P2 增量、P3 分页；`L_TerrainOpsDemo` 的 `RockShellChipAmount` 35 cm 覆盖值要不要清掉待定；关卡仍挂 `MI_rocky_terrain`，运行时假倒角组合没看过。
+- `House_Pillar` 两个旧排距覆盖值待 Reset；鸟窝发白未查完。
+- 运行时（PIE）交互外壳；侵入过深时整对不生还是合并成一栋。
+
+## 本目录的非文档文件
+
+`img/`（TG 实拍参考与出图对照）、`*.svg`（流程图，已无正文引用，留作参考）、`evidence/`（反汇编与着色器摘录）、`geo/`（TG 原始几何，不入库）、`TinyGlade.hip` / `Tree.hip` 与 `build_tree.py` / `measure_cards.py`（Houdini 原型）、`RockShell_Pattern.preview.png`（`Scripts/VerifyRockShellGlb.py` 的输出）。
+
+## 回归
+
+C++ 测试 `PCGPlugins.ComputeShaderGenerator.House*` / `Ground*` / `Wall*` 与 `PCGPlugins.TinyGladeHouse.*`；演示关卡无头回归 `Scripts/TinyGladeDemoRegression.py`（必须真 RHI）。已知长期失败：`TinyGladeHouse.Vine.StrandMatchesRecords`、`Vine.TubePath`（用户说不必关注）。

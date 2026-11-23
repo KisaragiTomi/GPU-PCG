@@ -1,6 +1,6 @@
 """Port TG bush_body / bush_flowers to lit UE foliage, with zero emissive.
 
-Run in the current editor. See Docs/TinyGlade/Bush_Material.md for the source
+Run in the current editor. See Docs/TinyGlade/index.md for the source
 contracts and UE adaptations. Only dedicated bush materials and the flower
 mesh's default material slot are saved; no level or shared material is saved.
 Existing generated nodes are updated by their description, without deleting

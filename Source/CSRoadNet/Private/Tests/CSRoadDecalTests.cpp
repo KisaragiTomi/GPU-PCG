@@ -116,6 +116,16 @@ double CSRoadDecalTests_ShadeError(const float* D, double T, double Across, cons
 
 // A golden vertex's position in UE centimetres, the network at the origin.
 FVector CSRoadDecalTests_Golden(const float* G) { return FVector(G[0], -G[2], G[1]) * 100.0; }
+
+// An item's instances as the GPU wrote them (RunDecalInstancesBlocking, read back): per piece its transform (the unit box at the
+// instance's origin, scaled to its size) and Floats of data.
+struct FCSRoadDecalTests_Instances
+{
+	bool bFitted = false;
+	int32 Floats = DecalData::Count;
+	TArray<FTransform> Transforms;
+	TArray<float> Data;
+};
 }
 
 // The decals as the network actor draws them, instances of unit meshes laid along each item's
@@ -123,7 +133,9 @@ FVector CSRoadDecalTests_Golden(const float* G) { return FVector(G[0], -G[2], G[
 // a Godot shim) over its projection surfaces. The decal items are built from the golden geometry:
 // the synthetic scenarios have lanes whose length is an exact multiple of a strip row, so the GPU
 // geometry's last-ulp differences would flip row counts; the GPU builds the road surface the decals
-// land on. Compared per block (a road's Add, a connector's AddConnection) and decal surface. A
+// land on, fits them and writes their instances, which are read back (CityEditGpu B3: the GPU's,
+// RunDecalInstancesBlocking; the heights they were made from are those of RunDecalFitBlocking, bit for
+// bit). Compared per block (a road's Add, a connector's AddConnection) and decal surface. A
 // strip's vertices are where its instances put their points (position, UV, UV1, colour). A
 // junction connector's grid is RoadLab's projected grid point for point: in plan, on the surface
 // where RoadLab put it, and a triangle drawn where RoadLab keeps one. A crosswalk's grid points that
@@ -180,6 +192,7 @@ bool FCSRoadDecalsScenariosTest::RunTest(const FString& Parameters)
 	int32 Unboxed = 0;
 	int32 OffMismatches = 0;
 	int32 FallbackMismatches = 0;
+	int32 InstanceHeightMismatches = 0;
 	int32 Logged = 0;
 	FGpuDecalStats Stats;
 	for (const FString& Id : Ids)
@@ -220,23 +233,30 @@ bool FCSRoadDecalsScenariosTest::RunTest(const FString& Parameters)
 			else if (FallbackHeights.Num() != Heights.Num() || FMemory::Memcmp(FallbackHeights.GetData(), Heights.GetData(), Heights.Num() * sizeof(float)) != 0) FallbackMismatches++;
 		}
 
-		// Each item's instances, as the actor builds them: the item alone makes one batch.
-		TArray<FDecalInstances> ItemInstances;
+		// Each item's instances, as the GPU writes them for the actor (read back), and the heights they were made from: the fit's.
+		TArray<FDecalItemInstances> Written;
+		TArray<float> WrittenHeights;
+		if (!RunDecalInstancesBlocking(Geometry, Mesh, Decals, FTransform::Identity, Written, Error, &WrittenHeights))
+		{
+			AddError(FString::Printf(TEXT("%s: instances: %s"), *Id, *Error));
+			continue;
+		}
+		if (WrittenHeights.Num() != Heights.Num() || FMemory::Memcmp(WrittenHeights.GetData(), Heights.GetData(), Heights.Num() * sizeof(float)) != 0) InstanceHeightMismatches++;
+		TArray<FCSRoadDecalTests_Instances> ItemInstances;
 		ItemInstances.SetNum(Decals.Items.Num());
 		for (int32 ItemIndex = 0; ItemIndex < Decals.Items.Num(); ItemIndex++)
 		{
 			const FGpuDecalItem& Item = Decals.Items[ItemIndex];
-			FGpuDecalInput One;
-			One.Items = { Item };
-			One.MaterialSlots = Decals.MaterialSlots;
-			TArray<FDecalInstances> Batches;
-			BuildDecalInstances(One, FTransform::Identity, Batches, &Heights);
-			if (!TestEqual(Id + TEXT(": one batch per item"), Batches.Num(), 1)) continue;
-			ItemInstances[ItemIndex] = MoveTemp(Batches[0]);
-			const FDecalInstances& Batch = ItemInstances[ItemIndex];
+			const FDecalItemInstances& Gpu = Written[ItemIndex];
+			FCSRoadDecalTests_Instances& Batch = ItemInstances[ItemIndex];
+			Batch.bFitted = Gpu.Columns > 0;
+			Batch.Floats = Gpu.Floats;
+			for (int32 Piece = 0; Piece < Gpu.Origins.Num(); Piece++) Batch.Transforms.Add(FTransform(FQuat::Identity, Gpu.Origins[Piece], Gpu.Sizes[Piece]));
+			Batch.Data = Gpu.Data;
 			Instances += Batch.Transforms.Num();
 			TestEqual(Id + TEXT(": fitted or not"), Batch.bFitted, EDecalKind(Item.Kind) != EDecalKind::Strip);
 			TestEqual(Id + TEXT(": instances per item"), Batch.Transforms.Num(), FMath::DivideAndRoundUp(int32(FMath::Max(Item.Rows, 1u)), DecalStripRows));
+			TestEqual(Id + TEXT(": floats per instance"), Batch.Data.Num(), Batch.Transforms.Num() * Batch.Floats);
 		}
 
 		// Golden surfaces by name: where their vertices and indices sit in the bin.
@@ -318,7 +338,7 @@ bool FCSRoadDecalsScenariosTest::RunTest(const FString& Parameters)
 				// Each fitted instance's points: in its box, and on the surface DecalFitCS found (to the
 				// millimetre at its own points, within DecalFitTolerance between them); then Compare
 				// with RoadLab at every grid point, its surface point there and T along the curve.
-				auto ForFitted = [&](const FGpuDecalItem& Item, const FDecalInstances& Batch, TFunctionRef<void(const float* D, int32 GridRow, int32 Column, bool bOn, const FVector& Surface, double T)> Compare)
+				auto ForFitted = [&](const FGpuDecalItem& Item, const FCSRoadDecalTests_Instances& Batch, TFunctionRef<void(const float* D, int32 GridRow, int32 Column, bool bOn, const FVector& Surface, double T)> Compare)
 				{
 					for (int32 Piece = 0; Piece < Batch.Transforms.Num(); Piece++)
 					{
@@ -360,7 +380,7 @@ bool FCSRoadDecalsScenariosTest::RunTest(const FString& Parameters)
 				for (int32 ItemIndex : GridItems)
 				{
 					const FGpuDecalItem& Item = Decals.Items[ItemIndex];
-					const FDecalInstances& Batch = ItemInstances[ItemIndex];
+					const FCSRoadDecalTests_Instances& Batch = ItemInstances[ItemIndex];
 					const int32 Pieces = Batch.Transforms.Num();
 					if (Pieces > 0 && EDecalKind(Item.Kind) == EDecalKind::Strip)
 					{
@@ -509,6 +529,7 @@ bool FCSRoadDecalsScenariosTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("landed where DecalFitCS found a surface"), OffMismatches, 0);
 	TestEqual(TEXT("every point inside its instance's box"), Unboxed, 0);
 	TestEqual(TEXT("the same heights through the fallback lists"), FallbackMismatches, 0);
+	TestEqual(TEXT("scenarios whose instances were made from heights other than RunDecalFitBlocking's"), InstanceHeightMismatches, 0);
 	return true;
 }
 

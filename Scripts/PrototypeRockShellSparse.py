@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""稀疏岩壳（Docs/TinyGlade/RockShell_Sparse.md）的离线原型与证据脚本。
+"""稀疏岩壳（Docs/TinyGlade/index.md）的离线原型与证据脚本。
 
 程序化胞腔 = 世界锚定抖动网格的 Voronoi 胞腔（可选低频坐标扭曲 / 功率权重），逐胞腔在
 (2R+1)^2 邻域里做半平面裁剪 —— GPU 版照这里的求值顺序写。本脚本量四件事：
@@ -32,7 +32,7 @@ PLUGIN_ROOT = os.path.dirname(HERE)
 DEFAULT_COMPARE_RELPATH = os.path.join("Docs", "TinyGlade", "img", "RockShell_Sparse_PatternCompare.png")
 
 TG_NATIVE_SPACING_CM = 13650.0 / math.sqrt(609.0)   # 原件 tile 跨度 / √胞腔数 = 553.1 cm
-TG_LIP_CM = 19.5                                    # 原件底圈相对盖边界的外移（RockShell_Pattern.md §3）
+TG_LIP_CM = 19.5                                    # 原件底圈相对盖边界的外移（Docs/TinyGlade/index.md）
 BYTES_PER_VERTEX = 12 + 8 + 7 * 8 + 4 + 4           # Position + TangentBasis + 7 组 UV + Color + Index
 BYTES_PER_TRI = 3 * BYTES_PER_VERTEX + 4            # + 逐三角材质 id
 M32 = 0xFFFFFFFF

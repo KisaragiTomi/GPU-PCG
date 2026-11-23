@@ -5,7 +5,7 @@ spline lined with buildings put together on the GPU from a facade kit.
   UnrealEditor-Cmd.exe <project> -ExecutePythonScript=<this file> -unattended -nosplash -RenderOffscreen
 
 - Four streets on their own (no road network), 120 m along +X, 12 m wide, buildings on both sides, one per Night City
-  fabric (NightCity_BuildingKit.md section 2), 150 m apart along +Y: A low-rise scatter, B mid-rise mixed, C mid-rise
+  fabric (measured by NightCity/nc_fabric.py), 150 m apart along +Y: A low-rise scatter, B mid-rise mixed, C mid-rise
   street wall, D high-rise core; all from the plugin's simplified Night City concrete kit (MakeNCSimpleModules.py).
 - E: a curved street wall, buildings on its right only, its middle point scaled up (Z 2.5): taller there.
 - F: a road network with one main road (Medium Road, 200 m) at y = -200 m and a street hung under it, lining it from

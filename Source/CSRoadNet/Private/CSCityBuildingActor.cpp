@@ -2,6 +2,8 @@
 
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
+#include "CSCityFieldActor.h"
+#include "CSCityGround.h"
 #include "CSCityLayout.h"
 #include "CSCityStreetActor.h"
 #include "CSGpuInstancedMeshComponent.h"
@@ -85,15 +87,38 @@ void ACSCityBuildingActor::Rebuild()
 	NotifyNetwork();
 }
 
+uint64 ACSCityBuildingActor::GroundKey(bool& bOutBuildable) const
+{
+	const TArray<FVector2D> Hull = Footprint();
+	double Top = 0.0;
+	const CSCity::ELotSite Site = CSCity::FootprintSite(Hull, CSCity::GroundLotObstacles(GetWorld()), Top);
+	bOutBuildable = Site != CSCity::ELotSite::None;
+	const ACSCityFieldActor* Field = ACSCityFieldActor::Find(GetWorld());
+	const uint64 Values[] = { uint64(Site), Field && Hull.Num() >= 3 ? Field->HashBox(FBox2D(Hull).ExpandBy(ACSCityFieldActor::CellCm), ECSCityFieldLayers::Facade) : uint64(0) };
+	return FXxHash64::HashBuffer(Values, sizeof(Values)).Hash;
+}
+
 void ACSCityBuildingActor::WriteModules()
 {
 	if (!Outline || IsTemplate() || !GetWorld()) return;
+	// Never over a path or across a terrace's side, as every building on the ground (CSCityGround.h): not built there. Where it stands
+	// stays the user's: on a terrace too, at the actor's height.
+	bool bBuildable = true;
+	WrittenGroundKey = GroundKey(bBuildable);
+	Status = bBuildable ? FString() : FString(TEXT("Not built: over a path, or across a terrace's side"));
 	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
-	if (!Used)
+	if (!Used || !bBuildable)
 	{
 		CSCity::ReleaseFacade(Facade, FacadeGpu);
 		return;
 	}
+	// The kit's tables (CityEditGpu A5): while a mesh its attachments need is on its way, what it last wrote stays, and it writes once they
+	// are in.
+	const TSharedPtr<const CSCity::FFacadeKitTables> Tables = CSCity::FindKitTables(*Used, this, [Self = TWeakObjectPtr<ACSCityBuildingActor>(this)]()
+	{
+		if (ACSCityBuildingActor* Waiting = Self.Get()) Waiting->WriteModules();
+	});
+	if (!Tables) return;
 	CSCity::FFacadeBuilding Building;
 	Building.Block = CSCity::HullBlock(Footprint(), GetActorLocation().Z, double(Height) * 100.0);
 	// Its windows drawn from its actor name, the same in every session.
@@ -120,14 +145,24 @@ void ACSCityBuildingActor::WriteModules()
 		const FVector2D Along(Block.Front.Y, -Block.Front.X);
 		Building.DoorAt = Block.Width > 0.0 ? FMath::Clamp((FVector2D(Door - Block.Base).Dot(Along) + 0.5 * Block.Width) / Block.Width, 0.0, 1.0) : 0.5;
 	}
-	CSCity::WriteFacade(*this, Outline, TEXT("Facade"), Building.Block.Base, *Used, MakeArrayView(&Building, 1), [Self = TWeakObjectPtr<ACSCityBuildingActor>(this)]() { return Self.IsValid() ? &Self->Facade : nullptr; }, FacadeGpu, /*bFollowParent*/ true);
+	const TSharedRef<const CSCity::FFacadeKitTables> Banks[] = { Tables.ToSharedRef() };
+	CSCity::WriteFacade(*this, Outline, TEXT("Facade"), Building.Block.Base, MakeArrayView(Banks), MakeArrayView(&Building, 1), [Self = TWeakObjectPtr<ACSCityBuildingActor>(this)]() { return Self.IsValid() ? &Self->Facade : nullptr; },
+		FacadeGpu, /*bFollowParent*/ true);
+}
+
+void ACSCityBuildingActor::FieldChanged(const FBox2D& Box)
+{
+	if (!Outline || IsTemplate() || !GetWorld()) return;
+	const TArray<FVector2D> Hull = Footprint();
+	if (Hull.Num() < 3 || !FBox2D(Hull).Intersect(Box)) return;
+	bool bBuildable = true;
+	if (GroundKey(bBuildable) != WrittenGroundKey) WriteModules();
 }
 
 void ACSCityBuildingActor::NotifyNetwork() const
 {
-	if (ACSRoadNetworkActor* Network = ACSRoadNetworkActor::NetworkOf(this)) Network->RequestRebuild();
-	// With no network the streets make way themselves.
-	else ACSCityStreetActor::RelayoutStreets(GetLevel());
+	// Its network builds again; with no network the streets make way themselves.
+	ACSCityStreetActor::LayoutAfter(*this);
 }
 
 void ACSCityBuildingActor::OnConstruction(const FTransform& Transform)

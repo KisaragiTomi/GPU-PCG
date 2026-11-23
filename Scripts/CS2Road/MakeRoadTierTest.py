@@ -6,7 +6,7 @@
 
 A grid of small roads (tier Alley: alleys east-west, small roads north-south) about 500 x 240 m on flat ground,
 and over it the main roads below, each somewhere of its own. Dragging one of them shows the small roads under it cut
-and joining it, and the houses along them going and coming back. Docs/CS2RoadsGpu.md, "小路与大路测试关卡", says what
+and joining it, and the houses along them going and coming back. CSRoadNet.h, "小路与大路测试关卡", says what
 to look for:
 
 - A Crossing: straight across four alleys, in the middle of the blocks: a crossing each;

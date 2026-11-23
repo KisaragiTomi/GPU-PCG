@@ -54,7 +54,7 @@ float CSGSF_PoolFetch(uint FloatIndex)
 // 这种不报错的形式冒出来。
 //
 // 参数照 Tiny Glade 的 FBM 实测（gain 0.55 / lacunarity 1.9 / 每层旋转 [0.8,-0.6;0.6,0.8]
-// ≈ 36.87°，见 Docs/TinyGlade/Ground_Shaper.md「对照 Tiny Glade」⑥）。逐层旋转不是装饰：
+// ≈ 36.87°，见 Docs/TinyGlade/index.md「对照 Tiny Glade」⑥）。逐层旋转不是装饰：
 // 不转的话各层的整数格点会对齐，出一片沿轴向的条纹。
 // -----------------------------------------------------------------------------
 

@@ -8,6 +8,7 @@
 #include "Engine/World.h"        // UWorld::bPostTickComponentUpdate
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialRenderProxy.h"
+#include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform: AttributesShapeShadows before the component has a scene
 #include "SceneInterface.h"
 
 // -----------------------------------------------------------------------------
@@ -16,12 +17,11 @@
 
 FCSMeshRenderSceneProxy::FCSMeshRenderSceneProxy(UCSMeshRenderComponent* Component, const FCSMeshResidentRef& InResident,
 	const TArray<TObjectPtr<UMaterialInterface>>& InBatchMaterials)
-	: FCSGpuMeshSceneProxy(Component, Component->MeshMaterial, "FCSMeshRenderSceneProxy")
+	: FCSGpuMeshSceneProxy(Component, Component->MeshMaterial, "FCSMeshRenderSceneProxy", InResident)
 {
-	// Holding the shared reference (not a raw pointer) is what makes both teardown orders
-	// safe: the component can be destroyed first, or the mesh object can be collected first.
-	SetExternalStreams(InResident);
-
+	// The base holds the resident set as a shared reference (not a raw pointer), which is what makes
+	// both teardown orders safe: the component can be destroyed first, or the mesh object collected first.
+	//
 	// The TObjectPtr side of the fence ends here: the render thread only ever sees the raw
 	// pointers below. A null slot would become a null GetRenderProxy() mid-frame, so it takes the
 	// same default the base falls back to rather than costing a batch.
@@ -46,7 +46,7 @@ SIZE_T FCSMeshRenderSceneProxy::GetTypeHash() const
 void FCSMeshRenderSceneProxy::GetDynamicMeshElements(const TArray<const FSceneView*>& Views,
 	const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
 {
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr || !VertexFactory) return;
+	if (!DrawDesc.bValid || !VertexFactory) return;
 
 	// A proxy with no batches would draw nothing while looking perfectly healthy, and an
 	// invisible mesh is the symptom nobody traces back to a list; the base's single batch is the
@@ -67,8 +67,8 @@ void FCSMeshRenderSceneProxy::GetDynamicMeshElements(const TArray<const FSceneVi
 		const bool bHaveShadowArgs = GetShadowDrawArgs(BatchIndex, ShadowArgs);
 
 		SubmitGpuBufferDraw(*this, Views, VisibilityMap, Collector, *VertexFactory, *MaterialProxy,
-			*DrawDesc.IndexBuffer, PT_TriangleList, DrawDesc.NumPrimitives, DrawDesc.MaxVertexIndex,
-			bBatchCastShadow, DrawDesc.IndirectArgsBuffer, DrawDesc.IndirectArgsOffset + uint32(BatchIndex) * IndirectArgsSetBytes,
+			*DrawDesc.IndexBuffer, PT_TriangleList, 0u, DrawDesc.MaxVertexIndex,
+			bBatchCastShadow, DrawDesc.IndirectArgsBuffer, uint32(BatchIndex) * IndirectArgsSetBytes,
 			bHaveShadowArgs ? &ShadowArgs : nullptr);
 	}
 }
@@ -128,6 +128,8 @@ void UCSMeshRenderComponent::SetGpuMesh(UCSMesh* InMesh)
 	{
 		// Same object, but it may have been reallocated since the proxy bound it.
 		HandleMeshChanged(InMesh);
+		// Unbinding what is unbound already (frozen) still clears its bake.
+		if (!InMesh) NoteBound();
 		return;
 	}
 
@@ -143,11 +145,13 @@ void UCSMeshRenderComponent::SetGpuMesh(UCSMesh* InMesh)
 	// not run (the display component learned the same lesson).
 	if (IsRegistered()) RecreateRenderState_Concurrent();
 	UpdateBounds();
+	NoteBound();
 }
 
 bool UCSMeshRenderComponent::HasGeneratedGeometry() const
 {
-	return GpuMesh != nullptr && !GpuMesh->IsEmpty();
+	// Frozen, the geometry is the bake's.
+	return (GpuMesh != nullptr && !GpuMesh->IsEmpty()) || IsFrozen();
 }
 
 #if WITH_EDITOR
@@ -193,8 +197,12 @@ FPrimitiveSceneProxy* UCSMeshRenderComponent::CreateSceneProxy()
 	// cards from this component's bounds as they are now, its capture batches from whatever the
 	// mirror holds when the scene collects them. The poll settles any difference.
 	SurfaceCacheCardBounds = CalcBounds(FTransform::Identity).GetBox();
-	SurfaceCacheServedSerial = Resident->GetDrawArgsPublishSerial();
-	ArmSurfaceCacheRefresh();
+	MeshLightingServedSerial = Resident->GetDrawArgsPublishSerial();
+	MeshLightingServedContentSerial = Resident->GetContentSerial();
+	MeshLightingServedAttributeSerial = Resident->GetAttributeSerial();
+	SeenContentSerial = MeshLightingServedContentSerial;
+	SeenAttributeSerial = MeshLightingServedAttributeSerial;
+	ArmMeshLightingRefresh();
 	return Proxy;
 }
 
@@ -262,13 +270,6 @@ FBoxSphereBounds UCSMeshRenderComponent::CalcBounds(const FTransform& LocalToWor
 	return FBoxSphereBounds(Box.TransformBy(LocalToWorld));
 }
 
-bool UCSMeshRenderComponent::IsGpuMeshProxyActive() const
-{
-	// This leaf only ever creates the base proxy, and only when the mesh has an allocation.
-	const FCSMeshResident* Resident = GpuMesh ? GpuMesh->GetResidentPtr() : nullptr;
-	return Resident != nullptr && Resident->IsAllocated();
-}
-
 void UCSMeshRenderComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
 {
 	// 本组件**自己的**网格（Outer 是本组件）由本组件还显存：删 actor、DestroyComponent、GC 三条路
@@ -279,6 +280,9 @@ void UCSMeshRenderComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
 	// 网格照常把变化广播过来。不阻塞（ReleaseDeferred）：构造脚本建出来的组件每次重跑构造脚本都会
 	// 被销毁一遍，那条路落在"改一个属性"上。退出清场（GExitPurge）交给 UCSMesh::BeginDestroy。
 	if (!GExitPurge && GpuMesh && GpuMesh->GetOuter() == this) GpuMesh->ReleaseDeferred();
+	// A newer mesh written for it goes too, now if it has landed (else when it does), and the bake with its component.
+	if (!GExitPurge && LatestMesh && LatestMesh != GpuMesh && LatestMesh->GetOuter() == this) LatestMesh->ReleaseDeferred();
+	DestroyFrozen();
 	Super::OnComponentDestroyed(bDestroyingHierarchy);
 }
 
@@ -288,26 +292,25 @@ void UCSMeshRenderComponent::BeginDestroy()
 	Super::BeginDestroy();
 }
 
-void UCSMeshRenderComponent::ArmSurfaceCacheRefresh()
+void UCSMeshRenderComponent::ArmMeshLightingRefresh()
 {
-	if (!FCSGpuMeshSceneProxy::IsSurfaceCacheEnabled()) return;
-	SurfaceCacheArmedAt = FPlatformTime::Seconds();
-	if (bSurfaceCacheTickerArmed) return;
-	bSurfaceCacheTickerArmed = true;
+	MeshLightingArmedAt = FPlatformTime::Seconds();
+	if (bMeshLightingTickerArmed) return;
+	bMeshLightingTickerArmed = true;
 	// FTSTicker because it is safe to arm from CreateSceneProxy, which the engine may call off the
 	// game thread; the core ticker itself fires on the game thread, outside the end-of-frame update.
 	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this](float DeltaTime)
 	{
-		return TickSurfaceCacheRefresh(DeltaTime);
+		return TickMeshLightingRefresh(DeltaTime);
 	}));
 }
 
-bool UCSMeshRenderComponent::TickSurfaceCacheRefresh(float /*DeltaTime*/)
+bool UCSMeshRenderComponent::TickMeshLightingRefresh(float /*DeltaTime*/)
 {
 	const FCSMeshResident* Resident = GpuMesh ? GpuMesh->GetResidentPtr() : nullptr;
-	if (!Resident || !IsRegistered() || SceneProxy == nullptr || !FCSGpuMeshSceneProxy::IsSurfaceCacheEnabled())
+	if (!Resident || !IsRegistered() || SceneProxy == nullptr)
 	{
-		bSurfaceCacheTickerArmed = false;
+		bMeshLightingTickerArmed = false;
 		return false;
 	}
 
@@ -316,38 +319,68 @@ bool UCSMeshRenderComponent::TickSurfaceCacheRefresh(float /*DeltaTime*/)
 	const UWorld* World = GetWorld();
 	if (World && World->bPostTickComponentUpdate) return true;
 
-	// Every arg set is retired together when an edit starts (FCSMeshResident::RequestDrawArgsReadback),
-	// so set 0 answers for all of them.
+	// Counter edits retire every arg set together. Content-only edits keep their counts and can
+	// refresh lighting immediately; set 0 answers for all sets in either case.
 	FCSGpuDrawArgs Args;
 	if (!Resident->GetDrawArgs(0, Args))
 	{
-		if (FPlatformTime::Seconds() - SurfaceCacheArmedAt < 10.0) return true;
-		bSurfaceCacheTickerArmed = false;
+		if (FPlatformTime::Seconds() - MeshLightingArmedAt < 10.0) return true;
+		bMeshLightingTickerArmed = false;
 		return false;
 	}
 
 	// The flag drops before anything below can re-arm: RecreateRenderState_Concurrent reaches
 	// CreateSceneProxy, and a flag still up would make that re-arm a no-op right before this ticker
 	// removes itself.
-	bSurfaceCacheTickerArmed = false;
+	bMeshLightingTickerArmed = false;
 	const uint32 Serial = Resident->GetDrawArgsPublishSerial();
-	if (Serial == SurfaceCacheServedSerial) return false;   // the live batches already hold these counts
-	SurfaceCacheServedSerial = Serial;
+	const uint32 ContentSerial = Resident->GetContentSerial();
+	const uint32 AttributeSerial = Resident->GetAttributeSerial();
+	if (Serial == MeshLightingServedSerial && ContentSerial == MeshLightingServedContentSerial
+		&& AttributeSerial == MeshLightingServedAttributeSerial) return false;
+	// Only the attributes moved (CityEditGpu M1): the counts and the geometry are as the batches and the shadow pages have them.
+	const bool bGeometry = Serial != MeshLightingServedSerial || ContentSerial != MeshLightingServedContentSerial || AttributesShapeShadows();
+	MeshLightingServedSerial = Serial;
+	MeshLightingServedContentSerial = ContentSerial;
+	MeshLightingServedAttributeSerial = AttributeSerial;
+
+	// VSM invalidation must survive r.CSGpuMesh.SurfaceCache=0. The proxy disallows skipping
+	// redundant transforms because an edit can change its geometry without changing its bounds.
+	if (bGeometry)
+	{
+		MarkRenderTransformDirty();
+		++MeshShadowInvalidations;
+	}
+	if (!FCSGpuMeshSceneProxy::IsSurfaceCacheEnabled()) return false;
 
 	const FBox MeshBounds = CalcBounds(FTransform::Identity).GetBox();
-	if (!SurfaceCacheCardBounds.IsValid || !SurfaceCacheCardBounds.ExpandBy(1.0).IsInside(MeshBounds))
+	if (bGeometry && (!SurfaceCacheCardBounds.IsValid || !SurfaceCacheCardBounds.ExpandBy(1.0).IsInside(MeshBounds)))
 	{
 		// Grown past its cards: only a new primitive gets a new card set. CreateSceneProxy records
 		// what the new proxy is built from; its batches read the landed counts directly.
 		RecreateRenderState_Concurrent();
+		++MeshShadowInvalidations;
 		return false;
 	}
 
 	// The transform update is what makes the engine collect static batches again
 	// (RendererScene.cpp:5956-5960 in 5.7.4) — this time with the landed counts. The invalidation
-	// then recaptures every mapped page of the cards from them.
-	MarkRenderTransformDirty();
+	// then recaptures every mapped page of the cards from them; after an attribute-only edit, from
+	// the batches already there, in the new colours.
 	if (FSceneInterface* ComponentScene = GetScene()) ComponentScene->InvalidateLumenSurfaceCache_GameThread(this);
+	return false;
+}
+
+bool UCSMeshRenderComponent::AttributesShapeShadows() const
+{
+	const FSceneInterface* ComponentScene = GetScene();
+	const EShaderPlatform Platform = ComponentScene ? ComponentScene->GetShaderPlatform() : GMaxRHIShaderPlatform;
+	for (const TObjectPtr<UMaterialInterface>& Mat : BoundBatchMaterials)
+	{
+		if (!Mat) continue;
+		const FMaterialRelevance Relevance = Mat->GetRelevance_Concurrent(Platform);
+		if (Relevance.bMasked || Relevance.bUsesWorldPositionOffset || Relevance.bUsesDisplacement || Relevance.bUsesPixelDepthOffset) return true;
+	}
 	return false;
 }
 
@@ -355,11 +388,18 @@ void UCSMeshRenderComponent::BindMeshDelegate()
 {
 	if (!GpuMesh || MeshChangedHandle.IsValid()) return;
 	MeshChangedHandle = GpuMesh->OnMeshChanged.AddUObject(this, &UCSMeshRenderComponent::HandleMeshChanged);
+	// Its draw-args mirror is read for as long as this component draws it (CityEditGpu M4): paired with the
+	// removal below through the handle, which every bind and unbind goes through.
+	GpuMesh->AddDrawArgsMirrorReader();
 }
 
 void UCSMeshRenderComponent::UnbindMeshDelegate()
 {
-	if (GpuMesh && MeshChangedHandle.IsValid()) GpuMesh->OnMeshChanged.Remove(MeshChangedHandle);
+	if (GpuMesh && MeshChangedHandle.IsValid())
+	{
+		GpuMesh->OnMeshChanged.Remove(MeshChangedHandle);
+		GpuMesh->RemoveDrawArgsMirrorReader();
+	}
 	MeshChangedHandle.Reset();
 }
 
@@ -389,6 +429,8 @@ void UCSMeshRenderComponent::HandleMeshChanged(UCSMesh* ChangedMesh)
 
 	const FCSMeshResident* Resident = GpuMesh ? GpuMesh->GetResidentPtr() : nullptr;
 	LocalBounds = Resident ? Resident->WorldBounds : FBox(ForceInit);
+	// An edit that landed in the bound mesh is drawn from here, in place of a bake of what it was.
+	NoteChanged();
 
 	// The GPU-side advantage of this mode: an ordinary content edit leaves the buffers and the
 	// vertex-factory binding untouched — the counts live on the GPU — so all the render side
@@ -430,12 +472,26 @@ void UCSMeshRenderComponent::HandleMeshChanged(UCSMesh* ChangedMesh)
 		BoundAllocationGeneration = AllocationGeneration;
 		BoundBatchMaterials = MoveTemp(BatchMaterials);
 		RecreateRenderState_Concurrent();
+		++MeshShadowInvalidations;
 		UpdateBounds();
 		return;
 	}
 
+	// An edit that wrote vertex attributes and no geometry (CityEditGpu M1: a paint stroke, SetVertexColors) moved the
+	// attribute serial alone: the shadow depth and the bounds are as they were, so no transform update is sent and no virtual
+	// shadow map page is invalidated. The lighting poll still recaptures the cards. Any other event keeps the update.
+	const uint32 ContentSerial = Resident ? Resident->GetContentSerial() : 0;
+	const uint32 AttributeSerial = Resident ? Resident->GetAttributeSerial() : 0;
+	const bool bAttributesOnly = ContentSerial == SeenContentSerial && AttributeSerial != SeenAttributeSerial && !AttributesShapeShadows();
+	SeenContentSerial = ContentSerial;
+	SeenAttributeSerial = AttributeSerial;
+
 	UpdateBounds();
-	MarkRenderTransformDirty();
-	// This edit retired the published counts; the capture batches come back when its readback lands.
-	ArmSurfaceCacheRefresh();
+	if (!bAttributesOnly)
+	{
+		MarkRenderTransformDirty();
+		++MeshShadowInvalidations;
+	}
+	// Refresh after this content edit, or after replacement counts land if it rewrote the args.
+	ArmMeshLightingRefresh();
 }

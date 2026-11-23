@@ -73,7 +73,7 @@ public:
  * 没有 Nanite 数据的网格同样跳过并记日志。筛选规则与 ACSNaniteCutHLODActor 共用（UCSNaniteCutOps）。
  *
  * 用法：HLOD Layer 资产里 Layer Type 选 Custom，HLOD Builder Class 选 CSNaniteCutHLODBuilder。
- * 需要真 RHI（GPU 抽取），-nullrhi 下什么都不产出。设计见插件根 NaniteClusterHLOD_Plan.md。
+ * 需要真 RHI（GPU 抽取），-nullrhi 下什么都不产出。设计见插件根 CSNaniteCut.h。
  */
 UCLASS()
 class PCGEDITORPROCESS_API UCSNaniteCutHLODBuilder : public UHLODBuilder

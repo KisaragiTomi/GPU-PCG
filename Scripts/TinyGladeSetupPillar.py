@@ -64,12 +64,7 @@ PILLAR_PROPS = (
     ("bPillarUseBricks", True),
     ("PillarBrickMesh", brick),
     ("PillarMaterial", mat),
-    # 连续方形承压截面，逐层旋转同一块倒角石；不再交替缩窄到 72%。
-    ("PillarSize", 34.0),
-    ("PillarCourseHeight", 20.0),
-    ("PillarYawJitter", 0.035),
-    ("PillarBracketCourses", 3),
-    ("PillarBracketOverhang", 0.55),
+    # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。
 )
 
 

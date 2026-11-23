@@ -38,7 +38,7 @@ bool FCSHouseFreeYawTest::RunTest(const FString& Parameters)
 
 	auto Settle = [House, Body]()
 	{
-		House->FlushPendingReevaluate();
+		House->FlushPendingUpdate();
 		for (int32 Pump = 0; Pump < 16 && Body->IsEditInFlight(); ++Pump) FlushRenderingCommands();
 		return !Body->IsEditInFlight();
 	};

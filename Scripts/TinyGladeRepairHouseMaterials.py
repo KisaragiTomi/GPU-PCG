@@ -49,7 +49,7 @@ def apply(house):
     house.set_editor_property('FrameMaterial',brick)
     house.set_editor_property('PillarMaterial',brick)
     house.set_editor_property('RoofFinialMaterial',brick)
-    house.set_editor_property('PillarYawJitter',0.035)
+    # 数值（尺寸、间距、概率、种子）以 BP_TinyGladeHouse 里存的为准（用户 2026-11-18 裁定），本脚本只接资产引用与开关，重跑不会把旧数值钉回去。
 
 bp=unreal.load_asset(PKG+'/BP_TinyGladeHouse')
 apply(unreal.get_default_object(bp.generated_class()))

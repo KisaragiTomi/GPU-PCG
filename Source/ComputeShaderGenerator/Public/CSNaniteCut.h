@@ -1,5 +1,18 @@
 #pragma once
 
+// -----------------------------------------------------------------------------
+// Nanite 截面 HLOD（原 NaniteClusterHLOD_Plan.md，2026-11-12 并入此处后删除）：
+//  - CutError 按切换距离算（引擎参考 1080p / 90°），HLOD 出现那一刻的几何就是 Nanite 在那个距离本来会画的，误差约 1 像素；
+//    截面与视角无关，粗截面常常只用到常驻的 root 页。WP 接入走 UCSNaniteCutHLODBuilder（MinVisibleDistance 由引擎给）；
+//    合并后跑外部可见性剔除（切换距离上一圈视点，512 方向 × 1024 像素，从未当过最近面的三角形删掉）；BakeHLOD 走
+//    MaterialBaking 单输出、LocalToWorld 单位矩阵，烘成 2048 贴图的 Nanite 静态网格。试验台 /PCGPlugins/NaniteCutHLOD/
+//    L_NaniteCutHLODTest，测试 5/5（2026-09-22）。
+//  - 限制：每个物体最粗到一个根 cluster（≤128 三角形），不跨物体合并；沿用源材质（每材质一个 draw）；Voxelize 形状保持的
+//    远层没有三角形；源材质带 WPO 时 HLOD 也跑。引擎的 Nanite::StreamOutData 不能直接用，所以这里自写遍历。
+//  - 没做 / 待定：真实 WP 关卡构建；4K 时 CutError 是否减半；Masked 材质先按遮罩裁出真几何再烘（设计过、未实现）；
+//    可见性采样密度对窄开口够不够。
+// -----------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "CSNaniteCut.generated.h"
@@ -21,7 +34,7 @@ class UStaticMeshComponent;
 // fallback（构建期切一刀再额外简化，每资产只有一份）；这里读的是 Nanite 本体，CutError 任意。
 //
 // 全程在 GPU 上：层级遍历与挑选是一趟计数 pass（回读几 KB 的计划），解码写出是第二趟。同步、阻塞，
-// 与 UCSMeshOps 的既有契约一致，面向编辑器 / 离线用途（HLOD 构建）。设计见插件根 NaniteClusterHLOD_Plan.md。
+// 与 UCSMeshOps 的既有契约一致，面向编辑器 / 离线用途（HLOD 构建）。设计见插件根 CSNaniteCut.h。
 // -----------------------------------------------------------------------------
 
 /** 一个源的抽取结果。 */

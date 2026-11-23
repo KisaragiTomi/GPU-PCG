@@ -1,4 +1,4 @@
-// 实例路的性能基线 / A-B 跑测（InstanceCullingOptimization.md §4.1 与 §9.1）。
+// 实例路的性能基线 / A-B 跑测（CSGpuInstancedMeshComponent.h 与 §9.1）。
 //
 // 用法（**独立进程**，`-game`，不是编辑器里的命令）：
 //   UnrealEditor.exe <uproject> /Engine/Maps/Entry?game=/Script/Engine.GameModeBase -game -windowed -ResX=1920 -ResY=1080

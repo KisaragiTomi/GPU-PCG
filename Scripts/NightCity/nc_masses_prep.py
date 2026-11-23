@@ -1,4 +1,4 @@
-# Step 1 of the massing analysis (NightCity_BuildingKit.md section 5): Night City's roof tiles and walls on a 1 m grid.
+# Step 1 of the massing analysis (CSCityFacadeKit.h's rulings; originally NightCity_BuildingKit.md section 5): Night City's roof tiles and walls on a 1 m grid.
 # Every connected patch of roof tiles at one height (no wall rising more than 2 m over it) is the top of a mass;
 # walls give each 1 m cell its lowest bottom and highest top. Writes nc_masses_cache.pkl for nc_shapes.py.
 # Needs nc_rank.json (nc_rank.py) and nc_mesh_bounds.json (nc_bounds_dump.py).

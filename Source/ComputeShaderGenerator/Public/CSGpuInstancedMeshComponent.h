@@ -1,5 +1,22 @@
 #pragma once
 
+// -----------------------------------------------------------------------------
+// 实例剔除与实例编号的优化记录（原 InstanceCullingOptimization.md 与 Docs/InstanceCulling/，2026-11-12 并入此处后删除）：
+//  - 四种编号要分开：StableInstanceID（CPU 源的稳定槽 + 代数，FCSGpuInstanceHandle；随机数按它取）、SourceIndex（源缓冲行号，
+//    Morton 重排后会变）、VisibleIndex（本视图本 LOD 的绘制槽）、GPUSceneInstanceID（引擎内部）。GPU 源的身份归生产者。
+//  - 开关（运行中可切）：r.CSGpuInstanced.VisibleSourceIndex 1（剔除只写 4 字节源行号；0 = 旧的 88 B/槽）、
+//    r.CSGpuInstanced.LeanCullSetup 3（位 0 只登记用到的流、位 1 CPU 源实例数走 uniform）、
+//    r.CSGpuInstanced.Nanite.SkipUnchangedWrites 1（承诺了 bNotifiesChanges 的 GPU 源只在被通知时重写 GPU-Scene）。
+//  - 2026-10-03 累计（三开关全关 → 全开）：100 万实例 4 级 LOD 常驻流 619.8 → 139.2 MiB；256 个组件整帧 −9%；
+//    Nanite 路 100 万静止槽 7.83 → 6.08 ms（VSM 不再每帧作废）；L_HouseGroundDemo 11.70 → 11.39 ms；
+//    CPU 实例连改 8 个（10 万）82.5 → 7.3 ms（Begin/EndInstanceUpdate 合批 + 基数排序）。跑测：-game 里的
+//    CSGpuInstanced.Bench（Scripts/RunGpuInstancedBench.ps1 + GpuInstancedBenchReport.py，支持交错 A/B）。
+//  - 约束：一个视图族渲染期间生产者不许改写 packed 行；IndexedVertexFactory 画的是引擎 LocalVertexFactory.ush 的打补丁
+//    副本（Scripts/GenerateGpuInstancedVertexFactoryShader.py 生成，引擎升级要重生成）。
+//  - 遗留：经典路的阴影（100 万实例 edge 机位 20.6 ms，方向未定：进 VSM / 自剔回退级联 / 交给 Nanite 替身）；
+//    房子那几家生产者没接"改了就通知"；真正的跨组件合批；旧顶点工厂退役。
+// -----------------------------------------------------------------------------
+
 #include "CoreMinimal.h"
 #include "CSGpuMeshComponent.h"
 #include "CSGpuMeshTypes.h"
@@ -131,6 +148,9 @@ struct FCSGpuInstancedBaseMesh
  * 与视图族渲染是先后两条命令）是安全的，现有生产者全是这样；别在 view extension 的 PostRenderBasePass 之类
  * 帧内回调里改。点云源不受这条约束：它的行是剔除前现打进组件自己的常驻流里的快照。
  */
+// Producers tell by it that FCSGpuInstanceSourceGPU::CustomDataFloats is there (CityEditGpu B3's patch).
+#define CS_GPU_INSTANCE_SOURCE_CUSTOM_DATA_FLOATS 1
+
 struct FCSGpuInstanceSourceGPU
 {
 	TRefCountPtr<FRDGPooledBuffer> PackedInstances; // Buffer<float4>, 5 per instance
@@ -143,11 +163,19 @@ struct FCSGpuInstanceSourceGPU
 	 * 加宽它等于让每一家都改，代价与风险都不对等。
 	 */
 	TRefCountPtr<FRDGPooledBuffer> CustomData;
+	/**
+	 * CustomData floats a row (CityEditGpu B3, 2026-11-20); 0: CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS (the default, the vines' two).
+	 * It is the material's read stride (InstanceVF.NumCustomDataFloats) for this source alone: the road network's decals carry 33 or
+	 * 66 floats a row, which their materials read by index (Scripts/CS2Road/MakeRoadDecalMaterial.py). Only the visible-source-index
+	 * layout (r.CSGpuInstanced.VisibleSourceIndex 1, the default) honours it, as its materials read this buffer by source row; the old
+	 * copying layout copies CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS of them and the Nanite path's GPU-Scene write one float4: the rest read 0.
+	 */
+	uint32 CustomDataFloats = 0;
 	uint32 Capacity = 0;                            // instances the buffer can hold
 	FBox LocalBounds = FBox(ForceInit);             // conservative bounds of the whole scatter
 
 	/**
-	 * 生产者的承诺（Nanite 路用，InstanceCullingOptimization.md §7）：每次**原地**改写这几块 buffer（行 / 计数器 / custom data）
+	 * 生产者的承诺（Nanite 路用，CSGpuInstancedMeshComponent.h）：每次**原地**改写这几块 buffer（行 / 计数器 / custom data）
 	 * 之后，都会调一次 `UCSGpuInstancedMeshComponent::NotifyInstanceSourceChanged()`（重新交接 SetInstanceSourceGPU 本身就算一次）。
 	 *   true   Nanite 路只在被通知的那一帧重写 GPU-Scene：没改的帧不写，VSM 也不再每帧把这批实例的缓存页当"动了"作废；
 	 *   false  （默认）照旧每帧整份重写 —— "生产者原地重写、从不通知"的老契约，生产者一个字都不用改。
@@ -222,7 +250,7 @@ struct FCSGpuInstancedGpuLayout
 	uint32 ClusterSize = 0;
 
 	/**
-	 * 可见缓冲的形态（InstanceCullingOptimization.md §5），建常驻缓冲时按 `r.CSGpuInstanced.VisibleSourceIndex` 定下来：
+	 * 可见缓冲的形态（CSGpuInstancedMeshComponent.h），建常驻缓冲时按 `r.CSGpuInstanced.VisibleSourceIndex` 定下来：
 	 *   false  剔除把每个可见实例的完整属性抄进可见缓冲（88 B / 槽），绘制读那份副本（引擎的 LocalVertexFactory.ush）；
 	 *   true   剔除只写 4 字节的源行号，绘制经它直接读源实例行（CSGpuInstancedIndexedVertexFactory.ush）。
 	 * 是布局的一部分：两种形态声明的常驻流不同、代理用的顶点工厂不同，所以它跟着布局一起抄进代理，
@@ -234,7 +262,7 @@ struct FCSGpuInstancedGpuLayout
 };
 
 /**
- * CPU 实例数组里一个实例的**稳定句柄** —— InstanceCullingOptimization.md §3.1 的 StableInstanceID。
+ * CPU 实例数组里一个实例的**稳定句柄** —— CSGpuInstancedMeshComponent.h 的 StableInstanceID。
  *
  * 实例存活期间句柄不变：别的实例增删、`RemoveInstance` 把末尾实例换进空位、Morton 重排、可见槽与 LOD 变化都不动它。
  * 要跟着某一个实例走的状态（逐实例随机数、选中、交互记录、动画起点……）一律挂在句柄上，不要挂在数组下标上。
@@ -358,7 +386,8 @@ struct FCSGpuInstanceHandle
  *   · 仍然有效：BaseMesh、InstanceMaterial（设了就盖住资产的每个材质槽，没设用资产自己的材质）、
  *     距离带三件（InstanceStart/EndCullDistance + InstanceCullFadeDistance，2026-09-29 起在 GPU-Scene 写入
  *     pass 里按逐实例随机数抖动，与经典路同一条带，见 SetDistanceCullViewOverride）、InstanceWPODisableDistance、
- *     投影 / 可见性等渲染开关（替身每帧从本体抄）、全部实例源 API、烘焙出口与两条诊断。
+ *     投影 / 可见性等渲染开关（copied when the owner reports a change: visibility at once, the rest at the stand-in's next tick;
+ *     an idle stand-in does not tick, see "When the stand-in runs" in CSGpuInstancedNaniteComponent.h）、全部实例源 API、烘焙出口与两条诊断。
  *   · 不再生效：InstancesPerCluster / bGpuFrustumCulling / bGpuLODSelection / LODScreenSizeScale。
  *   · 影子想留在 CSM（比 VSM 软）时开 bClassicShadowOnNanitePath：主通道仍由 Nanite 替身画、替身不投影，
  *     本组件自己再挂一份只投影的经典代理 —— 那份进不了 VSM、只进 CSM 级联（见构造函数里那段机制）。
@@ -372,7 +401,7 @@ struct FCSGpuInstanceHandle
  *     用这条等式的材质配开了 Nanite 的资产时，资产的顶点色 alpha 必须是 0。
  *
  * -----------------------------------------------------------------------------
- * 实例的四种"编号"（InstanceCullingOptimization.md §3）—— 只有第一种能拿来认实例
+ * 实例的四种"编号"（CSGpuInstancedMeshComponent.h）—— 只有第一种能拿来认实例
  * -----------------------------------------------------------------------------
  *   · 稳定句柄 `FCSGpuInstanceHandle`：逻辑身份，实例活着就不变。CPU 实例数组的每个实例都有（见 GetInstanceHandle）。
  *   · 数组下标（AddInstance 返回的、RemoveInstance / UpdateInstanceTransform 收的那个 int32）：
@@ -510,7 +539,7 @@ public:
 	void SetInstances(const TArray<FTransform>& InstanceTransforms, bool bWorldSpace = false);
 
 	/**
-	 * 成批改实例（InstanceCullingOptimization.md §6.1）。Begin 与**最外层** End 之间，这一组 CPU 实例接口
+	 * 成批改实例（CSGpuInstancedMeshComponent.h）。Begin 与**最外层** End 之间，这一组 CPU 实例接口
 	 * （AddInstance(s) / RemoveInstance(s) / UpdateInstanceTransform / SetInstances / ClearInstances，含按句柄的那几个）
 	 * 只改 CPU 侧的实例数组与身份表：不重排、不打包、不上传、不重建渲染状态；最外层 End 时统一做**一次**。可嵌套。
 	 *
@@ -578,7 +607,10 @@ public:
 
 	/** Draw from compute-written instance buffers instead of the CPU array. While a GPU source is
 	 *  set the CPU array is ignored (cluster culling is skipped — the source has no cluster table —
-	 *  and per-instance frustum/distance culling and LOD selection still run). */
+	 *  and per-instance frustum/distance culling and LOD selection still run).
+	 *  Handing over the source it holds with only LocalBounds changed (the same buffers, capacity and
+	 *  promise) keeps the layout, the uploaded base mesh and the proxy: only the bounds move, and the
+	 *  Nanite stand-in rewrites its GPU-Scene slots (CityEditGpu A10, the city facade's stable writes). */
 	void SetInstanceSourceGPU(const FCSGpuInstanceSourceGPU& InSource);
 
 	/** Same, but from a GPU point cloud: the proxy turns each point into an instance whose +Z is
@@ -691,7 +723,7 @@ public:
 
 	/**
 	 * 回读**上一次剔除**压出来的逐 LOD 可见实例数（`LodCounters` 流：`InstanceCullCS` 的压缩游标）。
-	 * **阻塞**，与上面几条同一道警戒线 —— 只给诊断、测试与性能基线（InstanceCullingOptimization.md §4.1）用。
+	 * **阻塞**，与上面几条同一道警戒线 —— 只给诊断、测试与性能基线（CSGpuInstancedMeshComponent.h）用。
 	 *
 	 * 读到的是最近跑过的那一次剔除：哪个视图由剔除的 view extension 决定（一个 view family 只剔第一个视图），
 	 * 所以要先真渲染过一帧。OutPerLod 的长度 = 布局的 LOD 数，每项按容量钳过（游标是先加后判的）。
@@ -849,8 +881,11 @@ protected:
 	//~ UCSGpuMeshComponent interface
 	/** 基座只认一张材质；多段时报第 0 段的（GetUsedMaterials 已被本类覆写成逐槽上报）。 */
 	virtual UMaterialInterface* GetRenderMaterial() const override { return GetSectionMaterial(0); }
-	/** Nanite 路上本组件没有代理（画的是替身；只投影的经典副本除外），ReadbackMeshSync 那次 static_cast 必须拦在前面。 */
-	virtual bool IsGpuMeshProxyActive() const override { return !IsNaniteRenderPath() || IsClassicShadowCopyActive(); }
+
+	//~ USceneComponent interface
+	/** Nanite 路：the stand-in takes the owner's visibility at once (it no longer pulls it every frame, CityEditGpu C6). Nothing else changes. */
+	virtual void OnVisibilityChanged() override;
+	virtual void OnHiddenInGameChanged() override;
 
 private:
 	/**

@@ -1,16 +1,9 @@
 #include "CSGpuMeshComponent.h"
-#include "CSGpuMeshSceneProxy.h"
-#include "CSMesh.h"
 #include "CSStaticMeshAssetSink.h"
 
 // GetDefaultSurfaceMaterial 的 MD_Surface（EMaterialDomain）。unity 构建里靠邻居 TU 兜住，
 // -SingleFile 才炸 —— 与坑表里"unity 构建掩盖缺失 include"记的是同一件事，与本轮改动无关。
 #include "MaterialDomain.h"
-
-#include "RHI.h"
-#include "RHIGPUReadback.h"
-#include "RenderingThread.h"
-#include "RHICommandList.h"
 
 UCSGpuMeshComponent::UCSGpuMeshComponent()
 {
@@ -27,45 +20,6 @@ FBoxSphereBounds UCSGpuMeshComponent::CalcBounds(const FTransform& LocalToWorld)
 void UCSGpuMeshComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials) const
 {
 	if (UMaterialInterface* Mat = GetRenderMaterial()) OutMaterials.Add(Mat);
-}
-
-bool UCSGpuMeshComponent::ReadbackMeshSync(FCSGpuMeshCPUData& OutMeshData) const
-{
-	OutMeshData.Reset();
-	if (!IsInGameThread() || !IsRegistered())
-	{
-		UE_LOG(LogTemp, Warning, TEXT("[CSGpuMesh] Readback rejected: GameThread=%d Registered=%d."),
-			IsInGameThread() ? 1 : 0, IsRegistered() ? 1 : 0);
-		return false;
-	}
-
-	// 下面的 static_cast 无法校验实际类型，因此必须先由子类确认当前代理确实是
-	// FCSGpuMeshSceneProxy。子类若可能创建非本基座的代理、或可能压根没有代理（例如网格对象
-	// 还没分配），不在此拦截的话 cast 出来就是野指针（UB）。
-	if (!IsGpuMeshProxyActive())
-	{
-		UE_LOG(LogTemp, Warning, TEXT("[CSGpuMesh] Readback rejected: the component is not currently displaying a GPU mesh."));
-		return false;
-	}
-
-	// Complete any pending proxy recreation before capturing the proxy pointer.
-	UCSMesh::CountedBlockingFlush();
-	FCSGpuMeshSceneProxy* Proxy = static_cast<FCSGpuMeshSceneProxy*>(GetSceneProxy());
-	if (!Proxy)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("[CSGpuMesh] Readback rejected: scene proxy is unavailable after flushing render commands."));
-		return false;
-	}
-
-	// 回读实现已从「作用于代理」提升为「作用于常驻集」，代理只负责交出自己的流视图。
-	// 代理的 Streams 是渲染线程数据，故快照要在渲染线程取；取完这份视图自带引用，
-	// 后续读取不再依赖代理存活。
-	FCSMeshResident ResidentView;
-	ENQUEUE_RENDER_COMMAND(CSGpuMeshBuildResidentView)(
-		[Proxy, &ResidentView](FRHICommandListImmediate&) { Proxy->BuildResidentView(ResidentView); });
-	UCSMesh::CountedBlockingFlush();
-
-	return CSMeshReadback::ReadbackResidentSync(ResidentView, OutMeshData);
 }
 
 // -----------------------------------------------------------------------------

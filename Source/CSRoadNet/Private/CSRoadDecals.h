@@ -2,8 +2,13 @@
 // work: the CPU walks the lane graph, the composition lanes and the crosswalks the way RoadDecals.Add
 // and AddConnection do and emits one item per decal mesh; CSRoadDecal.usf projects the grids of the
 // junction connectors and crosswalks onto the node surfaces (RoadSurfaceProjection), gathered on the
-// GPU from the road mesh. The network actor draws the items as instanced mesh decals
-// (CSRoadDecalInstances.h).
+// GPU from the road mesh, and writes their instances. The network actor draws the items as instanced
+// mesh decals (CSRoadDecalInstances.h).
+//
+// The items stay the CPU's (CityEditGpu B3): they are made from the lane graph (FRoadLanes: the edge
+// lanes' curves and the junction connectors) and from the geometry's edges and nodes (the crosswalks,
+// the composition lanes, the receivers' centres), so a build that draws markings reads the sub-graph's
+// edge and node tables back for them, as for the lanes; only the lane graph on the GPU (C3) would end that.
 #pragma once
 
 #include "CSRoadGpuMesh.h"
@@ -11,6 +16,8 @@
 
 namespace CSRoad
 {
+struct FDecalGathered;
+
 // RoadCrosswalks.Crossing: the crossing's lane prefab, its path and the part of it that is marked.
 struct FCrossing
 {
@@ -122,6 +129,12 @@ struct FGpuDecalInput
 	// Tests: every grid takes the way of a candidate list that does not fit (CSRoadDecal.usf), which
 	// must give the same heights.
 	bool bForceFallback = false;
+	// Set by the network actor before the road mesh is written (CityEditGpu B3): the road mesh's graph
+	// gathers the receivers into it and fits nothing (AddDecalReceiverPasses, AddDecalFitPasses); the
+	// round that draws these decals fits them with those of the other tiles written with them
+	// (FDecalPool::Flush, CSRoadDecalInstances.h). Unset (the tests' blocking runs), the road mesh's graph
+	// fits them itself. Build leaves it as it is.
+	TSharedPtr<FDecalGathered> Gathered;
 
 	// Mesh: the road mesh input after ApplyRefinement (receiver segments index its instances).
 	// Surfaces with no base-colour texture bound are skipped as in RoadLab. Scope (optional) limits

@@ -140,7 +140,9 @@ bool FCSRoadSubgraphReachTest::RunTest(const FString& Parameters)
 
 // Every road of Palmsland, its terrain included, built again in the sub-graph a tiled rebuild draws a
 // 256 m tile from: the tile's roads and two rings more (FTileNetwork::Around). Each comes out as in the
-// whole network (TileOutput). A road that does not is built again alone with more and more rings.
+// whole network, bit for bit: its edge geometry, both edge-node geometries and its three compositions,
+// what the tiles' fingerprints on the GPU take of it (CityEditGpu B1, CSRoadTileFingerprint.h). A road
+// that does not is built again alone with more and more rings.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSubgraphTilesTest, "PCGPlugins.CSRoadNet.Subgraph.Tiles",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -165,8 +167,22 @@ bool FCSRoadSubgraphTilesTest::RunTest(const FString& Parameters)
 	FTileNetwork Tiles;
 	Tiles.Build(Specs, Network.Nodes, 256.0);
 
-	// What each snapshot road comes out as (0: not in this build).
-	auto Build = [&](const TArray<int32>& Taken, TArray<uint64>& Out)
+	// What a snapshot road comes out as.
+	struct FOutput
+	{
+		EdgeGeometry Edge;
+		EdgeNodeGeometry Start;
+		EdgeNodeGeometry End;
+		const FComposition* Compositions[3] = {};
+	};
+	auto Same = [](const FOutput* A, const FOutput* B)
+	{
+		if (!A || !B) return false;
+		for (int32 Kind = 0; Kind < 3; Kind++) if (A->Compositions[Kind] != B->Compositions[Kind]) return false;
+		return FMemory::Memcmp(&A->Edge, &B->Edge, sizeof(A->Edge)) == 0 && FMemory::Memcmp(&A->Start, &B->Start, sizeof(A->Start)) == 0 && FMemory::Memcmp(&A->End, &B->End, sizeof(A->End)) == 0;
+	};
+	// What the snapshot roads of Only (null: all) that a build of Taken holds come out as there.
+	auto Build = [&](const TArray<int32>& Taken, const TArray<int32>* Only, TMap<int32, FOutput>& Out)
 	{
 		TArray<FRoadSpec> Part;
 		for (const int32 Spec : Taken) Part.Add(Specs[Spec]);
@@ -175,18 +191,28 @@ bool FCSRoadSubgraphTilesTest::RunTest(const FString& Parameters)
 		FGpuGeometryInput Input;
 		FGpuGeometryResult Geometry;
 		if (!Graph.Build(Lib.Assets, Part, Network.Nodes, Error) || !Input.Build(Graph, Lib.Assets, Terrain, Error) || !RunGeometryBlocking(Input, Geometry, Error)) return false;
-		Out.Init(0, Specs.Num());
+		TSet<int32> Wanted;
+		if (Only) Wanted.Append(*Only);
+		Out.Reset();
 		for (int32 Road = 0; Road < Graph.Roads.Num(); Road++)
 		{
-			const int32 Spec = Taken[Graph.Roads[Road].SpecIndex];
-			Out[Spec] = TileOutput(Graph, Geometry, Road, Tiles.Roads[Spec].Key);
+			const FRoadInstance& Instance = Graph.Roads[Road];
+			const int32 Spec = Taken[Instance.SpecIndex];
+			if (Only && !Wanted.Contains(Spec)) continue;
+			FOutput& Made = Out.Add(Spec);
+			Made.Edge = Geometry.Edges[Instance.Entity];
+			Made.Start = Geometry.StartNodes[Instance.Entity];
+			Made.End = Geometry.EndNodes[Instance.Entity];
+			Made.Compositions[0] = Instance.EdgeComposition;
+			Made.Compositions[1] = Instance.StartComposition;
+			Made.Compositions[2] = Instance.EndComposition;
 		}
 		return true;
 	};
 	TArray<int32> Everything;
 	for (int32 Spec = 0; Spec < Specs.Num(); Spec++) Everything.Add(Spec);
-	TArray<uint64> Whole;
-	if (!TestTrue(TEXT("the whole network builds"), Build(Everything, Whole))) return false;
+	TMap<int32, FOutput> Whole;
+	if (!TestTrue(TEXT("the whole network builds"), Build(Everything, nullptr, Whole))) return false;
 
 	TMap<FIntPoint, TArray<int32>> ByTile;
 	for (int32 Spec = 0; Spec < Specs.Num(); Spec++) ByTile.FindOrAdd(Tiles.Roads[Spec].Tile).Add(Spec);
@@ -196,9 +222,9 @@ bool FCSRoadSubgraphTilesTest::RunTest(const FString& Parameters)
 	{
 		const TArray<int32> Taken = Tiles.Around(Pair.Value, {}, 2);
 		Largest = FMath::Max(Largest, Taken.Num());
-		TArray<uint64> Part;
-		if (!TestTrue(FString::Printf(TEXT("tile %d,%d builds"), Pair.Key.X, Pair.Key.Y), Build(Taken, Part))) return false;
-		for (const int32 Spec : Pair.Value) if (Part[Spec] != Whole[Spec]) Off.Add(Spec);
+		TMap<int32, FOutput> Part;
+		if (!TestTrue(FString::Printf(TEXT("tile %d,%d builds"), Pair.Key.X, Pair.Key.Y), Build(Taken, &Pair.Value, Part))) return false;
+		for (const int32 Spec : Pair.Value) if (!Same(Part.Find(Spec), Whole.Find(Spec))) Off.Add(Spec);
 	}
 	AddInfo(FString::Printf(TEXT("%d tiles, sub-graphs of up to %d roads: %d of %d roads off"), ByTile.Num(), Largest, Off.Num(), Specs.Num()));
 	for (int32 I = 0; I < FMath::Min(Off.Num(), 12); I++)
@@ -207,15 +233,73 @@ bool FCSRoadSubgraphTilesTest::RunTest(const FString& Parameters)
 		int32 Exact = INDEX_NONE;
 		for (int32 Rings = 1; Rings <= 8 && Exact == INDEX_NONE; Rings++)
 		{
-			TArray<uint64> Part;
-			if (!Build(Tiles.Around({ Spec }, {}, Rings), Part)) return false;
-			if (Part[Spec] == Whole[Spec]) Exact = Rings;
+			TMap<int32, FOutput> Part;
+			const TArray<int32> Only = { Spec };
+			if (!Build(Tiles.Around({ Spec }, {}, Rings), &Only, Part)) return false;
+			if (Same(Part.Find(Spec), Whole.Find(Spec))) Exact = Rings;
 		}
 		const FRoadSpec& Road = Specs[Spec];
 		AddInfo(FString::Printf(TEXT("road %d (tile %d,%d; nodes %d, %d): exact alone from %d rings"), Spec, Tiles.Roads[Spec].Tile.X, Tiles.Roads[Spec].Tile.Y, Road.SourceStart,
 			Road.SourceEnd, Exact));
 	}
 	TestEqual(TEXT("roads off in their tile's sub-graph"), Off.Num(), 0);
+	return true;
+}
+
+// Source indices can be far apart without making the local graph allocate a full-source map.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadSubgraphSparseSourcesTest, "PCGPlugins.CSRoadNet.Subgraph.SparseSources",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSRoadSubgraphSparseSourcesTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!TestTrue(TEXT("prefab library loaded"), Lib.bLoaded)) return false;
+	FSavedNetwork Network;
+	FString Error;
+	if (!TestTrue(TEXT("network loaded"), Network.Load(CSRoadTest::PalmslandNetwork(), &Lib.Assets, false, Error))) return false;
+	TArray<FSavedNode> Nodes;
+	TArray<FRoadSpec> Specs;
+	TMap<int32, int32> SourceOf;
+	for (int32 I = 0; I < 4; I++)
+	{
+		FRoadSpec Road = Network.Roads[I];
+		for (int32* End : { &Road.SourceStart, &Road.SourceEnd })
+		{
+			int32* Known = SourceOf.Find(*End);
+			if (!Known) Known = &SourceOf.Add(*End, Nodes.Add(Network.Nodes[*End]));
+			*End = *Known;
+		}
+		Specs.Add(Road);
+	}
+	FGraph Compact;
+	if (!TestTrue(TEXT("compact graph"), Compact.Build(Lib.Assets, Specs, Nodes, Error))) return false;
+	TArray<FSavedNode> SparseNodes;
+	SparseNodes.SetNum(100000);
+	for (int32 I = 0; I < Nodes.Num(); I++) SparseNodes[7 + I * 10000] = Nodes[I];
+	for (FRoadSpec& Road : Specs)
+	{
+		Road.SourceStart = 7 + Road.SourceStart * 10000;
+		Road.SourceEnd = 7 + Road.SourceEnd * 10000;
+	}
+	FGraph Sparse;
+	if (!TestTrue(TEXT("sparse source graph"), Sparse.Build(Lib.Assets, Specs, SparseNodes, Error))) return false;
+	TestEqual(TEXT("map contains only referenced saved nodes"), Sparse.NumSavedNodes(), Nodes.Num());
+	TestEqual(TEXT("entity count independent of source index gaps"), Sparse.NumEntities(), Compact.NumEntities());
+	TestTrue(TEXT("entity membership"), Sparse.Mask == Compact.Mask);
+	for (const int32 Node : Sparse.Nodes)
+	{
+		TestEqual(TEXT("node X"), Sparse.NodeData[Node].m_Position.x, Compact.NodeData[Node].m_Position.x);
+		TestEqual(TEXT("node Y"), Sparse.NodeData[Node].m_Position.y, Compact.NodeData[Node].m_Position.y);
+		TestEqual(TEXT("node Z"), Sparse.NodeData[Node].m_Position.z, Compact.NodeData[Node].m_Position.z);
+		TestTrue(TEXT("node adjacency"), Sparse.ConnectedEdges[Node] == Compact.ConnectedEdges[Node]);
+	}
+	for (int32 I = 0; I < Sparse.Roads.Num(); I++)
+	{
+		const int32 Entity = Sparse.Roads[I].Entity;
+		TestEqual(TEXT("edge start"), Sparse.EdgeData[Entity].m_Start, Compact.EdgeData[Entity].m_Start);
+		TestEqual(TEXT("edge end"), Sparse.EdgeData[Entity].m_End, Compact.EdgeData[Entity].m_End);
+		TestTrue(TEXT("edge composition"), Sparse.Roads[I].EdgeComposition == Compact.Roads[I].EdgeComposition);
+	}
 	return true;
 }
 

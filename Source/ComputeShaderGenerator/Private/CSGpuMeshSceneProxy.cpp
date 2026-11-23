@@ -30,10 +30,12 @@
 namespace { void CSGpuMesh_TrackRayTracingProxy(FCSGpuMeshSceneProxy* Proxy, bool bTrack); }
 #endif
 
-FCSGpuMeshSceneProxy::FCSGpuMeshSceneProxy(const UPrimitiveComponent* Component, UMaterialInterface* InMaterial, const char* DebugName)
+FCSGpuMeshSceneProxy::FCSGpuMeshSceneProxy(const UPrimitiveComponent* Component, UMaterialInterface* InMaterial, const char* DebugName,
+	TSharedPtr<FCSMeshResident, ESPMode::ThreadSafe> InResident)
 	: FPrimitiveSceneProxy(Component)
 	, VertexFactoryDebugName(DebugName)
 	, Material(InMaterial)
+	, Resident(MoveTemp(InResident))
 {
 	if (!Material) Material = UMaterial::GetDefaultMaterial(MD_Surface);
 	MaterialRelevance = Material->GetRelevance_Concurrent(GetScene().GetShaderPlatform());
@@ -55,7 +57,9 @@ FCSGpuMeshSceneProxy::FCSGpuMeshSceneProxy(const UPrimitiveComponent* Component,
 	// content edit the bounds usually stay put too, which is precisely the update the engine drops
 	// by default (r.SkipRedundantTransformUpdate, RendererScene.cpp:1600): the batches would keep
 	// the old counts over rewritten indices.
-	if (IsSurfaceCacheEnabled()) SetCanSkipRedundantTransformUpdates(false);
+	// VSM pages also need this update after a content edit or a landed count readback, even
+	// with surface-cache captures disabled and exactly the same transform and bounds.
+	SetCanSkipRedundantTransformUpdates(false);
 }
 
 FCSGpuMeshSceneProxy::~FCSGpuMeshSceneProxy()
@@ -106,21 +110,22 @@ void FCSGpuMeshSceneProxy::DestroyRenderThreadResources()
 void FCSGpuMeshSceneProxy::GetDynamicMeshElements(const TArray<const FSceneView*>& Views,
 	const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
 {
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr || !VertexFactory) return;
+	if (!DrawDesc.bValid || !VertexFactory) return;
 
 	FCSGpuDrawArgs ShadowArgs;
 	const bool bHaveShadowArgs = GetShadowDrawArgs(0, ShadowArgs);
 
 	FMaterialRenderProxy* MaterialProxy = Material->GetRenderProxy();
 	SubmitGpuBufferDraw(*this, Views, VisibilityMap, Collector, *VertexFactory, *MaterialProxy,
-		*DrawDesc.IndexBuffer, PT_TriangleList, DrawDesc.NumPrimitives, DrawDesc.MaxVertexIndex,
-		bBatchCastShadow, DrawDesc.IndirectArgsBuffer, DrawDesc.IndirectArgsOffset,
+		*DrawDesc.IndexBuffer, PT_TriangleList, 0u, DrawDesc.MaxVertexIndex,
+		bBatchCastShadow, DrawDesc.IndirectArgsBuffer, 0u,
 		bHaveShadowArgs ? &ShadowArgs : nullptr);
 }
 
 bool FCSGpuMeshSceneProxy::GetShadowDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const
 {
-	return ExternalResident.IsValid() && ExternalResident->GetDrawArgs(ArgSetIndex, OutArgs);
+	// The counts kept up through an edit (CityEditGpu M1): its index tail is degenerate, so the old ones are safe to draw.
+	return Resident.IsValid() && Resident->GetShadowDrawArgs(ArgSetIndex, OutArgs);
 }
 
 void FCSGpuMeshSceneProxy::SubmitGpuBufferDraw(
@@ -251,18 +256,13 @@ FPrimitiveViewRelevance FCSGpuMeshSceneProxy::GetViewRelevance(const FSceneView*
 }
 
 // -----------------------------------------------------------------------------
-// Descriptor-driven buffer set
+// The borrowed buffer set
 // -----------------------------------------------------------------------------
-
-void FCSGpuMeshSceneProxy::AddStream(const FCSGpuStreamDesc& Desc)
-{
-	TUniquePtr<FCSGpuStreamRuntime> Runtime = MakeUnique<FCSGpuStreamRuntime>();
-	Runtime->Desc = Desc;
-	Streams.Add(MoveTemp(Runtime));
-}
 
 const FCSGpuMeshSceneProxy::FCSGpuStreamRuntime* FCSGpuMeshSceneProxy::FindStream(ECSGpuStreamRole Role, uint8 Index) const
 {
+	// The (Role, slot) key every stream table uses, over the streams this proxy adopted: forwarding to the set's
+	// FindStreamIndex would index them by a table a reallocation may already have replaced (review G3-36).
 	for (const TUniquePtr<FCSGpuStreamRuntime>& S : Streams)
 		if (S->Desc.Role == Role && S->Desc.TexCoordIndex == Index) return S.Get();
 	return nullptr;
@@ -279,56 +279,31 @@ TUniquePtr<FLocalVertexFactory> FCSGpuMeshSceneProxy::CreateVertexFactory(ERHIFe
 	return MakeUnique<FLocalVertexFactory>(InFeatureLevel, InDebugName);
 }
 
-void FCSGpuMeshSceneProxy::BuildResidentView(FCSMeshResident& OutResident) const
-{
-	OutResident.Streams.Reset(Streams.Num());
-	for (const TUniquePtr<FCSGpuStreamRuntime>& S : Streams)
-	{
-		FCSMeshResident::FStream& Stream = OutResident.Streams.AddDefaulted_GetRef();
-		Stream.Desc = S->Desc;
-		Stream.Pooled = S->Pooled;
-	}
-	OutResident.VertexCapacity = VertexCapacity;
-	OutResident.IndexCapacity = IndexCapacity;
-}
-
-void FCSGpuMeshSceneProxy::SetExternalStreams(TSharedPtr<FCSMeshResident, ESPMode::ThreadSafe> InResident)
-{
-	ExternalResident = MoveTemp(InResident);
-}
-
 void FCSGpuMeshSceneProxy::InitGpuGeometry(FRHICommandListBase& RHICmdList)
 {
 	Streams.Reset();
 	VertexCapacity = 0;
 	IndexCapacity = 0;
 	DrawDesc = FDrawDesc();
+	if (!Resident.IsValid()) return;
 
-	if (ExternalResident.IsValid())
+	// Adopt: the buffers already exist and already hold geometry, so there is nothing to allocate
+	// and nothing to generate. This is what turns a render-state recreation into a rebind of the
+	// vertex factory.
+	for (const FCSMeshResident::FStream& Stream : Resident->Streams)
 	{
-		// Adopt: the buffers already exist and already hold geometry, so there is nothing to
-		// allocate and nothing to generate. This is what turns a render-state recreation from
-		// "re-run the generation compute" into "rebind the vertex factory".
-		for (const FCSMeshResident::FStream& Stream : ExternalResident->Streams)
-		{
-			AddStream(Stream.Desc);
-			Streams.Last()->Pooled = Stream.Pooled;
-		}
-		VertexCapacity = ExternalResident->VertexCapacity;
-		IndexCapacity = ExternalResident->IndexCapacity;
-		AllocateStreamsAndBindVF(RHICmdList, /*bAllocateBuffers*/ false);
-		return;
+		FCSGpuStreamRuntime& Runtime = *Streams.Add_GetRef(MakeUnique<FCSGpuStreamRuntime>());
+		Runtime.Desc = Stream.Desc;
+		Runtime.Pooled = Stream.Pooled;
 	}
-
-	RegisterStreams();                    // leaf: push descriptors + set capacities
-	AllocateStreamsAndBindVF(RHICmdList); // base: alloc pooled buffers + SRVs + VF + DrawDesc handles
-	BuildGeometry(RHICmdList);            // leaf: run compute into the base-owned buffers
+	VertexCapacity = Resident->VertexCapacity;
+	IndexCapacity = Resident->IndexCapacity;
+	BindStreams(RHICmdList);
 }
 
-void FCSGpuMeshSceneProxy::AllocateStreamsAndBindVF(FRHICommandListBase& RHICmdList, bool bAllocateBuffers)
+void FCSGpuMeshSceneProxy::BindStreams(FRHICommandListBase& RHICmdList)
 {
 	const uint32 VertUnits = FMath::Max(VertexCapacity, 1u);
-	const uint32 IdxUnits = FMath::Max(IndexCapacity, 1u);
 
 	// Leaf-selected vertex factory; created here (not in the ctor) so the virtual dispatch works.
 	if (!VertexFactory) VertexFactory = CreateVertexFactory(GetScene().GetFeatureLevel(), VertexFactoryDebugName);
@@ -339,24 +314,6 @@ void FCSGpuMeshSceneProxy::AllocateStreamsAndBindVF(FRHICommandListBase& RHICmdL
 	{
 		FCSGpuStreamRuntime& S = *SPtr;
 		const FCSGpuStreamDesc& D = S.Desc;
-
-		// --- allocate the pooled buffer (adopt mode arrives with one already attached)
-		if (bAllocateBuffers)
-		{
-			FRDGBufferDesc Desc;
-			if (D.Role == ECSGpuStreamRole::IndirectArgs)
-			{
-				Desc = FRDGBufferDesc::CreateIndirectDesc(D.BytesPerElement, D.ElementsPerUnit);
-			}
-			else
-			{
-				const uint32 Units = FMath::Max(CSGpuMeshStreams::UnitsForCountSource(D.CountSource, VertUnits, IdxUnits), 1u);
-				Desc = FRDGBufferDesc::CreateBufferDesc(D.BytesPerElement, D.ElementsPerUnit * Units);
-				if (D.Role == ECSGpuStreamRole::Index)
-					Desc.Usage = (Desc.Usage & ~EBufferUsageFlags::VertexBuffer) | EBufferUsageFlags::IndexBuffer;
-			}
-			S.Pooled = AllocatePooledBuffer(Desc, D.DebugName);
-		}
 		if (!S.Pooled.IsValid()) continue;
 
 		// --- manual-fetch SRV
@@ -431,7 +388,6 @@ void FCSGpuMeshSceneProxy::AllocateStreamsAndBindVF(FRHICommandListBase& RHICmdL
 			break;
 		case ECSGpuStreamRole::IndirectArgs:
 			DrawDesc.IndirectArgsBuffer = S.Pooled->GetRHI();
-			DrawDesc.IndirectArgsOffset = 0;
 			break;
 		default:
 			break; // MeshCounters, AuxVertex: no VF / draw binding
@@ -443,8 +399,6 @@ void FCSGpuMeshSceneProxy::AllocateStreamsAndBindVF(FRHICommandListBase& RHICmdL
 	VertexFactory->SetData(RHICmdList, Data);
 	VertexFactory->InitResource(RHICmdList);
 
-	DrawDesc.FirstIndex = 0;
-	DrawDesc.MinVertexIndex = 0;
 	DrawDesc.MaxVertexIndex = VertUnits - 1;
 	DrawDesc.bValid = (DrawDesc.IndexBuffer != nullptr);
 }
@@ -455,7 +409,7 @@ void FCSGpuMeshSceneProxy::ReleaseGpuGeometry()
 	for (TUniquePtr<FCSGpuStreamRuntime>& SPtr : Streams)
 	{
 		FCSGpuStreamRuntime& S = *SPtr;
-		// Release exactly the wrappers that were initialised in AllocateStreamsAndBindVF.
+		// Release exactly the wrappers that were initialised in BindStreams.
 		if (S.Desc.Role == ECSGpuStreamRole::Index) S.IB.ReleaseResource();
 		else if (S.Desc.VfType != VET_None) S.VB.ReleaseResource();
 		S.SRV.SafeRelease();
@@ -473,33 +427,22 @@ void FCSGpuMeshSceneProxy::GetBatchMaterials(TArray<FMaterialRenderProxy*, TInli
 bool FCSGpuMeshSceneProxy::GatherDrawArgs(TArray<FCSGpuDrawArgs, TInlineAllocator<8>>& OutArgs, uint32& OutSerial) const
 {
 	OutArgs.Reset();
-	if (ExternalResident.IsValid())
+	if (!Resident.IsValid()) return false;
+
+	// The counts are the resident set's mirror, one arg set per draw batch.
+	const uint32 Serial = Resident->GetDrawArgsPublishSerial();
+	if (Serial == 0) return false;
+
+	TArray<FMaterialRenderProxy*, TInlineAllocator<8>> Materials;
+	GetBatchMaterials(Materials);
+	for (int32 BatchIndex = 0; BatchIndex < Materials.Num(); ++BatchIndex)
 	{
-		// External mode: the counts are the resident set's mirror, one arg set per draw batch.
-		const uint32 Serial = ExternalResident->GetDrawArgsPublishSerial();
-		if (Serial == 0) return false;
-
-		TArray<FMaterialRenderProxy*, TInlineAllocator<8>> Materials;
-		GetBatchMaterials(Materials);
-		for (int32 BatchIndex = 0; BatchIndex < Materials.Num(); ++BatchIndex)
-		{
-			// A set the mirror does not cover (retired by an edit in flight, or a table longer than
-			// the args) makes the whole mesh unknown: a BLAS with a guessed segment is a wrong BLAS.
-			if (!ExternalResident->GetDrawArgs(BatchIndex, OutArgs.AddDefaulted_GetRef())) return false;
-		}
-		OutSerial = Serial;
-		return OutArgs.Num() > 0;
+		// A set the mirror does not cover (retired by an edit in flight, or a table longer than
+		// the args) makes the whole mesh unknown: a BLAS with a guessed segment is a wrong BLAS.
+		if (!Resident->GetDrawArgs(BatchIndex, OutArgs.AddDefaulted_GetRef())) return false;
 	}
-
-	// Owned mode. A leaf that draws a CPU-known count is fully described by DrawDesc and never
-	// changes for the proxy's life; a leaf that draws indirect has no mirror to read the count from.
-	if (DrawDesc.IndirectArgsBuffer != nullptr || DrawDesc.NumPrimitives == 0) return false;
-	FCSGpuDrawArgs& Args = OutArgs.AddDefaulted_GetRef();
-	Args.IndexCount = DrawDesc.NumPrimitives * 3u;
-	Args.FirstIndex = DrawDesc.FirstIndex;
-	Args.BaseVertexIndex = 0;
-	OutSerial = 1;
-	return true;
+	OutSerial = Serial;
+	return OutArgs.Num() > 0;
 }
 
 // -----------------------------------------------------------------------------
@@ -587,7 +530,7 @@ void FCSGpuMeshSceneProxy::DrawStaticElements(FStaticPrimitiveDrawInterface* PDI
 {
 	SurfaceCacheBatchSerial = 0;
 	if (!WantsSurfaceCache()) return;
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr || !VertexFactory || !VertexFactory->IsInitialized()) return;
+	if (!DrawDesc.bValid || !VertexFactory || !VertexFactory->IsInitialized()) return;
 
 	TArray<FCSGpuDrawArgs, TInlineAllocator<8>> Args;
 	uint32 Serial = 0;
@@ -643,19 +586,16 @@ void FCSGpuMeshSceneProxy::DrawStaticElements(FStaticPrimitiveDrawInterface* PDI
 }
 
 // -----------------------------------------------------------------------------
-// Ray tracing: a BLAS over the raster buffers, rebuilt when the draw-args mirror lands
+// Ray tracing: a BLAS over the raster buffers, following count and content revisions
 // -----------------------------------------------------------------------------
 //
 // Why the BLAS follows the published mirror and not the buffers directly: an acceleration
 // structure build needs its primitive count on the CPU (FRayTracingGeometrySegment::NumPrimitives
 // — the RHI has no indirect BLAS build, only indirect TLAS instance data), and for a GPU-decided
-// mesh the only CPU copy of that count is the draw-args mirror FCSMeshResident publishes. So the
-// BLAS is (re)built when a readback lands, which is also exactly when the buffers behind the counts
-// have finished changing. While a readback is in flight the previous BLAS stays: it is a baked
-// structure and does not read the buffers again, so a mesh edited every frame keeps last frame's
-// ray tracing shape until the edits pause, rather than vanishing or being rebuilt per frame. (The
-// mirror's supersede-in-flight policy, CSMesh.cpp RequestDrawArgsReadback, is what makes this a
-// natural throttle: continuous edits starve the publish until they stop.)
+// mesh the only CPU copy of that count is the draw-args mirror FCSMeshResident publishes. Args
+// writers wait for that mirror; while it is unknown the previous baked BLAS stays. Content-only
+// edits retain known counts and advance a separate serial, so moving vertices or rewriting index
+// values cannot leave a stale BLAS merely because no count readback was necessary.
 //
 // Why an end-of-frame pump and not the gather or CreateRenderThreadResources: both of those can
 // run inside a ParallelFor (RayTracing.cpp:1185 in 5.7.4), and creating / releasing render
@@ -663,12 +603,14 @@ void FCSGpuMeshSceneProxy::DrawStaticElements(FStaticPrimitiveDrawInterface* PDI
 // render thread proper, once per frame, and runs after the draw-args pump in CSMesh.cpp has
 // published (it was registered later), so a landed readback becomes a BLAS in the same frame.
 //
-// What it costs: one full fast-build per landed edit, over the whole mesh, whatever changed. A
-// vertex-colour paint rebuilds a million-triangle ground exactly like a displacement does. Refit
+// What it costs: one full fast-build per landed geometry edit, over the whole mesh, whatever changed:
+// a displacement of a few vertices rebuilds a million-triangle ground. A vertex-colour paint does not
+// (2026-11-21, CityEditGpu M1): it only moves the attribute serial, which the BLAS does not follow,
+// because a hit shader reads the attributes from the vertex buffers when it runs. Refit
 // (bAllowUpdate + EAccelerationStructureBuildMode::Update) would make same-count edits an order of
 // magnitude cheaper, but FRayTracingGeometryManager::RequestBuildAccelerationStructure ignores the
 // build mode in 5.7.4, so that needs its own scratch-managed build call — deferred to the frame
-// quota work (Docs/FrameQuotaScheduler_Plan.md).
+// quota work (CityEditGpu_Plan.md at the plugin's root, 4.1).
 
 #if RHI_RAYTRACING
 
@@ -768,6 +710,7 @@ void FCSGpuMeshSceneProxy::ReleaseRayTracingGeometry()
 	}
 	RayTracingBuiltArgs.Reset();
 	RayTracingBuiltSerial = 0;
+	RayTracingBuiltContentSerial = 0;
 }
 
 void FCSGpuMeshSceneProxy::RefreshRayTracingGeometry(FRHICommandListBase& RHICmdList)
@@ -777,12 +720,18 @@ void FCSGpuMeshSceneProxy::RefreshRayTracingGeometry(FRHICommandListBase& RHICmd
 		ReleaseRayTracingGeometry();
 		return;
 	}
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr) return;
+	if (!DrawDesc.bValid || !Resident.IsValid()) return;
+
+	// The serials first (CityEditGpu M4): the pump visits every live proxy every frame and an unchanged pair is the common
+	// case, while gathering the args takes a lock per batch and the batch materials. Both serials move on this thread only
+	// (the publication pump and the edits' MarkContentChanged), so they cannot change between here and the gather.
+	const uint32 ContentSerial = Resident->GetContentSerial();
+	if (Resident->GetDrawArgsPublishSerial() == RayTracingBuiltSerial && ContentSerial == RayTracingBuiltContentSerial) return;
 
 	TArray<FCSGpuDrawArgs, TInlineAllocator<8>> Args;
 	uint32 Serial = 0;
+	++RayTracingGatherCount;
 	if (!GatherDrawArgs(Args, Serial)) return;   // counts unknown: keep the baked BLAS we have
-	if (Serial == RayTracingBuiltSerial) return;           // nothing landed since the last build
 
 	const FCSGpuStreamRuntime* PositionStream = FindStream(ECSGpuStreamRole::Position);
 	const FCSGpuStreamRuntime* IndexStream = FindStream(ECSGpuStreamRole::Index);
@@ -828,6 +777,7 @@ void FCSGpuMeshSceneProxy::RefreshRayTracingGeometry(FRHICommandListBase& RHICmd
 		// every frame until the next edit.
 		ReleaseRayTracingGeometry();
 		RayTracingBuiltSerial = Serial;
+		RayTracingBuiltContentSerial = ContentSerial;
 		return;
 	}
 
@@ -839,12 +789,14 @@ void FCSGpuMeshSceneProxy::RefreshRayTracingGeometry(FRHICommandListBase& RHICmd
 	RayTracingGeometry->InitResource(RHICmdList);
 	RayTracingBuiltArgs = Args;
 	RayTracingBuiltSerial = Serial;
+	RayTracingBuiltContentSerial = ContentSerial;
+	++RayTracingBuildCount;
 }
 
 void FCSGpuMeshSceneProxy::GetDynamicRayTracingInstances(FRayTracingInstanceCollector& Collector)
 {
 	if (!RayTracingGeometry || !RayTracingGeometry->IsValid()) return;
-	if (!DrawDesc.bValid || DrawDesc.IndexBuffer == nullptr || !VertexFactory) return;
+	if (!DrawDesc.bValid || !VertexFactory) return;
 
 	TArray<FMaterialRenderProxy*, TInlineAllocator<8>> Materials;
 	GetBatchMaterials(Materials);

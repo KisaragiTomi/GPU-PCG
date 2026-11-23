@@ -1,14 +1,21 @@
-// The surface RoadLab's junction connectors and crosswalks lie on, found on the GPU; CSRoadDecals.h
-// builds the items on the CPU, and the network actor draws them as instanced mesh decals at these
-// heights (CSRoadDecalInstances.h).
+// The surface RoadLab's junction connectors and crosswalks lie on, found on the GPU, and the decal instances the network actor draws
+// (CSRoadDecalInstances.h); CSRoadDecals.h builds the items on the CPU.
 //
 // Receivers. A node's RoadSurfaceProjection holds the road triangles RoadRenderer.Add put into it:
 // every triangle of the node instances there and the triangles of each edge near the node, keeping
 // those facing up (normal y >= .7) with a non-degenerate footprint. ReceiversCS gathers them per
-// segment in that insertion order, as references into the road mesh just built; corners and
-// normals are read back from its streams (world space, cm) and returned to the network's Unity
-// space (m), the space RoadDecals works in. It also boxes each chunk of THREADGROUP_SIZE receiver
-// slots, so a gather skips the chunks out of its reach without reading their triangles.
+// segment in that insertion order from the road mesh just built, a receiver slot each: its triangle in
+// that mesh, whose corners are read from its streams (world space, cm) and returned to the network's
+// Unity space (m), the space RoadDecals works in. With RD_CORNERS the slot keeps the corners
+// themselves (three float3), so that a later graph can fit against them once the road mesh is out of
+// reach (CityEditGpu B3: the tiles of a round each gather their receivers in their own graph, and one
+// graph fits all their decals); nine times the memory of a triangle index, so a whole build, whose
+// receivers are all of the network's, fits in its own graph without it. It also boxes each chunk of
+// THREADGROUP_SIZE receiver slots, so a gather skips the chunks out of its reach without reading their
+// triangles. The corners, the receivers' choice and the projection below are worked out `precise`: the
+// corners a round keeps and those a fit reads from the mesh come from kernels compiled apart, and must
+// still be the same bits, as every point's landing must (a point on a receiver's edge otherwise lands in
+// one and not in the other, and its grid takes other columns: CSRoadDecalInstances.h, Same bits).
 //
 // Projection. TryProject's candidates are the receivers registered in the point's 8 m cell, and of
 // equally close surfaces the first wins. Each item first gathers, in order, the receivers whose
@@ -17,6 +24,16 @@
 // reads the corners of only the few whose box holds it. When that list does not fit, a grid
 // gathers again for each run of THREADGROUP_SIZE vertices over their own box, as many lists in turn
 // as that takes. The result is the same.
+//
+// Instances (CityEditGpu B3). DecalColumnsCS picks the columns each fitted grid draws; DecalWriteCS
+// writes each piece (DecalStripRows rows of an item) as an instance of the unit mesh of its group's
+// page: the row UCSGpuInstancedMeshComponent culls and draws, and its custom data (CSRoadDecalInstances.h
+// DecalData), worked out as the CPU's BuildDecalInstances did before it (the tests keep that as their
+// reference). A fitted page has a row buffer per column choice sharing one custom data buffer: a piece
+// is drawn from the row buffer of its choice and hidden in the others. DecalHideCS hides the rows a
+// tile gave up. Positions are worked out from each item's start (ItemPlaces, the world's cm, made on
+// the CPU in double), so that what the custom data carries (offsets from the instance's corner) keeps
+// float precision however far the network lies from the origin.
 
 #include "CSRoadGeometryCommon.ush"
 #include "CSRoadMeshLayout.ush"
@@ -24,6 +41,11 @@
 
 #ifndef THREADGROUP_SIZE
 #define THREADGROUP_SIZE 64
+#endif
+
+// 1: receiver slots keep corners (ReceiverCorners), 0: triangles of the road mesh bound (ReceiverSlots).
+#ifndef RD_CORNERS
+#define RD_CORNERS 0
 #endif
 
 // RoadSurfaceProjection.CellSize.
@@ -74,8 +96,11 @@ StructuredBuffer<FReceiverSegment> Segments;
 StructuredBuffer<FMeshInstance> MeshInstances;
 // Per receiver node: first segment, segment count.
 StructuredBuffer<uint2> ReceiverNodes;
+// Per receiver slot: its triangle in the road mesh (RD_CORNERS 0), or its corners A, B, C (the network's space, m; RD_CORNERS 1).
 RWStructuredBuffer<uint> ReceiverSlotsRW;
 StructuredBuffer<uint> ReceiverSlots;
+RWStructuredBuffer<float3> ReceiverCornersRW;
+StructuredBuffer<float3> ReceiverCorners;
 RWStructuredBuffer<uint> SegmentCountsRW;
 StructuredBuffer<uint> SegmentCounts;
 // Per chunk of THREADGROUP_SIZE receiver slots (a segment starts on a chunk): the union of its
@@ -98,6 +123,39 @@ RWStructuredBuffer<uint> StatsRW;
 uint ForceFallback;
 // DecalFitCS's heights (FGpuDecalInput::NumFitHeights).
 RWStructuredBuffer<float> FitHeightsRW;
+
+// Instances: the heights DecalFitCS found, and per item the columns DecalColumnsCS picked (0: a strip).
+StructuredBuffer<float> FitHeights;
+RWStructuredBuffer<uint> ItemColumnsRW;
+StructuredBuffer<uint> ItemColumns;
+// Thread groups of the kernels that take an item a thread.
+uint ItemThreadGroupsX;
+// Per item: where its curve starts in the world (cm; w unused), and its first row in its page.
+StructuredBuffer<float4> ItemPlaces;
+StructuredBuffer<uint> ItemRows;
+// A page's pieces: item, piece of it.
+StructuredBuffer<uint2> Pieces;
+uint NumPieces;
+uint PieceGroupsX;
+// The network's space (Unity m) to the world's (cm), unmoved: the rows of the 3x3 the actor's transform and the axis swap make.
+float4 NetworkToWorldX;
+float4 NetworkToWorldY;
+float4 NetworkToWorldZ;
+// The transform's largest scale (widths, lifts), and 100 times its z scale (heights).
+float DecalScale;
+float HeightScale;
+// A page's row buffers (a strip page's one, a fitted page's one per column choice) and its custom data.
+uint NumVariants;
+uint CustomDataStride;
+RWBuffer<float4> RowsRW0;
+RWBuffer<float4> RowsRW1;
+RWBuffer<float4> RowsRW2;
+RWBuffer<float4> RowsRW3;
+RWBuffer<float> CustomDataRW;
+// The rows of a page to hide.
+StructuredBuffer<uint> HideRows;
+uint NumHideRows;
+uint HideGroupsX;
 
 uint RD_GroupIndex(uint3 GroupId, uint GroupsX) { return GroupId.y * GroupsX + GroupId.x; }
 
@@ -166,19 +224,20 @@ struct FReceiver
 float3 RD_Position(uint vertex)
 {
 	float3 world = float3(RoadPositions[vertex * 3u + 0u], RoadPositions[vertex * 3u + 1u], RoadPositions[vertex * 3u + 2u]);
-	float3 local = mul(float4(world, 1.0f), WorldToLocal).xyz;
-	return float3(local.x, local.z, 0.0f - local.y) / 100.0f;
+	precise float3 local = mul(float4(world, 1.0f), WorldToLocal).xyz;
+	precise float3 position = float3(local.x, local.z, 0.0f - local.y) / 100.0f;
+	return position;
 }
 
 float3 RD_VertexNormal(uint vertex)
 {
 	float3 world = UnpackSnorm8888(RoadTangents[vertex * 2u + 1u]).xyz;
-	float3 local = mul(float4(world, 0.0f), WorldToLocal).xyz;
+	precise float3 local = mul(float4(world, 0.0f), WorldToLocal).xyz;
 	return float3(local.x, local.z, 0.0f - local.y);
 }
 
-// The road index stream holds a triangle's corners as 0, 2, 1 (UE winding).
-FReceiver RD_Receiver(uint tri)
+// The road mesh's triangle tri; its index stream holds a triangle's corners as 0, 2, 1 (UE winding).
+FReceiver RD_RoadTriangle(uint tri)
 {
 	FReceiver r;
 	r.A = RD_Position(RoadIndices[tri * 3u + 0u]);
@@ -187,13 +246,38 @@ FReceiver RD_Receiver(uint tri)
 	return r;
 }
 
+// What a candidate list holds of a receiver slot: the slot itself (RD_CORNERS), else its triangle.
+uint RD_CandidateKey(uint slot)
+{
+#if RD_CORNERS
+	return slot;
+#else
+	return ReceiverSlots[slot];
+#endif
+}
+
+// The receiver a candidate key names, as ReceiversCS kept it.
+FReceiver RD_Receiver(uint key)
+{
+#if RD_CORNERS
+	FReceiver r;
+	r.A = ReceiverCorners[key * 3u + 0u];
+	r.B = ReceiverCorners[key * 3u + 1u];
+	r.C = ReceiverCorners[key * 3u + 2u];
+	return r;
+#else
+	return RD_RoadTriangle(key);
+#endif
+}
+
 // RoadRenderer.Add: normalizesafe of the corner normals' sum.
 float3 RD_ReceiverNormal(uint tri)
 {
-	float3 a = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 0u]));
-	float3 b = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 2u]));
-	float3 c = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 1u]));
-	return normalizesafe(a + b + c);
+	precise float3 a = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 0u]));
+	precise float3 b = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 2u]));
+	precise float3 c = normalizesafe(RD_VertexNormal(RoadIndices[tri * 3u + 1u]));
+	precise float3 normal = normalizesafe(a + b + c);
+	return normal;
 }
 
 int2 RD_Cell(float2 xz) { return int2(floor(xz / RD_CELL)); }
@@ -217,22 +301,23 @@ void RD_Box(FReceiver r, out float2 lo, out float2 hi)
 	hi += margin;
 }
 
-// RoadRenderer.Add's choice for one segment, then RoadSurfaceProjection.Add's filter.
-bool RD_Receives(FReceiverSegment s, uint tri)
+// RoadRenderer.Add's choice for one segment, then RoadSurfaceProjection.Add's filter: the road mesh's triangle tri, whose corners r are.
+bool RD_Receives(FReceiverSegment s, uint tri, FReceiver r)
 {
-	FReceiver r = RD_Receiver(tri);
 	if (s.Filter == 1u)
 	{
-		bool bNear = U_min(distancesq(r.A.xz, s.Centre.xz), U_min(distancesq(r.B.xz, s.Centre.xz), distancesq(r.C.xz, s.Centre.xz))) < s.Radius2;
-		if (s.bTwoCentres != 0u) bNear = bNear || U_min(distancesq(r.A.xz, s.OtherCentre.xz), U_min(distancesq(r.B.xz, s.OtherCentre.xz), distancesq(r.C.xz, s.OtherCentre.xz))) < s.Radius2;
+		precise float near = U_min(distancesq(r.A.xz, s.Centre.xz), U_min(distancesq(r.B.xz, s.Centre.xz), distancesq(r.C.xz, s.Centre.xz)));
+		precise float other = U_min(distancesq(r.A.xz, s.OtherCentre.xz), U_min(distancesq(r.B.xz, s.OtherCentre.xz), distancesq(r.C.xz, s.OtherCentre.xz)));
+		bool bNear = near < s.Radius2 || (s.bTwoCentres != 0u && other < s.Radius2);
 		if (!bNear) return false;
 	}
 	if (RD_ReceiverNormal(tri).y < 0.7f) return false;
-	return !(abs((r.B.x - r.A.x) * (r.C.z - r.A.z) - (r.B.z - r.A.z) * (r.C.x - r.A.x)) < 1e-8f);
+	precise float footprint = (r.B.x - r.A.x) * (r.C.z - r.A.z) - (r.B.z - r.A.z) * (r.C.x - r.A.x);
+	return !(abs(footprint) < 1e-8f);
 }
 
-// One group per segment: the instance's triangles that land in the node's projection, in order,
-// then the box of each chunk of them.
+// One group per segment: the instance's triangles that land in the node's projection, in order, in the
+// segment's slots (their corners with RD_CORNERS), then the box of each chunk of them.
 [numthreads(THREADGROUP_SIZE, 1, 1)]
 void ReceiversCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
@@ -244,10 +329,26 @@ void ReceiversCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	for (uint start = 0u; start < s.Capacity; start += THREADGROUP_SIZE)
 	{
 		uint t = start + GroupIndex;
-		bool bKeep = t < s.Capacity && RD_Receives(s, first + t);
+		FReceiver r = (FReceiver)0;
+		bool bKeep = false;
+		if (t < s.Capacity)
+		{
+			r = RD_RoadTriangle(first + t);
+			bKeep = RD_Receives(s, first + t, r);
+		}
 		uint total;
 		uint rank = RD_ExclusiveScan(bKeep ? 1u : 0u, GroupIndex, total);
-		if (bKeep) ReceiverSlotsRW[s.Offset + count + rank] = first + t;
+		if (bKeep)
+		{
+			uint slot = s.Offset + count + rank;
+#if RD_CORNERS
+			ReceiverCornersRW[slot * 3u + 0u] = r.A;
+			ReceiverCornersRW[slot * 3u + 1u] = r.B;
+			ReceiverCornersRW[slot * 3u + 2u] = r.C;
+#else
+			ReceiverSlotsRW[slot] = first + t;
+#endif
+		}
 		count += total;
 	}
 	if (GroupIndex == 0u) SegmentCountsRW[segmentIndex] = count;
@@ -257,8 +358,17 @@ void ReceiversCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 		float4 box = RD_EMPTY_BOX;
 		if (chunk + GroupIndex < count)
 		{
+			uint slot = s.Offset + chunk + GroupIndex;
+#if RD_CORNERS
+			FReceiver r;
+			r.A = ReceiverCornersRW[slot * 3u + 0u];
+			r.B = ReceiverCornersRW[slot * 3u + 1u];
+			r.C = ReceiverCornersRW[slot * 3u + 2u];
+#else
+			FReceiver r = RD_RoadTriangle(ReceiverSlotsRW[slot]);
+#endif
 			float2 lo, hi;
-			RD_Box(RD_Receiver(ReceiverSlotsRW[s.Offset + chunk + GroupIndex]), lo, hi);
+			RD_Box(r, lo, hi);
 			box = float4(lo, hi);
 		}
 		box = RD_GroupBox(box, GroupIndex);
@@ -332,9 +442,10 @@ int4 RD_UnpackCells(uint packed, int2 base)
 	return int4(int(packed & 15u), int((packed >> 4) & 15u), int((packed >> 8) & 15u), int((packed >> 12) & 15u)) + base.xyxy;
 }
 
-// Fills the candidate list, in order, with the node's receivers from cursor (segment, receiver in
-// it) on whose box can reach the area, which must not be wide; every thread must call it. When the
-// list fills up, cursor is left at the first receiver that did not fit and true is returned.
+// Fills the candidate list, in order, with the node's receivers (their slots) from cursor (segment,
+// receiver in it) on whose box can reach the area, which must not be wide; every thread must call
+// it. When the list fills up, cursor is left at the first receiver that did not fit and true is
+// returned.
 bool RD_GatherBlock(uint node, FItemArea area, uint GroupIndex, inout uint2 cursor)
 {
 	uint2 segments = ReceiverNodes[node];
@@ -353,14 +464,14 @@ bool RD_GatherBlock(uint node, FItemArea area, uint GroupIndex, inout uint2 curs
 			if (!RD_BoxesOverlap(ChunkBoxes[(s.Offset + start) / THREADGROUP_SIZE], area.Min, area.Max)) continue;
 			uint i = start + GroupIndex;
 			bool bTake = false;
-			uint tri = 0u;
+			uint slot = 0u;
 			uint packed = 0u;
 			uint packedLo = 0u;
 			uint packedHi = 0u;
 			if (i >= from && i < received)
 			{
-				tri = ReceiverSlots[s.Offset + i];
-				FReceiver r = RD_Receiver(tri);
+				slot = RD_CandidateKey(s.Offset + i);
+				FReceiver r = RD_Receiver(slot);
 				float2 lo, hi;
 				RD_Box(r, lo, hi);
 				bTake = all(lo <= area.Max) && all(hi >= area.Min);
@@ -369,15 +480,15 @@ bool RD_GatherBlock(uint node, FItemArea area, uint GroupIndex, inout uint2 curs
 				packedHi = RD_PackHigh(hi, area);
 			}
 			uint total;
-			uint slot = count + RD_ExclusiveScan(bTake ? 1u : 0u, GroupIndex, total);
-			if (bTake && slot < RD_MAX_CANDIDATES)
+			uint place = count + RD_ExclusiveScan(bTake ? 1u : 0u, GroupIndex, total);
+			if (bTake && place < RD_MAX_CANDIDATES)
 			{
-				RD_Candidates[slot] = tri;
-				RD_CandidateCells[slot] = packed;
-				RD_CandidateLo[slot] = packedLo;
-				RD_CandidateHi[slot] = packedHi;
+				RD_Candidates[place] = slot;
+				RD_CandidateCells[place] = packed;
+				RD_CandidateLo[place] = packedLo;
+				RD_CandidateHi[place] = packedHi;
 			}
-			if (bTake && slot == RD_MAX_CANDIDATES) RD_Resume = i;
+			if (bTake && place == RD_MAX_CANDIDATES) RD_Resume = i;
 			if (count + total > RD_MAX_CANDIDATES)
 			{
 				GroupMemoryBarrierWithGroupSync();
@@ -436,20 +547,20 @@ bool RD_GatherRun(uint node, FItemArea area, uint GroupIndex, inout uint2 cursor
 	return false;
 }
 
-// Candidate i: its triangle and absolute 8 m cell range.
-void RD_Candidate(uint node, uint i, FItemArea area, out uint tri, out int4 cells)
+// Candidate i: its key (RD_CandidateKey) and absolute 8 m cell range.
+void RD_Candidate(uint node, uint i, FItemArea area, out uint slot, out int4 cells)
 {
 	if (RD_bInMemory == 0u)
 	{
-		tri = RD_Candidates[i];
+		slot = RD_Candidates[i];
 		cells = RD_UnpackCells(RD_CandidateCells[i], area.BaseCell);
 		return;
 	}
 	uint2 segments = ReceiverNodes[node];
 	uint k = 0u;
 	for (; k + 1u < segments.y && i >= SegmentCounts[segments.x + k]; k++) i -= SegmentCounts[segments.x + k];
-	tri = ReceiverSlots[Segments[segments.x + k].Offset + i];
-	cells = RD_Cells(RD_Receiver(tri));
+	slot = RD_CandidateKey(Segments[segments.x + k].Offset + i);
+	cells = RD_Cells(RD_Receiver(slot));
 }
 
 bool RD_InCells(int4 cells, int2 cell) { return all(cell >= cells.xy) && all(cell <= cells.zw); }
@@ -483,24 +594,25 @@ void RD_ProjectOver(uint node, float3 pt, FItemArea area, inout FProjection stat
 	for (uint i = 0u; i < RD_CandidateCount; i++)
 	{
 		if (RD_bInMemory == 0u && !RD_BoxOverlaps(RD_CandidateLo[i], RD_CandidateHi[i], q, q)) continue;
-		uint tri;
+		uint slot;
 		int4 cells;
-		RD_Candidate(node, i, area, tri, cells);
+		RD_Candidate(node, i, area, slot, cells);
 		if (!RD_InCells(cells, cell)) continue;
-		FReceiver t = RD_Receiver(tri);
-		float2 u = t.B.xz - t.A.xz;
-		float2 v = t.C.xz - t.A.xz;
-		float2 p = pt.xz - t.A.xz;
-		float d = u.x * v.y - u.y * v.x;
-		float s = (p.x * v.y - p.y * v.x) / d;
-		float r = (u.x * p.y - u.y * p.x) / d;
-		if (s < -0.0005f || r < -0.0005f || s + r > 1.0005f) continue;
-		float h = t.A.y + s * (t.B.y - t.A.y) + r * (t.C.y - t.A.y);
-		float delta = abs(h - pt.y);
+		FReceiver t = RD_Receiver(slot);
+		precise float2 u = t.B.xz - t.A.xz;
+		precise float2 v = t.C.xz - t.A.xz;
+		precise float2 p = pt.xz - t.A.xz;
+		precise float d = u.x * v.y - u.y * v.x;
+		precise float s = (p.x * v.y - p.y * v.x) / d;
+		precise float r = (u.x * p.y - u.y * p.x) / d;
+		precise float sum = s + r;
+		if (s < -0.0005f || r < -0.0005f || sum > 1.0005f) continue;
+		precise float h = t.A.y + s * (t.B.y - t.A.y) + r * (t.C.y - t.A.y);
+		precise float delta = abs(h - pt.y);
 		if (delta >= state.Nearest) continue;
 		state.Nearest = delta;
 		state.Y = h;
-		state.Best = tri;
+		state.Best = slot;
 		state.bFound = 1u;
 	}
 }
@@ -598,4 +710,279 @@ void DecalFitCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 		}
 		if (bActive) FitHeightsRW[item.VertexOffset + vertex] = state.bFound != 0u ? state.Y : asfloat(0x7FC00000u);
 	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instances (CSRoadDecalInstances.h: DecalStripRows, DecalFitColumnChoices, DecalFitTolerance, DecalData)
+// ---------------------------------------------------------------------------------------------
+
+// Rows of the unit meshes: a piece's.
+#define RD_STRIP_ROWS 8u
+// cm.
+#define RD_FIT_TOLERANCE 0.5f
+#define RD_FIT_HEIGHT_ZERO 2048
+#define RD_FIT_HEIGHT_OFF 4095u
+// The unit meshes' bounds are the unit box: its sphere's radius, as UCSGpuInstancedMeshComponent works
+// out a CPU instance's (the box's half diagonal times the largest scale).
+#define RD_UNIT_RADIUS 0.8660254f
+
+// DecalData: the per-instance floats.
+#define RD_DATA_A 0u
+#define RD_DATA_B 3u
+#define RD_DATA_C 6u
+#define RD_DATA_D 9u
+#define RD_DATA_SCALE 12u
+#define RD_DATA_T0 15u
+#define RD_DATA_T1 16u
+#define RD_DATA_WIDTH 17u
+#define RD_DATA_LIFT 18u
+#define RD_DATA_STRAIGHT 19u
+#define RD_DATA_UMIN 20u
+#define RD_DATA_UMAX 21u
+#define RD_DATA_VMIN 22u
+#define RD_DATA_VCURVE 23u
+#define RD_DATA_LENGTH 27u
+#define RD_DATA_WEIGHTS 28u
+#define RD_DATA_CONNECTED 30u
+#define RD_DATA_SMOOTHING 32u
+#define RD_DATA_COLUMNS 33u
+#define RD_DATA_HEIGHTS 34u
+
+// One thread per item: the columns a fitted grid draws, the fewest of 1, 2 and 3 whose straight runs
+// between its own points stay within RD_FIT_TOLERANCE of the heights at every point of RoadLab's grid;
+// all six where a point is off the surface or none of them does. 0 for a strip.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void DecalColumnsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	uint itemIndex = RD_GroupIndex(GroupId, ItemThreadGroupsX) * THREADGROUP_SIZE + GroupIndex;
+	if (itemIndex >= NumItems) return;
+	FDecalItem item = Items[itemIndex];
+	if (item.Kind == RD_STRIP)
+	{
+		ItemColumnsRW[itemIndex] = 0u;
+		return;
+	}
+	uint rows = max(item.Rows, 1u);
+	uint stride = RD_FIT_COLUMNS + 1u;
+	bool bAllOn = true;
+	for (uint row = 0u; row <= rows && bAllOn; row++)
+	{
+		for (uint column = 0u; column < stride; column++) bAllOn = bAllOn && !U_isnan(FitHeights[item.VertexOffset + row * stride + column]);
+	}
+	uint columns = RD_FIT_COLUMNS;
+	if (bAllOn)
+	{
+		for (uint choice = 1u; choice <= 3u; choice++)
+		{
+			uint step = RD_FIT_COLUMNS / choice;
+			bool bFits = true;
+			for (uint fitRow = 0u; fitRow <= rows && bFits; fitRow++)
+			{
+				uint base = item.VertexOffset + fitRow * stride;
+				for (uint fitColumn = 0u; fitColumn < stride; fitColumn++)
+				{
+					uint low = min(fitColumn / step * step, RD_FIT_COLUMNS - step);
+					float from = FitHeights[base + low];
+					float between = from + float(fitColumn - low) / float(step) * (FitHeights[base + low + step] - from);
+					bFits = bFits && abs(between - FitHeights[base + fitColumn]) * HeightScale <= RD_FIT_TOLERANCE;
+				}
+			}
+			if (bFits)
+			{
+				columns = choice;
+				break;
+			}
+		}
+	}
+	ItemColumnsRW[itemIndex] = columns;
+}
+
+// The network's space (m) to the world's (cm), unmoved.
+float3 RD_ToWorld(float3 v) { return float3(dot(NetworkToWorldX.xyz, v), dot(NetworkToWorldY.xyz, v), dot(NetworkToWorldZ.xyz, v)); }
+
+float3 RD_Bezier(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+	float s = 1.0f - t;
+	return p0 * (s * s * s) + p1 * (3.0f * s * s * t) + p2 * (3.0f * s * t * t) + p3 * (t * t * t);
+}
+
+float3 RD_BezierDerivative(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+	float s = 1.0f - t;
+	return ((p1 - p0) * (s * s) + (p2 - p1) * (2.0f * s * t) + (p3 - p2) * (t * t)) * 3.0f;
+}
+
+// A fitted page's row buffer of a column choice (DecalFitColumnChoices: 1, 2, 3, 6), a strip page's only one.
+uint RD_Variant(uint columns) { return columns <= 3u ? columns - 1u : 3u; }
+
+void RD_WriteRow(uint variant, uint row, float4 r0, float4 r1, float4 r2, float4 r3, float4 r4)
+{
+	uint at = row * 5u;
+	if (variant == 0u) { RowsRW0[at + 0u] = r0; RowsRW0[at + 1u] = r1; RowsRW0[at + 2u] = r2; RowsRW0[at + 3u] = r3; RowsRW0[at + 4u] = r4; }
+	else if (variant == 1u) { RowsRW1[at + 0u] = r0; RowsRW1[at + 1u] = r1; RowsRW1[at + 2u] = r2; RowsRW1[at + 3u] = r3; RowsRW1[at + 4u] = r4; }
+	else if (variant == 2u) { RowsRW2[at + 0u] = r0; RowsRW2[at + 1u] = r1; RowsRW2[at + 2u] = r2; RowsRW2[at + 3u] = r3; RowsRW2[at + 4u] = r4; }
+	else { RowsRW3[at + 0u] = r0; RowsRW3[at + 1u] = r1; RowsRW3[at + 2u] = r2; RowsRW3[at + 3u] = r3; RowsRW3[at + 4u] = r4; }
+}
+
+// A row the cull skips (UCSGpuInstancedMeshComponent: [3].w < 0 hides an instance).
+void RD_HideRow(uint variant, uint row)
+{
+	uint at = row * 5u + 3u;
+	float4 hidden = float4(0.0f, 0.0f, 0.0f, -1.0f);
+	if (variant == 0u) RowsRW0[at] = hidden;
+	else if (variant == 1u) RowsRW1[at] = hidden;
+	else if (variant == 2u) RowsRW2[at] = hidden;
+	else RowsRW3[at] = hidden;
+}
+
+void RD_Put3(uint at, float3 v)
+{
+	CustomDataRW[at + 0u] = v.x;
+	CustomDataRW[at + 1u] = v.y;
+	CustomDataRW[at + 2u] = v.z;
+}
+
+// One thread per piece of a page (Pieces): its instance, as BuildDecalInstances laid it out. A strip's
+// pieces share its curve evenly; a fitted grid's take RD_STRIP_ROWS of its rows each, so their points
+// are the item's grid's (the last one's rows past the end fold onto it). The piece's stretch of the
+// curve is a Bezier of its own, inside the hull of its control points; then half the width across and
+// the lift, whichever way they turn, and a fitted grid's points where the surface is: the box. Its
+// corner is the instance's origin, its size the instance's scale.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void DecalWriteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	uint pieceIndex = RD_GroupIndex(GroupId, PieceGroupsX) * THREADGROUP_SIZE + GroupIndex;
+	if (pieceIndex >= NumPieces) return;
+	uint2 entry = Pieces[pieceIndex];
+	FDecalItem item = Items[entry.x];
+	uint piece = entry.y;
+	uint row = ItemRows[entry.x] + piece;
+	bool bStraight = item.Kind == RD_CLIPPED;
+	bool bFitted = item.Kind != RD_STRIP;
+	uint rows = max(item.Rows, 1u);
+	uint pieces = (rows + RD_STRIP_ROWS - 1u) / RD_STRIP_ROWS;
+	uint columns = bFitted ? clamp(ItemColumns[entry.x], 1u, RD_FIT_COLUMNS) : 1u;
+	uint step = RD_FIT_COLUMNS / columns;
+
+	// The curve's control points from its start (the world's axes, cm); a crosswalk's footprint runs straight between its curve's ends.
+	float3 anchor = ItemPlaces[entry.x].xyz;
+	float3 p0 = float3(0.0f, 0.0f, 0.0f);
+	float3 p1 = RD_ToWorld(item.Curve.b - item.Curve.a);
+	float3 p2 = RD_ToWorld(item.Curve.c - item.Curve.a);
+	float3 p3 = RD_ToWorld(item.Curve.d - item.Curve.a);
+	if (bStraight)
+	{
+		p1 = U_lerp(p0, p3, 1.0f / 3.0f);
+		p2 = U_lerp(p0, p3, 2.0f / 3.0f);
+	}
+	float width = item.Width * 100.0f * DecalScale;
+	float lift = item.Lift * 100.0f * DecalScale;
+
+	float t0 = bFitted ? float(piece * RD_STRIP_ROWS) / float(rows) : float(piece) / float(pieces);
+	float t1 = bFitted ? float((piece + 1u) * RD_STRIP_ROWS) / float(rows) : float(piece + 1u) / float(pieces);
+	float tEnd = min(t1, 1.0f);
+	float span = (tEnd - t0) / 3.0f;
+	float3 start = RD_Bezier(p0, p1, p2, p3, t0);
+	float3 end = RD_Bezier(p0, p1, p2, p3, tEnd);
+	float3 inner0 = start + RD_BezierDerivative(p0, p1, p2, p3, t0) * span;
+	float3 inner1 = end - RD_BezierDerivative(p0, p1, p2, p3, tEnd) * span;
+	float3 lo = min(min(start, inner0), min(inner1, end));
+	float3 hi = max(max(start, inner0), max(inner1, end));
+	float reach = width * 0.5f + lift + 1.0f;
+	lo -= reach;
+	hi += reach;
+
+	uint data = row * CustomDataStride;
+	if (bFitted)
+	{
+		// Each point's height above the curve point it lies across from, to the millimetre (RD_FIT_HEIGHT_OFF: off the surface), two a
+		// float as the first plus the second times 4096; the box reaches them.
+		uint pending = 0u;
+		bool bPending = false;
+		uint pair = 0u;
+		for (uint gridRow = 0u; gridRow <= RD_STRIP_ROWS; gridRow++)
+		{
+			uint along = min(piece * RD_STRIP_ROWS + gridRow, rows);
+			float t = float(along) / float(rows);
+			float s = 1.0f - t;
+			float curveY = bStraight ? item.Curve.a.y + t * (item.Curve.d.y - item.Curve.a.y)
+				: item.Curve.a.y * (s * s * s) + item.Curve.b.y * (3.0f * s * s * t) + item.Curve.c.y * (3.0f * s * t * t) + item.Curve.d.y * (t * t * t);
+			float3 curvePoint = RD_Bezier(p0, p1, p2, p3, t);
+			for (uint column = 0u; column <= columns; column++)
+			{
+				float landed = FitHeights[item.VertexOffset + along * (RD_FIT_COLUMNS + 1u) + column * step];
+				uint q = RD_FIT_HEIGHT_OFF;
+				if (!U_isnan(landed))
+				{
+					float above = (landed - curveY) * HeightScale;
+					q = uint(clamp(int(floor(above * 10.0f + 0.5f)) + RD_FIT_HEIGHT_ZERO, 0, int(RD_FIT_HEIGHT_OFF) - 1));
+					lo = min(lo, float3(curvePoint.xy, curvePoint.z + above - 1.0f));
+					hi = max(hi, float3(curvePoint.xy, curvePoint.z + above + lift + 1.0f));
+				}
+				if (!bPending)
+				{
+					pending = q;
+					bPending = true;
+					continue;
+				}
+				CustomDataRW[data + RD_DATA_HEIGHTS + pair] = float(pending + q * 4096u);
+				pair++;
+				bPending = false;
+			}
+		}
+		if (bPending) CustomDataRW[data + RD_DATA_HEIGHTS + pair] = float(pending + RD_FIT_HEIGHT_OFF * 4096u);
+		CustomDataRW[data + RD_DATA_COLUMNS] = float(columns);
+	}
+
+	float3 size = hi - lo;
+	float3 origin = anchor + lo;
+	RD_Put3(data + RD_DATA_A, p0 - lo);
+	RD_Put3(data + RD_DATA_B, p1 - lo);
+	RD_Put3(data + RD_DATA_C, p2 - lo);
+	RD_Put3(data + RD_DATA_D, p3 - lo);
+	RD_Put3(data + RD_DATA_SCALE, size);
+	CustomDataRW[data + RD_DATA_T0] = t0;
+	CustomDataRW[data + RD_DATA_T1] = t1;
+	CustomDataRW[data + RD_DATA_WIDTH] = width;
+	CustomDataRW[data + RD_DATA_LIFT] = lift;
+	CustomDataRW[data + RD_DATA_STRAIGHT] = bStraight ? 1.0f : 0.0f;
+	CustomDataRW[data + RD_DATA_UMIN] = item.UVArea.x;
+	CustomDataRW[data + RD_DATA_UMAX] = item.UVArea.z;
+	CustomDataRW[data + RD_DATA_VMIN] = item.UVArea.y;
+	// A crosswalk's texture distance grows linearly along it (Distance.w * t, as RoadLab clips it).
+	float4 distance = bStraight ? float4(0.0f, item.Distance.w / 3.0f, item.Distance.w * 2.0f / 3.0f, item.Distance.w) : item.Distance;
+	float height = item.UVArea.w - item.UVArea.y;
+	CustomDataRW[data + RD_DATA_VCURVE + 0u] = distance.x * height;
+	CustomDataRW[data + RD_DATA_VCURVE + 1u] = distance.y * height;
+	CustomDataRW[data + RD_DATA_VCURVE + 2u] = distance.z * height;
+	CustomDataRW[data + RD_DATA_VCURVE + 3u] = distance.w * height;
+	CustomDataRW[data + RD_DATA_LENGTH] = item.Length;
+	CustomDataRW[data + RD_DATA_WEIGHTS + 0u] = item.Weights.x;
+	CustomDataRW[data + RD_DATA_WEIGHTS + 1u] = item.Weights.y;
+	CustomDataRW[data + RD_DATA_CONNECTED + 0u] = item.Connected.x;
+	CustomDataRW[data + RD_DATA_CONNECTED + 1u] = item.Connected.y;
+	CustomDataRW[data + RD_DATA_SMOOTHING] = item.Smoothing;
+
+	// The instance: the unit box scaled to the box, at its corner (component space: the world's), and the sphere the cull tests.
+	float4 r0 = float4(size.x, 0.0f, 0.0f, 0.0f);
+	float4 r1 = float4(0.0f, size.y, 0.0f, 0.0f);
+	float4 r2 = float4(0.0f, 0.0f, size.z, 0.0f);
+	float4 r3 = float4(origin, 0.0f);
+	float4 r4 = float4(origin + size * 0.5f, RD_UNIT_RADIUS * max(size.x, max(size.y, size.z)));
+	uint variant = bFitted ? RD_Variant(columns) : 0u;
+	for (uint v = 0u; v < NumVariants; v++)
+	{
+		if (v == variant) RD_WriteRow(v, row, r0, r1, r2, r3, r4);
+		else RD_HideRow(v, row);
+	}
+}
+
+// One thread per row of a page to hide (HideRows), in every row buffer of the page.
+[numthreads(THREADGROUP_SIZE, 1, 1)]
+void DecalHideCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	uint index = RD_GroupIndex(GroupId, HideGroupsX) * THREADGROUP_SIZE + GroupIndex;
+	if (index >= NumHideRows) return;
+	uint row = HideRows[index];
+	for (uint v = 0u; v < NumVariants; v++) RD_HideRow(v, row);
 }

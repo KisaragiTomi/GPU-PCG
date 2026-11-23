@@ -75,6 +75,22 @@ class FCSClothPredictCS : public FGlobalShader
 		SHADER_PARAMETER(float, FieldSwirlSpeed)
 		SHADER_PARAMETER(float, FieldOutwardSpeed)
 		SHADER_PARAMETER(float, FieldBlend)
+		SHADER_PARAMETER(float, AnchorReturn)
+		SHADER_PARAMETER(float, AnchorReturnSpeedSpread)
+		SHADER_PARAMETER(uint32, AnchorReturnEase)
+		SHADER_PARAMETER(float, ReturnTowDelay)
+		SHADER_PARAMETER(uint32, ReturnTowEnd)
+		SHADER_PARAMETER(FVector3f, VortexCenter)
+		SHADER_PARAMETER(float, VortexSense)
+		SHADER_PARAMETER(float, ReturnVortexSpeed)
+		SHADER_PARAMETER(float, ReturnVortexWeight)
+		SHADER_PARAMETER(float, SinkSpeed)
+		SHADER_PARAMETER(float, AnchorLengthMin)      // 近约束段：算绳长下限起没起作用
+		SHADER_PARAMETER(float, AnchorLengthMax)
+		SHADER_PARAMETER(float, AnchorReelIn)
+		SHADER_PARAMETER(float, AnchorNearLength)
+		SHADER_PARAMETER(float, AnchorNearCeiling)
+		SHADER_PARAMETER(float, NearSwirlSpeed)
 	END_SHADER_PARAMETER_STRUCT()
 };
 
@@ -84,10 +100,12 @@ class FCSClothSolveAnchorsCS : public FGlobalShader
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RW_Positions)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RW_PrevPositions)   // 收回段的绳修正连上一步位置一起挪
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, RestPositions)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, ParticleNormals)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, PinTransforms)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AnchorParams)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FieldDirs)   // w = 条带坐标（收回时先拽哪一端）
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AnchorTargets)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, PrevAnchorTargets)
 		SHADER_PARAMETER(uint32, NumParticles)
@@ -95,10 +113,20 @@ class FCSClothSolveAnchorsCS : public FGlobalShader
 		SHADER_PARAMETER(float, InvSubstepDtSq)
 		SHADER_PARAMETER(float, MaxCorrection)
 		SHADER_PARAMETER(uint32, bExternalAnchors)
-		SHADER_PARAMETER(float, AnchorCompliance)
+		SHADER_PARAMETER(float, AnchorStiffness)
+		SHADER_PARAMETER(float, AnchorReturnStiffness)
+		SHADER_PARAMETER(float, AnchorReturn)
+		SHADER_PARAMETER(float, AnchorStrengthSpread)
+		SHADER_PARAMETER(float, AnchorReturnSpeedSpread)
+		SHADER_PARAMETER(uint32, AnchorReturnEase)
+		SHADER_PARAMETER(float, ReturnTowDelay)
+		SHADER_PARAMETER(uint32, ReturnTowEnd)
 		SHADER_PARAMETER(float, AnchorLengthMin)
 		SHADER_PARAMETER(float, AnchorLengthMax)
 		SHADER_PARAMETER(float, AnchorReelIn)
+		SHADER_PARAMETER(float, AnchorNearLength)
+		SHADER_PARAMETER(float, AnchorNearPush)
+		SHADER_PARAMETER(float, AnchorNearCeiling)
 	END_SHADER_PARAMETER_STRUCT()
 };
 
@@ -110,6 +138,9 @@ class FCSClothSolveColorCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RW_Positions)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, Constraints)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, RW_Lambdas)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, RW_RestCapture)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AnchorParams)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FieldDirs)
 		SHADER_PARAMETER(uint32, ColorOffset)
 		SHADER_PARAMETER(uint32, ColorCount)
 		SHADER_PARAMETER(float, InvSubstepDtSq)
@@ -119,6 +150,71 @@ class FCSClothSolveColorCS : public FGlobalShader
 		SHADER_PARAMETER(float, TetherCompliance)
 		SHADER_PARAMETER(float, MaxCorrection)
 		SHADER_PARAMETER(uint32, bFirstIteration)
+		SHADER_PARAMETER(uint32, bClothRestScale)
+		SHADER_PARAMETER(float, ClothRestScaleMin)
+		SHADER_PARAMETER(float, ClothRestScaleMax)
+		SHADER_PARAMETER(float, ClothRestScaleBlend)
+		SHADER_PARAMETER(float, AnchorReelIn)
+		SHADER_PARAMETER(float, AnchorReturn)
+		SHADER_PARAMETER(float, AnchorReturnSpeedSpread)
+		SHADER_PARAMETER(uint32, AnchorReturnEase)
+		SHADER_PARAMETER(float, ReturnTowDelay)
+		SHADER_PARAMETER(uint32, ReturnTowEnd)
+		SHADER_PARAMETER(float, TimeSinceRelease)
+		SHADER_PARAMETER(float, GlueBreakMin)
+		SHADER_PARAMETER(float, GlueBreakMax)
+		SHADER_PARAMETER(float, GlueRingOpenTime)
+		SHADER_PARAMETER(float, RingOpenStretchKeep)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+class FCSClothSolveJacobiCS : public FGlobalShader
+{
+	CSCLOTH_SHADER_BODY(FCSClothSolveJacobiCS)
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Positions)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, Constraints)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, RW_Lambdas)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, RW_RestCapture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>, RW_DeltaAccum)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AnchorParams)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FieldDirs)
+		SHADER_PARAMETER(uint32, NumConstraints)
+		SHADER_PARAMETER(float, InvSubstepDtSq)
+		SHADER_PARAMETER(float, StretchCompliance)
+		SHADER_PARAMETER(float, CompressionCompliance)
+		SHADER_PARAMETER(float, BendCompliance)
+		SHADER_PARAMETER(float, TetherCompliance)
+		SHADER_PARAMETER(float, MaxCorrection)
+		SHADER_PARAMETER(uint32, bFirstIteration)
+		SHADER_PARAMETER(uint32, bClothRestScale)
+		SHADER_PARAMETER(float, ClothRestScaleMin)
+		SHADER_PARAMETER(float, ClothRestScaleMax)
+		SHADER_PARAMETER(float, ClothRestScaleBlend)
+		SHADER_PARAMETER(float, AnchorReelIn)
+		SHADER_PARAMETER(float, AnchorReturn)
+		SHADER_PARAMETER(float, AnchorReturnSpeedSpread)
+		SHADER_PARAMETER(uint32, AnchorReturnEase)
+		SHADER_PARAMETER(float, ReturnTowDelay)
+		SHADER_PARAMETER(uint32, ReturnTowEnd)
+		SHADER_PARAMETER(float, TimeSinceRelease)
+		SHADER_PARAMETER(float, GlueBreakMin)
+		SHADER_PARAMETER(float, GlueBreakMax)
+		SHADER_PARAMETER(float, GlueRingOpenTime)
+		SHADER_PARAMETER(float, RingOpenStretchKeep)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+class FCSClothApplyJacobiCS : public FGlobalShader
+{
+	CSCLOTH_SHADER_BODY(FCSClothApplyJacobiCS)
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RW_Positions)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>, RW_DeltaAccum)
+		SHADER_PARAMETER(uint32, NumParticles)
+		SHADER_PARAMETER(float, JacobiRelaxation)
 	END_SHADER_PARAMETER_STRUCT()
 };
 
@@ -183,6 +279,8 @@ class FCSClothSkinBackCS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FCSClothPredictCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "PredictCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FCSClothSolveColorCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "SolveColorCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FCSClothSolveJacobiCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "SolveJacobiCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FCSClothApplyJacobiCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "ApplyJacobiCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FCSClothSolveAnchorsCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "SolveAnchorsCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FCSClothCollideCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "CollideCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FCSClothAccumulateNormalsCS, "/Plugin/PCGPlugins/Shaders/Private/CSClothSim.usf", "AccumulateNormalsCS", SF_Compute);
@@ -217,6 +315,8 @@ struct FCSClothGraphBuffers
 	FRDGBufferRef RestNormals = nullptr;
 	FRDGBufferRef Constraints = nullptr;
 	FRDGBufferRef Lambdas = nullptr;
+	FRDGBufferRef RestCapture = nullptr;
+	FRDGBufferRef DeltaAccum = nullptr;
 	FRDGBufferRef TriangleParticles = nullptr;
 	FRDGBufferRef CornerToParticle = nullptr;
 	FRDGBufferRef RestTangents = nullptr;
@@ -241,6 +341,8 @@ FCSClothGraphBuffers CSCloth_Register(FRDGBuilder& GraphBuilder, const FCSClothG
 	B.RestNormals = GraphBuilder.RegisterExternalBuffer(State.RestNormals, TEXT("CSCloth.RestNormals"));
 	B.Constraints = GraphBuilder.RegisterExternalBuffer(State.Constraints, TEXT("CSCloth.Constraints"));
 	B.Lambdas = GraphBuilder.RegisterExternalBuffer(State.Lambdas, TEXT("CSCloth.Lambdas"));
+	B.RestCapture = GraphBuilder.RegisterExternalBuffer(State.RestCapture, TEXT("CSCloth.RestCapture"));
+	B.DeltaAccum = GraphBuilder.RegisterExternalBuffer(State.DeltaAccum, TEXT("CSCloth.DeltaAccum"));
 	B.TriangleParticles = GraphBuilder.RegisterExternalBuffer(State.TriangleParticles, TEXT("CSCloth.TriangleParticles"));
 	B.CornerToParticle = GraphBuilder.RegisterExternalBuffer(State.CornerToParticle, TEXT("CSCloth.CornerToParticle"));
 	B.RestTangents = GraphBuilder.RegisterExternalBuffer(State.RestTangents, TEXT("CSCloth.RestTangents"));
@@ -368,6 +470,8 @@ void InitState_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGpuSta
 	State.NumRenderVertices = uint32(Data.NumRenderVertices);
 	State.NumPinGroups = uint32(FMath::Max(Data.PinGroupReach.Num(), 1));
 	State.ColorRanges = Data.ColorRanges;
+	State.GlueColorBegin = FMath::Clamp(Data.GlueColorBegin, 0, Data.ColorRanges.Num());
+	State.GlueColorEnd = FMath::Clamp(Data.GlueColorEnd, State.GlueColorBegin, Data.ColorRanges.Num());
 	State.LastSubstepDt = 0.0f;
 	State.NonFiniteParticles.store(0, std::memory_order_relaxed);
 
@@ -391,6 +495,8 @@ void InitState_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGpuSta
 
 	B.NormalAccum = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), N * 3), TEXT("CSCloth.NormalAccum"));
 	B.Lambdas = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), FMath::Max(State.NumConstraints, 1u)), TEXT("CSCloth.Lambdas"));
+	B.RestCapture = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(float), FMath::Max(State.NumConstraints, 1u)), TEXT("CSCloth.RestCapture"));
+	B.DeltaAccum = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(int32), N * 4), TEXT("CSCloth.DeltaAccum"));
 	B.Status = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CS_CLOTH_STATUS_UINTS), TEXT("CSCloth.Status"));
 	B.RestTangents = GraphBuilder.CreateBuffer(
 		FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), FMath::Max(State.NumRenderVertices, 1u) * 2), TEXT("CSCloth.RestTangents"));
@@ -414,9 +520,11 @@ void InitState_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGpuSta
 		B.PrevAnchorTargets = CreateStructuredBuffer(GraphBuilder, TEXT("CSCloth.PrevAnchorTargets"), Placeholder);
 	}
 
-	// 法线累加器的不变式是「两次使用之间恒为零」：Finalize 读完即清，起点在这里清。
+	// 法线与 Jacobi 两个累加器的不变式都是「两次使用之间恒为零」：读完即清（Finalize / ApplyJacobi），起点在这里清。
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.NormalAccum), 0u);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.DeltaAccum), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.Lambdas), 0u);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.RestCapture), 0u);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.Status), 0u);
 
 	// rest 切线基 = 网格切线流此刻的原样拷贝（含副切线符号；CPU 快照解包时把符号丢了，所以不从那边来）。
@@ -446,6 +554,8 @@ void InitState_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGpuSta
 	State.RestNormals = GraphBuilder.ConvertToExternalBuffer(B.RestNormals);
 	State.Constraints = GraphBuilder.ConvertToExternalBuffer(B.Constraints);
 	State.Lambdas = GraphBuilder.ConvertToExternalBuffer(B.Lambdas);
+	State.RestCapture = GraphBuilder.ConvertToExternalBuffer(B.RestCapture);
+	State.DeltaAccum = GraphBuilder.ConvertToExternalBuffer(B.DeltaAccum);
 	State.TriangleParticles = GraphBuilder.ConvertToExternalBuffer(B.TriangleParticles);
 	State.CornerToParticle = GraphBuilder.ConvertToExternalBuffer(B.CornerToParticle);
 	State.RestTangents = GraphBuilder.ConvertToExternalBuffer(B.RestTangents);
@@ -495,6 +605,10 @@ void SimulateFrame_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGp
 	}
 	// 放开前整块布只是跟着锚点走：约束与碰撞都不解，写回的正好是锚点的形状（动画角色的样子）。
 	const bool bFollow = bAnchors && Params.ReleaseState == CS_CLOTH_RELEASE_FOLLOW;
+	// 放开后布的边长按 restlengthchange 胀缩（CSClothBandSplit.h「布的胀缩」）；跟随阶段与无锚点的布不碰 AnchorParams。
+	const bool bClothRestScale = bAnchors && !bFollow && Params.bClothRestScale;
+	// 圈开口时留下拉长（RestCapture）：同样只对放开后的带锚点布。
+	const float RingOpenStretchKeep = (bAnchors && !bFollow) ? FMath::Clamp(Params.RingOpenStretchKeep, 0.0f, 1.0f) : 0.0f;
 
 	for (int32 Substep = 0; Substep < Substeps; ++Substep)
 	{
@@ -520,6 +634,22 @@ void SimulateFrame_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGp
 			P->FieldSwirlSpeed = Params.FieldSwirlSpeed;
 			P->FieldOutwardSpeed = Params.FieldOutwardSpeed;
 			P->FieldBlend = Params.FieldBlend;
+			P->AnchorReturn = Params.AnchorReturn;
+			P->AnchorReturnSpeedSpread = Params.AnchorReturnSpeedSpread;
+			P->AnchorReturnEase = Params.AnchorReturnEase;
+			P->ReturnTowDelay = Params.ReturnTowDelay;
+			P->ReturnTowEnd = Params.ReturnTowEnd;
+			P->VortexCenter = Params.VortexCenter;
+			P->VortexSense = Params.VortexSense;
+			P->ReturnVortexSpeed = Params.ReturnVortexSpeed;
+			P->ReturnVortexWeight = Params.ReturnVortexWeight;
+			P->SinkSpeed = Params.SinkSpeed;
+			P->AnchorLengthMin = Params.AnchorLengthMin;
+			P->AnchorLengthMax = Params.AnchorLengthMax;
+			P->AnchorReelIn = Params.AnchorReelIn;
+			P->AnchorNearLength = Params.AnchorNearLength;
+			P->AnchorNearCeiling = Params.AnchorNearCeiling;
+			P->NearSwirlSpeed = Params.NearSwirlSpeed;
 			P->NumParticles = State.NumParticles;
 			P->SubstepDt = Dt;
 			P->InvPrevSubstepDt = 1.0f / (Substep == 0 ? PrevDt : Dt);
@@ -551,10 +681,12 @@ void SimulateFrame_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGp
 		{
 			FCSClothSolveAnchorsCS::FParameters* P = GraphBuilder.AllocParameters<FCSClothSolveAnchorsCS::FParameters>();
 			P->RW_Positions = GraphBuilder.CreateUAV(B.Positions);
+			P->RW_PrevPositions = GraphBuilder.CreateUAV(B.PrevPositions);
 			P->RestPositions = GraphBuilder.CreateSRV(B.RestPositions);
 			P->ParticleNormals = GraphBuilder.CreateSRV(B.ParticleNormals);
 			P->PinTransforms = GraphBuilder.CreateSRV(PinTransforms);
 			P->AnchorParams = GraphBuilder.CreateSRV(B.AnchorParams);
+			P->FieldDirs = GraphBuilder.CreateSRV(B.FieldDirs);
 			P->AnchorTargets = GraphBuilder.CreateSRV(B.AnchorTargets);
 			P->PrevAnchorTargets = GraphBuilder.CreateSRV(B.PrevAnchorTargets);
 			P->NumParticles = State.NumParticles;
@@ -562,36 +694,125 @@ void SimulateFrame_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClothGp
 			P->InvSubstepDtSq = 1.0f / (Dt * Dt);
 			P->MaxCorrection = Params.MaxCorrection;
 			P->bExternalAnchors = Params.bExternalAnchors ? 1u : 0u;
-			P->AnchorCompliance = Params.AnchorCompliance;
+			P->AnchorStiffness = Params.AnchorStiffness;
+			P->AnchorReturnStiffness = Params.AnchorReturnStiffness;
+			P->AnchorReturn = Params.AnchorReturn;
+			P->AnchorStrengthSpread = Params.AnchorStrengthSpread;
+			P->AnchorReturnSpeedSpread = Params.AnchorReturnSpeedSpread;
+			P->AnchorReturnEase = Params.AnchorReturnEase;
+			P->ReturnTowDelay = Params.ReturnTowDelay;
+			P->ReturnTowEnd = Params.ReturnTowEnd;
 			P->AnchorLengthMin = Params.AnchorLengthMin;
 			P->AnchorLengthMax = Params.AnchorLengthMax;
 			P->AnchorReelIn = Params.AnchorReelIn;
+			P->AnchorNearLength = Params.AnchorNearLength;
+			P->AnchorNearPush = Params.AnchorNearPush;
+			P->AnchorNearCeiling = Params.AnchorNearCeiling;
 			TShaderMapRef<FCSClothSolveAnchorsCS> Shader(ShaderMap);
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCloth.SolveAnchors"), Shader, P, CSCloth_Groups(State.NumParticles));
 		}
+
+		// 一种颜色一次派发：上色的 Gauss-Seidel 全部颜色都走它，Jacobi 模式下只有胶走它。
+		auto AddSolveColorPass = [&](const FIntPoint& Color, int32 Iteration)
+		{
+			if (Color.Y <= 0) return;
+			FCSClothSolveColorCS::FParameters* P = GraphBuilder.AllocParameters<FCSClothSolveColorCS::FParameters>();
+			P->RW_Positions = GraphBuilder.CreateUAV(B.Positions);
+			P->Constraints = GraphBuilder.CreateSRV(B.Constraints);
+			P->RW_Lambdas = GraphBuilder.CreateUAV(B.Lambdas);
+			P->RW_RestCapture = GraphBuilder.CreateUAV(B.RestCapture);
+			P->ColorOffset = uint32(Color.X);
+			P->ColorCount = uint32(Color.Y);
+			P->InvSubstepDtSq = 1.0f / (Dt * Dt);
+			P->StretchCompliance = Params.StretchCompliance;
+			P->CompressionCompliance = Params.CompressionCompliance;
+			P->BendCompliance = Params.BendCompliance;
+			P->TetherCompliance = Params.TetherCompliance;
+			P->MaxCorrection = Params.MaxCorrection;
+			P->bFirstIteration = Iteration == 0 ? 1u : 0u;
+			P->AnchorParams = GraphBuilder.CreateSRV(B.AnchorParams);
+			P->FieldDirs = GraphBuilder.CreateSRV(B.FieldDirs);
+			P->bClothRestScale = bClothRestScale ? 1u : 0u;
+			P->ClothRestScaleMin = Params.ClothRestScaleMin;
+			P->ClothRestScaleMax = Params.ClothRestScaleMax;
+			P->ClothRestScaleBlend = Params.ClothRestScaleBlend;
+			P->AnchorReelIn = Params.AnchorReelIn;
+			P->AnchorReturn = Params.AnchorReturn;
+			P->AnchorReturnSpeedSpread = Params.AnchorReturnSpeedSpread;
+			P->AnchorReturnEase = Params.AnchorReturnEase;
+			P->ReturnTowDelay = Params.ReturnTowDelay;
+			P->ReturnTowEnd = Params.ReturnTowEnd;
+			P->TimeSinceRelease = Params.TimeSinceRelease;
+			P->GlueBreakMin = Params.GlueBreakMin;
+			P->GlueBreakMax = Params.GlueBreakMax;
+			P->GlueRingOpenTime = Params.GlueRingOpenTime;
+			P->RingOpenStretchKeep = RingOpenStretchKeep;
+			TShaderMapRef<FCSClothSolveColorCS> Shader(ShaderMap);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCloth.SolveColor"), Shader, P, CSCloth_Groups(uint32(Color.Y)));
+		};
 
 		// 上色的 Gauss-Seidel：颜色之间按顺序依赖（RDG 按同一个 UAV 的写后读排序，并插 UAV 屏障），
 		// 颜色之内无冲突。λ 每个 substep 从第一次迭代起算。
 		for (int32 Iteration = 0; Iteration < (bFollow ? 0 : Iterations); ++Iteration)
 		{
+			if (Params.bJacobi && State.NumConstraints > 0)
+			{
+				// Jacobi：全部约束一次派发（只读派发前的位置）+ 每粒子取平均写回，两次派发，不随颜色数增长。
+				{
+					FCSClothSolveJacobiCS::FParameters* P = GraphBuilder.AllocParameters<FCSClothSolveJacobiCS::FParameters>();
+					P->Positions = GraphBuilder.CreateSRV(B.Positions);
+					P->Constraints = GraphBuilder.CreateSRV(B.Constraints);
+					P->RW_Lambdas = GraphBuilder.CreateUAV(B.Lambdas);
+					P->RW_RestCapture = GraphBuilder.CreateUAV(B.RestCapture);
+					P->RW_DeltaAccum = GraphBuilder.CreateUAV(B.DeltaAccum);
+					P->NumConstraints = State.NumConstraints;
+					P->InvSubstepDtSq = 1.0f / (Dt * Dt);
+					P->StretchCompliance = Params.StretchCompliance;
+					P->CompressionCompliance = Params.CompressionCompliance;
+					P->BendCompliance = Params.BendCompliance;
+					P->TetherCompliance = Params.TetherCompliance;
+					P->MaxCorrection = Params.MaxCorrection;
+					P->bFirstIteration = Iteration == 0 ? 1u : 0u;
+					P->AnchorParams = GraphBuilder.CreateSRV(B.AnchorParams);
+					P->FieldDirs = GraphBuilder.CreateSRV(B.FieldDirs);
+					P->bClothRestScale = bClothRestScale ? 1u : 0u;
+					P->ClothRestScaleMin = Params.ClothRestScaleMin;
+					P->ClothRestScaleMax = Params.ClothRestScaleMax;
+					P->ClothRestScaleBlend = Params.ClothRestScaleBlend;
+					P->AnchorReelIn = Params.AnchorReelIn;
+					P->AnchorReturn = Params.AnchorReturn;
+					P->AnchorReturnSpeedSpread = Params.AnchorReturnSpeedSpread;
+					P->AnchorReturnEase = Params.AnchorReturnEase;
+					P->ReturnTowDelay = Params.ReturnTowDelay;
+					P->ReturnTowEnd = Params.ReturnTowEnd;
+					P->TimeSinceRelease = Params.TimeSinceRelease;
+					P->GlueBreakMin = Params.GlueBreakMin;
+					P->GlueBreakMax = Params.GlueBreakMax;
+					P->GlueRingOpenTime = Params.GlueRingOpenTime;
+					P->RingOpenStretchKeep = RingOpenStretchKeep;
+					TShaderMapRef<FCSClothSolveJacobiCS> Shader(ShaderMap);
+					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCloth.SolveJacobi"), Shader, P, CSCloth_Groups(State.NumConstraints));
+				}
+				{
+					FCSClothApplyJacobiCS::FParameters* P = GraphBuilder.AllocParameters<FCSClothApplyJacobiCS::FParameters>();
+					P->RW_Positions = GraphBuilder.CreateUAV(B.Positions);
+					P->RW_DeltaAccum = GraphBuilder.CreateUAV(B.DeltaAccum);
+					P->NumParticles = State.NumParticles;
+					P->JacobiRelaxation = Params.JacobiRelaxation;
+					TShaderMapRef<FCSClothApplyJacobiCS> Shader(ShaderMap);
+					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCloth.ApplyJacobi"), Shader, P, CSCloth_Groups(State.NumParticles));
+				}
+				// 胶不进平均（SolveJacobiCS 跳过它）：切口上的粒子还挂着拉伸、弯曲，平均之后胶只剩几分之一的修正，
+				// 断开前就裂开几厘米。平均写回之后逐色解一遍胶，把两截按回同一个位置。
+				for (int32 K = State.GlueColorBegin; K < State.GlueColorEnd; ++K)
+				{
+					AddSolveColorPass(State.ColorRanges[K], Iteration);
+				}
+				continue;
+			}
 			for (const FIntPoint& Color : State.ColorRanges)
 			{
-				if (Color.Y <= 0) continue;
-				FCSClothSolveColorCS::FParameters* P = GraphBuilder.AllocParameters<FCSClothSolveColorCS::FParameters>();
-				P->RW_Positions = GraphBuilder.CreateUAV(B.Positions);
-				P->Constraints = GraphBuilder.CreateSRV(B.Constraints);
-				P->RW_Lambdas = GraphBuilder.CreateUAV(B.Lambdas);
-				P->ColorOffset = uint32(Color.X);
-				P->ColorCount = uint32(Color.Y);
-				P->InvSubstepDtSq = 1.0f / (Dt * Dt);
-				P->StretchCompliance = Params.StretchCompliance;
-				P->CompressionCompliance = Params.CompressionCompliance;
-				P->BendCompliance = Params.BendCompliance;
-				P->TetherCompliance = Params.TetherCompliance;
-				P->MaxCorrection = Params.MaxCorrection;
-				P->bFirstIteration = Iteration == 0 ? 1u : 0u;
-				TShaderMapRef<FCSClothSolveColorCS> Shader(ShaderMap);
-				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCloth.SolveColor"), Shader, P, CSCloth_Groups(uint32(Color.Y)));
+				AddSolveColorPass(Color, Iteration);
 			}
 		}
 
@@ -634,6 +855,8 @@ void ResetToPositions_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClot
 		AddCopyBufferPass(GraphBuilder, B.AnchorTargets, Upload);
 		AddCopyBufferPass(GraphBuilder, B.PrevAnchorTargets, Upload);
 	}
+	// 圈开口时记下的拉长作废：重置 = 从头再放一次，到时候重新记。
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(B.RestCapture), 0u);
 	// 法线、写回与每帧同一条尾巴：网格当场回到 rest 姿态，不必等下一帧模拟（暂停时也一样）。
 	CSCloth_AddWriteBackPasses(GraphBuilder, State, B, Resident, SimOrigin);
 	GraphBuilder.Execute();
@@ -644,7 +867,22 @@ void ResetToPositions_RenderThread(FRHICommandListImmediate& RHICmdList, FCSClot
 
 bool ReadbackParticlesSync(const FCSClothGpuStateRef& State, TArray<FVector4f>& OutPositions)
 {
-	OutPositions.Reset();
+	return ReadbackParticleBufferSync(State, &FCSClothGpuState::Positions, OutPositions);
+}
+
+bool ReadbackAnchorDataSync(const FCSClothGpuStateRef& State, TArray<FVector4f>& OutAnchorParams, TArray<FVector4f>& OutFieldDirs)
+{
+	OutAnchorParams.Reset();
+	OutFieldDirs.Reset();
+	if (!State.IsValid() || !State->bHasAnchors) return false;
+	return ReadbackParticleBufferSync(State, &FCSClothGpuState::AnchorParams, OutAnchorParams)
+		&& ReadbackParticleBufferSync(State, &FCSClothGpuState::FieldDirs, OutFieldDirs);
+}
+
+bool ReadbackParticleBufferSync(const FCSClothGpuStateRef& State, TRefCountPtr<FRDGPooledBuffer> FCSClothGpuState::* Buffer,
+	TArray<FVector4f>& OutValues)
+{
+	OutValues.Reset();
 	if (!IsInGameThread() || !State.IsValid()) return false;
 
 	const uint32 NumParticles = State->NumParticles;
@@ -653,25 +891,26 @@ bool ReadbackParticlesSync(const FCSClothGpuStateRef& State, TArray<FVector4f>& 
 
 	FRHIGPUBufferReadback* Readback = new FRHIGPUBufferReadback(TEXT("CSCloth.ParticleReadback"));
 	ENQUEUE_RENDER_COMMAND(CSClothEnqueueParticleReadback)(
-		[State, Readback, Bytes](FRHICommandListImmediate& RHICmdList)
+		[State, Readback, Bytes, Buffer](FRHICommandListImmediate& RHICmdList)
 		{
-			if (!State->Positions.IsValid()) return;
+			const TRefCountPtr<FRDGPooledBuffer>& Source = (*State).*Buffer;
+			if (!Source.IsValid() || Source->GetSize() < Bytes) return;   // 没有锚点时 AnchorParams / FieldDirs 只是 1 个元素的占位
 			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCloth.ReadbackParticles"));
-			AddEnqueueCopyPass(GraphBuilder, Readback, GraphBuilder.RegisterExternalBuffer(State->Positions), Bytes);
+			AddEnqueueCopyPass(GraphBuilder, Readback, GraphBuilder.RegisterExternalBuffer(Source), Bytes);
 			GraphBuilder.Execute();
 		});
 	UCSMesh::CountedBlockingFlush();
 
 	bool bRead = false;
 	ENQUEUE_RENDER_COMMAND(CSClothConsumeParticleReadback)(
-		[Readback, Bytes, NumParticles, &OutPositions, &bRead](FRHICommandListImmediate& RHICmdList)
+		[Readback, Bytes, NumParticles, &OutValues, &bRead](FRHICommandListImmediate& RHICmdList)
 		{
 			if (!Readback->IsReady()) RHICmdList.SubmitAndBlockUntilGPUIdle();
 			if (Readback->IsReady() && Readback->GetGPUSizeBytes() >= uint64(Bytes))
 			{
 				if (const FVector4f* Data = static_cast<const FVector4f*>(Readback->Lock(Bytes)))
 				{
-					OutPositions.Append(Data, int32(NumParticles));
+					OutValues.Append(Data, int32(NumParticles));
 					Readback->Unlock();
 					bRead = true;
 				}

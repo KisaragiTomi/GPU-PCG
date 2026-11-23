@@ -85,7 +85,6 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 | `UGeometryScriptLibrary_*` | `UCSMeshOps`（静态算子库，Target 首参、返回 Target 链式） | [`CSMeshOps.h`](Source/ComputeShaderGenerator/Public/CSMeshOps.h) |
 | `UDynamicMeshComponent` | `UCSMeshRenderComponent`（只绑定，不生成） | [`CSMeshRenderComponent.h`](Source/ComputeShaderGenerator/Public/CSMeshRenderComponent.h) |
 | `UBaseDynamicMeshComponent` | `UCSGpuMeshComponent` + `FCSGpuMeshSceneProxy`（描述符驱动的渲染基座） | [`CSGpuMeshComponent.h`](Source/ComputeShaderGenerator/Public/CSGpuMeshComponent.h) |
-| `UDynamicMeshPool` | `UCSMeshPool`（按显存而非对象数设上限） | [`CSMeshPool.h`](Source/ComputeShaderGenerator/Public/CSMeshPool.h) |
 | `CopyMeshToStaticMesh` 等 sink | `UCSMeshOps::CopyToStaticMesh` → `CSStaticMeshAssetSink` | [`CSStaticMeshAssetSink.h`](Source/ComputeShaderGenerator/Public/CSStaticMeshAssetSink.h) |
 
 > **明确不复刻**：`FDynamicMesh3` 式的拓扑编辑。GPU 上没有半边结构，`EditMesh(lambda)` 的逐元素随机访问无从迁移。对应物是「算子 = 一段写入常驻流的 RDG pass 序列」，链式语义与变更事件照搬。
@@ -143,7 +142,7 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 
 仅 C++（未反射的类型进不了蓝图）：`PaintVertexColorsSphereInRegion`（局部脏区重绘）、`DisplaceGroundShapers`（Tiny Glade 地形塑形物）、`CopyFromMeshSnapshot`，以及供其它翻译单元复用的 `AddXxxPasses` 系列 pass 录制器。Shader 落在 [`Shaders/Private/CSMeshOps.usf`](Shaders/Private/CSMeshOps.usf)。
 
-**Nanite 截面**在单独的函数库 `UCSNaniteCutOps`（[`CSNaniteCut.h`](Source/ComputeShaderGenerator/Public/CSNaniteCut.h)）：`AppendNaniteCuts` 按网格局部空间的误差阈值 CutError 把一组 Nanite 网格的截面写进 `UCSMesh`（GPU 遍历层级、解码位置 / 法线 / 切线 / UV / 颜色 / 材质号，不经 GPU Scene），`CutErrorForScreenError` 把"某距离上 N 像素误差"换成 CutError。与 `CopyFromStaticMesh` 的区别：后者对 Nanite 网格读到的是 fallback。WP HLOD 构建器 `UCSNaniteCutHLODBuilder`（`PCGEditorProcess`）与关卡内试验台 `ACSNaniteCutHLODActor` 都建在它上面，试验台的 `BakeHLOD` 再用 `CSNaniteCutBake`（[`CSNaniteCutBake.h`](Source/ComputeShaderGenerator/Public/CSNaniteCutBake.h)，编辑器专用）把截面烘成带 2048 BaseColor / Normal / Roughness 的 Nanite 静态网格（逐源喂图元数据，用了 WorldPosition / ObjectPosition 的材质与原来一致）；设计、限制与实测见 [`NaniteClusterHLOD_Plan.md`](NaniteClusterHLOD_Plan.md)。
+**Nanite 截面**在单独的函数库 `UCSNaniteCutOps`（[`CSNaniteCut.h`](Source/ComputeShaderGenerator/Public/CSNaniteCut.h)）：`AppendNaniteCuts` 按网格局部空间的误差阈值 CutError 把一组 Nanite 网格的截面写进 `UCSMesh`（GPU 遍历层级、解码位置 / 法线 / 切线 / UV / 颜色 / 材质号，不经 GPU Scene），`CutErrorForScreenError` 把"某距离上 N 像素误差"换成 CutError。与 `CopyFromStaticMesh` 的区别：后者对 Nanite 网格读到的是 fallback。WP HLOD 构建器 `UCSNaniteCutHLODBuilder`（`PCGEditorProcess`）与关卡内试验台 `ACSNaniteCutHLODActor` 都建在它上面，试验台的 `BakeHLOD` 再用 `CSNaniteCutBake`（[`CSNaniteCutBake.h`](Source/ComputeShaderGenerator/Public/CSNaniteCutBake.h)，编辑器专用）把截面烘成带 2048 BaseColor / Normal / Roughness 的 Nanite 静态网格（逐源喂图元数据，用了 WorldPosition / ObjectPosition 的材质与原来一致）；设计、限制与实测见 [`CSNaniteCut.h`](Source/ComputeShaderGenerator/Public/CSNaniteCut.h) 文件头。
 
 收集盒的示意件 —— 最大角上的图标与贴着盒子的 100 cm 立方体 —— 由 [`CSBoundsVisual.h`](Source/ComputeShaderGenerator/Public/CSBoundsVisual.h) 统一摆放：`ACSNaniteCutHLODActor` 与 `AComputeShaderMeshBoolean` 共用同一份，`BP_Boolean` 原先那段逐节点连的构造脚本 2026-09-23 已上提 C++（盒子尺寸改由 `InBoxExtent` 驱动），蓝图侧不再留第二份实现。
 
@@ -156,7 +155,7 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 - `EnsureCapacitySync` 只涨不缩，扩容时把已有内容拷过去；**被显存预检拒绝时整个请求作废，不做截断**——截断出来的不是「小一点的网格」，而是「尾巴被某个算子悄悄剪掉的网格」，能降级的调用方需要知道自己必须降级。
 - `ShrinkCapacitySync` 是它的反面：道路和藤蔓反复重建，只涨不缩会让 buffer 一路棘轮到本次会话的历史最大值。`ShrinkSlackRatio`（默认 0.5，即「分配超出需求 1.5 倍才缩」）是滞回带，避免尺寸来回抖的网格每次重建都重分配 + 拷贝。计数只有 GPU 知道时，`bAllowCounterReadback` 决定是付一次两 uint 回读还是拒绝收缩——**绝不按猜测截断**。
 - 每次分配前过 [`CSGpuMemoryBudget`](Source/ComputeShaderGenerator/Public/CSGpuMemoryBudget.h) 预检（`bCheckGpuMemoryBudget` / `GpuMemoryBudgetSafetyRatio`，默认吃可用显存的 70%）。D3D12 下走 DXGI 实时预算（含其它进程占用），其余 RHI 按 RHI 跟踪量推算；峰值按「本次请求 + 已有分配」算，因为重分配期间两套 buffer 同时在。查不到显存不构成拒绝理由（记日志放行）。
-- `UCSMeshPool` 的存在理由和 CPU 版**相反**：`UDynamicMeshPool` 归还即清空、清空即释放内存，省的是 UObject；这里**存储才是贵的**，归还的网格保留分配，命中即省掉一次显存分配。所以上限按显存卡（`MaxCachedVideoMemoryRatio` 默认 0.25、`MaxCachedBytesOverride`）而不是按对象数。
+- `UCSMesh::ReserveCount`（台阶 `CapacityStep`）：会反复长大的网格（路面 tile、房体、藤管）重新分配时多留一半余量，之后写得下就原地写，不再每帧换一个网格、连带重建代理、BLAS 和卡片集。组件的第一个网格仍按实际大小分配。原来的对象池 `UCSMeshPool` 没有生产用户，2026-11-18 已删。
 - `UCSMesh::GetBlockingFlushCount()` / `CountedBlockingFlush()`：本层每一次 `FlushRenderingCommands` 都记数，让「交互热路径不许有设备同步」这条纪律**可断言**——快照计数，画一笔 / 重算 N 栋房子，增量必须为 0。任何新的阻塞点都必须走 `CountedBlockingFlush`；绕过去等于把这条纪律唯一的自动化防线关掉（曾经就漏过：塑形物 / 石阶的 pooled buffer 分配各自裸调 `FlushRenderingCommands`，那条路上的阻塞对断言完全隐形）。
 
 #### 画：`UCSMeshRenderComponent`
@@ -177,11 +176,11 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 - 实例化叶子的经典 GPU 剔除路不建 BLAS（`WantsRayTracingGeometry() = false`）：流里只有一份源网格，实例变换在 GPU buffer 中，单实例 BLAS 会在原点产生幻影。该限制只针对经典路；`BaseMesh` 启用 Nanite 后的光追由引擎处理，具体路径见下一节。
 - 没有 surface cache（proxy 只有 dynamic relevance，做不了 card capture），GPU mesh 在 Lumen 里「能遮挡、命中点发黑」；反射可开 `r.Lumen.Reflections.HardwareRayTracing.HitLighting=1` 补色。
 - **VSM 阴影**（2026-09-08 修）：非 Nanite 的 VSM 光栅会把每个 batch 送进 GPU-Scene 实例剔除，那条路按 `NumPrimitives` 重建 indirect args，而带 `IndirectArgsBuffer` 的 batch `NumPrimitives` 必须为 0——结果画 0 个索引，表现为 CSM 有影、VSM 没影。现在阴影深度视图改发**直接绘制**，计数取自 draw-args 的 CPU 镜像 `FCSGpuDrawArgs`（镜像还没落地时退回间接形式），其它视图仍是精确的间接绘制。实例化叶子的 GPU 剔除路 VSM 阴影仍未修，会被 VSM 的准入检查拒掉（`BaseMesh` 开了 Nanite 的走 Nanite 路，有 VSM 阴影）。
-- 📖 [`Docs/GpuMeshRayTracing.md`](Docs/GpuMeshRayTracing.md)；测试 `GpuMeshObject.RayTracingGeometry`（要真 RHI）与 `GpuMeshObject.DrawArgsMirror`。
+- 📖 [`CSGpuMeshSceneProxy.h`](Source/ComputeShaderGenerator/Public/CSGpuMeshSceneProxy.h) 文件头；测试 `GpuMeshObject.RayTracingGeometry`（要真 RHI）与 `GpuMeshObject.DrawArgsMirror`。
 
 #### 出：回读与落盘
 
-- `CSMeshReadback::ReadCountersSync` / `ReadbackResidentSync` 作用在 `FCSMeshResident` 上而非 scene proxy 上，所以**没在渲染的网格也能存**；proxy 只是常驻集的一种来源（`FCSGpuMeshSceneProxy::BuildResidentView`）。
+- `CSMeshReadback::ReadCountersSync` / `ReadbackResidentSync` 作用在 `FCSMeshResident` 上而非 scene proxy 上，所以**没在渲染的网格也能存**。回读入口只有 `UCSMesh::ReadbackMeshSync`，渲染组件没有自己的回读（2026-11-10 删掉了经代理取流视图的那条），要回读就读它绑定的网格。
 - `ReadUintBufferSync` 是诊断 / 验收专用的「任意 uint buffer 回读」通路，专门对付「CPU 断言全绿、画面是错的」那类**陈旧 GPU 计数器**。`FinalAccessRole` 决定读完把 buffer 放回哪个访问状态——不放回去，下一帧的剔除 pass / 间接绘制会在错误状态上撞见它。
 - 落盘统一走 [`CSStaticMeshAssetSink`](Source/ComputeShaderGenerator/Public/CSStaticMeshAssetSink.h) 的四步：`ResolveTarget`（只读探测：清洗路径、校验、建目录、看同名资产能否复用）→ 调用方构建 `FMeshDescription` → `PrepareMesh`（破坏性）→ `PopulateFromDescription` → `Finalize`（注册 + 标脏 + 可选写盘）。分四步是为了让破坏性操作**晚于**可能失败的几何构建；同名资产**就地重建**、保留同一个 UObject，引用自动跟上，而不是 `DeleteAsset`（那会打断所有已有引用，且只要还有人在内存里引用它就直接失败）。
 - 法线口径：常驻流用 `cross(B-A, C-A)`，与 UE StaticMesh / `FDynamicMesh3` **差一个负号**（引擎那边取的是反向叉积，左手系）。这个差别是真实且承重的，不能「统一掉」；边界上的显式转换是 `bReverseOrientation`。所有「从三角形推法线」的代码都从 `CSMeshBuild::ResidentFaceNormal` 取——写反了不报错，只会让整块网格朝里。
@@ -213,7 +212,7 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 
 GPU 实例化叶子的用户（每个组件各持一份 `InstancedGpuMesh`）：地面的石阶 / 石阶卵石 / 裙边摆件 / 地被，房屋的门框砖（接缝、角石、包边、砖墙共用这一个组件）/ 承重柱砖 / 藤蔓枝叶花 / 屋瓦 / 摆件，以及 PointBrush 的实例显示。房屋的尖顶、门扇与窗的预制网格是普通 `UStaticMeshComponent`，不在这一层。
 
-- 📖 数据流与设计沿革：[`Docs/gpu-triangle-buffer-unification.md`](Docs/gpu-triangle-buffer-unification.md)；当前对象与算子见本节。
+- 📖 数据流与设计沿革：[`CSMesh.h`](Source/ComputeShaderGenerator/Public/CSMesh.h) 文件头；当前对象与算子见本节。
 - 🧪 自动化测试（`Source/ComputeShaderGenerator/Private/Tests/`）：`CSGpuMeshObjectTests`（对象 / 编辑 / 桥接口径）、`CSGpuInstancedMeshTests`、`CSGpuInstancedNaniteTests`（Nanite 路：按资产自动选路、真渲染一帧从深度图数实例）、`CSGpuMemoryBudgetTests`、`CSDirectMeshSaveTests`、`CSMeshBooleanParityTests`；全部测试组与跑法见 [自动化测试](#自动化测试)
 
 ### 2. GPU 浅水模拟 · Shallow Water
@@ -249,7 +248,7 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 - 其它入口：`EnsureVineGeometry()`（幂等补建——GPU 数据不存盘，关卡加载后靠它重新生成）、`Clean()`、`FetchFoliage()` / `RevertFoliage()`、`SaveStaticmesh()`。
 - Shader：`SpaceColonizationQueue.usf`、`VVVoxel.usf`（含把 GPU 计数换算成派发参数的 `VineDispatchArgsCS`）、`VineFrameCommon.ush`、`VinePerlinNoise.ush`。
 - 编辑器交互：旧的藤蔓专用视口面板已泛化为 `FViewEditCategoryViewportOverlay`（见第 7 节），按钮移到了蓝图侧。
-- 📖 现状与剩余计划见 [`Docs/VineGpuResidency.md`](Docs/VineGpuResidency.md)。
+- 📖 现状与剩余计划见 [`GeometryEditorActor.h`](Source/ComputeShaderGenerator/Public/GeometryEditorActor.h) 文件头。
 
 
 ### 4. Geometry Script 扩展节点库
@@ -297,7 +296,7 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 
 ![Tiny Glade — 最新屋顶与场景结果](Docs/TinyGlade/img/roof-reference-20260930-demo.png)
 
-> `L_HouseGroundDemo` 重新加载验证（2026-09-30）：第二轮屋顶收口、逐瓦裁剪与 Grey 配色，House_Pillar / House_Road 为 210 / 357 片。详见 [屋顶文档](Docs/TinyGlade/Roof_TerraceAndRidge.md)。
+> `L_HouseGroundDemo` 重新加载验证（2026-09-30）：第二轮屋顶收口、逐瓦裁剪与 Grey 配色，House_Pillar / House_Road 为 210 / 357 片。详见 [屋顶文档](Docs/TinyGlade/index.md)。
 
 | ![样条墙 — 默认 L 形：压顶与垛口、墙端砖柱、两面爬藤](Docs/Result/TinyGladeSplineWall_L.jpg) | ![样条墙 — S 形弯墙：夹角大处是圆滑的墙，墙顶砖一段到底](Docs/Result/TinyGladeSplineWall_Curve.jpg) |
 |---|---|
@@ -306,7 +305,7 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 
 ![最新 Nanite 草花地被](Docs/TinyGlade/img/cover-nanite-20260929-usercam.png)
 
-> 地被最终验收（2026-09-29）：草花走 Nanite 实例路径，花色与聚散已调整；近景与俯视结果见 [地被文档](Docs/TinyGlade/Ground_Cover.md)。
+> 地被最终验收（2026-09-29）：草花走 Nanite 实例路径，花色与聚散已调整；近景与俯视结果见 [地被文档](Docs/TinyGlade/index.md)。
 
 | 类 | 角色 | 头文件 |
 |---|---|---|
@@ -318,8 +317,8 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 | `ACSHouseResizeHandleActor` / `ACSHouseHeightHandleActor` | 拉尺寸抓手：footprint 每条边一个锥子推拉墙面，外加檐口 / 房底两个高度框（改墙高 / 底动顶不动）；公共基类 `ACSHouseHandleActor`，用编辑器原生 gizmo 拖 | [`CSHouseResizeHandleActor.h`](Source/ComputeShaderGenerator/Public/CSHouseResizeHandleActor.h) |
 | `UCSHouseLibrary` | 静态函数库、无状态：房屋名单 `GetHouses`（`TActorRange` 按 GUID 升序，没有登记表）、`PickHouse` / `PickHouseNear` 解析拾取、点击放窗的执行面 `PlaceMarkerAlongRay`。取代 2026-09-16 删除的 `UCSHouseSubsystem` | [`CSHouseLibrary.h`](Source/ComputeShaderGenerator/Public/CSHouseLibrary.h) |
 | `ACSStairsActor` | 玩家绘制楼梯（TG §4.1 的 MVP）：默认带样条组件，按 50 cm 弧长重采样出级，踏步块底下按层砌砖到地面；订阅地面广播，只在变更盒与样条包围盒相交时重算 | [`CSStairsActor.h`](Source/ComputeShaderGenerator/Public/CSStairsActor.h) |
-| `ACSWallBase` | 墙的基类（[墙化计划](Docs/TinyGlade/Plan_Wall.md)第 4 步）：`ACSWallActor` 与 `ACSHouseActor` 都派生自它。路径来源是虚函数（样条 / footprint），藤的胶水（组件、MID、快照、交接、生长相位、管子）只有这一份；墙体 / 墙顶 / 角石 / 藤的墙面都走纯函数核心 [`CSWall.h`](Source/ComputeShaderGenerator/Public/CSWall.h)（房子 = 围合墙 + 平顶 + 屋顶，画面与统一前逐位相同） | [`CSWallBase.h`](Source/ComputeShaderGenerator/Public/CSWallBase.h) |
-| `ACSWallActor` | 样条墙（TG 的 freehand 墙，[墙化计划](Docs/TinyGlade/Plan_Wall.md)第 1 步）：墙 = 样条中线，逐点贴地，默认 3 m 高；墙顶压顶砖 + 隔块抬起的垛口、墙端与拐角角石、两面爬藤；拐角只按相邻两段的夹角判（转得缓就是圆滑的墙）。派生自 `ACSWallBase`，与房子共用墙的逻辑 | [`CSWallActor.h`](Source/ComputeShaderGenerator/Public/CSWallActor.h) |
+| `ACSWallBase` | 墙的基类（[墙化计划](Docs/TinyGlade/index.md)第 4 步）：`ACSWallActor` 与 `ACSHouseActor` 都派生自它。路径来源是虚函数（样条 / footprint），藤的胶水（组件、MID、快照、交接、生长相位、管子）只有这一份；墙体 / 墙顶 / 角石 / 藤的墙面都走纯函数核心 [`CSWall.h`](Source/ComputeShaderGenerator/Public/CSWall.h)（房子 = 围合墙 + 平顶 + 屋顶，画面与统一前逐位相同） | [`CSWallBase.h`](Source/ComputeShaderGenerator/Public/CSWallBase.h) |
+| `ACSWallActor` | 样条墙（TG 的 freehand 墙，[墙化计划](Docs/TinyGlade/index.md)第 1 步）：墙 = 样条中线，逐点贴地，默认 3 m 高；墙顶压顶砖 + 隔块抬起的垛口、墙端与拐角角石、两面爬藤；拐角只按相邻两段的夹角判（转得缓就是圆滑的墙）。派生自 `ACSWallBase`，与房子共用墙的逻辑 | [`CSWallActor.h`](Source/ComputeShaderGenerator/Public/CSWallActor.h) |
 | `ACSSplineBlockActor` | 样条块排布：刚体块沿样条排列，只缩沿线步距、恰好占满样条（不是 SplineMesh 弯曲） | [`CSSplineBlockActor.h`](Source/ComputeShaderGenerator/Public/CSSplineBlockActor.h) |
 
 纯函数层（剖面 / 接缝 / 角石 / 包边 / 屋面 / 拉尺寸 / 门段）是 header-inline 的 `CSHouseProfile.h`、`CSHouseSeam.h`、`CSHouseQuoin.h`、`CSHouseTrim.h`、`CSHouseRoof.h`、`CSHouseResize.h`、`CSHouseDoorRuns.h`，以及玩家楼梯的 `CSStairs.h`，带逻辑单测。实例化产物各有一个打包 / 散布 kernel，直接写 `UCSGpuInstancedMeshComponent` 的 GPU 实例行：门框砖 `CSHouseFrame.usf`；瓦、藤蔓、摆件、承重柱砖四支按 CPU 记录打包的 kernel 在 `CSHousePack.usf`；石阶 `CSGroundStairs.usf`、地被 `CSGroundCover.usf`；岩壳则是一张 `UCSMesh`，由 `CSGroundRockShell.usf` 在常驻流上做位移、法线平均与倒角载荷。
@@ -331,7 +330,7 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 - **开洞不挖几何**：门、窗、接缝裁剪都是逐像素 clip。房体 UV1 传解析裁剪场，材质里的判据与 `CSHouse_ClipKeeps()` 逐字对应；洞缘断口由门框砖或预制窗框盖住。与 TG 原版同构，也不走 MeshBoolean。
 - **交互热路径零阻塞**：拖房子、拖抓手、画笔刷期间一次设备同步都不许有。回归脚本在这些路径上断言 `UCSMesh::GetBlockingFlushCount()` 增量为 0；摆件、藤蔓这类「松手才生成」的提交链允许异步回读。
 
-- 📖 文档入口 [`Docs/TinyGlade/index.md`](Docs/TinyGlade/index.md)：设计裁决主文档 `Plan_House.md`（D1–D14）、模块对照与进度合卷、窗户专卷、树冠着色专卷，以及完成进度速览。编排层的整体结构审查在插件根 [`Review_Structure.md`](Docs/TinyGlade/Review_Structure.md)。
+- 📖 [`Docs/TinyGlade/index.md`](Docs/TinyGlade/index.md)：Tiny Glade 复刻的摘要（架构、D1–D14 裁决编号、用户裁决、没做完的事）；各模块的口径在源码注释里。
 - 🎬 演示关卡与跑法见下方 [Tiny Glade 演示](#-tiny-glade--房屋与地面)；材质建图、演示搭建与出图脚本在 `Scripts/TinyGlade*.py`。
 - 📦 TG 原版提取资产在 `Content/HouseTest/TinyGladeAsset/`（StaticMesh / 材质 / 贴图，另有 `TinyGladeGallery`、`TG_GrassWindDemo` 两张陈列关卡），尺寸一律按它实测。
 
@@ -383,9 +382,9 @@ UCSClothSimComponent::TickComponent          # 游戏线程：dt、钉组变换�
 - 📍 演示关卡：[`Content/ClothSim/L_ClothDemo.umap`](Content/ClothSim)（`Scripts/MakeClothDemo.py` 生成）——帘杆上的窗帘、只钉两角的挂布、盖在球上的桌布（拖 `Ball` 布当场响应）、被风吹鼓的晾布，打开关卡就在编辑器视口里从水平摆下来。
 - ⚠️ 编辑器只在有视口开着 Realtime 时 tick actor：编辑器窗口退到后台时（偏好设置 Performance →「Use Less CPU when in Background」，默认开）布会停在那一帧，回到前台接着摆。真编辑器里的验收跑 `Scripts/RunClothEditorModeCheck.ps1`（拉起编辑器执行 `ClothEditorModeCheck.py`，只对这一次会话关掉后台降频）。
 - ⚠️ 已知限制：没有运动矢量（快摆时 TAA / TSR 有拖影）；光追 BLAS 停在 rest 姿态；没有场景网格碰撞与自碰撞；格距 ≤ 2 cm 的细布要把 substep 调到 16~32 才拉得住。
-- **角色碎成布条**：`ACSClothSplitActor` 让骨骼网格角色播动画，按到起点的测地距离把身体切成一圈圈条带（`CSClothBandSplit`），每个布点用一条按曲线收放的绳挂在动画身体上，放开后带着动画速度甩出去、被旋流场带着转，再被收回来 —— Houdini 场景 AnimationFallSplit 的移植，逐节点对照与差异见 [`Docs/HoudiniFallSplit_Port.md`](Docs/HoudiniFallSplit_Port.md)。重网格（1 cm）+ 切分在编辑器里点 `BakeSplit` 烘成 StaticMesh，带 primuv 绑定（每个顶点挂在 LOD 0 的哪个三角、重心坐标多少），运行时只读它、不再现场切。
-- 📖 设计、实测数据与未做的阶段：[`Docs/GpuClothSim_Plan.md`](Docs/GpuClothSim_Plan.md)
-- 🧪 自动化测试 `CSClothSimTests`（`PCGPlugins.ComputeShaderGenerator.ClothSim` 11 条、`ClothSplit` 7 条，要真 RHI；`VisualCapture` 把真渲染的两张图存到 `Saved/ClothSimShots/`）
+- **角色碎成布条**：`ACSClothSplitActor` 让骨骼网格角色播动画，按到起点的测地距离把身体切成一圈圈条带（`CSClothBandSplit`），每个布点用一条按曲线收放的绳挂在动画身体上，放开后带着动画速度甩出去、被旋流场带着转，再被收回来 —— Houdini 场景 AnimationFallSplit 的移植，逐节点对照与差异见 [`CSClothBandSplit.h`](Source/ComputeShaderGenerator/Public/CSClothBandSplit.h) 文件头。重网格（1 cm）+ 切分在编辑器里点 `BakeSplit` 烘成 StaticMesh，带 primuv 绑定（每个顶点挂在 LOD 0 的哪个三角、重心坐标多少），运行时只读它、不再现场切。
+- 📖 设计、实测数据与未做的阶段：[`CSClothSim.h`](Source/ComputeShaderGenerator/Public/CSClothSim.h) 文件头
+- 🧪 自动化测试 `CSClothSimTests`（`PCGPlugins.ComputeShaderGenerator.ClothSim` 12 条、`ClothSplit` 13 条，要真 RHI；`VisualCapture` 把真渲染的两张图存到 `Saved/ClothSimShots/`）
 
 ### 🖌️ PointBrush · 绘制点 → GPU 可直读 buffer
 
@@ -423,7 +422,7 @@ UCSClothSimComponent::TickComponent          # 游戏线程：dt、钉组变换�
 - **运行方式**：打开关卡 → 选中场景中的藤蔓 Actor（`BP_VineSource` 实例），视口叠加面板会浮出它的 `ViewEdit` 分类，`Curl Noise Fre`、`Perlin Noise Fre`、`Circle Scale` 等参数在那里调 → 蓝图侧提供取回 / 还原场景 Foliage（`FetchSceneFoliage` / `RevertSceneFoliage`）、生成（调 `GenerateVineGPU()`）与清理（`CleanAll`）的入口。要烘焙成 StaticMesh 调 `SaveStaticmesh()`（蓝图可调）。
 - **管线形态**：全程 GPU 常驻。表面体素（位置/法线/目标点场）由 `AddCSSurfaceVoxelPasses` 录进生成的同一张 RDG 图，不回读（`PrepareBoxSceneSurfaceVoxelsGPU` 只剩体素调试箭头在用）；空间竞争的生长状态留在显存；藤蔓网格归 `AVineContainer` 自己持有的 `UCSMesh`（`VineGeometry`）所有，由 `VineGpuMesh`（`UCSMeshRenderComponent`）直接从 GPU 流绘制，不再经 `UDynamicMesh`——渲染状态重建因此只是重新绑定，不会重跑一遍生成。
 - **仅剩的 CPU 回读**（一处）：`Save Mesh` 时对渲染流的一次性读取。SC 之后那次 4-uint 线段计数回读已随合图去掉，buffer 尺寸改由 CPU 侧容量决定、dispatch 规模改由 GPU 计数经 `VineDispatchArgsCS` 换算。
-- **详细状态与剩余计划**：[`Docs/VineGpuResidency.md`](Docs/VineGpuResidency.md)
+- **详细状态与剩余计划**：[`GeometryEditorActor.h`](Source/ComputeShaderGenerator/Public/GeometryEditorActor.h) 文件头
 
 #### 生成耗时基线
 
@@ -539,7 +538,7 @@ BVH 那一行标「下界」：基准里用的是节点 32 字节、叶子 4 三
 - **内容**：6×6 格子群（5 种 Nanite 测试网格，3 个镜像，4 个带排除标签 `NaniteCutHLOD_Exclude` 的红色物体）+ 蛇形山洞（实心岩块里两个整波的隧道，洞口 / 弯里 / 深处各放物体）+ 房子（前屋一门两窗、后屋完全封闭，各放物体）+ 七块互相穿插的石头。
 - **运行方式**：选中 `NCH_HLOD`（子蓝图 `BP_NaniteCutHLOD` 的实例）→ 细节面板点 `BuildHLOD`（收集盒里的静态网格按切换距离 80 m 取截面、合并、剔除外面看不见的三角，显示 HLOD 并临时隐藏源），`ShowSources` / `ShowHLOD` 来回切，`ClearHLOD` 放掉；GPU 截面不存盘，重开关卡要再 Build。`BakeHLOD` 把它烘成资产（关卡同级 `AutoResult/` 下的 `SM_` / `MI_` / 三张 `T_`，StaticMeshActor 挂在 `NCH_HLOD` 下面），随关卡存盘。
 - **收谁不收谁**：`ExcludeTag`（带标签的不进，默认 `NaniteCutHLOD_Exclude`）与 `PickTag`（正向挑选：填了就只收带它的，留空 = 盒里全收，建议名 `NaniteCutHLOD_Pick`）。两个都填是先挑后排。标签比较忽略空格 / 下划线 / 连字符与大小写，手输写法不一致也认。收集盒最大角上有个图标标出盒子范围，改盒子尺寸或挪动 actor 时跟着走。
-- **结果**（2026-09-22）：全精度 378,362 三角 → 截面 49,516 → 剔除后 40,919；封闭后屋与隧道深处的物体全删成 0，洞口与透过门窗看得见的物体留着；100 m 外与源物体看不出差别。烘焙 2.6 s（47 个源，图集覆盖 84%），烘完不多占显存。出图脚本 `Scripts/NaniteCutHLODShots.py` + `NaniteCutHLODCompose.py`，数字与图的说明见 [`NaniteClusterHLOD_Plan.md`](NaniteClusterHLOD_Plan.md#画面验收)。
+- **结果**（2026-09-22）：全精度 378,362 三角 → 截面 49,516 → 剔除后 40,919；封闭后屋与隧道深处的物体全删成 0，洞口与透过门窗看得见的物体留着；100 m 外与源物体看不出差别。烘焙 2.6 s（47 个源，图集覆盖 84%），烘完不多占显存。出图脚本 `Scripts/NaniteCutHLODShots.py` + `NaniteCutHLODCompose.py`，数字与图的说明见 [`CSNaniteCut.h`](Source/ComputeShaderGenerator/Public/CSNaniteCut.h) 文件头。
 
 > 其它目录（如 `Content/ShallowWater/Material30`、`Content/TreeWindData`、`Content/GeneralTest` 等）为开发中/参考资产，不保证可直接运行。
 
@@ -567,7 +566,7 @@ C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/` 与 `So
 | `ComputeShaderGenerator.House` | `CSHouseLogicTests` / `CSHouseTileTests` / `CSHouseDecorTests` / `CSHouseVineTests` | 屋面、门段、剖面与裁剪场、门框砖与墩、窗、接缝、角石、包边、抓手、瓦、摆件、藤蔓 |
 | `ComputeShaderGenerator.{GroundDecor, RockShell, GroundShaper, GroundStairs}` | `CSGroundDecorTests` / `CSGroundRockShellTests` / `CSGroundShaperFieldTests` / `CSGroundStairsTests` | 裙边摆件、岩壳、塑形场 CPU / GPU 对拍、石阶 |
 | `ComputeShaderGenerator.SplineBlock` | `CSSplineBlockTests` | 样条块排布 |
-| `ComputeShaderGenerator.ClothSim` | `CSClothSimTests` | GPU 布料：setup 拓扑与上色、悬挂布验收（钉点 / 边长 / 法线 / 包围盒 / 零阻塞）、rest 恒等、球碰撞、风、顶点色钉点、失配停摆、跟随宿主与瞬移、3.3 万粒子稳定性、`ACSClothActor`、真渲染出图 |
+| `ComputeShaderGenerator.ClothSim` | `CSClothSimTests` | GPU 布料：setup 拓扑与上色、悬挂布验收（钉点 / 边长 / 法线 / 包围盒 / 零阻塞）、Jacobi 求解器对照、rest 恒等、球碰撞、风、顶点色钉点、失配停摆、跟随宿主与瞬移、3.3 万粒子稳定性、`ACSClothActor`、真渲染出图 |
 | `TinyGladeHouse.Vine` | `CSHouseVineTests` | 藤管路径（与同文件其它用例的前缀不同） |
 | `ComputeShaderGenerator.NaniteCut` | `CSNaniteCutTests` | Nanite 截面抽取：距离换算、精确截面、根、单调、确定性、追加、镜像；关卡内 HLOD 试验台 |
 | `ComputeShaderGenerator.MeshVisibility` | `CSMeshVisibilityCullTests` | 外部可见性剔除：被封闭外壳包住的删光、外面的全留、材质号跟着压实 |
@@ -592,12 +591,11 @@ C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/` 与 `So
 PCGPlugins/
 ├─ PCGPlugins.uplugin        # 插件描述文件（4 个模块）
 ├─ README.md                 # 本文件
-├─ NaniteClusterHLOD_Plan.md # Nanite 截面 HLOD：截面抽取算子 + 可见性剔除 + WP HLOD 构建器 + 关卡试验台
 ├─ VoxelTest.hip             # Houdini 参考文件
 ├─ Config/
 │  └─ DefaultPCGPlugins.ini  # CoreRedirects（历史命名 + AVineContainer 迁模块）
 ├─ Docs/                     # 设计文档与算法/管线流程图（SVG + 预览 PNG），清单见 Docs/index.md
-│  └─ TinyGlade/             # Tiny Glade 复刻的全部文档，入口 Docs/TinyGlade/index.md
+│  └─ TinyGlade/             # Tiny Glade 复刻的摘要 index.md 与参考图、证据
 ├─ Scripts/                  # Tiny Glade 演示搭建 / 材质建图 / 出图 / 无头回归；NaniteCutHLOD*.py（Python）
 ├─ Shaders/Private/          # GPU 全局着色器（.usf/.ush）
 ├─ Source/
