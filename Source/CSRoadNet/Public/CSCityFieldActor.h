@@ -99,14 +99,21 @@
 //    tile over a page, and those it finds changed outside the tiles it works the neighbourhoods of are worked out by the same run, with the ring
 //    round them (its extension), so that one run lands with every tile the cut changed. The table takes a run's sums only when the run lands
 //    (the tiles it noted and those changed), so that a run let go of leaves it as it was; the CPU's path lets the table go.
-//  - A road network's ground write that changed its roads tells the field the box round them as they were and are (RoadsChanged, once the
-//    write has taken what it reads of the field), and so does a network cleared or destroyed. Where the box reaches a painted page it is a terrace
-//    write (TerraceWrites; bCutStale): the next IsReadbackPending, or the field's ticker, starts a run. Nothing waits for a road's change alone:
-//    IsReadbackPending does not count its run (so a network's next round, and the ground writes its scan found, go on), TerraceChains keeps the
-//    outlines as they were until it lands, the field's ticker (or the next reader) takes it once back, and on the next tick GroundChanged tells
-//    whatever stands where the cut changed (the tiles it changed are in the log too): the ground there is written again then. A stroke or a box
-//    meanwhile makes a run of its own, which the cut rides with, and which the networks wait for as ever.
+//  - A road network's ground write that changed its roads tells the field the box round them as they were and are (RoadsChanged, once the write
+//    has taken what it reads of the field), and so does a network cleared or destroyed. Where the box reaches a painted page the cut is stale
+//    (bCutStale): the next IsReadbackPending, or the field's ticker, starts a run. CityEditGpu wave 8 T8: one at a time: a road's change is
+//    counted apart from the cells' writes (RoadWrites, not TerraceWrites), so that a run on its way still fits and lands; it is taken as it comes
+//    back (the cut as the roads were when it started), and the cut is still stale if a road changed since, so the next run, started then, takes
+//    the roads as they are: a road dragged has one run on the GPU at a time, every change meanwhile in the next. Nothing waits for a road's
+//    change alone: IsReadbackPending does not count its run (so a network's next round, and the ground writes its scan found, go on),
+//    TerraceChains keeps the outlines as they were until it lands, the field's ticker (or the next reader) takes it once back, and on the next
+//    tick GroundChanged tells whatever stands where the cut changed (the tiles it changed are in the log too): the ground there is written again
+//    then. A stroke or a box meanwhile makes a run of its own, which the cut rides with, and which the networks wait for as ever.
 //  - CSCity.TerraceRoadCut switched makes the cache anew; another step works the cut out again (where a road stands off a top changes).
+//  - CityEditGpu wave 8 T8, B4 (3) (the user's ruling of 2026-11-23): where a road cuts a level's edge at a slant, the edge's acute tip is cut off
+//    square to the road's edge (CSCityTerraceCut.h has the rule): the same stage works it out after the cut, from the cells as cut, and its moved
+//    cells are the cut's (CutCells), told, compared and written as those are. CSCity.TerraceRoadSquare (on by default) switched makes the cache
+//    anew too; with both off there is no stage.
 //
 // The map shows a stroke without working the outlines out on every dab (CityEditGpu A2; it was 63 ms a dab on L_NCCornerTest). Since
 // CityEditGpu G4 the pages a stroke has reached are drawn straight from the pages on the GPU (UpdateMapPreview, CSCityFieldGpu.h's
@@ -141,6 +148,12 @@
 // their CPU loops had: the polygon in floats, so that a cell whose middle lies within a float's rounding of a side may come out the other way
 // (the GPU's is the field's, CityEditGpu_Plan.md 3.4). The outlines and the cells squaring moved are the GPU's too since wave 5 X (above); the
 // moved cells come back with them and the squared pages are written from them on the CPU.
+//
+// The four building maps (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h has the rules and the bytes): a building's density, size, storeys and
+// facing a 4 m cell, a 32-bit word a cell in pages of their own (BuildingPages; on the GPU a pool of their own, a page table apart from the 4 m
+// field's), painted, boxed, read back, saved and undone as the field's other layers are. Nothing on the CPU reads them but the map, saving and
+// undo: the road networks' plot passes read their copy (GpuBuildingMaps). A stroke or a box tells what stands there once (Changed), as the 4 m
+// field's channels do.
 //
 // Ground props (CSCityGroundProps.h) have three layers of their own: a type, a density and a dirt a cell, floats, -1 unset, kept in
 // pages of their own (PropPages; on the GPU their own pool), not in the field's, so that a prop stroke changes neither HashBox nor GpuField
@@ -189,6 +202,9 @@ struct FTerraceTilesGpuResult;
 // CityEditGpu wave 7 T7
 struct FGroundSurface;
 class FTerraceCutTable;
+// CityEditGpu wave 8 L8
+class FBuildingMapsGpu;
+class FBuildingMapsResident;
 }
 
 /** What a cell says of the faces over it. */
@@ -234,6 +250,14 @@ enum class ECSCityFieldChannel : uint8
 	PropDensity,
 	/** How dirty the ground is there: which of the type's props show, each from its Dirtiness up. */
 	PropDirt,
+	/** The share of a plot's frontage its batch building takes (%): the rest is green between the buildings. Unpainted: all but the Gap. */
+	BuildingDensity,
+	/** A batch plot's frontage (m); its depth in proportion. Unpainted: the network's Frontage. */
+	BuildingSize,
+	/** A batch building's storeys. Unpainted: drawn between the network's MinHeight and MaxHeight. */
+	BuildingStoreys,
+	/** Which way the batch buildings' fronts face where two roads would have the same ground (a corner, between two roads). */
+	BuildingFacing,
 };
 
 USTRUCT()
@@ -252,6 +276,18 @@ struct FCSCityFieldPage
 	/** The same cells' building styles (0: none set); empty when none is set. */
 	UPROPERTY()
 	TArray<uint8> Styles;
+};
+
+/** 64 m of the four building maps (CityEditGpu wave 8 L8, CSCityFieldBuildingMaps.h): 16 x 16 cells of 4 m, a word a cell (density, size,
+ *  storeys and facing a byte each, 0 not painted). */
+USTRUCT()
+struct FCSCityBuildingPage
+{
+	GENERATED_BODY()
+
+	/** Row by row. */
+	UPROPERTY()
+	TArray<uint32> Cells;
 };
 
 /** 64 m of terraces: 128 x 128 cells of 0.5 m. */
@@ -374,6 +410,22 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0", ClampMax = "1", EditCondition = "BrushChannel == ECSCityFieldChannel::PropDensity || BrushChannel == ECSCityFieldChannel::PropDirt", EditConditionHides))
 	float BrushPropSoftness = 0.0f;
 
+	/** The share of a plot's frontage its building takes, 1..100 %; 0 takes it off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0", ClampMax = "100", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingDensity", EditConditionHides))
+	int32 BrushBuildingDensity = 60;
+
+	/** A plot's frontage, up to the network's Size Cap; 0 takes it off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0", ClampMax = "255", Units = "m", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingSize", EditConditionHides))
+	float BrushBuildingSize = 24.0f;
+
+	/** A building's storeys, 1..255; 0 takes it off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0", ClampMax = "255", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingStoreys", EditConditionHides))
+	int32 BrushBuildingStoreys = 12;
+
+	/** Which way the fronts face, as an actor's yaw (0 along +X, 90 along +Y); below 0 takes it off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "-1", ClampMax = "360", Units = "deg", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingFacing", EditConditionHides))
+	float BrushBuildingFacing = 0.0f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0.5", Units = "m"))
 	float BrushRadius = 12.0f;
 
@@ -392,6 +444,10 @@ public:
 	/** Pages of ground prop layers, 64 m square. */
 	UPROPERTY(VisibleAnywhere, Category = "City Field|Ground Props")
 	int32 NumPropPages = 0;
+
+	/** Pages of the building maps, 64 m square. */
+	UPROPERTY(VisibleAnywhere, Category = "City Field|Buildings")
+	int32 NumBuildingPages = 0;
 
 	/** Paint in the viewport with the channel chosen; Esc to leave. Painting Unset, Auto or a height of 0 takes it off again. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "City Field")
@@ -504,6 +560,22 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "City Field|Ground Props")
 	void SetPropDirtInBox(FVector2D Min, FVector2D Max, float Dirt);
 
+	/** The batch buildings' density over the cells of a world box (cm, x and y): 1..100 % of a plot's frontage; 0 takes it off. */
+	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
+	void SetBuildingDensityInBox(FVector2D Min, FVector2D Max, float Percent);
+
+	/** The batch plots' frontage over them (m); 0 takes it off. */
+	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
+	void SetBuildingSizeInBox(FVector2D Min, FVector2D Max, float Metres);
+
+	/** The batch buildings' storeys over them, 1..255; 0 takes it off. */
+	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
+	void SetBuildingStoreysInBox(FVector2D Min, FVector2D Max, int32 Storeys);
+
+	/** Which way the batch buildings' fronts face over them (degrees of yaw); below 0 takes it off. */
+	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
+	void SetBuildingFacingInBox(FVector2D Min, FVector2D Max, float Degrees);
+
 	/** The prop type painted at the cell under a point (-1: none). */
 	UFUNCTION(BlueprintPure, Category = "City Field|Ground Props")
 	int32 PropTypeAt(FVector2D World) const;
@@ -540,6 +612,9 @@ public:
 	// table over their pool there and a float4 a cell (CityEditGpu G4, CSCityFieldProps.h), made again when they have changed; while a stroke
 	// is on, the copy from before it. The road networks' fingerprints read their cells there (CityEditGpu G3, CSCityGroundFingerprint.h).
 	TSharedPtr<CSCity::FPropFieldGpu> PropField() const;
+	// CityEditGpu wave 8 L8: the same of the four building maps (CSCityFieldBuildingMaps.h), which only the road networks' plot passes read:
+	// their copy for the GPU (null with none painted), made again when they have changed; while a stroke is on, the copy from before it.
+	TSharedPtr<CSCity::FBuildingMapsGpu> GpuBuildingMaps() const;
 	// How far any height goes from 0 (cm).
 	double MaxElevation() const;
 
@@ -663,16 +738,23 @@ public:
 	// CityEditGpu B4 (wave 5 X): whether the GPU works the terraces' outlines out (CSCity.TerraceTilesGpu, and a renderer that can): at the top of
 	// this file.
 	static bool TerraceOutlinesOnGpu();
-	// CityEditGpu wave 7 T7: terraces cut by roads (at the top of this file): whether roads cut them (CSCity.TerraceRoadCut); a road network's
-	// roads changed over a world box (what its ground takes of them, old and new): where that reaches a painted page, the cut is worked out
-	// again (a run the networks wait for, as for a stroke, which nothing here waits for).
+	// CityEditGpu wave 7 T7: terraces cut by roads (at the top of this file): whether roads cut them (CSCity.TerraceRoadCut); CityEditGpu wave 8
+	// T8: what the roads' stage works out (CSCityTerraceCut.h's TerraceCut::EWork: the cut, and road squaring, CSCity.TerraceRoadSquare; 0:
+	// none, no stage); a road network's roads changed over a world box (what its ground takes of them, old and new): where that reaches a painted
+	// page, the cut is worked out again (a run the networks wait for, as for a stroke, which nothing here waits for).
 	static bool TerraceRoadCutOn();
+	static uint32 TerraceRoadWork();
 	static void RoadsChanged(UWorld* World, const FBox2D& Box);
 	void RoadsChanged(const FBox2D& Box);
 	// CityEditGpu wave 7 T7. Tests: the cells the roads' cut moves, every tile's, as last worked out (it calls TerraceChains first); the run a
 	// road's change called for started, waited for (the GPU idle) and taken, as the field's ticker and the networks take it in the editor.
 	TMap<FIntPoint, int16> TerraceCutCellsForTest() const;
 	void SettleTerracesForTest() const;
+	// CityEditGpu wave 8 T8. Tests: how many outline runs have been started; whether one is kept that is a road's change alone and has not landed;
+	// whether the cut is stale (a road changed since the run it was last taken from started).
+	uint32 OutlineRunsForTest() const { return OutlineSerial; }
+	bool RoadRunOnItsWayForTest() const;
+	bool CutStaleForTest() const { return bCutStale; }
 	// CityEditGpu G1: the CPU's copy caught up with the GPU: whatever is on its way back waited for (the GPU idle first), in order. On the
 	// game thread; elsewhere it does nothing (Find calls it, before anything reads the field on other threads). CityEditGpu B4 (wave 5 X): the
 	// outlines the GPU is working out of the cells as they are too (landed, not yet taken: TerraceChains takes them).
@@ -681,6 +763,10 @@ public:
 	// without waiting for anything (Layer: 0 the cell, 1 the building style, 2 the height).
 	const CSCity::FFieldResident* FieldResidentForTest() const { return FieldGpu.Get(); }
 	uint8 FieldByteForTest(int32 CellX, int32 CellY, int32 Layer) const;
+	// Tests (CityEditGpu wave 8 L8): the building maps' pool on the GPU (null before the first), and a cell's word as the CPU's copy has it
+	// now, without waiting for anything.
+	const CSCity::FBuildingMapsResident* BuildingResidentForTest() const { return BuildingGpu.Get(); }
+	uint32 BuildingCellForTest(int32 CellX, int32 CellY) const;
 
 	// The editor's brush (PCGEditorProcess) listens.
 	static FCSCityFieldPaintRequest OnPaintRequest;
@@ -708,6 +794,10 @@ private:
 	// The ground prop layers (CSCityGroundProps.h).
 	UPROPERTY()
 	TMap<FIntPoint, FCSCityPropPage> PropPages;
+
+	// CityEditGpu wave 8 L8: the four building maps (CSCityFieldBuildingMaps.h).
+	UPROPERTY()
+	TMap<FIntPoint, FCSCityBuildingPage> BuildingPages;
 
 	uint32 Revision = 1;
 	FBox2D StrokeBox = FBox2D(ForceInit);
@@ -775,7 +865,10 @@ private:
 	// of each terrace tile's cut cells (CSCityTerraceCut.h); the box of what the cut changed, told on the field's next tick (GroundChanged).
 	mutable TMap<FIntPoint, TMap<FIntPoint, int16>> CutCells;
 	mutable bool bCutStale = false;
-	mutable bool bTerraceTilesCut = true;
+	// CityEditGpu wave 8 T8: the roads' changes counted apart from the cells' writes (at the top of this file): a run keeps the count it started
+	// at, and a road changed since leaves the cut stale once that run is taken.
+	mutable uint32 RoadWrites = 0;
+	mutable uint32 TerraceTilesRoadWork = 0;
 	mutable TSharedPtr<CSCity::FTerraceCutTable> CutTable;
 	mutable FBox2D CutChangedBox = FBox2D(ForceInit);
 	// The roads that cut, every network's that writes ground, in their order (CSCityTerraceCut.h).
@@ -815,6 +908,24 @@ private:
 	void PropsReloaded();
 	// The road networks over a box of prop cells are told; nothing else reads these layers.
 	void PropsChanged(const FBox2D& Box);
+
+	// CityEditGpu wave 8 L8, CSCityFieldBuildingMaps.cpp: the building maps' copy on the GPU, made when first asked for; a box's cells of one map
+	// (a CSCity::EBuildingMap) set to Value (taken off at 0); a dab of the brush (false for the field's other channels); every map off a box's
+	// cells; all of them gone; the pages emptied dropped; a readback landed in the CPU's copy; the box round the pages; the map's tiles and colours
+	// of the map the brush paints (false for the other channels); a load or an undo put the pages back; the brush's value of a map.
+	mutable TSharedPtr<CSCity::FBuildingMapsResident> BuildingGpu;
+	CSCity::FBuildingMapsResident& BuildingResident() const;
+	void FillBuildingMap(const FBox2D& Box, uint8 Layer, double Value);
+	bool PaintBuildingDab(const FVector2D& World);
+	void EraseBuildingBox(const FBox2D& Box);
+	void ClearBuildingMaps();
+	void DropEmptyBuildingPages();
+	void LandBuildingReadback(const CSCity::FPageReadback& Readback);
+	FBox2D BuildingPagesBox() const;
+	bool BuildBuildingMap(TArray<FMapTile>& Out, const TSet<FIntPoint>* Skip = nullptr) const;
+	bool BuildingMapPalette(TArray<uint32>& Out, int32& OutLayer) const;
+	void BuildingPagesReloaded();
+	double BrushBuildingValue(uint8 Layer) const;
 
 	// CityEditGpu G4: the box tools, a pass a layer on the GPU (at the top of this file): the cells of a box in the 4 m field's Layer (the bits
 	// of Mask set to Value's), or a terrace level in the cells whose middles lie in it.
@@ -868,7 +979,7 @@ private:
 	// before each frame that draws it, and the material its edges are drawn in, loaded when the field registers in an editor
 	// (NonTransactional: a transaction carries Transient properties, and undoing one that took the field before it was loaded would put it
 	// back to null).
-	TSet<FIntPoint> MapPreviewPages[3];
+	TSet<FIntPoint> MapPreviewPages[4];
 	bool bMapPreviewDirty = false;
 	bool bMapPreviewDrawn = false;
 	TSharedPtr<CSCity::FMapPreviewGpu> MapPreviewGpu;

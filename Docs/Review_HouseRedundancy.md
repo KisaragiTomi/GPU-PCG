@@ -38,8 +38,8 @@
 
 | 步骤 | 状态 / 归属 |
 | --- | --- |
-| C1 批量楼地块布局上 GPU | 计划会话 11-20 已做 |
-| 楼带的地块布局 | 还在 CPU，未排 |
+| C1 批量楼块布局上 GPU | 计划会话 11-20 已做 |
+| 楼带的楼块布局 | 还在 CPU，未排 |
 | B6 楼数据只传一次、包围盒原子累计 | 归「重构」会话：包围盒那块随 §6.11（密度、大小、高度、朝向四张图）一起做 |
 | C2 悬空体量上 GPU | 11-23 已做（路图会话，用户让接着做；未提交） |
 | C7 每个槽一个组件 | 房屋会话，同上 |
@@ -61,7 +61,7 @@
 - **先做的：**
   - A03：常量由 C++ 下发。它是所有 GPU 工作的前提，要赶在槽从 37 加到 42 之前做。
   - B18：`DoorI` 的本意要你确认。
-- **楼带是剩下最大的一块 CPU 逻辑：** 地块布局、`SiteLot`、`HashBox` 判脏、每轮重排都还在 CPU 上。楼带的地块上了 GPU，就能一起消掉 C08、C29、C16（布局部分）和 C13 的楼带那一半。不过这一步在 CEG 里还没排。
+- **楼带是剩下最大的一块 CPU 逻辑：** 楼块布局、`SiteLot`、`HashBox` 判脏、每轮重排都还在 CPU 上。楼带的楼块上了 GPU，就能一起消掉 C08、C29、C16（布局部分）和 C13 的楼带那一半。不过这一步在 CEG 里还没排。
 - **GPU 侧最值得做的：**
   - B01：pass 3 每个 try 都重算一遍管道；
   - B05：相邻调用点各内联一份大函数。
@@ -93,8 +93,8 @@
 
 | 步骤 | 一起消掉的条目 | 删掉的 CPU 代码 | 由谁做 |
 | --- | --- | --- | --- |
-| 楼带的地块上 GPU（C1 扩到楼带，CEG 未排） | C08、C29、C16（布局部分）、C13（楼带那一半） | 楼带的槽位反查表、对 `LayoutLots` 的重复早退、splitmix64 与折线行走的 CPU 副本、楼带自己取曲线算半宽的那份道路准备、楼带的 `HashBox` 签名 | 未排 |
-| B5 台地边、小路、路外缘、地块进全局 buffer 和格索引 | C13（批量楼那一半）、C15 | 三种口径的保留地收集 | 计划会话 |
+| 楼带的楼块上 GPU（C1 扩到楼带，CEG 未排） | C08、C29、C16（布局部分）、C13（楼带那一半） | 楼带的槽位反查表、对 `LayoutLots` 的重复早退、splitmix64 与折线行走的 CPU 副本、楼带自己取曲线算半宽的那份道路准备、楼带的 `HashBox` 签名 | 未排 |
+| B5 台地边、小路、路外缘、楼块进全局 buffer 和格索引 | C13（批量楼那一半）、C15 | 三种口径的保留地收集 | 计划会话 |
 | B6 楼数据只传一次，包围盒在计数 pass 里原子累计 | A22、C28 | 每个 bank 的包围盒循环（按 `Block.Height` 算，高度图上了 GPU 之后会不准）；`WriteBuildingTile` 里重算 tile 尺寸和风格 kit | 「重构」会话 |
 | C2 悬空体量上 GPU | A24、C16（悬空体量部分） | `CSCityAir_*` 的 CPU 工具；`AirLotId` 的导出 | 11-23 已做 |
 | C7 每个路网每个槽一个组件，以及 4.2 分块网格 | C06、C12 | 手抄的建筑 tile 退役逻辑（`FCSCityRetiredTile` / `OldBuildingTiles`）；手放楼、楼带、网络 tile 三套立面输出 | 房屋会话 |
@@ -114,7 +114,7 @@
 
 - **立面 C++：** A05、A06、A10、A14、A15、A23、A25。
 - **楼宇与路网：**
-  - C11：身份哈希，地块 ID 要用它；
+  - C11：身份哈希，楼块 ID 要用它；
   - C17：样条采样，给 GPU 准备输入；
   - C18：车库的 Hermite → Bezier；
   - C24–C26、C30。
@@ -176,24 +176,24 @@
 | B24 | duplicate | `FacadeHash` 对 `CSCityGroundQuery.ush` 对 `PCGMathCommon.ush` | 同一个 lowbias32 在 `Shaders/` 下有 5 份。A18 并入本条 | 放进共享 .ush。管道哈希改成只算一次会改变抽样结果，改完要看图 | high（价值低） | |
 | B25 | duplicate | `max(FacadeSlotSize[Slot].xyz, 1e-3)` 等 | 小表达式散落各处 | 加 `FacadeSlotBox(Slot)` 之类的 helper | high（价值低） | |
 
-### 4.3 城市楼宇、地块与路网集成（15 条）
+### 4.3 城市楼宇、楼块与路网集成（15 条）
 
 | ID | 类别 | 位置 | 问题与证据 | 去向与做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
 | C06 | duplicate | `CSRoadNetworkActor` 的 `FCSCityRetiredTile` / `OldBuildingTiles` | `UCSTiledMeshSet` 的手抄版 | **迁移：C7 + 4.2** | medium | |
-| C08 | redundant-logic | `CSCityStreetActor.cpp` 的槽位反查表（`CSCity::LotId` 反建） | `FLot` 不带槽位和左右 | **迁移：楼带的地块上 GPU**，由 GPU 布局直接输出槽位 | high | |
+| C08 | redundant-logic | `CSCityStreetActor.cpp` 的槽位反查表（`CSCity::LotId` 反建） | `FLot` 不带槽位和左右 | **迁移：楼带的楼块上 GPU**，由 GPU 布局直接输出槽位 | high | |
 | C11 | duplicate（耦合） | 身份哈希 4 份 | 楼带的 `Anchor.Group` 必须和网络的 `FSplineRoad::Id` 一致 | **CPU**：共用一个 `SplineId` | high | |
 | C12 | duplicate（已分叉） | 手放楼、楼带、网络 tile 三处的立面输出 | 三套组件和回查逻辑，「已写」的判据也有三种 | **迁移：C7**，三处共用一套按槽位的组件集 | medium | |
-| C13 | duplicate（已分叉） | `UpdateStreets` 对批量楼的道路输入 | 批量楼的道路输入 11-20 起按改动表增量缓存（A11）；楼带仍每轮自己取曲线、算半宽，`FollowedWidth` 是 `RoadWidth()` 的内联副本 | **迁移：楼带的地块上 GPU + B5**，两边读同一份常驻输入 | medium | |
+| C13 | duplicate（已分叉） | `UpdateStreets` 对批量楼的道路输入 | 批量楼的道路输入 11-20 起按改动表增量缓存（A11）；楼带仍每轮自己取曲线、算半宽，`FollowedWidth` 是 `RoadWidth()` 的内联副本 | **迁移：楼带的楼块上 GPU + B5**，两边读同一份常驻输入 | medium | |
 | C15 | duplicate（已分叉） | 保留地收集：网络（手放楼 + 名下楼带）、楼带（手放楼 + 之前的楼带）、小巷（关卡 ∩ 区域） | 三种口径 | **迁移：B5**，保留地进全局 buffer；口径的差别写进注释 | medium | |
-| C16 | duplicate | `CSCityAirLots.cpp` 对 `CSCityLayout.cpp` 等 | splitmix64、外包盒、折线行走、回落规则、xxHash 混合各写了多份。A08 并入本条 | **迁移：C2 + 楼带的地块上 GPU**，CPU 副本随之消失，GPU 上放进共享 .ush | high | 悬空体量部分 11-23 随 C2 删了，GPU 上的哈希与属性场格子放进 `CSCityLotsCommon.ush`；布局部分等楼带的地块上 GPU |
+| C16 | duplicate | `CSCityAirLots.cpp` 对 `CSCityLayout.cpp` 等 | splitmix64、外包盒、折线行走、回落规则、xxHash 混合各写了多份。A08 并入本条 | **迁移：C2 + 楼带的楼块上 GPU**，CPU 副本随之消失，GPU 上放进共享 .ush | high | 悬空体量部分 11-23 随 C2 删了，GPU 上的哈希与属性场格子放进 `CSCityLotsCommon.ush`；布局部分等楼带的楼块上 GPU |
 | C17 | duplicate | 楼带、小巷、小路的样条采样 | 「每约 2 m 取一点」写了三份 | **CPU**：共用一个 `SampleSpline` | high | |
 | C18 | duplicate | `CSCityGarage.cpp`、`CSRoadNetworkActor.cpp`、`CSRoadSplineNetwork.cpp` | Hermite → Bezier 写了三份。A09 并入本条 | **CPU**：导出 `CSRoadSplineNetwork_Segment` | high | |
 | C24 | duplicate | 手写的外包盒循环 | 等价于 `FBox2D(const TArray<FVector2D>&)` | **CPU** | high | |
 | C25 | duplicate | 「空 Kit 时取 `Default()`」三份；层高钳了三次 | — | **CPU**：`UCSCityFacadeKit::Resolve`、`StoreyCm` | medium | |
 | C26 | duplicate | 手放楼对楼带 | 体量覆盖字段的映射写了两份 | **CPU**：抽一个内联 helper | medium | |
 | C28 | redundant-logic | `WriteBuildingTile` | 每个 tile 都重算 `BuildingTileCm()` 和风格 kit | **迁移：B6**（「重构」会话） | high | |
-| C29 | redundant-logic | `CSCityStreetActor.cpp` 调 `LayoutLots` 处 | 三元判断和 `LayoutLots` 自己的早退重复 | **迁移：楼带的地块上 GPU** | high | |
+| C29 | redundant-logic | `CSCityStreetActor.cpp` 调 `LayoutLots` 处 | 三元判断和 `LayoutLots` 自己的早退重复 | **迁移：楼带的楼块上 GPU** | high | |
 | C30 | stale | `CSRoadNetworkActor.h` 的计数注释；`CSCityLayout.h` 开头 | `FieldChanged` 的注释已在 11-18 补上，其余没补 | **CPU**：补全注释 | medium | 🟡 部分 |
 
 ### 4.4 测试与脚本（15 条，CPU）
@@ -262,7 +262,7 @@
    - 这两项归我，开工前先和「重构」会话对文件；
    - B6 归「重构」会话（消掉 A22、C28）；
    - B5 随计划会话（消掉 C15、C13 的批量楼那一半）。
-3. **楼带的地块上 GPU：** 消掉 C08、C29、C16 的布局部分、C13 的楼带那一半，以及楼带的 CPU 判脏。CEG 里还没排；楼带读那几张图也等这一步。
+3. **楼带的楼块上 GPU：** 消掉 C08、C29、C16 的布局部分、C13 的楼带那一半，以及楼带的 CPU 判脏。CEG 里还没排；楼带读那几张图也等这一步。
 4. **GPU 上去重：**
    - 改着色器时顺带做 B01、B05（性能），再做 B06–B14、B21–B25；
    - GPU 写入层：A04、A19；

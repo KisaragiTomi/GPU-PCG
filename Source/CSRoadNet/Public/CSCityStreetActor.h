@@ -28,7 +28,7 @@ class UCSCityFacadeKit;
 class UCSGpuInstancedMeshComponent;
 namespace CSCity
 {
-class FFacadeGpu;
+class FFacadePage;
 struct FAirLot;
 struct FRoadLine;
 }
@@ -244,8 +244,9 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "City Street")
 	FString Status;
 
-	/** The kit's modules, a component per slot (null where the kit has none), made when it builds. */
-	UPROPERTY(VisibleAnywhere, Transient, Category = "City Street")
+	/** The kit's modules, a component per slot (null where the kit has none), made when it builds. Kept out of undo and copies
+	 *  (CityEditGpu C7): a copy or a load writes its own. */
+	UPROPERTY(VisibleAnywhere, Transient, DuplicateTransient, NonTransactional, TextExportTransient, Category = "City Street")
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Facade;
 
 	/** Hangs it under the road nearest its spline's start, following it. */
@@ -299,7 +300,8 @@ public:
 	void ApplyFabric(ECSCityFabric Preset);
 
 private:
-	TSharedPtr<CSCity::FFacadeGpu> FacadeGpu;
+	// Its facade output (CSCityFacade.h, CityEditGpu C7): one key, whose components it keeps in Facade.
+	TSharedPtr<CSCity::FFacadePage> FacadePage;
 	TUniquePtr<FCSCityStreetActor_Layout> Layout;
 	int32 Writes = 0;
 

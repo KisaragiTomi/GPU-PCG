@@ -202,25 +202,18 @@ bool FCSCityTerraceStrokeJunctionsTest::RunTest(const FString& Parameters)
 	FTerraceVectorSettings Settings;
 	const IConsoleVariable* Square = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceSquareCorners"));
 	if (Square && Square->GetInt() == 0) Settings.SharpDegrees = 0.0;
-	const TFunction<int16(int32, int32)> CellAt = Field->TerraceCellReader();
+	// The cells the outlines are worked out from: as painted, with the cells the roads' stage moved over them (CityEditGpu wave 7 T7 and wave 8
+	// T8, CSCityTerraceCut.h; none while CSCity.TerraceRoadCut and CSCity.TerraceRoadSquare are off).
+	const TMap<FIntPoint, int16> Cells = CSCityTerraceGpuTestUtils::PaintedCells(*Field);
+	const TFunction<int16(int32, int32)> CellAt = [&Cells](int32 X, int32 Y) { return CSCityTerraceGpuTestUtils::CellOf(Cells, X, Y); };
 	TArray<FIntPoint> Painted;
-	{
-		TArray<FBox2D> Pages;
-		Field->TerracePageBoxes(Pages);
-		for (const FBox2D& Page : Pages)
-		{
-			const FIntPoint First(FMath::FloorToInt32(Page.Min.X / TerraceCellCm + 0.5), FMath::FloorToInt32(Page.Min.Y / TerraceCellCm + 0.5));
-			for (int32 Y = 0; Y < TerracePageCells; Y++) for (int32 X = 0; X < TerracePageCells; X++) if (CellAt(First.X + X, First.Y + Y) != TerraceNone) Painted.Add(First + FIntPoint(X, Y));
-		}
-	}
+	Cells.GetKeys(Painted);
 
 	// 1. The tiles kept against every tile worked out anew (CityEditGpu B4, wave 5 X: the field's way, the GPU's while its outlines are the GPU's,
 	// bit for bit; CSCityTerraceGpuTestUtils.h).
 	{
 		FTerraceTileCache Fresh(Kept->GetTileCells());
 		FString Error;
-		TMap<FIntPoint, int16> Cells;
-		for (const FIntPoint& Cell : Painted) Cells.Add(Cell, CellAt(Cell.X, Cell.Y));
 		if (!CSCityTerraceGpuTestUtils::WorkOutAnew(Cells, Fresh, Error)) AddError(TEXT("every tile worked out anew: ") + Error);
 		TSet<FIntPoint> Keys;
 		Keys.Append(Kept->Keys());

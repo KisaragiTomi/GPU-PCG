@@ -1,9 +1,20 @@
 // A set of buildings put together on the GPU (CSCityFacade.h). The CPU gives each building its box, its seed and what is asked
 // of it; everything else happens here:
 //
-// FacadeMassCS, a thread per building: draws its footprint and stacking, reads which faces the city's field wants standing out
-// (ACSCityFieldActor) and writes its massing: the rectangles cut out of its bay grid and, per tier, the storeys it spans and the
-// rectangle of the grid it keeps. No grid is stored: FacadeAt answers from those.
+// FacadePrepareCS, a thread per building, once a write whatever its banks (a bank is a kit: the write's own, then a style kit each,
+// CSCityFacade.h): has its walls' cells vote for a building style, which is its bank; rounds its box to that kit's bays and storeys;
+// draws its footprint and stacking from that kit's odds, reads which faces the city's field wants standing out (ACSCityFieldActor) and
+// writes its massing: its grid, the rectangles cut out of it and, per tier, the storeys it spans and the rectangle it keeps, with its
+// kit's storey heights (what the other buildings' cover queries read). No grid is stored: FacadeAt answers from those. It also merges
+// the box its modules may fill into its bank's (FacadeBankStatsRW, atomics), which the CPU gives each bank's components.
+//
+// FacadeBankScanCS, a thread per bank: lists the bank's buildings in the write's order with the thread each one's first bay is (a
+// running sum) and sets the bank's dispatch, so that every pass after it runs the bank's threads only (indirect in the count graph,
+// as many as came back in the modules graph). A building's index stays its index in the write everywhere (the attachments' runs, the
+// cover queries, the keys of its randoms).
+//
+// Runs (CityEditGpu C7, CSCityFacade.h): a slot's rows are an owner's page's, its keys' runs back to back; a write appends to its key's
+// run (FacadeRunFirst*, FacadeCapacity*, through FacadeRunCursor), and FacadeHideCS hides a run before the write fills it.
 //
 // FacadeCellCS, a thread per bay of each building's grid: walks what stands on that bay, tier by tier: the wall cells on its
 // edges a storey at a time, the corner column where a wall starts, the plinth and parapet, its roof or soffit tile, the columns,
@@ -44,6 +55,42 @@
 #define FACADE_PASS_ATTACH_SCAN 4
 #define FACADE_PASS_ATTACH_RESOLVE 5
 #define FACADE_PASS_ATTACH_WRITE 6
+#define FACADE_PASS_BANK_SCAN 7
+#define FACADE_PASS_HIDE 8
+
+// A bank's rows in FacadeBanks and its words in the banks' stats: C++ sets them (CSCityFacade.cpp, CSCityFacade_Environment).
+#if !defined(FACADE_BANK_F) || !defined(FACADE_BANK_STATS)
+#error FACADE_BANK_F and FACADE_BANK_STATS come from CSCityFacade.cpp
+#endif
+
+// Every dispatch of a thread a building, bay, candidate or row is laid out in rows of FACADE_GROUP_ROW groups of 64 (CSCityFacade.cpp's
+// CSCityFacade_Groups, FacadeBankScanCS's arguments), so that no dimension has more than 65535 groups; FacadeThreadIndex is a thread's
+// index over them.
+#ifndef FACADE_GROUP_ROW
+#error FACADE_GROUP_ROW comes from CSCityFacade.cpp
+#endif
+#if FACADE_BANK_STATS < 9
+#error a bank's stats end with the buildings left out of it (FacadeBankScanCS)
+#endif
+
+// The most the data may ask of a loop (the 11-24 checklist, after a whole machine froze on a GPU pass that ran away): a building is
+// clamped to it, a table's entry cut short there. Each is well past what UCSCityFacadeKit and FFacadeAttachKit give.
+#define FACADE_MAX_STOREYS 255              // a building's storeys: the prepare pass rounds its box to no more
+#define FACADE_MAX_OVERHANG_BAYS 16         // an overhang's depth in bays (a kit has 1 to 4)
+#define FACADE_MAX_FLIGHTS 64               // a platform's flights of steps
+#define FACADE_MAX_PIECES 16u               // an attachment kit's pieces (as many as FACADE_ATTACH_SLOTS at most)
+#define FACADE_MAX_SAMPLES 16u              // a piece's footprint samples a side (CSCityAttach_Samples: 2 to 16)
+#define FACADE_MAX_PARTS 2u                 // a piece's meshes
+#define FACADE_MAX_REGIONS 256u             // a slot's placement regions
+#define FACADE_MAX_REGION_TRIS 4096u        // a region's triangles
+#define FACADE_MAX_THREADS (1u << 28)       // a bank's bays in a write: FacadeBankScanCS leaves out the buildings past them, and says so
+#define FACADE_MAX_RUN (1u << 16)           // a building's candidates another is weighed against (FacadeAttachResolveCS)
+
+// 1: buildings of another bank hold their whole box against this one's attachments and pipes, and attachments of different banks are
+// not weighed against each other (as when each bank was a write of its own, before CityEditGpu B6). 0 (user ruling 11-23): every
+// building holds its own massing (the overlapped part of buildings is no placeable surface, 11-13), and every bank's attachments keep
+// out of each other.
+#define FACADE_STYLES_APART 0
 
 // As CSCity::FacadeSlots (the pipes' four pieces last), ECSCityCornerStyle's values and ACSCityFieldActor's cells.
 #define FACADE_SLOTS 37
@@ -61,18 +108,19 @@
 #define ATTACH_DROPPED 3u
 
 StructuredBuffer<float4> FacadeBuildingsF;  // 3 per building: (base xyz relative to the origin, ground drop), (front xy, drop per x, drop per y), (width, depth, room in front, door along the front)
-StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, bays x | bays y << 8 | storeys << 16, asked for (shape | stack << 4 | overhang << 8 | locked << 12 | corner style << 13 | air block << 16 | its first storey << 17), first thread
+StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, its box's height (cm, as a float's bits), asked for (shape | stack << 4 | overhang << 8 | locked << 12 | corner style << 13 | air block << 16 | its first storey << 17), 0
 StructuredBuffer<uint> FacadeFieldTable;    // a page's index + 1 (0: nothing painted there), row by row
 StructuredBuffer<uint> FacadeFieldPages;    // 16 x 16 cells of 1 byte a page, 4 to the uint: 2 bits of overhang (1 never, 2 always), 3 of corner style
 StructuredBuffer<uint> FacadeFieldStyles;   // the same cells' building styles (0: none), laid out as the pages
 int4 FacadeFieldBox;                        // the table: its first page x, y, pages across, down
 uint FacadeFieldOn;
 uint FacadeFieldStylesOn;
-uint FacadeStyleBank;                       // which style kit this write's bank puts together (0: the default kit)
-uint FacadeStyleKits;                       // how many style kits the write has (0: no vote, every building is this bank's)
+uint FacadeBank;                            // the bank this pass puts together: the numbers below are its kit's (the prepare and scan passes are every bank's)
+uint FacadeNumBanks;                        // the write's banks: its own kit, then a style kit each
+uint FacadeStyleKits;                       // how many style kits the write has (0: no vote, every building is bank 0's)
+uint FacadeCountsBase;                      // where this bank's counts start in FacadeCounts
 float4 FacadeOrigin;                        // world position the bases are relative to
-uint FacadeNumBuildings;
-uint FacadeNumThreads;
+uint FacadeNumBuildings;                    // every bank's: what the cover queries look through, and the banks' lists' stride
 float4 FacadeSlotMin[FACADE_SLOTS];         // the slot's module box once turned: min, .w quarter turns
 float4 FacadeSlotSize[FACADE_SLOTS];        // its size, .w 1 when the slot has a mesh, 2 when it is also placed by its origin (FacadeByOrigin)
 float4 FacadeShapeWeights;                  // box, L, U, T
@@ -99,13 +147,31 @@ float4 FacadePipeSizes;                     // the main and thin pipes' diameter
 uint4 FacadePipeCounts;                     // thin pipes beside the main one at most, a branch's bays at most
 
 #if FACADE_PASS == FACADE_PASS_MASS
+StructuredBuffer<float4> FacadeBanks;       // FACADE_BANK_F a bank: what the massing and the box take of its kit (FacadeLoadBank)
 RWStructuredBuffer<uint4> FacadeMassOut;
 #else
-StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadeMassCS writes them
+StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadePrepareCS writes them
+#endif
+
+// A bank's stats, FACADE_BANK_STATS words: its buildings, their bays (its threads), then its box: min x, y, z (each the complement of
+// FacadeOrdered: kept with InterlockedMax), max x, y, z (FacadeOrdered), then the buildings left out of it (past FACADE_MAX_THREADS).
+// All 0 to start with.
+#if FACADE_PASS == FACADE_PASS_MASS || FACADE_PASS == FACADE_PASS_BANK_SCAN
+RWStructuredBuffer<uint> FacadeBankStatsRW;
+#endif
+#if FACADE_PASS == FACADE_PASS_BANK_SCAN
+RWStructuredBuffer<uint> FacadeBankListRW;
+RWStructuredBuffer<uint> FacadeBankFirstRW;
+RWBuffer<uint> FacadeBankArgs;              // 3 a bank: its thread groups, in rows of FACADE_GROUP_ROW (x, y, 1)
+#endif
+#if FACADE_PASS != FACADE_PASS_MASS
+StructuredBuffer<uint> FacadeBankList;      // FacadeNumBuildings a bank: its buildings (their index in the write), in the write's order
+StructuredBuffer<uint> FacadeBankFirst;     // the same: the thread each one's first bay is
+StructuredBuffer<uint> FacadeBankStats;
 #endif
 
 #if FACADE_PASS == FACADE_PASS_COUNT
-RWStructuredBuffer<uint> FacadeCounts;      // modules a slot, then the attachments' meshes' candidates at most, then all tries
+RWStructuredBuffer<uint> FacadeCounts;      // from FacadeCountsBase: modules a slot, then the attachments' meshes' candidates at most, then all tries
 #endif
 
 // The attachments' tables (FFacadeAttachKit).
@@ -148,21 +214,34 @@ float AttachReach;                          // the farthest a candidate's box re
 StructuredBuffer<uint> AttachState;
 #endif
 
+// A write's rows go into its key's run of each slot's rows (CityEditGpu C7, CSCityFacade.h: a page's rows, the keys' runs back to back):
+// from the run's first row, as many as the run takes, appended through the write's cursors (a uint a bank's slot, cleared first).
 #if FACADE_PASS == FACADE_PASS_MODULES || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
 uint4 FacadeSlotIdsLo;                      // this run's slots 0..3 (attachment meshes in the write)
 uint FacadeSlotIdsHi;                       // its slot 4
-uint4 FacadeCapacityLo;
+uint4 FacadeCapacityLo;                     // each one's run: how many rows it takes
 uint FacadeCapacityHi;
+uint4 FacadeRunFirstLo;                     // where it starts in its rows
+uint FacadeRunFirstHi;
+uint FacadeCursorBase;                      // a slot's cursor: FacadeRunCursor[FacadeCursorBase + its id]
 RWBuffer<float4> FacadeRows0;
 RWBuffer<float4> FacadeRows1;
 RWBuffer<float4> FacadeRows2;
 RWBuffer<float4> FacadeRows3;
 RWBuffer<float4> FacadeRows4;
-RWBuffer<uint> FacadeCounter0;
-RWBuffer<uint> FacadeCounter1;
-RWBuffer<uint> FacadeCounter2;
-RWBuffer<uint> FacadeCounter3;
-RWBuffer<uint> FacadeCounter4;
+RWStructuredBuffer<uint> FacadeRunCursor;
+#endif
+
+#if FACADE_PASS == FACADE_PASS_HIDE
+uint4 FacadeHideFirstLo;                    // up to five slots' runs to hide: their first rows and lengths (0: none)
+uint FacadeHideFirstHi;
+uint4 FacadeHideCountLo;
+uint FacadeHideCountHi;
+RWBuffer<float4> FacadeRows0;
+RWBuffer<float4> FacadeRows1;
+RWBuffer<float4> FacadeRows2;
+RWBuffer<float4> FacadeRows3;
+RWBuffer<float4> FacadeRows4;
 #endif
 
 // The base slots, in CSCity::EFacadeSlot's order.
@@ -274,6 +353,34 @@ float FacadeUnit(uint X)
 	return float(FacadeHash(X) >> 8) * (1.0 / 16777216.0);
 }
 
+// A float made an int for a count or an index: Lo when it is not finite, else clamped to Lo..Hi before it is made one (a NaN or an
+// infinity made an int is undefined, and a count from it may run a loop for ever).
+int FacadeToInt(float V, int Lo, int Hi)
+{
+	return isfinite(V) ? int(clamp(V, float(Lo), float(Hi))) : Lo;
+}
+
+// How many whole Units are nearest Length, halves up, as FMath::RoundToInt32(Length / Unit) has it on the CPU, exactly, clamped to Lo..Hi
+// (Lo when either is not finite or Unit is not above 0). A division on the GPU is not exact (D3D lets it be 2.5 ulp out, and a fast
+// reciprocal leaves 450 / 300 a hair under 1.5, which then rounds down), so the count it gives is only a guess, put right by products, which
+// are exact for these sizes (precise: nothing fused or reordered): the count N is the one with (N - 0.5) Unit <= Length < (N + 0.5) Unit.
+int FacadeRoundCount(float Length, float Unit, int Lo, int Hi)
+{
+	if (!isfinite(Length) || !isfinite(Unit) || Unit <= 0.0) return Lo;
+	int N = FacadeToInt(floor(Length / Unit + 0.5), Lo - 1, Hi + 1);
+	precise const float Up = (float(N) + 0.5) * Unit;
+	if (Up <= Length) N++;
+	precise const float Down = (float(N) - 0.5) * Unit;
+	if (Down > Length) N--;
+	return clamp(N, Lo, Hi);
+}
+
+// A thread's index over a dispatch in rows of FACADE_GROUP_ROW groups of 64.
+uint FacadeThreadIndex(uint3 GroupId, uint GroupIndex)
+{
+	return (GroupId.y * FACADE_GROUP_ROW + GroupId.x) * 64u + GroupIndex;
+}
+
 bool FacadeHas(uint Slot)
 {
 	return FacadeSlotSize[Slot].w > 0.5;
@@ -314,10 +421,16 @@ uint FacadeCornerSlot(uint Style, uint Piece)
 	return FACADE_STYLE_SLOTS + (Style - 1u) * 4u + Piece;
 }
 
+// A kit's storeys, the ground storey Ground high and the rest Storey: the bottom of storey S above the base.
+float FacadeHeightBase(int S, float Ground, float Storey)
+{
+	return S <= 0 ? 0.0 : Ground + float(S - 1) * Storey;
+}
+
 // The kit's own storeys: the ground storey FacadeGround high, the rest FacadeStorey.
 float FacadeKitStoreyBase(int S)
 {
-	return S <= 0 ? 0.0 : FacadeGround + float(S - 1) * FacadeStorey;
+	return FacadeHeightBase(S, FacadeGround, FacadeStorey);
 }
 
 // The bottom of storey S above the building's base, and its height. An air block has no ground storey: its base is already lifted
@@ -328,23 +441,31 @@ float FacadeStoreyBase(int S)
 	return FacadeKitStoreyBase(S);
 }
 
-// Another building of the write as an upright box in the write's frame (centre, half sizes along its X, Y and up, its X), whichever
-// kit's bank draws it: from a metre under its base to the top of its parapet; an air block's from its soffits to its parapet.
+#if FACADE_PASS != FACADE_PASS_MASS
+// Another building of the write as an upright box in the write's frame (centre, half sizes along its X, Y and up, its X), by its own
+// kit's storeys, whichever bank draws it (its massing rows have them): from a metre under its base to the top of its parapet; an air
+// block's from its soffits to its parapet.
 void FacadeOtherBox(uint B, out float3 C, out float3 H, out float2 X)
 {
 	const float4 F0 = FacadeBuildingsF[B * 3u];
 	const float4 F1 = FacadeBuildingsF[B * 3u + 1u];
 	const float4 F2 = FacadeBuildingsF[B * 3u + 2u];
 	const uint4 U = FacadeBuildingsU[B];
-	const int Storeys = int(U.y >> 16);
+	const uint4 R0 = FacadeMass[B * 4u];
+	const uint4 R1 = FacadeMass[B * 4u + 1u];
+	const uint4 R3 = FacadeMass[B * 4u + 3u];
+	const int Storeys = clamp(int(R0.y), 1, FACADE_MAX_STOREYS);
+	const float Storey = asfloat(R3.z);
+	const float Ground = asfloat(R3.w);
 	const bool bAir = ((U.z >> 16) & 1u) != 0u;
-	const float Lift = bAir ? FacadeKitStoreyBase(int((U.z >> 17) & 7u)) : 0.0;
-	const float Top = F0.z + Lift + (bAir ? float(Storeys) * FacadeStorey : FacadeKitStoreyBase(Storeys)) + FacadeParapet;
+	const float Lift = bAir ? FacadeHeightBase(int((U.z >> 17) & 7u), Ground, Storey) : 0.0;
+	const float Top = F0.z + Lift + (bAir ? float(Storeys) * Storey : FacadeHeightBase(Storeys, Ground, Storey)) + asfloat(R1.w);
 	const float Bottom = F0.z + (bAir ? Lift - 20.0 : -100.0);
 	C = float3(F0.xy, 0.5 * (Bottom + Top));
 	H = float3(0.5 * F2.x, 0.5 * F2.y, 0.5 * (Top - Bottom));
 	X = float2(F1.y, -F1.x);
 }
+#endif
 
 // Whether two upright boxes, seen from above, come closer than M: their centres, half sizes along their own X and Y, and their
 // X directions (unit). Separating axes: each box's X and Y.
@@ -374,6 +495,21 @@ float FacadeStoreyHeight(int S)
 	return S <= 0 && GAirborne == 0u ? FacadeGround : FacadeStorey;
 }
 
+// The loaded building's grid: bays across and deep and storeys, rounded to its kit's (Ground its ground storey's height, Storey the
+// others'), and what follows from them. An air block's box stands on the road; it starts that many of the kit's storeys up, so that
+// its floors meet the buildings'.
+void FacadeSetGrid(int NX, int NY, int S, float Ground, float Storey)
+{
+	GNX = NX;
+	GNY = NY;
+	GS = S;
+	if (GAirborne != 0u) GBase.z += FacadeHeightBase(int((GAsked >> 17) & 7u), Ground, Storey);
+	GCX = GWidth / float(GNX);
+	GCY = GDepth / float(GNY);
+	GX0 = -0.5 * GWidth;
+	GY0 = -0.5 * GDepth;
+}
+
 void FacadeLoadBuilding(uint Building)
 {
 	const float4 F0 = FacadeBuildingsF[Building * 3u];
@@ -382,25 +518,22 @@ void FacadeLoadBuilding(uint Building)
 	const uint4 U = FacadeBuildingsU[Building];
 	GBuilding = Building;
 	GSeed = U.x;
-	GNX = int(U.y & 255u);
-	GNY = int((U.y >> 8) & 255u);
-	GS = int(U.y >> 16);
 	GAsked = U.z;
 	GAskedStyle = (U.z >> 13) & 7u;
 	GAirborne = (U.z >> 16) & 1u;
 	GBase = F0.xyz;
-	// An air block's box stands on the road; it starts that many of the kit's storeys up, so that its floors meet the buildings'.
-	if (GAirborne != 0u) GBase.z += FacadeKitStoreyBase(int((U.z >> 17) & 7u));
 	GGroundPlane = float3(F0.w, F1.z, F1.w);
 	GFront = F1.xy;
 	GWidth = F2.x;
 	GDepth = F2.y;
 	GRoom = F2.z;
 	GDoorAt = F2.w;
-	GCX = GWidth / float(GNX);
-	GCY = GDepth / float(GNY);
-	GX0 = -0.5 * GWidth;
-	GY0 = -0.5 * GDepth;
+#if FACADE_PASS != FACADE_PASS_MASS
+	// As the prepare pass rounded it, with this bank's kit (the cell passes only take this bank's buildings): never under a bay, nor
+	// more storeys than it gives.
+	const uint4 R0 = FacadeMass[Building * 4u];
+	FacadeSetGrid(max(int(R0.x & 127u), 1), max(int((R0.x >> 7) & 127u), 1), clamp(int(R0.y), 1, FACADE_MAX_STOREYS), FacadeGround, FacadeStorey);
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -509,6 +642,57 @@ bool FacadeAt(int Tier, int I, int J)
 
 #if FACADE_PASS == FACADE_PASS_MASS
 
+// The numbers of the building's bank's kit the prepare pass takes (FacadeBanks; CSCityFacade.cpp's CSCityFacade_BankRows writes them):
+// what the cbuffer has of the kit for the passes after it, which run a bank at a time.
+static float MBay;
+static float MStorey;
+static float MGround;
+static float MParapet;
+static float4 MShapeWeights;              // box, L, U, T
+static float4 MChances;                   // courtyard weight, setback, podium, overhang
+static float MPlinthSink;
+static float MExpand;                     // what may stand out of the walls: past the box its modules fill
+static uint MMinSetbackStoreys;
+static uint MOverhangBays;
+static uint MHas;                         // the slots it has a mesh for that the massing and the box ask about (MASS_HAS_*)
+
+#define MASS_HAS_WALL 1u
+#define MASS_HAS_WINDOW 2u
+#define MASS_HAS_DOOR 4u
+#define MASS_HAS_GROUND_WALL 8u
+#define MASS_HAS_GROUND_WINDOW 16u
+#define MASS_HAS_PLATFORM 32u
+
+void FacadeLoadBank(uint Bank)
+{
+	const uint Row = Bank * FACADE_BANK_F;
+	const float4 B0 = FacadeBanks[Row];
+	const float4 B3 = FacadeBanks[Row + 3u];
+	MBay = B0.x;
+	MStorey = B0.y;
+	MGround = B0.z;
+	MParapet = B0.w;
+	MShapeWeights = FacadeBanks[Row + 1u];
+	MChances = FacadeBanks[Row + 2u];
+	MPlinthSink = B3.x;
+	MExpand = B3.y;
+	MMinSetbackStoreys = asuint(B3.z);
+	MOverhangBays = asuint(B3.w);
+	MHas = asuint(FacadeBanks[Row + 4u].x);
+}
+
+bool MassHas(uint Bits)
+{
+	return (MHas & Bits) != 0u;
+}
+
+// A float as a uint that orders as the float does (for InterlockedMax).
+uint FacadeOrdered(float V)
+{
+	const uint U = asuint(V);
+	return (U & 0x80000000u) != 0u ? ~U : U | 0x80000000u;
+}
+
 float FacadeDraw(uint Key)
 {
 	return FacadeUnit(GSeed ^ FacadeHash(Key * 0x9E3779B1u + 0x5BD1E995u));
@@ -612,12 +796,56 @@ uint FacadeStyleVote()
 	return Best;
 }
 
-[numthreads(64, 1, 1)]
-void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+// The kit's storeys (the bank's): the bottom of storey S above the base.
+float MassStoreyBase(int S)
 {
-	const uint Building = DispatchThreadId.x;
+	return FacadeHeightBase(S, MGround, MStorey);
+}
+
+// The box the building's modules may fill (the write's frame), merged into its bank's: the parapet over the top and the modules round the
+// walls, the platform in front, and under the base as far as the plane of the ground goes over the box and the room in front, and the sink
+// below that; an air block from under the storey it starts at to its parapet, its soffits under it. Grown by what stands out of the walls.
+// The CPU worked the same out a bank at a time until CityEditGpu B6 (by its own rounding of the storeys).
+void FacadeMergeBox(uint Bank, float BaseZ)
+{
+	const float Room = MassHas(MASS_HAS_PLATFORM) && GAirborne == 0u ? GRoom : 0.0;
+	const float2 Half = float2(abs(GFront.y) * GWidth + abs(GFront.x) * GDepth, abs(GFront.x) * GWidth + abs(GFront.y) * GDepth) * 0.5 + Room;
+	float Low = -(abs(GGroundPlane.x) + abs(GGroundPlane.y) * GWidth + abs(GGroundPlane.z) * (GDepth + GRoom) + MPlinthSink);
+	float Top = MassStoreyBase(GS) + MParapet;
+	if (GAirborne != 0u)
+	{
+		const float Lift = MassStoreyBase(int((GAsked >> 17) & 7u));
+		Low = Lift - 100.0;
+		Top = Lift + float(GS) * MStorey + MParapet;
+	}
+	const float3 Min = float3(GBase.xy - Half, BaseZ + Low) - MExpand;
+	const float3 Max = float3(GBase.xy + Half, BaseZ + Top) + MExpand;
+	const uint At = Bank * FACADE_BANK_STATS;
+	InterlockedMax(FacadeBankStatsRW[At + 2u], ~FacadeOrdered(Min.x));
+	InterlockedMax(FacadeBankStatsRW[At + 3u], ~FacadeOrdered(Min.y));
+	InterlockedMax(FacadeBankStatsRW[At + 4u], ~FacadeOrdered(Min.z));
+	InterlockedMax(FacadeBankStatsRW[At + 5u], FacadeOrdered(Max.x));
+	InterlockedMax(FacadeBankStatsRW[At + 6u], FacadeOrdered(Max.y));
+	InterlockedMax(FacadeBankStatsRW[At + 7u], FacadeOrdered(Max.z));
+}
+
+[numthreads(64, 1, 1)]
+void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Building = FacadeThreadIndex(GroupId, GroupIndex);
 	if (Building >= FacadeNumBuildings) return;
 	FacadeLoadBuilding(Building);
+	const float BaseZ = GBase.z;
+
+	// Its bank: the style its walls vote for (a bank a style kit, 0 the write's own kit; none with no style kits). It is put together
+	// from that kit alone: its bays, storeys and massing are that kit's.
+	// (None past the write's banks: their rows are all FacadeBanks has.)
+	const uint Style = min(FacadeStyleVote(), max(FacadeNumBanks, 1u) - 1u);
+	FacadeLoadBank(Style);
+	const float Height = asfloat(FacadeBuildingsU[Building].y);
+	// Rounded as FMath::RoundToInt32 does (half up, exactly: FacadeRoundCount), not as HLSL's round (half to even); FACADE_MAX_STOREYS at most.
+	FacadeSetGrid(FacadeRoundCount(GWidth, MBay, 1, 64), FacadeRoundCount(GDepth, MBay, 1, 64), FacadeRoundCount(Height, MStorey, 1, FACADE_MAX_STOREYS), MGround, MStorey);
+	FacadeMergeBox(Style, BaseZ);
 	const int NX = GNX;
 	const int NY = GNY;
 	const int S = GS;
@@ -626,18 +854,6 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	GTiers = 0;
 	GOverhangDepth = 0;
 	GFaces = 0u;
-
-	// With style kits a building is this bank's only if its walls vote for this bank's style; another bank's has no tiers here, and
-	// every pass after this one leaves it be.
-	const uint Style = FacadeStyleVote();
-	if (FacadeStyleKits > 0u && Style != FacadeStyleBank)
-	{
-		FacadeMassOut[Building * 4u] = uint4(uint(NX) | (uint(NY) << 7), uint(S), 0u, 0u);
-		FacadeMassOut[Building * 4u + 1u] = uint4(0u, 0u, Style, 0u);
-		FacadeMassOut[Building * 4u + 2u] = uint4(0u, 0u, 0u, 0u);
-		FacadeMassOut[Building * 4u + 3u] = uint4(0u, 0u, 0u, 0u);
-		return;
-	}
 
 	// The footprint: the one asked for or drawn, a box where the grid has no room for it.
 	uint Shape = GAsked & 15u;
@@ -651,11 +867,11 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	if (Shape == SHAPE_AUTO)
 	{
 		float Weights[5];
-		Weights[0] = FacadeShapeWeights.x;
-		Weights[1] = FacadeShapeWeights.y;
-		Weights[2] = FacadeShapeWeights.z;
-		Weights[3] = FacadeShapeWeights.w;
-		Weights[4] = FacadeChances.x;
+		Weights[0] = MShapeWeights.x;
+		Weights[1] = MShapeWeights.y;
+		Weights[2] = MShapeWeights.z;
+		Weights[3] = MShapeWeights.w;
+		Weights[4] = MChances.x;
 		float Total = 0.0;
 		for (uint K = 0u; K < 5u; K++) Total += bFits[K + 1u] ? Weights[K] : 0.0;
 		float Pick = FacadeDraw(1u) * Total;
@@ -706,9 +922,9 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const bool bLocked = ((GAsked >> 12) & 1u) != 0u;
 	if (Stack == STACK_AUTO)
 	{
-		if (S >= 6 && Shape == SHAPE_BOX && NX * NY >= 4 && FacadeDraw(5u) < FacadeChances.z) Stack = STACK_PODIUM;
-		else if (FacadeChances.w > 0.0 && S >= 3 && FacadeDraw(7u) < FacadeChances.w) Stack = STACK_OVERHANG;
-		else if (S >= int(FacadeMinSetbackStoreys) && NY >= 2 && FacadeDraw(6u) < FacadeChances.y) Stack = STACK_SETBACK;
+		if (S >= 6 && Shape == SHAPE_BOX && NX * NY >= 4 && FacadeDraw(5u) < MChances.z) Stack = STACK_PODIUM;
+		else if (MChances.w > 0.0 && S >= 3 && FacadeDraw(7u) < MChances.w) Stack = STACK_OVERHANG;
+		else if (S >= int(MMinSetbackStoreys) && NY >= 2 && FacadeDraw(6u) < MChances.y) Stack = STACK_SETBACK;
 		else Stack = STACK_NONE;
 	}
 	uint Faces = 0u;
@@ -781,7 +997,7 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	else if (Stack == STACK_OVERHANG && S >= 2)
 	{
 		// The base is the footprint with rows of bays taken off the sides that stand out; those it has no room for stay flush.
-		const int Bays = int(FacadeOverhangBays);
+		const int Bays = int(min(MOverhangBays, uint(FACADE_MAX_OVERHANG_BAYS)));
 		bool bFront = (Faces & 1u) != 0u;
 		bool bRight = (Faces & 2u) != 0u;
 		bool bBack = (Faces & 4u) != 0u;
@@ -818,19 +1034,21 @@ void FacadeMassCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		for (int I = 0; I < NX && !bRow; I++) bRow = FacadeAt(0, I, FrontRow);
 		if (bRow) break;
 	}
-	const bool bFacade = FacadeHas(FACADE_WALL) || FacadeHas(FACADE_WINDOW) || FacadeHas(FACADE_DOOR) || FacadeHas(FACADE_GROUND_WALL) || FacadeHas(FACADE_GROUND_WINDOW);
-	const int DoorI = FacadeHas(FACADE_DOOR) && GDoorAt >= 0.0 && bFacade ? clamp(int(floor(GDoorAt * float(NX))), 0, NX - 1) : -1;
+	const bool bFacade = MassHas(MASS_HAS_WALL | MASS_HAS_WINDOW | MASS_HAS_DOOR | MASS_HAS_GROUND_WALL | MASS_HAS_GROUND_WINDOW);
+	const int DoorI = MassHas(MASS_HAS_DOOR) && GDoorAt >= 0.0 && bFacade ? clamp(int(floor(GDoorAt * float(NX))), 0, NX - 1) : -1;
 
 	for (int T = GTiers; T < 3; T++)
 	{
 		GClip[T] = 0u;
 		GRange[T] = 0u;
 	}
+	// Its bank (its style) with its kit's parapet, and that kit's storey heights: what the other buildings' cover queries read of it
+	// (FacadeOtherBox, FacadeOtherOf).
 	const uint Out = Building * 4u;
 	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
-	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, 0u);
+	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, asuint(MParapet));
 	FacadeMassOut[Out + 2u] = uint4(GClip[0], GRange[0], GClip[1], GRange[1]);
-	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], 0u, 0u);
+	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], asuint(MStorey), asuint(MGround));
 }
 
 #else // The cell passes.
@@ -844,7 +1062,7 @@ void FacadeLoadMass(uint Building)
 	const uint4 Row3 = FacadeMass[In + 3u];
 	GTiers = int((Row0.x >> 20) & 3u);
 	GFrontRow = int((Row0.x >> 22) & 127u);
-	GOverhangDepth = int(Row0.z >> 4);
+	GOverhangDepth = min(int(Row0.z >> 4), FACADE_MAX_OVERHANG_BAYS);
 	GDoorI = int(Row0.w) - 1;
 	GCut0 = Row1.x;
 	GCut1 = Row1.y;
@@ -856,18 +1074,20 @@ void FacadeLoadMass(uint Building)
 	GRange[2] = Row3.y;
 }
 
-int FacadeTierFirst(int Tier) { return int(GRange[Tier] & 0xFFFFu); }
-int FacadeTierEnd(int Tier) { return int(GRange[Tier] >> 16); }
+int FacadeTierFirst(int Tier) { return min(int(GRange[Tier] & 0xFFFFu), FACADE_MAX_STOREYS); }
+int FacadeTierEnd(int Tier) { return min(int(GRange[Tier] >> 16), FACADE_MAX_STOREYS); }
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The placeable surfaces' cover (user ruling 11-13: where buildings overlap, the overlapped part is no placeable surface, and
 // keeping out of it belongs to everything that depends on placeable surfaces): what the other buildings of the write hold, by their
-// own massing, which whatever goes on a wall keeps out of: the attachments' boxes, the pipes' runs, the links to come. A building
-// this bank has no massing of (another style kit's: no tiers in this bank's FacadeMass) holds its whole box (FacadeOtherBox).
+// own massing, which whatever goes on a wall keeps out of: the attachments' boxes, the pipes' runs, the links to come. Every building of
+// the write has its massing in FacadeMass whichever bank draws it (CityEditGpu B6), by its own kit's grid and storeys; with
+// FACADE_STYLES_APART, one of another bank holds its whole box (FacadeOtherBox), as before B6.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// Another building of the write, from its inputs and this bank's mass rows: its tiers (0: none here), the cells cut away, each tier's
-// rectangle of the grid and storeys; its grid, the middle of its base, its lowest floor (an air block's lifted), its front and size.
+// Another building of the write, from its inputs and its mass rows: its tiers (0: its whole box), the cells cut away, each tier's
+// rectangle of the grid and storeys; its grid, the middle of its base, its lowest floor (an air block's lifted), its front and size, its
+// kit's storey heights and parapet.
 struct FFacadeOther
 {
 	int Tiers;
@@ -884,6 +1104,9 @@ struct FFacadeOther
 	float2 Front;
 	float Width;
 	float Depth;
+	float Storey;
+	float Ground;
+	float Parapet;
 };
 
 FFacadeOther FacadeOtherOf(uint B)
@@ -906,22 +1129,28 @@ FFacadeOther FacadeOtherOf(uint B)
 	O.Range[1] = R2.w;
 	O.Clip[2] = R3.x;
 	O.Range[2] = R3.y;
-	O.NX = int(U.y & 255u);
-	O.NY = int((U.y >> 8) & 255u);
-	O.Storeys = int(U.y >> 16);
+	O.NX = max(int(R0.x & 127u), 1);
+	O.NY = max(int((R0.x >> 7) & 127u), 1);
+	O.Storeys = clamp(int(R0.y), 1, FACADE_MAX_STOREYS);
+	O.Storey = asfloat(R3.z);
+	O.Ground = asfloat(R3.w);
+	O.Parapet = asfloat(R1.w);
 	O.bAir = ((U.z >> 16) & 1u) != 0u;
 	O.Base = F0.xy;
-	O.Floor = F0.z + (O.bAir ? FacadeKitStoreyBase(int((U.z >> 17) & 7u)) : 0.0);
+	O.Floor = F0.z + (O.bAir ? FacadeHeightBase(int((U.z >> 17) & 7u), O.Ground, O.Storey) : 0.0);
 	O.Front = F1.xy;
 	O.Width = F2.x;
 	O.Depth = F2.y;
+#if FACADE_STYLES_APART
+	if (R1.z != FacadeBank) O.Tiers = 0;
+#endif
 	return O;
 }
 
-// The bottom of another building's storey S over its lowest floor: the kit's storeys, or an air block's of one height.
+// The bottom of another building's storey S over its lowest floor: its kit's storeys, or an air block's of one height.
 float FacadeOtherStoreyBase(FFacadeOther O, int S)
 {
-	return O.bAir ? float(max(S, 0)) * FacadeStorey : FacadeKitStoreyBase(S);
+	return O.bAir ? float(max(S, 0)) * O.Storey : FacadeHeightBase(S, O.Ground, O.Storey);
 }
 
 // The heights (write frame) another building holds over a level point (write frame): from under its base (an air block's soffits)
@@ -934,16 +1163,16 @@ float2 FacadeOtherSpanAt(FFacadeOther O, float2 P)
 	const float Y = dot(D, O.Front) + 0.5 * O.Depth;
 	if (X < 0.0 || Y < 0.0 || X >= O.Width || Y >= O.Depth) return None;
 	const float Under = O.Floor + (O.bAir ? -20.0 : -100.0);
-	if (O.Tiers == 0) return float2(Under, O.Floor + (O.bAir ? float(O.Storeys) * FacadeStorey : FacadeKitStoreyBase(O.Storeys)) + FacadeParapet);
-	const int I = clamp(int(floor(X * float(O.NX) / O.Width)), 0, O.NX - 1);
-	const int J = clamp(int(floor(Y * float(O.NY) / O.Depth)), 0, O.NY - 1);
+	if (O.Tiers == 0) return float2(Under, O.Floor + FacadeOtherStoreyBase(O, O.Storeys) + O.Parapet);
+	const int I = FacadeToInt(floor(X * float(O.NX) / O.Width), 0, O.NX - 1);
+	const int J = FacadeToInt(floor(Y * float(O.NY) / O.Depth), 0, O.NY - 1);
 	if (FacadeInRect(O.Cut0, I, J) || FacadeInRect(O.Cut1, I, J)) return None;
 	float2 Span = None;
 	for (int T = 0; T < O.Tiers; T++)
 	{
 		if (!FacadeInRect(O.Clip[T], I, J)) continue;
 		Span.x = min(Span.x, T == 0 ? Under : O.Floor + FacadeOtherStoreyBase(O, int(O.Range[T] & 0xFFFFu)));
-		Span.y = max(Span.y, O.Floor + FacadeOtherStoreyBase(O, int(O.Range[T] >> 16)) + FacadeParapet);
+		Span.y = max(Span.y, O.Floor + FacadeOtherStoreyBase(O, int(O.Range[T] >> 16)) + O.Parapet);
 	}
 	return Span;
 }
@@ -1040,13 +1269,14 @@ float3 FacadeBuildingToWrite(float3 V, bool bPoint)
 
 #if FACADE_PASS == FACADE_PASS_MODULES || FACADE_PASS == FACADE_PASS_ATTACH_WRITE
 
-#define FACADE_APPEND(N, Capacity) \
+// A row appended to local slot N's run: its cursor counts it, and it goes in if the run has room.
+#define FACADE_APPEND(N, Capacity, First, Id) \
 	{ \
 		uint Index; \
-		InterlockedAdd(FacadeCounter##N[0], 1u, Index); \
+		InterlockedAdd(FacadeRunCursor[FacadeCursorBase + Id], 1u, Index); \
 		if (Index < Capacity) \
 		{ \
-			const uint At = Index * CS_GPU_INSTANCED_ROW_FLOAT4S; \
+			const uint At = (First + Index) * CS_GPU_INSTANCED_ROW_FLOAT4S; \
 			FacadeRows##N[At + 0] = Row0; \
 			FacadeRows##N[At + 1] = Row1; \
 			FacadeRows##N[At + 2] = Row2; \
@@ -1057,11 +1287,11 @@ float3 FacadeBuildingToWrite(float3 V, bool bPoint)
 
 void FacadeAppend(uint Local, float4 Row0, float4 Row1, float4 Row2, float4 Row3, float4 Row4)
 {
-	if (Local == 0u) FACADE_APPEND(0, FacadeCapacityLo.x)
-	else if (Local == 1u) FACADE_APPEND(1, FacadeCapacityLo.y)
-	else if (Local == 2u) FACADE_APPEND(2, FacadeCapacityLo.z)
-	else if (Local == 3u) FACADE_APPEND(3, FacadeCapacityLo.w)
-	else FACADE_APPEND(4, FacadeCapacityHi)
+	if (Local == 0u) FACADE_APPEND(0, FacadeCapacityLo.x, FacadeRunFirstLo.x, FacadeSlotIdsLo.x)
+	else if (Local == 1u) FACADE_APPEND(1, FacadeCapacityLo.y, FacadeRunFirstLo.y, FacadeSlotIdsLo.y)
+	else if (Local == 2u) FACADE_APPEND(2, FacadeCapacityLo.z, FacadeRunFirstLo.z, FacadeSlotIdsLo.z)
+	else if (Local == 3u) FACADE_APPEND(3, FacadeCapacityLo.w, FacadeRunFirstLo.w, FacadeSlotIdsLo.w)
+	else FACADE_APPEND(4, FacadeCapacityHi, FacadeRunFirstHi, FacadeSlotIdsHi)
 }
 
 #endif
@@ -1073,7 +1303,7 @@ void FacadeEmit(uint Slot, float3 Point, float3 Scale, float3 Anchor, int Side, 
 {
 	if (!FacadeHas(Slot)) return;
 #if FACADE_PASS == FACADE_PASS_COUNT
-	InterlockedAdd(FacadeCounts[Slot], 1u);
+	InterlockedAdd(FacadeCounts[FacadeCountsBase + Slot], 1u);
 #elif FACADE_PASS == FACADE_PASS_MODULES
 	uint Local = 5u;
 	if (Slot == FacadeSlotIdsLo.x) Local = 0u;
@@ -1270,8 +1500,8 @@ FFacadeWall FacadeWallOf(int Tier, int I, int J, int Side)
 	W.SpanEnd = W.EndKind == CORNER_OUTER ? FacadeCornerSpan(W.CornerEnd, W.Cell, W.Count, W.StartKind == CORNER_OUTER) : 0.0;
 	W.bTrimStart = W.CornerStart > 0.0 && W.SpanStart <= 0.0;
 	W.bTrimEnd = W.CornerEnd > 0.0 && W.SpanEnd <= 0.0;
-	W.TakenStart = int(ceil(W.SpanStart / W.Cell - 1e-3));
-	W.TakenEnd = int(ceil(W.SpanEnd / W.Cell - 1e-3));
+	W.TakenStart = FacadeToInt(ceil(W.SpanStart / W.Cell - 1e-3), 0, W.Count);
+	W.TakenEnd = FacadeToInt(ceil(W.SpanEnd / W.Cell - 1e-3), 0, W.Count);
 	W.bNoRoom = W.Count == 1 && W.Cell - (W.bTrimStart ? W.CornerStart : 0.0) - (W.bTrimEnd ? W.CornerEnd : 0.0) <= 1.0;
 	return W;
 }
@@ -1513,15 +1743,15 @@ int2 FacadeCornerSquare(int Tier, int I, int J, int Side, out float ReachA, out 
 	const bool bEven = (Side & 1) == 0;
 	const float ReachX = bEven ? ReachA : ReachB;
 	const float ReachY = bEven ? ReachB : ReachA;
-	return int2(clamp(int(ceil(ReachX / GCX - 1e-3)), 1, GNX), clamp(int(ceil(ReachY / GCY - 1e-3)), 1, GNY));
+	return int2(FacadeToInt(ceil(ReachX / GCX - 1e-3), 1, GNX), FacadeToInt(ceil(ReachY / GCY - 1e-3), 1, GNY));
 }
 
 // Whether a corner's roof piece lies on this cell, leaving it no tile.
 bool FacadeInCornerSquare(int Tier, int I, int J, bool bUnder)
 {
 	if (FacadeMaxCorner <= 0.0) return false;
-	const int MaxA = clamp(int(ceil(FacadeMaxCorner / GCX)) + 1, 1, GNX);
-	const int MaxB = clamp(int(ceil(FacadeMaxCorner / GCY)) + 1, 1, GNY);
+	const int MaxA = FacadeToInt(ceil(FacadeMaxCorner / GCX) + 1.0, 1, GNX);
+	const int MaxB = FacadeToInt(ceil(FacadeMaxCorner / GCY) + 1.0, 1, GNY);
 	for (int Side = 0; Side < 4; Side++)
 	{
 		// From each side's outer corner its square runs in from the corner's cell.
@@ -1559,8 +1789,8 @@ bool FacadeInCornerSquare(int Tier, int I, int J, bool bUnder)
 bool FacadeInCornerSquareOf(int Corners, int Cells, int I, int J)
 {
 	if (FacadeMaxCorner <= 0.0 || Corners >= GTiers) return false;
-	const int MaxA = clamp(int(ceil(FacadeMaxCorner / GCX)) + 1, 1, GNX);
-	const int MaxB = clamp(int(ceil(FacadeMaxCorner / GCY)) + 1, 1, GNY);
+	const int MaxA = FacadeToInt(ceil(FacadeMaxCorner / GCX) + 1.0, 1, GNX);
+	const int MaxB = FacadeToInt(ceil(FacadeMaxCorner / GCY) + 1.0, 1, GNY);
 	bool bIn = false;
 	for (int Side = 0; Side < 4 && !bIn; Side++)
 	{
@@ -1633,7 +1863,7 @@ bool FacadePast(int Tier, int I, int J)
 
 bool FacadeBaseAlong(int Tier, int I, int J, int StepX, int StepY)
 {
-	const int Depth = max(GOverhangDepth, 1);
+	const int Depth = clamp(GOverhangDepth, 1, FACADE_MAX_OVERHANG_BAYS);
 	for (int K = 1; K <= Depth; K++) if (FacadeAt(Tier - 1, I + StepX * K, J + StepY * K)) return true;
 	return false;
 }
@@ -1667,7 +1897,7 @@ bool FacadeSideHasColumn(int Tier, int Side, int2 V)
 		int K;
 		int Count;
 		FacadeColumnRow(Tier, Start.x, Start.y, Side, K, Count);
-		if (K % int(FacadeColumnEvery) == 0) return true;
+		if (K % max(int(FacadeColumnEvery), 1) == 0) return true;
 	}
 	else if (FacadeColumnEdge(Tier, Start.x - FacadeWalkX[Side], Start.y - FacadeWalkY[Side], Side)) return true;
 	return false;
@@ -1700,7 +1930,7 @@ void FacadeColumns(int Tier, int I, int J, uint Key)
 		int K;
 		int Count;
 		FacadeColumnRow(Tier, I, J, Side, K, Count);
-		if (K % int(FacadeColumnEvery) == 0) FacadeEmitColumn(Tier, I, J, Side, FacadeStartVertex(Side, I, J), K, Count, Key + uint(Side));
+		if (K % max(int(FacadeColumnEvery), 1) == 0) FacadeEmitColumn(Tier, I, J, Side, FacadeStartVertex(Side, I, J), K, Count, Key + uint(Side));
 		if (K + 1 == Count) FacadeEmitColumn(Tier, I, J, Side, FacadeEndVertex(Side, I, J), Count, Count, Key + uint(Side) + 8u);
 	}
 }
@@ -1754,13 +1984,13 @@ void FacadePlatformColumn(int I)
 	if (!bStairRoom) return;
 	const int Door = FacadeDoorColumn();
 	const int FromDoor = Door >= 0 ? Door : GNX / 2;
-	const int Every = int(FacadeStairEvery);
+	const int Every = max(int(FacadeStairEvery), 1);
 	if (I % Every != FromDoor % Every) return;
 	const float X = GX0 + (float(I) + 0.5) * GCX;
 	const float Drop = FacadeDropAt(X, Far);
 	if (Drop < FacadePlatformMinDrop) return;
-	const int MaxFlights = max(int(floor((GRoom - Reach) / StairSize.y + 1e-3)), 1);
-	const int Flights = clamp(int(ceil(Drop / StairSize.z - 1e-3)), 1, MaxFlights);
+	const int MaxFlights = FacadeToInt(floor((GRoom - Reach) / StairSize.y + 1e-3), 1, FACADE_MAX_FLIGHTS);
+	const int Flights = FacadeToInt(ceil(Drop / StairSize.z - 1e-3), 1, MaxFlights);
 	// Steeper rather than short of the ground, when the room runs out.
 	const float Rise = max(StairSize.z, Drop / float(Flights));
 	for (int K = 0; K < Flights; K++)
@@ -2012,7 +2242,7 @@ FFacadePipes FacadePipesOf(int Tier, FFacadeWall W, int Side)
 void FacadePipeEmit(uint Slot, float3 P, float3 AX, float3 AY, float3 AZ, int Side, float Random)
 {
 #if FACADE_PASS == FACADE_PASS_COUNT
-	InterlockedAdd(FacadeCounts[Slot], 1u);
+	InterlockedAdd(FacadeCounts[FacadeCountsBase + Slot], 1u);
 #elif FACADE_PASS == FACADE_PASS_MODULES
 	uint Local = 5u;
 	if (Slot == FacadeSlotIdsLo.x) Local = 0u;
@@ -2073,7 +2303,7 @@ void FacadePipeBrackets(float3 A, float3 V, float Length, float D, int Side, flo
 	if (Length < 60.0) return;
 	const float K = D / 100.0;
 	const float3 Y = float3(0.0, 1.0, 0.0);
-	const int N = min(int(ceil((Length - 60.0) / max(FacadePipeSizes.w, 50.0))) + 1, 128);
+	const int N = FacadeToInt(ceil((Length - 60.0) / max(FacadePipeSizes.w, 50.0)) + 1.0, 1, 128);
 	const float Step = N > 1 ? (Length - 60.0) / float(N - 1) : 0.0;
 	const float First = N > 1 ? 30.0 : 0.5 * Length;
 	[loop] for (int B = 0; B < N; B++) FacadePipeEmit(FACADE_PIPE_BRACKET, A + V * (First + Step * float(B)), cross(Y, V) * K, Y * K, V * K, Side, Random);
@@ -2127,31 +2357,40 @@ void FacadePipes(int Tier, FFacadeWall W, int Side)
 	}
 }
 
-// A bay's thread's building: the last whose first thread is at or before it.
-uint FacadeBuildingOf(uint Thread)
+// Whether a thread of this bank's is one of its bays (the bank's thread count, FacadeBankScanCS's).
+bool FacadeBankThread(uint Thread)
 {
+	return FacadeNumBuildings > 0u && Thread < FacadeBankStats[FacadeBank * FACADE_BANK_STATS + 1u];
+}
+
+// A bay's thread's building (its index in the write) and the thread its first bay is: the last of this bank's buildings whose first
+// thread is at or before it.
+uint FacadeBuildingOf(uint Thread, out uint First)
+{
+	const uint Base = FacadeBank * FacadeNumBuildings;
 	uint Lo = 0u;
-	uint Hi = FacadeNumBuildings - 1u;
+	uint Hi = max(FacadeBankStats[FacadeBank * FACADE_BANK_STATS], 1u) - 1u;
 	while (Lo < Hi)
 	{
 		const uint Mid = (Lo + Hi + 1u) >> 1;
-		if (FacadeBuildingsU[Mid].w <= Thread) Lo = Mid;
+		if (FacadeBankFirst[Base + Mid] <= Thread) Lo = Mid;
 		else Hi = Mid - 1u;
 	}
-	return Lo;
+	First = FacadeBankFirst[Base + Lo];
+	return FacadeBankList[Base + Lo];
 }
 
 [numthreads(64, 1, 1)]
-void FacadeCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FacadeCellCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Thread = DispatchThreadId.x;
-	if (Thread >= FacadeNumThreads || FacadeNumBuildings == 0u) return;
-	const uint Lo = FacadeBuildingOf(Thread);
+	const uint Thread = FacadeThreadIndex(GroupId, GroupIndex);
+	if (!FacadeBankThread(Thread)) return;
+	uint First;
+	const uint Lo = FacadeBuildingOf(Thread, First);
 	FacadeLoadBuilding(Lo);
 	FacadeLoadMass(Lo);
-	// Another bank's building: nothing of it here, its platform neither.
 	if (GTiers == 0) return;
-	const uint Local = Thread - FacadeBuildingsU[Lo].w;
+	const uint Local = Thread - First;
 	const int I = int(Local % uint(GNX));
 	const int J = int(Local / uint(GNX));
 	for (int Tier = 0; Tier < GTiers; Tier++)
@@ -2250,7 +2489,7 @@ float AttachPieceWeight(uint Piece)
 float AttachRegionWeight(uint Categories)
 {
 	float Sum = 0.0;
-	for (uint Piece = 0u; Piece < AttachNumPieces; Piece++) if ((AttachPiecesU[Piece].x & Categories) != 0u) Sum += AttachPieceWeight(Piece);
+	for (uint Piece = 0u; Piece < min(AttachNumPieces, FACADE_MAX_PIECES); Piece++) if ((AttachPiecesU[Piece].x & Categories) != 0u) Sum += AttachPieceWeight(Piece);
 	return Sum;
 }
 
@@ -2287,11 +2526,11 @@ bool AttachOnModule(uint Slot, float3 Translation, float3 Scale, float3 P, uint 
 {
 	const uint4 Range = AttachSlotRegions[Slot];
 	const uint Turns = uint(FacadeSlotMin[Slot].w + 0.5);
-	for (uint R = Range.x; R < Range.x + Range.y; R++)
+	for (uint R = Range.x; R < Range.x + min(Range.y, FACADE_MAX_REGIONS); R++)
 	{
 		const uint4 Region = AttachRegions[R];
 		if ((Region.z & Bit) == 0u) continue;
-		for (uint T = Region.x; T < Region.x + Region.y; T++)
+		for (uint T = Region.x; T < Region.x + min(Region.y, FACADE_MAX_REGION_TRIS); T++)
 		{
 			const float3 A = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u].xyz);
 			const float3 B = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 1u].xyz);
@@ -2312,7 +2551,7 @@ bool AttachWallModuleAt(int Tier, FFacadeWall W, int Side, float Along, float Z,
 	Slot = 0u;
 	Translation = float3(0.0, 0.0, 0.0);
 	Scale = float3(1.0, 1.0, 1.0);
-	const int K = int(floor((Along - W.Along) / W.Cell));
+	const int K = FacadeToInt(floor((Along - W.Along) / W.Cell), -1, W.Count);
 	if (K < W.TakenStart || K >= W.Count - W.TakenEnd) return false;
 	FFacadeWall Cell = W;
 	Cell.K = K;
@@ -2340,7 +2579,7 @@ bool AttachWallModuleAt(int Tier, FFacadeWall W, int Side, float Along, float Z,
 	}
 	else
 	{
-		const int Below = GAirborne != 0u ? int(floor(Z / FacadeStorey)) : Z < FacadeGround ? 0 : 1 + int(floor((Z - FacadeGround) / FacadeStorey));
+		const int Below = GAirborne != 0u ? FacadeToInt(floor(Z / FacadeStorey), 0, FACADE_MAX_STOREYS) : Z < FacadeGround ? 0 : 1 + FacadeToInt(floor((Z - FacadeGround) / FacadeStorey), 0, FACADE_MAX_STOREYS);
 		const int Storey = clamp(Below, FacadeTierFirst(Tier), FacadeTierEnd(Tier) - 1);
 		Slot = FacadeWallSlot(FacadeColumnTraits(Tier, I, J, W, Side), Storey);
 		if (!FacadeHas(Slot)) return false;
@@ -2358,10 +2597,11 @@ bool AttachWallModuleAt(int Tier, FFacadeWall W, int Side, float Along, float Z,
 bool AttachHitsOwn(float3 C, float3 H, float2 X)
 {
 	const float2 Extent = abs(X) * H.x + abs(float2(-X.y, X.x)) * H.y;
-	const int I0 = max(int(floor((C.x - Extent.x - GX0) / GCX)), 0);
-	const int I1 = min(int(floor((C.x + Extent.x - GX0) / GCX)), GNX - 1);
-	const int J0 = max(int(floor((C.y - Extent.y - GY0) / GCY)), 0);
-	const int J1 = min(int(floor((C.y + Extent.y - GY0) / GCY)), GNY - 1);
+	// Past the grid either way, a cell or two beyond it: the loops below then find nothing, as before.
+	const int I0 = FacadeToInt(floor((C.x - Extent.x - GX0) / GCX), 0, GNX + 1);
+	const int I1 = FacadeToInt(floor((C.x + Extent.x - GX0) / GCX), -2, GNX - 1);
+	const int J0 = FacadeToInt(floor((C.y - Extent.y - GY0) / GCY), 0, GNY + 1);
+	const int J1 = FacadeToInt(floor((C.y + Extent.y - GY0) / GCY), -2, GNY - 1);
 	const float Inner = FacadeHas(FACADE_CORNER_INNER) ? max(FacadeSlotSize[FACADE_CORNER_INNER].x, FacadeSlotSize[FACADE_CORNER_INNER].y) : 0.0;
 	for (int Tier = 0; Tier < GTiers; Tier++)
 	{
@@ -2392,8 +2632,8 @@ void AttachTry(uint Piece, float3 Point, float2 Out, int Side, int Tier, FFacade
 	const float4 Foot = AttachPiecesF[Piece * ATTACH_PIECE_F];        // along Y from, to; up from, to
 	const float4 Depth = AttachPiecesF[Piece * ATTACH_PIECE_F + 1u];  // along X from, to; clearance; weight
 	const uint4 Info = AttachPiecesU[Piece];
-	const uint Columns = max((Info.y >> 8) & 255u, 1u);
-	const uint Rows = max((Info.y >> 16) & 255u, 1u);
+	const uint Columns = clamp((Info.y >> 8) & 255u, 1u, FACADE_MAX_SAMPLES);
+	const uint Rows = clamp((Info.y >> 16) & 255u, 1u, FACADE_MAX_SAMPLES);
 	for (uint Row = 0u; Row < Rows; Row++)
 	{
 		const float Up = Rows > 1u ? lerp(Foot.z + 1.0, Foot.w - 1.0, float(Row) / float(Rows - 1u)) : 0.5 * (Foot.z + Foot.w);
@@ -2448,27 +2688,27 @@ void AttachModule(uint Slot, float3 Point, float3 Scale, int Side, uint Key, int
 	if (Range.y == 0u) return;
 	const uint Turns = uint(FacadeSlotMin[Slot].w + 0.5);
 	const float3 Translation = Point - Scale * FacadeHeldAt(Slot, float3(0.0, 1.0, 0.0));
-	for (uint R = Range.x; R < Range.x + Range.y; R++)
+	for (uint R = Range.x; R < Range.x + min(Range.y, FACADE_MAX_REGIONS); R++)
 	{
 		const uint4 Region = AttachRegions[R];
 		const float Weight = AttachRegionWeight(Region.z);
 		if (Weight <= 0.0) continue;
 		float Area = 0.0;
-		for (uint T = Region.x; T < Region.x + Region.y; T++)
+		for (uint T = Region.x; T < Region.x + min(Region.y, FACADE_MAX_REGION_TRIS); T++)
 		{
 			const float3 A = AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u].xyz);
 			Area += 0.5 * length(cross(AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 1u].xyz) - A, AttachModulePoint(Turns, Translation, Scale, AttachTris[T * 3u + 2u].xyz) - A));
 		}
 		// Each piece tried Density x its weight times a square metre, whatever the others are tried.
 		const uint RegionKey = FacadeHash(GSeed ^ FacadeHash(Key * 0x9E3779B1u + R * 0x85EBCA77u + uint(Side) * 0xC2B2AE3Du));
-		const uint Tries = min(uint(Area * AttachDensity * Weight + FacadeUnit(RegionKey)), 64u);
+		const uint Tries = uint(FacadeToInt(Area * AttachDensity * Weight + FacadeUnit(RegionKey), 0, 64));
 		for (uint K = 0u; K < Tries; K++)
 		{
 			const uint TryKey = FacadeHash(RegionKey + (K + 1u) * 0x632BE5ABu);
 			// The piece, by weight among those the region allows.
 			float Pick = FacadeUnit(TryKey ^ 0x1u) * Weight;
 			uint Piece = 0u;
-			for (uint Other = 0u; Other < AttachNumPieces; Other++)
+			for (uint Other = 0u; Other < min(AttachNumPieces, FACADE_MAX_PIECES); Other++)
 			{
 				if ((AttachPiecesU[Other].x & Region.z) == 0u) continue;
 				Piece = Other;
@@ -2478,7 +2718,7 @@ void AttachModule(uint Slot, float3 Point, float3 Scale, int Side, uint Key, int
 			// The point: a triangle by its share of the region's area, then anywhere in it alike.
 			const float Share = FacadeUnit(TryKey ^ 0x2u);
 			uint T = Region.x;
-			while (T + 1u < Region.x + Region.y && AttachTris[T * 3u].w < Share) T++;
+			while (T + 1u < Region.x + min(Region.y, FACADE_MAX_REGION_TRIS) && AttachTris[T * 3u].w < Share) T++;
 			float U = FacadeUnit(TryKey ^ 0x3u);
 			float V = FacadeUnit(TryKey ^ 0x4u);
 			if (U + V > 1.0)
@@ -2497,9 +2737,9 @@ void AttachModule(uint Slot, float3 Point, float3 Scale, int Side, uint Key, int
 #if FACADE_PASS == FACADE_PASS_COUNT
 			const uint4 Info = AttachPiecesU[Piece];
 			InterlockedAdd(AttachOffsetsRW[Building + 1u], 1u);
-			InterlockedAdd(FacadeCounts[FACADE_SLOTS + FACADE_ATTACH_SLOTS], 1u);
-			InterlockedAdd(FacadeCounts[FACADE_SLOTS + Info.z], 1u);
-			if ((Info.y & 255u) > 1u) InterlockedAdd(FacadeCounts[FACADE_SLOTS + Info.w], 1u);
+			InterlockedAdd(FacadeCounts[FacadeCountsBase + FACADE_SLOTS + FACADE_ATTACH_SLOTS], 1u);
+			InterlockedAdd(FacadeCounts[FacadeCountsBase + FACADE_SLOTS + min(Info.z, FACADE_ATTACH_SLOTS - 1u)], 1u);
+			if ((Info.y & 255u) > 1u) InterlockedAdd(FacadeCounts[FacadeCountsBase + FACADE_SLOTS + min(Info.w, FACADE_ATTACH_SLOTS - 1u)], 1u);
 #else
 			AttachTry(Piece, P, normalize(N.xy), Side, Tier, W, bWallCell, Slot, Translation, Scale, Building, TryKey);
 #endif
@@ -2510,14 +2750,15 @@ void AttachModule(uint Slot, float3 Point, float3 Scale, int Side, uint Key, int
 // A thread per bay, as FacadeCellCS: the modules on its walls that may take attachments, the wall cell's a storey at a time and
 // the outer corner's piece where a wall starts, placed as FacadeWallCell and FacadeCornerColumn place them, each tried.
 [numthreads(64, 1, 1)]
-void FacadeAttachCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FacadeAttachCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Thread = DispatchThreadId.x;
-	if (Thread >= FacadeNumThreads || FacadeNumBuildings == 0u) return;
-	const uint Building = FacadeBuildingOf(Thread);
+	const uint Thread = FacadeThreadIndex(GroupId, GroupIndex);
+	if (!FacadeBankThread(Thread)) return;
+	uint First;
+	const uint Building = FacadeBuildingOf(Thread, First);
 	FacadeLoadBuilding(Building);
 	FacadeLoadMass(Building);
-	const uint Local = Thread - FacadeBuildingsU[Building].w;
+	const uint Local = Thread - First;
 	const int I = int(Local % uint(GNX));
 	const int J = int(Local / uint(GNX));
 	for (int Tier = 0; Tier < GTiers; Tier++)
@@ -2576,11 +2817,12 @@ void FacadeAttachScanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // A thread per candidate, a round: an undecided one is dropped if a kept one meets it, kept if no undecided one it meets comes
 // before it (by priority, then by index), else left for the next round; the last round drops it. Two that meet are never both
 // kept: a round keeps only the first of any two undecided ones that meet, and a later round drops whatever meets a kept one.
-// Only the buildings whose boxes, grown by how far a piece reaches out of them, come near its box are looked through.
+// Only the buildings whose boxes, grown by how far a piece reaches out of them, come near its box are looked through. Every bank's
+// candidates are weighed in one go (CityEditGpu B6): those of buildings of different styles keep out of each other too.
 [numthreads(64, 1, 1)]
-void FacadeAttachResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FacadeAttachResolveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint I = DispatchThreadId.x;
+	const uint I = FacadeThreadIndex(GroupId, GroupIndex);
 	if (I >= AttachTotal) return;
 	const uint State = AttachStateIn[I];
 	if (State != ATTACH_UNDECIDED)
@@ -2597,6 +2839,9 @@ void FacadeAttachResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	bool bBlocked = false;
 	for (uint B = 0u; B < FacadeNumBuildings; B++)
 	{
+#if FACADE_STYLES_APART
+		if (FacadeMass[B * 4u + 1u].z != FacadeMass[U.y * 4u + 1u].z) continue;
+#endif
 		if (B != U.y)
 		{
 			const float4 B0 = FacadeBuildingsF[B * 3u];
@@ -2606,7 +2851,7 @@ void FacadeAttachResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			if (any(abs(B0.xy - F0.xy) > Reach + Extent)) continue;
 		}
 		const uint First = AttachOffsets[B];
-		const uint End = min(First + AttachCursor[B], AttachOffsets[B + 1u]);
+		const uint End = min(min(First + AttachCursor[B], AttachOffsets[B + 1u]), First + FACADE_MAX_RUN);
 		for (uint K = First; K < End; K++)
 		{
 			const uint Other = AttachStateIn[K];
@@ -2628,19 +2873,21 @@ void FacadeAttachResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #endif
 
 #if FACADE_PASS == FACADE_PASS_ATTACH_WRITE
-// A thread per candidate: a kept one's parts written, as the modules are, to the meshes this run writes.
+// A thread per candidate: a kept one's parts written, as the modules are, to the meshes this run writes (this bank's: the candidates
+// of the other banks' buildings are theirs).
 [numthreads(64, 1, 1)]
-void FacadeAttachWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FacadeAttachWriteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint I = DispatchThreadId.x;
+	const uint I = FacadeThreadIndex(GroupId, GroupIndex);
 	if (I >= AttachTotal || AttachState[I] != ATTACH_KEPT) return;
 	const uint4 U = AttachCandU[I];
+	if (FacadeMass[U.y * 4u + 1u].z != FacadeBank) return;
 	const float2 X = float2(AttachCandF[I * 3u].w, AttachCandF[I * 3u + 1u].w);
 	const float3 Point = AttachCandF[I * 3u + 2u].xyz;
 	// The mount frame: +X into the wall, +Y along it, +Z up.
 	const float3 Frame[3] = { float3(X, 0.0), float3(-X.y, X.x, 0.0), float3(0.0, 0.0, 1.0) };
 	const uint4 Info = AttachPiecesU[U.x];
-	for (uint Part = 0u; Part < (Info.y & 255u); Part++)
+	for (uint Part = 0u; Part < min(Info.y & 255u, FACADE_MAX_PARTS); Part++)
 	{
 		const uint Mesh = Part == 0u ? Info.z : Info.w;
 		uint Local = 5u;
@@ -2660,6 +2907,72 @@ void FacadeAttachWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		const float3 Centre = Origin + Axis[0] * Bounds.x + Axis[1] * Bounds.y + Axis[2] * Bounds.z;
 		FacadeAppend(Local, float4(Axis[0], 0.0), float4(Axis[1], 0.0), float4(Axis[2], 0.0), float4(Origin, FacadeUnit(U.w + Part)), float4(Centre, Bounds.w));
 	}
+}
+#endif
+
+#if FACADE_PASS == FACADE_PASS_BANK_SCAN
+// A thread a bank: its buildings in the write's order into its list (FacadeBankListRW from Bank x FacadeNumBuildings on), each with the
+// thread its first bay is (a running sum of the bays, FacadeBankFirstRW), then how many there are and their bays (its stats' first two
+// words; the prepare pass wrote the box), the buildings that would take it past FACADE_MAX_THREADS left out (its stats' last word), and
+// its dispatch: 64 threads a group, in rows of FACADE_GROUP_ROW groups (so that no dimension has more than 65535, D3D12's limit). A loop
+// over the write's buildings: a tile's at most.
+[numthreads(64, 1, 1)]
+void FacadeBankScanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Bank = DispatchThreadId.x;
+	if (Bank >= FacadeNumBanks) return;
+	const uint Base = Bank * FacadeNumBuildings;
+	uint Count = 0u;
+	uint Threads = 0u;
+	uint LeftOut = 0u;
+	for (uint B = 0u; B < FacadeNumBuildings; B++)
+	{
+		if (FacadeMass[B * 4u + 1u].z != Bank) continue;
+		const uint Grid = FacadeMass[B * 4u].x;
+		const uint Bays = (Grid & 127u) * ((Grid >> 7) & 127u);
+		if (Threads + Bays > FACADE_MAX_THREADS)
+		{
+			LeftOut++;
+			continue;
+		}
+		FacadeBankListRW[Base + Count] = B;
+		FacadeBankFirstRW[Base + Count] = Threads;
+		Count++;
+		Threads += Bays;
+	}
+	FacadeBankStatsRW[Bank * FACADE_BANK_STATS] = Count;
+	FacadeBankStatsRW[Bank * FACADE_BANK_STATS + 1u] = Threads;
+	FacadeBankStatsRW[Bank * FACADE_BANK_STATS + 8u] = LeftOut;
+	const uint Groups = (Threads + 63u) / 64u;
+	FacadeBankArgs[Bank * 3u] = min(Groups, FACADE_GROUP_ROW);
+	FacadeBankArgs[Bank * 3u + 1u] = min((Groups + FACADE_GROUP_ROW - 1u) / FACADE_GROUP_ROW, 65535u);
+	FacadeBankArgs[Bank * 3u + 2u] = 1u;
+}
+#endif
+
+#if FACADE_PASS == FACADE_PASS_HIDE
+// A row of a run hidden ([3].w < 0: UCSGpuInstancedMeshComponent draws nothing of it, on either path), the rest of it zero.
+#define FACADE_HIDE(N, First, Count) \
+	if (Row < Count) \
+	{ \
+		const uint At = (First + Row) * CS_GPU_INSTANCED_ROW_FLOAT4S; \
+		FacadeRows##N[At + 0] = float4(0.0, 0.0, 0.0, 0.0); \
+		FacadeRows##N[At + 1] = float4(0.0, 0.0, 0.0, 0.0); \
+		FacadeRows##N[At + 2] = float4(0.0, 0.0, 0.0, 0.0); \
+		FacadeRows##N[At + 3] = float4(0.0, 0.0, 0.0, -1.0); \
+		FacadeRows##N[At + 4] = float4(0.0, 0.0, 0.0, 0.0); \
+	}
+
+// A thread a row: up to five runs hidden before a write fills them (CityEditGpu C7), so that a run the write leaves short draws nothing.
+[numthreads(64, 1, 1)]
+void FacadeHideCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Row = FacadeThreadIndex(GroupId, GroupIndex);
+	FACADE_HIDE(0, FacadeHideFirstLo.x, FacadeHideCountLo.x)
+	FACADE_HIDE(1, FacadeHideFirstLo.y, FacadeHideCountLo.y)
+	FACADE_HIDE(2, FacadeHideFirstLo.z, FacadeHideCountLo.z)
+	FACADE_HIDE(3, FacadeHideFirstLo.w, FacadeHideCountLo.w)
+	FACADE_HIDE(4, FacadeHideFirstHi, FacadeHideCountHi)
 }
 #endif
 

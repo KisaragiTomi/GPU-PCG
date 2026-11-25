@@ -26,7 +26,9 @@
 | 悬空体量：路网的在楼 tile 的 GPU 扫描里排、算进指纹，沿街楼带的单独跑一次 GPU | `CSRoadNet/Private/CSCityAirLotsGpu.h`、`CSCityAirLots.h` |
 | 城市地面（只读高度图、单层 mesh）、台地（含切掉小于 90° 的尖角） | `CSRoadNet/Private/CSCityGround.h`、`CSCityTerrace.h` |
 | 城市地面附属物（三层画笔层、每个 mesh 一份 profile、GPU 按地面 tile 放置） | `CSRoadNet/Public/CSCityGroundProps.h` |
-| GPU 立面套件；立面写入的流程（楼的盒子怎样变成墙面模块：两张 RDG 图、计数回读、风格 bank）见 [CityBuildings_Facade.svg](../CityBuildings_Facade.svg) | `CSRoadNet/Public/CSCityFacadeKit.h`、`CSRoadNet/Private/CSCityFacade.h` |
+| GPU 立面套件；立面写入的流程（楼的盒子怎样变成墙面模块：两张 RDG 图、计数回读、风格 bank）见 [CityBuildings_Facade.svg](../CityBuildings_Facade.svg)（图画的是 11-23 B6、C7 之前的写法：现在一次写入只建一个 job、按页落地，以头文件为准） | `CSRoadNet/Public/CSCityFacadeKit.h`、`CSRoadNet/Private/CSCityFacade.h` |
+| 批量楼的楼块：底稿在 GPU 上排、编辑时只推导附近的楼块；四张楼图（密度、大小、层数、朝向）；编辑器里鼠标附近的楼块外框 | `CSRoadNet/Private/CSCityLotsGpu.h`、`CSCityLotsLayoutGpu.h`、`CSCityFieldBuildingMaps.h`、`CSCityLotHints.h` |
+| 手放楼的判脏（GPU 指纹） | `CSRoadNet/Private/CSCityBuildingPrint.h` |
 | 立面附属件、可放置区域、夜之城附属物简模 | `CSCityAttachmentProfile.h`、`CSCityPlacementProfile.h` |
 | Palmsland 道路关卡导入 | `Scripts/ImportCS2Roads.py` |
 
@@ -50,7 +52,7 @@
 ## 审查（带待办）
 
 - [代码冗余与空指针检查审查](Review_CodeRedundancy.md)（338 条，进度标在各条末列）
-- [城市楼宇逻辑精简](Review_HouseRedundancy.md)（11-16 房屋冗余审查的城市部分，11-22 核过剩 58 条；用户 11-18：精简时顺便把逻辑迁上 GPU，Tiny Glade 不管。10 条随 CityEditGpu_Plan 的楼宇步骤一起做（B6 归「重构」会话，C7 归房屋会话，C2 11-23 已做，楼带的地块上 GPU 未排），18 条在 GPU 上去重，29 条 CPU 零碎）
+- [城市楼宇逻辑精简](Review_HouseRedundancy.md)（11-16 房屋冗余审查的城市部分，11-22 核过剩 58 条；用户 11-18：精简时顺便把逻辑迁上 GPU，Tiny Glade 不管。10 条随 CityEditGpu_Plan 的楼宇步骤一起做（C2 11-23、B6 和 C7 11-24 已做，对应条目审查里还没删；楼带的楼块上 GPU 未排），18 条在 GPU 上去重，29 条 CPU 零碎）
 - [PCGPlugins 结构优化方案](Plan_PluginStructure.md)（阶段 1 已做，搬家类阶段未动）
 - [MeshBoolean 焊接流程的失败情况](meshboolean-weld-failure-cases.md)（Houdini 复现截图）
 

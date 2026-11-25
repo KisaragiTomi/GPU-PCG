@@ -115,6 +115,11 @@ FRDGBufferSRVRef CSRoadGpu_TerrainMap(FRDGBuilder& GraphBuilder, const FSavedTer
 }
 }
 
+FRDGBufferSRVRef GpuTerrainMap(FRDGBuilder& GraphBuilder, const FSavedTerrain* Terrain, int32 Map)
+{
+	return CSRoadGpu_TerrainMap(GraphBuilder, Terrain, Map);
+}
+
 bool FGpuGeometryInput::Build(const FGraph& Graph, const FAssets& Assets, const FSavedTerrain* Terrain, FString& OutError)
 {
 	NumEntities = uint32(Graph.NumEntities());

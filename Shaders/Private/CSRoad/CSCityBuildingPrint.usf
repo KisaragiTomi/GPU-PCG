@@ -1,0 +1,34 @@
+// A city building's fingerprint (CityEditGpu, wave 8 F8; CSCityBuildingPrint.h): what its facade write reads of the field (the facade cells
+// over its hull's box and a cell round it: overhang, corner, building style), as a GPU dirty scan's pass (CSCityGpuDirty.h) takes it. A
+// thread a candidate; one lane, two words a candidate. Sums only (LotsFieldTerms), so that the order the cells are read in never shows.
+
+#include "/Engine/Public/Platform.ush"
+
+// The field's copy, as the plots' tile print reads it.
+#define LOTS_FIELD_READS 1
+#include "CSCityLotsCommon.ush"
+
+StructuredBuffer<float4> PrintBoxes;            // a candidate's box (frame cm, the frame's origin LotsOriginFieldCell): min xy, max xy
+uint PrintNumCandidates;
+float PrintMaxSide;                             // the most a box reaches a side (cm), and how far from the frame's origin it may start
+RWStructuredBuffer<uint> PrintFingerprints;     // G3's fingerprints: two words a candidate
+
+[numthreads(64, 1, 1)]
+void BuildingPrintCS(uint3 DispatchId : SV_DispatchThreadID)
+{
+	const uint C = DispatchId.x;
+	if (C >= PrintNumCandidates) return;
+	// Within PrintMaxSide of the frame's origin, and no more than that a side: the loops over its cells are bounded whatever was asked (a
+	// box with a NaN or an infinity in it: none, its window a cell round the origin).
+	const float4 Box = all(isfinite(PrintBoxes[C])) ? PrintBoxes[C] : float4(0.0, 0.0, 0.0, 0.0);
+	const float2 Min = clamp(Box.xy, -PrintMaxSide, PrintMaxSide);
+	const float2 Max = clamp(Box.zw, Min, Min + PrintMaxSide);
+	// The cells it reads (as LotsFieldTerms walks them, world cells), so that another window is another fingerprint, set cells or none.
+	const int2 First = LotsOriginFieldCell + int2(floor((Min - LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	const int2 Last = LotsOriginFieldCell + int2(floor((Max + LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	uint2 Print = LotsFieldTerms(Min, Max) + LotsMix4(LotsStart(LOTS_SALT_SEED + 2u), asuint(int4(First, Last)));
+	// Never 0: a fingerprint of 0 reads as none written.
+	if (all(Print == 0u)) Print.x = 1u;
+	PrintFingerprints[C * 2u] = Print.x;
+	PrintFingerprints[C * 2u + 1u] = Print.y;
+}

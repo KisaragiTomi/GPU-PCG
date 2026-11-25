@@ -16,7 +16,8 @@ class UCSCityFacadeKit;
 class UCSGpuInstancedMeshComponent;
 namespace CSCity
 {
-class FFacadeGpu;
+class FFacadePage;
+class FGpuDirtyTable;
 }
 
 /** The outline of an ACSCityBuildingActor: a closed loop; only its points' x and y count. */
@@ -97,8 +98,9 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "City Building|Garage")
 	FString GarageStatus;
 
-	/** The kit's modules, a component per slot (null where the kit has none), made when it builds. */
-	UPROPERTY(VisibleAnywhere, Transient, Category = "City Building")
+	/** The kit's modules, a component per slot (null where the kit has none), made when it builds. Kept out of undo and copies
+	 *  (CityEditGpu C7): a copy or a load writes its own. */
+	UPROPERTY(VisibleAnywhere, Transient, DuplicateTransient, NonTransactional, TextExportTransient, Category = "City Building")
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Facade;
 
 	/** Why it is not built, when it is not: over a path or across a terrace's side, which no building on the ground stands on
@@ -118,11 +120,15 @@ public:
 	// its plot may have moved.
 	void Rebuild();
 	// Only writes them (or, over a path or across a terrace's side, lets them go): what the field, the paths or the terraces ask of
-	// it may have changed.
-	void WriteModules();
-	// The field, a path or a terrace changed over a world box (ACSCityFieldActor::GroundChanged): written again only where the box
-	// reaches it and what it was written from there changed.
+	// it may have changed. bScanned: asked by a GPU scan of the field (CSCityBuildingPrint.h), which has stored what it reads; else the
+	// write has a scan store it.
+	void WriteModules(bool bScanned = false);
+	// The field, a path or a terrace changed over a world box (ACSCityFieldActor::GroundChanged): where the box reaches it, written again
+	// there and then if where it stands changed (a path or a terrace's side under it), else once the GPU finds the field's cells it reads
+	// changed (CSCityBuildingPrint.h).
 	void FieldChanged(const FBox2D& Box);
+	// Tests: how many times its modules were written since it was made.
+	int32 WritesForTest() const { return Writes; }
 
 	UFUNCTION()
 	TArray<FString> GetRoadPrefabOptions() const;
@@ -136,11 +142,15 @@ public:
 #endif
 
 private:
-	TSharedPtr<CSCity::FFacadeGpu> FacadeGpu;
-	// What the last write was made from of the ground's rules and the field (GroundKey).
-	uint64 WrittenGroundKey = 0;
+	// Its facade output (CSCityFacade.h, CityEditGpu C7): one key, whose components it keeps in Facade.
+	TSharedPtr<CSCity::FFacadePage> FacadePage;
+	// The fingerprint of the field's cells its last write read, on the GPU (CSCityBuildingPrint.h); where it stood then among the paths and
+	// the terraces (CSCity::ELotSite; 0xFF: never written); its writes.
+	TSharedPtr<CSCity::FGpuDirtyTable> PrintTable;
+	uint8 WrittenSite = 0xFF;
+	int32 Writes = 0;
 
 	void NotifyNetwork() const;
-	// Where it stands among the paths and terraces, and the field's facade layers round it, hashed (0 for nothing there).
-	uint64 GroundKey(bool& bOutBuildable) const;
+	// A GPU scan of the field's cells it reads: bRecord, only to store their fingerprint (after a write); else written again if they changed.
+	void StartPrintScan(bool bRecord);
 };

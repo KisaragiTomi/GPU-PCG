@@ -106,4 +106,9 @@ struct FGpuGeometryResult
 
 // Game thread: runs the passes and blocks until the four tables are read back.
 bool RunGeometryBlocking(const FGpuGeometryInput& Input, FGpuGeometryResult& OutResult, FString& OutError);
+
+// The terrain's height map Map (0 the playable one, 1 the world's) as the passes here read it: two R16 samples a uint, kept on the GPU by the
+// terrain's serial; an upload is not copied, so Terrain stays alive until the graph has run. Without terrain, one zero. The city's plot layout
+// reads it too (CSCityLotsLayoutGpu.cpp). Render thread.
+FRDGBufferSRVRef GpuTerrainMap(FRDGBuilder& GraphBuilder, const FSavedTerrain* Terrain, int32 Map);
 }

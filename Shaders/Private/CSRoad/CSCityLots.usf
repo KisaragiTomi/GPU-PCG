@@ -13,8 +13,10 @@
 #define LOTS_PASS 0
 #endif
 
-// The hashing and the field's cells, shared with the air blocks' passes (CSCityAirLots.usf).
+// The hashing and the field's cells, shared with the air blocks' passes (CSCityAirLots.usf); the building maps' storeys, which the derive writes
+// into the plots (CityEditGpu wave 8 L8).
 #define LOTS_FIELD_READS (LOTS_PASS == 5)
+#define LOTS_BUILDING_READS (LOTS_PASS == 4)
 #include "CSCityLotsCommon.ush"
 
 // As CSCityLotsGpu.h / .cpp.
@@ -38,20 +40,48 @@
 #define LOTS_PIECE_CUT 4u
 #define LOTS_PIECE_BACK 8u
 #define LOTS_PIECE_OVERFLOW 16u
+// An obstacle's kind (CityEditGpu wave 8 L8, CSCityLotsGpu.h): a road; a reserved plot of a street (in the base); one of a building placed by
+// hand (never in the base, never faced). A reserved row's kind is its head's y (CSCity::ELotsReserved).
+#define LOTS_KIND_ROAD 0u
+#define LOTS_KIND_STREET 1u
+#define LOTS_KIND_BUILDING 2u
+#define LOTS_RESERVED_BUILDING 1u
+// How far a reserved plot's side may come past a piece's edge before it counts (cm): the base's plots keep half a Gap from the streets'
+// plots, which the rows are grown by, so a street's plot as the base had it lies on their backs to within a float's rounding.
+#define LOTS_RESERVED_SLACK 0.5
 // As CSCity::TerraceCellCm; CSCityTerraceGpu.h's page entry and size.
 #define LOTS_TERRACE_CELL 50.0
 #define LOTS_TERRACE_PAGE_UNIFORM 0x80000000u
 #define LOTS_TERRACE_PAGE_SIZE 16384u
 #define LOTS_TERRACE_NONE (-32768)
+// What is looked at at most (the GPU rules of 2026-11-24): a stretch is binned in LOTS_GRID_SIDE cells each way at most, every bucket of its
+// rows (none is lost: the derive tells a stretch's own cells by its whole box); a plot's strip looks at LOTS_MAX_STRIP_CELLS cells each way,
+// a bucket's first LOTS_MAX_BUCKET items the grid holds, LOTS_MAX_RESERVED reserved plots (past any of them: too many to tell, as past
+// LOTS_MAX_OBSTACLES, counted with them); LOTS_MAX_PATHS paths (FLotsGpu::SetPaths keeps to them); LOTS_MAX_RADIUS tiles round a tile and a
+// tile's first LOTS_MAX_TILE_ROWS rows a fingerprint sums (past them: a term of the cut).
+#define LOTS_MAX_STRIP_CELLS 16
+#define LOTS_MAX_BUCKET 8192u
+#define LOTS_MAX_RESERVED 65536u
+#define LOTS_MAX_PATHS 4096u
+#define LOTS_MAX_RADIUS 16
+#define LOTS_MAX_TILE_ROWS 65536u
+// Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
+#define LOTS_WRAP 128u
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Shared: the grid.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// A grid cell's bucket: 512 x 512 of them, repeating every 512 cells (16.4 km), so that no stretch's cells (four at most each way) share one.
+// A grid cell's bucket: 512 x 512 of them, repeating every 512 cells (16.4 km).
 uint LotsBucket(int2 Cell)
 {
 	return uint(Cell.x & (LOTS_GRID_SIDE - 1)) + uint(Cell.y & (LOTS_GRID_SIDE - 1)) * uint(LOTS_GRID_SIDE);
+}
+
+// A thread's place in a 1D dispatch of 64-thread groups wrapped past 65535 groups (GetGroupCountWrapped): past the last item when it wraps.
+uint LotsThreadOf(uint3 GroupId, uint GroupIndex)
+{
+	return (GroupId.x + (GroupId.z * LOTS_WRAP + GroupId.y) * LOTS_WRAP) * 64u + GroupIndex;
 }
 
 #if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4
@@ -61,7 +91,14 @@ float LotsInvCell;                             // 1 / the grid's cell (cm)
 
 int2 LotsCellOf(float2 P)
 {
-	return int2(floor(P * LotsInvCell));
+	return int2(clamp(floor(P * LotsInvCell), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+}
+
+// The cells a stretch is binned in: its box's, LOTS_GRID_SIDE at most each way (each of its rows' buckets once).
+void LotsBinnedCells(float2 Min, float2 Max, out int2 First, out int2 Last)
+{
+	First = LotsCellOf(Min);
+	Last = min(LotsCellOf(Max), First + int2(LOTS_GRID_SIDE - 1, LOTS_GRID_SIDE - 1));
 }
 
 // A slot's corners and the box round them; false for a slot with no stretch.
@@ -91,9 +128,9 @@ RWStructuredBuffer<uint4> LotsSegmentsRW;
 uint LotsNumWrites;
 
 [numthreads(64, 1, 1)]
-void LotsSegmentWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void LotsSegmentWriteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint W = DispatchThreadId.x;
+	const uint W = LotsThreadOf(GroupId, GroupIndex);
 	if (W >= LotsNumWrites) return;
 	const uint Slot = LotsSegmentWrites[W * 4u].x;
 	for (uint R = 0u; R < LOTS_SEGMENT_STRIDE; R++) LotsSegmentsRW[Slot * LOTS_SEGMENT_STRIDE + R] = LotsSegmentWrites[W * 4u + 1u + R];
@@ -110,15 +147,15 @@ uint LotsNumSlots;
 RWStructuredBuffer<uint> LotsGridCounts;
 
 [numthreads(64, 1, 1)]
-void LotsGridCountCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void LotsGridCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Slot = DispatchThreadId.x;
+	const uint Slot = LotsThreadOf(GroupId, GroupIndex);
 	if (Slot >= LotsNumSlots) return;
 	float2 P0, P1, P2, P3, Min, Max;
 	uint4 Head;
 	if (!LotsSegmentAt(Slot, P0, P1, P2, P3, Min, Max, Head)) return;
-	const int2 First = LotsCellOf(Min);
-	const int2 Last = LotsCellOf(Max);
+	int2 First, Last;
+	LotsBinnedCells(Min, Max, First, Last);
 	for (int Y = First.y; Y <= Last.y; Y++)
 	{
 		for (int X = First.x; X <= Last.x; X++) InterlockedAdd(LotsGridCounts[LotsBucket(int2(X, Y))], 1u);
@@ -170,15 +207,15 @@ RWStructuredBuffer<uint> LotsGridItemsRW;
 uint LotsGridCapacity;
 
 [numthreads(64, 1, 1)]
-void LotsGridFillCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void LotsGridFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Slot = DispatchThreadId.x;
+	const uint Slot = LotsThreadOf(GroupId, GroupIndex);
 	if (Slot >= LotsNumSlots) return;
 	float2 P0, P1, P2, P3, Min, Max;
 	uint4 Head;
 	if (!LotsSegmentAt(Slot, P0, P1, P2, P3, Min, Max, Head)) return;
-	const int2 First = LotsCellOf(Min);
-	const int2 Last = LotsCellOf(Max);
+	int2 First, Last;
+	LotsBinnedCells(Min, Max, First, Last);
 	for (int Y = First.y; Y <= Last.y; Y++)
 	{
 		for (int X = First.x; X <= Last.x; X++)
@@ -199,16 +236,19 @@ void LotsGridFillCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // ---------------------------------------------------------------------------------------------------------------------
 #if LOTS_PASS == 4
 
-StructuredBuffer<uint4> LotsBase;              // LOTS_BASE_STRIDE a plot (CSCityLotsGpu.cpp's PackBase)
+StructuredBuffer<uint4> LotsBase;              // LOTS_BASE_STRIDE a row (CSCityLotsLayout.usf's LayoutBaseRows; B4.w bit 0: it has a plot)
 RWStructuredBuffer<uint4> LotsAux;             // LOTS_AUX_STRIDE a plot: lo0 x 16, hi0 x 16, (fingerprint, overflowed, 0)
 RWStructuredBuffer<uint4> LotsDerived;         // LOTS_PIECE_STRIDE x LOTS_PIECES a plot: the current set
 RWStructuredBuffer<uint4> LotsOut;             // the same a candidate: what is read back
 StructuredBuffer<uint> LotsCandidates;         // a base plot a candidate
 uint LotsNumCandidates;
+StructuredBuffer<uint> LotsCountIn;            // with LotsCountAt above 0, how many candidates there are at most: LotsCountIn[LotsCountAt - 1] (a list made on the GPU)
+uint LotsCountAt;
 uint LotsGroupsX;
-uint LotsBaseMode;
+uint LotsBaseMode;                             // 1: the base pass (its columns kept) as well; 2: that alone (no pieces, nothing read back)
 StructuredBuffer<uint> LotsGridOffsets;
 StructuredBuffer<uint> LotsGridItems;
+uint LotsGridCapacity;                         // the items the grid holds (past them the fill wrote none)
 StructuredBuffer<uint4> LotsReserved;          // LOTS_RESERVED_STRIDE a plot: (corners, 0, 0, 0), then eight corners
 uint LotsNumReserved;
 StructuredBuffer<uint4> LotsPaths;             // LOTS_PATH_STRIDE a piece: (A, B), (half width, 0, 0, 0)
@@ -223,12 +263,18 @@ float4 LotsTileFrame;                          // the tile frame at the origin, 
 float4 LotsTileFrame2;                         // along y, 1 / the tile's side
 float4 LotsSizes;                              // least width, least depth, Gap, reach in front
 float4 LotsSizes2;                             // slant width, plinth (1), path clearance, how far in from a corner the terraces are read
+float LotsStoreyHeight;                        // the kit's storey (cm): a plot's height where the building maps give it storeys
 
 groupshared float2 GsV[LOTS_MAX_OBSTACLES * LOTS_MAX_VERTS];
 groupshared uint GsN[LOTS_MAX_OBSTACLES];
 groupshared float GsE[LOTS_MAX_OBSTACLES];
+groupshared uint GsK[LOTS_MAX_OBSTACLES];
 groupshared uint GsCount;
+// What its strip looks at was cut (its cells, a bucket, the reserved plots): too many to tell.
+groupshared uint GsCut;
 groupshared uint GsPrint[2];
+// A building placed by hand over the strip (it is in no base: the plot cannot be the base's as it is).
+groupshared uint GsHand;
 groupshared float GsLo[LOTS_COLUMNS];
 groupshared float GsELo[LOTS_COLUMNS];
 groupshared float GsHi[LOTS_COLUMNS];
@@ -243,6 +289,8 @@ groupshared uint GsFrontOpen[LOTS_COLUMNS];
 groupshared float GsBackF[LOTS_COLUMNS];
 groupshared float GsBackLim[LOTS_COLUMNS];
 groupshared uint GsBackOpen[LOTS_COLUMNS];
+// Thread 0's count of each storey painted under a piece (LotsPieceStoreys).
+groupshared uint GsStoreys[256];
 
 // An obstacle's corners in the plot's frame (s across, t back from its base front), and whether any of it lies over the plot's strip (s within
 // HalfW, t from Reach in front to Back): what is not can bear on none of its columns, and is neither listed nor summed.
@@ -261,14 +309,15 @@ bool LotsInFrame(float2 P[8], uint Count, float2 O, float2 X, float2 N, float Ha
 	return Max.x >= -HalfW && Min.x <= HalfW && Max.y >= -Reach && Min.y <= Back;
 }
 
-// An obstacle (in the plot's frame) into its list.
-void LotsAppend(float2 F[8], uint Count, float Extra)
+// An obstacle (in the plot's frame) into its list, with its kind (LOTS_KIND_*).
+void LotsAppend(float2 F[8], uint Count, float Extra, uint Kind)
 {
 	uint Index;
 	InterlockedAdd(GsCount, 1u, Index);
 	if (Index >= LOTS_MAX_OBSTACLES) return;
 	GsN[Index] = Count;
 	GsE[Index] = Extra;
+	GsK[Index] = Kind;
 	for (uint I = 0u; I < Count; I++) GsV[Index * LOTS_MAX_VERTS + I] = F[I];
 }
 
@@ -305,7 +354,8 @@ float2 LotsShadow(uint O, float Sa, float Sb)
 	return float2(Low, High);
 }
 
-// Where the chain of obstacles over Start ends (each one beginning at or before where the last ends), and the extra of the last.
+// Where the chain of roads over Start ends (each one beginning at or before where the last ends), and the extra of the last. Reserved plots
+// are no part of it: a plot's front only ever faces a road (they cut it afterwards, LotsReservedLimit).
 float LotsChain(float Start, float Sa, float Sb, uint Count, inout float Extra, out bool bOver)
 {
 	bOver = false;
@@ -315,6 +365,7 @@ float LotsChain(float Start, float Sa, float Sb, uint Count, inout float Extra, 
 		float NextExtra = Extra;
 		[loop] for (uint O = 0u; O < Count; O++)
 		{
+			if (GsK[O] != LOTS_KIND_ROAD) continue;
 			const float2 S = LotsShadow(O, Sa, Sb);
 			if (S.x <= Start && S.y > Start && (S.y > Next || (S.y == Next && GsE[O] > NextExtra)))
 			{
@@ -330,20 +381,21 @@ float LotsChain(float Start, float Sa, float Sb, uint Count, inout float Extra, 
 	return Start;
 }
 
-// Where the first obstacle at or after From begins (LOTS_NONE: none).
+// Where the first road at or after From begins (LOTS_NONE: none).
 float LotsNextStart(float From, float Sa, float Sb, uint Count)
 {
 	float Hi = LOTS_NONE;
 	[loop] for (uint O = 0u; O < Count; O++)
 	{
+		if (GsK[O] != LOTS_KIND_ROAD) continue;
 		const float2 S = LotsShadow(O, Sa, Sb);
 		if (S.x >= From && S.x < Hi) Hi = S.x;
 	}
 	return Hi;
 }
 
-// Column K: lo (where the obstacle in front ends; -LOTS_NONE none within Reach), hi (where the next behind begins), and behind that one
-// (lo2, hi2: LOTS_NONE where nothing is cut), each obstacle's extra (half the road's setback).
+// Column K, of the roads alone: lo (where the road in front ends; -LOTS_NONE none within Reach), hi (where the next behind begins), and behind
+// that one (lo2, hi2: LOTS_NONE where nothing is cut), each road's extra (half its setback).
 void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 {
 	const float Sa = -0.5 * W + W * float(K) / float(LOTS_COLUMNS);
@@ -358,6 +410,7 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 		Lo = -LOTS_NONE;
 		[loop] for (uint O = 0u; O < Count; O++)
 		{
+			if (GsK[O] != LOTS_KIND_ROAD) continue;
 			const float2 S = LotsShadow(O, Sa, Sb);
 			if (S.y <= 0.0 && S.y >= -Reach && (S.y > Lo || (S.y == Lo && GsE[O] > ELo)))
 			{
@@ -388,6 +441,27 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 float LotsEdge(uint J, float W)
 {
 	return -0.5 * W + W * float(J) / float(LOTS_COLUMNS);
+}
+
+// The reserved plots over column K of a piece whose front lies at Front (t back from the base's front) and whose back is at most Back: where
+// the first one behind the front begins (LOTS_NONE: none), and whether one covers the front itself (the column is then closed). A reserved plot
+// only cuts: no piece faces one (CityEditGpu wave 8 L8). Within LOTS_RESERVED_SLACK it does not count.
+float LotsReservedLimit(uint K, float W, float Front, float Back, out bool bCovered)
+{
+	bCovered = false;
+	float Limit = LOTS_NONE;
+	const float Sa = LotsEdge(K, W);
+	const float Sb = LotsEdge(K + 1u, W);
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint O = 0u; O < Count; O++)
+	{
+		if (GsK[O] == LOTS_KIND_ROAD) continue;
+		const float2 S = LotsShadow(O, Sa, Sb);
+		if (S.y <= Front + LOTS_RESERVED_SLACK || S.x >= Back - LOTS_RESERVED_SLACK) continue;
+		if (S.x <= Front + LOTS_RESERVED_SLACK) bCovered = true;
+		else Limit = min(Limit, S.x);
+	}
+	return Limit;
 }
 
 struct FLotsFit
@@ -504,7 +578,7 @@ int LotsTerraceLevel(int2 Cell)
 
 int LotsTerraceAt(float2 P)
 {
-	return LotsTerraceLevel(LotsOriginTerraceCell + int2(floor(P / LOTS_TERRACE_CELL)));
+	return LotsTerraceLevel(LotsOriginTerraceCell + LotsCellCoords(P, LOTS_TERRACE_CELL));
 }
 
 float LotsCross(float2 A, float2 B)
@@ -555,7 +629,8 @@ uint LotsSite(float2 Centre, float2 N, float Width, float Depth, out float OutTo
 	P[3] = Centre - HX + HY;
 	const float2 Min = min(min(P[0], P[1]), min(P[2], P[3]));
 	const float2 Max = max(max(P[0], P[1]), max(P[2], P[3]));
-	[loop] for (uint I = 0u; I < LotsNumPaths; I++)
+	const uint NumPaths = min(LotsNumPaths, LOTS_MAX_PATHS);
+	[loop] for (uint I = 0u; I < NumPaths; I++)
 	{
 		const uint4 R0 = LotsPaths[I * LOTS_PATH_STRIDE];
 		const float2 A = asfloat(R0.xy);
@@ -583,10 +658,47 @@ uint LotsSite(float2 Centre, float2 N, float Width, float Depth, out float OutTo
 	return 2u;
 }
 
+// The storeys the building maps give a piece (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h): of the 4 m cells whose middles lie in its Width
+// by Depth rectangle (Centre, its front N), the count painted there most often, the smaller of two as often (the user's choice, 2026-11-23); 0
+// where none is painted (the plot then keeps the height drawn for it). The rule is this function's alone. Thread 0's (GsStoreys is its).
+uint LotsPieceStoreys(float2 Centre, float2 N, float Width, float Depth)
+{
+	if (LotsBuildingOn == 0u || Width <= 0.0 || Depth <= 0.0) return 0u;
+	const float2 X = float2(N.y, -N.x);
+	const float2 Half = abs(X) * (0.5 * Width) + abs(N) * (0.5 * Depth);
+	const int2 First = LotsBuildingCellOf(Centre - Half);
+	const int2 Last = min(LotsBuildingCellOf(Centre + Half), First + int2(31, 31));
+	for (uint B = 0u; B < 256u; B++) GsStoreys[B] = 0u;
+	uint Painted = 0u;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int Cx = First.x; Cx <= Last.x; Cx++)
+		{
+			const float2 Middle = (float2(int2(Cx, Y) - LotsBuildingOriginCell) + 0.5) * LOTS_BUILDING_CELL;
+			const float2 D = Middle - Centre;
+			if (abs(dot(D, X)) > 0.5 * Width || abs(dot(D, N)) > 0.5 * Depth) continue;
+			const uint Storeys = LotsBuildingByte(LotsBuildingWord(int2(Cx, Y)), LOTS_MAP_STOREYS);
+			if (Storeys == 0u) continue;
+			GsStoreys[Storeys]++;
+			Painted++;
+		}
+	}
+	if (Painted == 0u) return 0u;
+	uint Best = 0u;
+	uint Most = 0u;
+	for (uint V = 1u; V < 256u; V++)
+	{
+		if (GsStoreys[V] <= Most) continue;
+		Most = GsStoreys[V];
+		Best = V;
+	}
+	return Best;
+}
+
 int2 LotsTileOf(float2 P)
 {
 	const float2 Local = LotsTileFrame.xy + LotsTileFrame.zw * P.x + LotsTileFrame2.xy * P.y;
-	return int2(floor(Local.x * LotsTileFrame2.z), floor(-Local.y * LotsTileFrame2.z));
+	return int2(clamp(floor(float2(Local.x, -Local.y) * LotsTileFrame2.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
 }
 
 // A piece's rows into the current set (Lot's slot Piece) and the read-back list (the candidate's). Corners counter-clockwise; none: empty.
@@ -630,7 +742,7 @@ void LotsWriteNone(uint L, uint C, uint Piece)
 void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 {
 	const uint C = GroupId.y * LotsGroupsX + GroupId.x;
-	if (C >= LotsNumCandidates) return;
+	if (C >= LotsNumCandidates || (LotsCountAt != 0u && C >= LotsCountIn[LotsCountAt - 1u])) return;
 	const uint L = LotsCandidates[C];
 	const uint BaseRow = L * LOTS_BASE_STRIDE;
 	const uint4 B0 = LotsBase[BaseRow];
@@ -644,11 +756,19 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float Grow = asfloat(B1.w);
 	const float Reach = LotsSizes.w;
 	const bool bBaseMode = LotsBaseMode != 0u;
+	// A row with no plot (a row is a candidate's address, CSCityLotsLayoutGpu.h): no pieces.
+	if ((LotsBase[BaseRow + 4u].w & 1u) == 0u)
+	{
+		if (Thread == 0u && LotsBaseMode != 2u) for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+		return;
+	}
 	if (Thread == 0u)
 	{
 		GsCount = 0u;
+		GsCut = 0u;
 		GsPrint[0] = 0u;
 		GsPrint[1] = 0u;
+		GsHand = 0u;
 	}
 	GroupMemoryBarrierWithGroupSync();
 
@@ -663,17 +783,23 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float2 BoxMax = max(max(Q0, Q1), max(Q2, Q3));
 
 	// The obstacles whose boxes meet it: summed into its fingerprint (each once, at the first of its cells the box's cells share) and listed.
+	// Its box's cells, LOTS_MAX_STRIP_CELLS at most each way, and of each bucket the first LOTS_MAX_BUCKET items the grid holds: past either
+	// (as past LOTS_MAX_RESERVED reserved plots), too many to tell.
 	uint2 Print = uint2(0u, 0u);
 	const int2 CellMin = LotsCellOf(BoxMin);
-	const int2 CellMax = LotsCellOf(BoxMax);
-	const uint Across = uint(CellMax.x - CellMin.x + 1);
-	const uint Cells = Across * uint(CellMax.y - CellMin.y + 1);
+	const int2 CellEnd = LotsCellOf(BoxMax);
+	const int2 CellMax = min(CellEnd, CellMin + int2(LOTS_MAX_STRIP_CELLS - 1, LOTS_MAX_STRIP_CELLS - 1));
+	bool bCut = any(CellEnd > CellMax) || LotsNumReserved > LOTS_MAX_RESERVED;
+	const uint Across = uint(max(CellMax.x - CellMin.x + 1, 0));
+	const uint Cells = Across * uint(max(CellMax.y - CellMin.y + 1, 0));
 	[loop] for (uint I = Thread; I < Cells; I += 64u)
 	{
 		const int2 Cell = CellMin + int2(int(I % Across), int(I / Across));
 		const uint Bucket = LotsBucket(Cell);
 		const uint First = LotsGridOffsets[Bucket];
-		const uint Last = LotsGridOffsets[Bucket + 1u];
+		const uint End = LotsGridOffsets[Bucket + 1u];
+		const uint Last = min(min(End, First + LOTS_MAX_BUCKET), LotsGridCapacity);
+		if (Last < End) bCut = true;
 		[loop] for (uint J = First; J < Last; J++)
 		{
 			const uint Slot = LotsGridItems[J];
@@ -694,17 +820,22 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			float2 F[8];
 			if (!LotsInFrame(P, 4u, O, X, N, HalfW, Reach, Back, F)) continue;
 			Print += LotsMix(LotsMix4(LotsMix4(LotsStart(LOTS_SALT_ROAD), uint4(asuint(P[0]), asuint(P[1]))), uint4(asuint(P[2]), asuint(P[3]))), Head.x);
-			LotsAppend(F, 4u, asfloat(Head.x));
+			LotsAppend(F, 4u, asfloat(Head.x), LOTS_KIND_ROAD);
 		}
 	}
-	[loop] for (uint R = Thread; R < LotsNumReserved; R += 64u)
+	// The reserved plots: a street's go into the fingerprint, as the base had them; a building's placed by hand into no base pass (the base
+	// never changes with them), and over the strip it keeps the plot from being the base's as it is.
+	const uint NumReserved = min(LotsNumReserved, LOTS_MAX_RESERVED);
+	[loop] for (uint R = Thread; R < NumReserved; R += 64u)
 	{
 		const uint4 Head = LotsReserved[R * LOTS_RESERVED_STRIDE];
+		const bool bHand = Head.y == LOTS_RESERVED_BUILDING;
+		if (bHand && bBaseMode) continue;
 		const uint Count = min(Head.x, LOTS_MAX_VERTS);
 		float2 P[8];
 		float2 RMin = float2(LOTS_NONE, LOTS_NONE);
 		float2 RMax = float2(-LOTS_NONE, -LOTS_NONE);
-		uint2 H = LotsMix(LotsStart(LOTS_SALT_RESERVED), Count);
+		uint2 H = LotsMix(LotsMix(LotsStart(LOTS_SALT_RESERVED), Count), Head.y);
 		for (uint V = 0u; V < LOTS_MAX_VERTS; V += 2u)
 		{
 			const uint4 Row = LotsReserved[R * LOTS_RESERVED_STRIDE + 1u + V / 2u];
@@ -720,23 +851,25 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		if (Count < 3u || any(RMax < BoxMin) || any(RMin > BoxMax)) continue;
 		float2 F[8];
 		if (!LotsInFrame(P, Count, O, X, N, HalfW, Reach, Back, F)) continue;
-		Print += H;
-		LotsAppend(F, Count, 0.0);
+		if (bHand) GsHand = 1u;
+		else Print += H;
+		LotsAppend(F, Count, 0.0, bHand ? LOTS_KIND_BUILDING : LOTS_KIND_STREET);
 	}
 	InterlockedAdd(GsPrint[0], Print.x);
 	InterlockedAdd(GsPrint[1], Print.y);
+	if (bCut) InterlockedOr(GsCut, 1u);
 	GroupMemoryBarrierWithGroupSync();
 	uint2 Printed = uint2(GsPrint[0], GsPrint[1]);
 	if (all(Printed == 0u)) Printed.x = 1u;
-	const bool bOverflow = GsCount > LOTS_MAX_OBSTACLES;
+	const bool bOverflow = GsCount > LOTS_MAX_OBSTACLES || GsCut != 0u;
 	const uint AuxRow = L * LOTS_AUX_STRIDE;
 	// The base pass keeps the columns of every plot it can; a later pass works them out again only where the obstacles round it are not the
-	// base's, and keeps the base's plot where they are too many to tell.
+	// base's (or a building placed by hand stands over it), and keeps the base's plot where they are too many to tell.
 	bool bVerbatim = true;
 	if (!bBaseMode)
 	{
 		const uint4 Kept = LotsAux[AuxRow + 8u];
-		bVerbatim = (Kept.x == Printed.x && Kept.y == Printed.y) || bOverflow || Kept.z != 0u;
+		bVerbatim = (Kept.x == Printed.x && Kept.y == Printed.y && GsHand == 0u) || bOverflow || Kept.z != 0u;
 	}
 	const bool bColumns = bBaseMode ? !bOverflow : !bVerbatim;
 	if (bColumns && Thread < LOTS_COLUMNS) LotsColumn(Thread, W, BackA, BackB, Reach);
@@ -770,6 +903,8 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		LotsAux[AuxRow + 8u] = uint4(Printed, bOverflow ? 1u : 0u, 0u);
 	}
+	// A new base's pass alone (CSCityLotsLayoutGpu.h): its pieces come with the derive after it.
+	if (LotsBaseMode == 2u) return;
 
 	// What changed of its columns (a later pass): the front each asks for, where each is cut, which have room.
 	bool bSame = bVerbatim;
@@ -786,25 +921,34 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			const float Hi0 = asfloat(HiRow[K & 3u]);
 			const float Lo = GsLo[K];
 			const float Hi = GsHi[K];
-			// The front: as far from its obstacle as the base was from its own; none in the base: the road's whole setback; none now: nothing.
+			// The front: as far from its road as the base was from its own; none in the base: the road's whole setback; none now: nothing.
 			float Front = -LOTS_NONE;
 			if (Lo > -0.5 * LOTS_NONE) Front = Lo0 > -0.5 * LOTS_NONE ? Lo - Lo0 : Lo + GsELo[K];
 			const bool bCut = Hi < Hi0 - 0.5 && Hi < GsColBack[K];
-			GsFrontF[K] = Front;
-			GsFrontLim[K] = bCut ? Hi : LOTS_NONE;
 			const float Sa = LotsEdge(K, W);
 			const float Sb = LotsEdge(K + 1u, W);
-			const float Room = min(min(BackA + BackB * Sa, BackA + BackB * Sb), GsFrontLim[K]) - max(Front < -0.5 * LOTS_NONE ? 0.0 : Front, -Grow);
-			GsFrontOpen[K] = Room >= LotsSizes.y ? 1u : 0u;
+			const float Shallow = min(BackA + BackB * Sa, BackA + BackB * Sb);
+			// A reserved plot over the front closes the column; one behind it cuts it there (CityEditGpu wave 8 L8: no piece faces one).
+			const float FrontAt = max(Front < -0.5 * LOTS_NONE ? 0.0 : Front, -Grow);
+			bool bCovered = false;
+			const float Reserved = LotsReservedLimit(K, W, FrontAt, GsColBack[K], bCovered);
+			GsFrontF[K] = Front;
+			GsFrontLim[K] = min(bCut ? Hi : LOTS_NONE, Reserved);
+			const float Room = min(Shallow, GsFrontLim[K]) - FrontAt;
+			GsFrontOpen[K] = !bCovered && Room >= LotsSizes.y ? 1u : 0u;
 			bAllOpen = bAllOpen && GsFrontOpen[K] != 0u;
-			bAnyCut = bAnyCut || bCut;
+			bAnyCut = bAnyCut || bCut || Reserved < LOTS_NONE;
 			FrontAll = max(FrontAll, Front);
-			// Behind the obstacle that cut it: facing it, its front at that road's kerb and setback.
+			// Behind a road that cut it: facing it, its front at that road's kerb and setback (cut by a reserved plot alone, what is behind
+			// faces no road and goes).
 			const bool bBehind = bCut && GsLo2[K] < GsColBack[K];
 			GsBackF[K] = bBehind ? GsLo2[K] + GsELo2[K] : LOTS_NONE;
-			GsBackLim[K] = bBehind && GsHi2[K] < LOTS_NONE ? GsHi2[K] : LOTS_NONE;
-			const float BackRoom = min(min(BackA + BackB * Sa, BackA + BackB * Sb), GsBackLim[K]) - GsBackF[K];
-			GsBackOpen[K] = bBehind && BackRoom >= LotsSizes.y ? 1u : 0u;
+			float BackLim = bBehind && GsHi2[K] < LOTS_NONE ? GsHi2[K] : LOTS_NONE;
+			bool bBackCovered = false;
+			if (bBehind) BackLim = min(BackLim, LotsReservedLimit(K, W, GsBackF[K], GsColBack[K], bBackCovered));
+			GsBackLim[K] = BackLim;
+			const float BackRoom = min(Shallow, BackLim) - GsBackF[K];
+			GsBackOpen[K] = bBehind && !bBackCovered && BackRoom >= LotsSizes.y ? 1u : 0u;
 		}
 		if (FrontAll < -0.5 * LOTS_NONE) FrontAll = 0.0;
 		bSame = bAllOpen && !bAnyCut && max(FrontAll, -Grow) == 0.0;
@@ -819,6 +963,8 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		float Top = 0.0;
 		const uint Site = LotsSite(BaseCentre, Front, Width, Depth, Top);
 		float4 Heights = float4(BaseZ, Height, FHS, FHE);
+		const uint Storeys = LotsPieceStoreys(BaseCentre, Front, Width, Depth);
+		if (Storeys > 0u) Heights.y = float(Storeys) * LotsStoreyHeight;
 		float2 Drops = float2(DropX, DropY);
 		float BaseDrop = Drop;
 		uint Flags = LOTS_PIECE_BASE | (bOverflow ? LOTS_PIECE_OVERFLOW : 0u);
@@ -924,6 +1070,8 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		const float2 C3 = O + X * S0 - N * Fit.F;
 		const float2 Moved = Centre - BaseCentre;
 		float4 Heights = float4(BaseZ, Height, lerp(FHS, FHE, (S0 + HalfW) / max(W, 1.0)), lerp(FHS, FHE, (S1 + HalfW) / max(W, 1.0)));
+		const uint Storeys = LotsPieceStoreys(Centre, N, Width, Depth);
+		if (Storeys > 0u) Heights.y = float(Storeys) * LotsStoreyHeight;
 		float PieceDrop = Drop + DropX * dot(Moved, X) + DropY * dot(Moved, N);
 		float2 Drops = float2(DropX, DropY);
 		float Room = FrontRoom;
@@ -963,7 +1111,8 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 
 StructuredBuffer<uint4> LotsPrintCandidates;   // G3's: key x, y (int), slot, flags
 StructuredBuffer<uint4> LotsDerivedIn;         // the current set
-StructuredBuffer<uint2> LotsTileIndex;         // a base tile of the index's rectangle: its first plot, how many
+StructuredBuffer<uint> LotsOrder;              // the rows with a plot, by base tile (CSCityLotsLayout.usf's LayoutOrderFillCS)
+StructuredBuffer<uint2> LotsTileIndex;         // a base tile of the index's rectangle: where its rows start in the order, how many
 int4 LotsIndexRect;                            // the rectangle's first tile and size
 int LotsRadius;
 uint LotsNumCandidates;
@@ -993,16 +1142,19 @@ void LotsTilePrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	uint2 Lots = uint2(0u, 0u);
 	uint2 Field = uint2(0u, 0u);
 	uint Pieces = 0u;
-	[loop] for (int DY = -LotsRadius; DY <= LotsRadius; DY++)
+	const int Radius = clamp(LotsRadius, 0, LOTS_MAX_RADIUS);
+	[loop] for (int DY = -Radius; DY <= Radius; DY++)
 	{
-		[loop] for (int DX = -LotsRadius; DX <= LotsRadius; DX++)
+		[loop] for (int DX = -Radius; DX <= Radius; DX++)
 		{
 			const int2 T = Key + int2(DX, DY) - LotsIndexRect.xy;
 			if (T.x < 0 || T.y < 0 || T.x >= LotsIndexRect.z || T.y >= LotsIndexRect.w) continue;
 			const uint2 Range = LotsTileIndex[uint(T.y * LotsIndexRect.z + T.x)];
-			[loop] for (uint I = Thread; I < Range.y * LOTS_PIECES; I += 64u)
+			const uint NumRows = min(Range.y, LOTS_MAX_TILE_ROWS);
+			if (Thread == 0u && NumRows < Range.y) Lots += LotsStart(LOTS_SALT_CUT);
+			[loop] for (uint I = Thread; I < NumRows * LOTS_PIECES; I += 64u)
 			{
-				const uint Row = ((Range.x + I / LOTS_PIECES) * LOTS_PIECES + I % LOTS_PIECES) * LOTS_PIECE_STRIDE;
+				const uint Row = (LotsOrder[Range.x + I / LOTS_PIECES] * LOTS_PIECES + I % LOTS_PIECES) * LOTS_PIECE_STRIDE;
 				const uint4 R6 = LotsDerivedIn[Row + 6u];
 				if (R6.z == 0u || asint(R6.x) != Key.x || asint(R6.y) != Key.y) continue;
 				uint2 H = LotsStart(LOTS_SALT_PIECE);

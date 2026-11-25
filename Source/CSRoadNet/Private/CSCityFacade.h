@@ -62,6 +62,56 @@
 // building or two then lands as a notification (UCSGpuInstancedMeshComponent::NotifyInstanceSourceChanged): on the Nanite path a GPU-Scene
 // write and no new proxy (a proxy is made again only when the capacity, which is its GPU-Scene slot count, changes); on the classic path
 // no new layout and no upload. Before, the box was the write's exact union, so nearly every rewrite gave each slot a new source.
+//
+// One write, every bank (CityEditGpu B6, 2026-11-23). A write with style kits used to be a write a bank: each bank rounded every building
+// to its kit, laid out every building's threads, uploaded the buildings, drew every building's massing and vote (twice: once to count,
+// once to write) and dispatched every building's bays, a bank's own and the others' alike, and the CPU worked out each bank's box from
+// Block.Height with its own rounding of the storeys. Now a write is one job (CSCityFacade.cpp, FFacadeJob):
+//  - The buildings go up once, each with its box's height rather than its storeys. The prepare pass (a thread a building) has its walls
+//    vote for a style, which is its bank, rounds its box to that kit's bays and storeys (half up, as FMath::RoundToInt32), draws its
+//    massing from that kit's odds, writes that kit's storey heights and parapet with it, and merges the box its modules may fill (the
+//    formula the CPU had) into its bank's with atomics. The bank scan (a thread a bank) lists each bank's buildings in the write's order
+//    with the thread each one's first bay is, and its dispatch.
+//  - Each bank counts its own bays only (indirect dispatches); each bank's counts and stats (its buildings, threads and box) come back in
+//    one readback. The modules graph takes the buildings, the massing and the lists the count graph left (nothing drawn or uploaded
+//    again), and runs each bank's bays as many as came back; every bank's attachment candidates are weighed in one go.
+//  - Every building's massing is in the one table whichever bank draws it, so the placeable surfaces' cover reads a building of another
+//    style by its own massing and storeys (it held its whole box, by the bank's storeys, when a bank had no massing of it), and attachments
+//    on either side of a style boundary keep out of each other (user ruling 11-23, after the 11-13 one: the overlapped part of buildings
+//    is no placeable surface). CSCityFacade.usf's FACADE_STYLES_APART 1 goes back to how it was.
+//  - A bank's components are given the box of its own buildings (it was every building's, with this bank's kit).
+// Tests: City.FacadeBanksOnce, City.FacadeGpuRounding, City.FacadeGpuBounds.
+//
+// Pages (CityEditGpu C7, 2026-11-23). Every owner's facade output is a page (FFacadePage): its keys' writes, its families (a component each)
+// and their rows. A city building's and a street's page has one key, as their facades had before (a family a bank's slot, its component at
+// bank x FacadeAllSlots + slot of their Facade arrays; the run is the whole buffer at A10's capacity steps; the counter what the write
+// appended). A road network's page holds R x R of its building tiles (CVar CSCity.BuildingPageTiles), a key a tile: a family is a (bank,
+// slot, mesh), so that tiles written with a kit's old and new meshes are drawn side by side while a kit changes; its rows are its tiles'
+// runs back to back, each tile's where its last write put it:
+//  - A write lays out its key's runs on the render thread when its counts are back (CSCityFacade_PlaceRun): in place when the length holds;
+//    else what comes after it is moved (a copy through a scratch buffer), or, outgrowing the buffer, everything goes into one of the next
+//    capacity step. Each run is hidden first (FacadeHideCS: [3].w < 0, which UCSGpuInstancedMeshComponent never draws), so that what a
+//    write leaves of it draws nothing, then written through the write's cursors; the counter is every run's rows. All in the modules graph,
+//    so the GPU never sees a tile half moved: the classic path draws the new rows from the frame the graph runs before, the Nanite path keeps
+//    the old GPU-Scene until the landing's notice. A module run is as long as the count (an attachment mesh's: its candidates at most).
+//  - A family's component is made the first time it lands with rows (the one NewObject left; a drag that only rewrites tiles makes none),
+//    kept while the page has rows of it, given new rows when they are another buffer and else told they changed (its rows' serial keeps
+//    a later landing's rows from being swapped back by an earlier one's), with the stable box (A10) of every tile's box of its bank.
+//  - A tile removed closes up on the GPU (FFacadeRemoval, no readback); the page's last one, and a city building's, go at once.
+//  - The tiles laid out anew (a tile size that changed, the content made again) retire every page as a whole (UCSTiledMeshSet::SetGrid): it
+//    stays drawn until the pages of the new layout over it have landed (ReleaseCovered). The page size is taken then, or while the network
+//    has no page. FCSCityRetiredTile and the network's own copy of that are gone.
+//  - A page's origin is the world position its middle had when the page was made, and it stays there: the components stand at it, unturned,
+//    and every tile's rows are relative to it. A network moved keeps its pages (a drag rebuilds it every frame: retiring them would leave a
+//    set of pages behind, and make every family's component anew, each frame); its tiles are written again anyway (the layout's signature
+//    holds the placement), about the same origins. What that costs is precision: rows are floats about an origin the network may have left,
+//    about 0.004 cm at the 400 m a page of 2 x 256 m tiles reaches, 0.06 cm with the network 10 km off where its pages were made.
+//  - What a page costs: an instance a row of each family (with the capacity's room), its families' components and their Nanite stand-ins;
+//    a landing rewrites the GPU-Scene of, and invalidates the virtual shadow maps of, every instance of the families it touched (the
+//    engine does both per primitive), which is why a network has pages and not one family a slot.
+// Every component is RF_Transient | RF_DuplicateTransient | RF_TextExportTransient (LandSlot), and the arrays owners keep them in are
+// NonTransactional and TextExportTransient: undo never brings an array back to name components gone since, and a copy and paste never
+// takes them along. Tests: City.FacadePageRuns, City.FacadePageRetire, City.FacadePageKitChange, City.FacadeActorComponents.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -326,33 +376,92 @@ FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bui
 TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0,
 	int32 StyleKits = 0);
 
-// The GPU side of one owner's facade (a building tile, a city building): each slot's instance buffers, which only the
-// render thread touches.
+// What came back of one bank of a write (CityEditGpu B6): its buildings, their bays (the threads it ran), the buildings left out of it (past
+// the most bays a bank runs, CSCityFacade.usf's FACADE_MAX_THREADS: none in any real write), the box its modules may fill (the write's frame;
+// none without buildings), the modules each slot got and the candidates each attachment mesh may get, and its tries.
+struct FFacadeBankResult
+{
+	int32 Buildings = 0;
+	int32 Threads = 0;
+	int32 LeftOut = 0;
+	FBox Bounds = FBox(ForceInit);
+	uint32 Counts[FacadeAllSlots] = {};
+	uint32 Tries = 0;
+};
+// Tests: Buildings put together as one write with a bank of each of Banks (the first the write's own kit), relative to the origin, its
+// counts waited for; each building's massing (Buildings' order) if asked. And how many prepare passes have run since the module loaded
+// (one a write, whatever its banks).
+TArray<FFacadeBankResult> FacadeBanksForTest(TConstArrayView<FFacadeKitShape> Banks, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr,
+	TArray<FFacadeMassing>* OutMassing = nullptr);
+int64 FacadePreparesForTest();
+
+// A writer's GPU side: the latest write asked for and those on their way (CSCityGpuWrite.h; the ground's writes keep their slots in it too).
 class FFacadeGpu;
 
+// An owner's facade output (CityEditGpu C7, see the top of this file): its components and their rows. A city building's or a street's has one
+// key; a road network's is a page of its building tiles, a key a tile.
+class FFacadePage;
+struct FFacadePageSetup
+{
+	// The components' outer, and what they are attached to.
+	TWeakObjectPtr<AActor> Owner;
+	TWeakObjectPtr<USceneComponent> Parent;
+	// What they are named: Name (several keys: then _<bank>_<slot>).
+	FString Name;
+	// Several keys: the rows are relative to Origin (world, unturned), where the components stay. One key: each write's own origin, the
+	// components put there when it lands.
+	bool bManyKeys = false;
+	FVector Origin = FVector::ZeroVector;
+	// The components move with Parent until the next write (a building being dragged); else they stay where they are put.
+	bool bFollowParent = false;
+	// The page's components whenever they change, for the owner to keep (garbage collection, its readers): one key, FacadeAllSlots a bank
+	// (null where it has none); several, every one.
+	TFunction<void(TConstArrayView<UCSGpuInstancedMeshComponent*>)> OnComponents;
+};
+TSharedRef<FFacadePage> MakeFacadePage(FFacadePageSetup Setup);
+
+// A key's writes: none asked for (or it was removed), one on its way, or the latest landed.
+enum class EFacadeKeyState : uint8 { None, Pending, Written };
+EFacadeKeyState FacadeKeyState(const FFacadePage& Page, const FIntPoint& Key);
+// Whether any of the page's writes or removals is on its way; how many keys it has.
+bool FacadePagePending(const FFacadePage& Page);
+int32 FacadePageKeys(const FFacadePage& Page);
+// Tests: the times a key's latest write landed; the page's components; each of its families as made (their ids' order): its bank, slot and
+// mesh (one key: the last landed write's), and its component (null while it has no rows).
+uint32 FacadeKeyLandings(const FFacadePage& Page, const FIntPoint& Key);
+TArray<UCSGpuInstancedMeshComponent*> FacadePageComponents(const FFacadePage& Page);
+struct FFacadeFamilyForTest
+{
+	int32 Bank = 0;
+	int32 Slot = 0;
+	UStaticMesh* Mesh = nullptr;
+	UCSGpuInstancedMeshComponent* Component = nullptr;
+};
+TArray<FFacadeFamilyForTest> FacadePageFamiliesForTest(const FFacadePage& Page);
+
+// Writes Buildings as Key of Page with Banks, the banks' tables (FindKitBanks: the write's own kit's first, then a style kit's each): its
+// rows land in each family's run of Key (a family a (bank, slot), several keys a (bank, slot, mesh)), and each family's component is
+// made the first time it has rows, given new rows or told they changed, or destroyed once none are left. Until then what was drawn stays
+// drawn; a later write of the key supersedes one still on its way. The field is the one in the owner's world. Origin: one key, what the
+// rows are relative to (world, unturned); several, the page's. OnMassing: each building's massing once landed, in Buildings' order.
+//
+// Each building votes on the GPU for the building style most of the cells along its walls have (ties to the lower number; an unset cell,
+// or a style past Banks, counts for 0, the write's own kit, so a building only touching a painted patch stays it), and is put together from
+// that bank's kit alone (one job for every bank, CityEditGpu B6).
+void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings,
+	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr);
+// Key's rows taken out: a write of it on its way comes to nothing. One key, or the page's last: every component destroyed at once. Else
+// the other keys' runs close up on the GPU (no wait), and what the families come to lands as a write's does.
+void RemoveFacadeKey(FFacadePage& Page, const FIntPoint& Key);
+// The page's writes on their way come to nothing, and whatever lands later is left alone: its components go on drawing what they draw
+// until whoever keeps them destroys them (a network's page of a tile size it no longer has, CSTiledMeshSet.h).
+void RetireFacadePage(FFacadePage& Page);
+// Every component destroyed, the rows let go, writes on their way come to nothing; Page reset.
+void ReleaseFacadePage(TSharedPtr<FFacadePage>& Page);
+
+// The ground's writes (CSCityGround.h, CSCityGroundPropsWrite.h):
 // Where a write's components live: looked up when it lands, which may be never (null: the owner is gone).
 using FFacadeComponents = TFunction<TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>*()>;
-
-// Writes Buildings with Kit: when the counts are back and the modules written, a component per slot that has any, made in Owner and
-// attached to Parent as Name, placed at Origin unturned (world; the instances are written relative to it), the others destroyed.
-// Until then those of the last write stay drawn; a later write supersedes one still on its way. The field is the one in Owner's
-// world. bFollowParent: the components move with Parent until the next write (a building being dragged); else they stay where they
-// are put. OnMassing: each building's massing once landed, in Buildings' order.
-//
-// StyleKits: the kits the field's building styles name (1 the first; a null entry is Kit). Each building votes on the GPU for the
-// style most of the cells along its walls have (ties to the lower number; an unset cell, or a style past the list, counts for 0,
-// Kit, so a building only touching a painted patch stays Kit), and is put together from that kit alone. A bank a kit: the same buildings go to every bank, each keeps those that voted
-// for it, and the components array holds FacadeAllSlots a bank. OnMassing comes once a bank, the others' buildings with no tiers.
-void WriteFacade(AActor& Owner, USceneComponent* Parent, const FString& Name, const FVector& Origin, const UCSCityFacadeKit& Kit, TConstArrayView<FFacadeBuilding> Buildings,
-	FFacadeComponents Components, TSharedPtr<FFacadeGpu>& Gpu, bool bFollowParent = false, TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr,
-	TConstArrayView<const UCSCityFacadeKit*> StyleKits = {});
-// The same with the banks' tables in hand (FindKitBanks: the kit's first, then the style kits'): nothing worked out of the kits again. The
-// one above takes them, waiting for any load.
-void WriteFacade(AActor& Owner, USceneComponent* Parent, const FString& Name, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks,
-	TConstArrayView<FFacadeBuilding> Buildings, FFacadeComponents Components, TSharedPtr<FFacadeGpu>& Gpu, bool bFollowParent = false,
-	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr);
-// Whether a write to Gpu is still on its way.
-bool FacadeWritePending(const TSharedPtr<FFacadeGpu>& Gpu);
 // Components destroyed and the buffers handed back; a write on its way comes to nothing.
 void ReleaseFacade(TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>& Components, TSharedPtr<FFacadeGpu>& Gpu);
 // Only the writer's side let go: a write still on its way comes to nothing, and the components go on drawing what they were last given

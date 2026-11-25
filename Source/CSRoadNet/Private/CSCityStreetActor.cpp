@@ -489,20 +489,36 @@ bool ACSCityStreetActor::WriteModules()
 		}
 	}
 	const uint64 Value = Signature.Finalize().Hash;
-	bool bComponents = Buildings.Num() == 0 || CSCity::FacadeWritePending(FacadeGpu);
-	for (const UCSGpuInstancedMeshComponent* Component : Facade) bComponents |= IsValid(Component);
+	// Its write asked for (on its way or landed), or nothing to write (CityEditGpu C7: the one test of having been written).
+	const bool bComponents = Buildings.Num() == 0 || (FacadePage && CSCity::FacadeKeyState(*FacadePage, FIntPoint::ZeroValue) != CSCity::EFacadeKeyState::None);
 	if (State.bWritten && State.Signature == Value && bComponents) return false;
 	State.Signature = Value;
 	State.bWritten = true;
 	Writes++;
 	if (!Used || Buildings.Num() == 0)
 	{
-		CSCity::ReleaseFacade(Facade, FacadeGpu);
+		if (FacadePage) CSCity::RemoveFacadeKey(*FacadePage, FIntPoint::ZeroValue);
 		return true;
 	}
+	if (!FacadePage)
+	{
+		// One key: the components follow the street while it is dragged, until the next write puts them at its origin.
+		CSCity::FFacadePageSetup Setup;
+		Setup.Owner = this;
+		Setup.Parent = Street.Get();
+		Setup.Name = TEXT("Facade");
+		Setup.bFollowParent = true;
+		Setup.OnComponents = [Self = TWeakObjectPtr<ACSCityStreetActor>(this)](TConstArrayView<UCSGpuInstancedMeshComponent*> Components)
+		{
+			ACSCityStreetActor* This = Self.Get();
+			if (!This) return;
+			This->Facade.Reset(Components.Num());
+			for (UCSGpuInstancedMeshComponent* Component : Components) This->Facade.Add(Component);
+		};
+		FacadePage = CSCity::MakeFacadePage(MoveTemp(Setup));
+	}
 	// What the GPU draws of them is not read back with the write (CityEditGpu A7): DescribeMassing adds it to Plots on demand.
-	CSCity::WriteFacade(*this, Street, TEXT("Facade"), Origin, Banks, Buildings, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]() { return Self.IsValid() ? &Self->Facade : nullptr; }, FacadeGpu,
-		/*bFollowParent*/ true);
+	CSCity::WriteFacade(*FacadePage, FIntPoint::ZeroValue, Origin, Banks, Buildings);
 	return true;
 }
 
@@ -616,13 +632,13 @@ void ACSCityStreetActor::OnConstruction(const FTransform& Transform)
 void ACSCityStreetActor::PostRegisterAllComponents()
 {
 	Super::PostRegisterAllComponents();
-	// The modules are made at build time and never saved: a loaded or copied street writes them.
-	if (!IsTemplate() && GetWorld() && Facade.Num() == 0) Rebuild();
+	// The modules are made at build time and never saved: a loaded or copied street writes them (none asked for yet).
+	if (!IsTemplate() && GetWorld() && (!FacadePage || CSCity::FacadeKeyState(*FacadePage, FIntPoint::ZeroValue) == CSCity::EFacadeKeyState::None)) Rebuild();
 }
 
 void ACSCityStreetActor::Destroyed()
 {
-	CSCity::ReleaseFacade(Facade, FacadeGpu);
+	CSCity::ReleaseFacadePage(FacadePage);
 	if (Layout)
 	{
 		Layout->Lots.Reset();

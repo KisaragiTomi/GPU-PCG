@@ -6,6 +6,7 @@
 #include "CSCityGpuWrite.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMeshWrite.h"
+#include "CSRoadNet.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
@@ -71,6 +72,39 @@ UCSCityFacadeKit* UCSCityFacadeKit::Default()
 	return LoadObject<UCSCityFacadeKit>(nullptr, TEXT("/PCGPlugins/CSRoadNet/Houses/Facade/DA_FacadeKit_Simple.DA_FacadeKit_Simple"));
 }
 
+namespace CSCity
+{
+// A bank's rows in the prepare pass's FacadeBanks and its words in the banks' stats (CSCityFacade.usf's FACADE_BANK_F, FACADE_BANK_STATS;
+// they come from here).
+inline constexpr int32 FacadeBankRows = 5;
+inline constexpr int32 FacadeBankStatWords = 9;
+// The passes' dispatches are rows of this many groups of 64 (CSCityFacade.usf's FACADE_GROUP_ROW, FacadeThreadIndex): no dimension of one
+// has more than D3D12's 65535 groups however many threads it runs.
+inline constexpr uint32 FacadeGroupRow = 4096;
+// The most banks a write has: its own kit, then a style kit each.
+inline constexpr int32 FacadeMaxBanks = 1 + ACSCityFieldActor::MaxBuildingStyle;
+}
+
+// What every pass of CSCityFacade.usf is compiled with: which pass it is, and the numbers it shares with this file.
+static void CSCityFacade_Environment(FShaderCompilerEnvironment& OutEnvironment, int32 Pass)
+{
+	OutEnvironment.SetDefine(TEXT("FACADE_PASS"), Pass);
+	OutEnvironment.SetDefine(TEXT("FACADE_BANK_F"), CSCity::FacadeBankRows);
+	OutEnvironment.SetDefine(TEXT("FACADE_BANK_STATS"), CSCity::FacadeBankStatWords);
+	OutEnvironment.SetDefine(TEXT("FACADE_GROUP_ROW"), CSCity::FacadeGroupRow);
+}
+
+// A global shader of CSCityFacade.usf: its FACADE_PASS.
+#define CSCITY_FACADE_SHADER(Pass) \
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); } \
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment) \
+	{ \
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment); \
+		CSCityFacade_Environment(OutEnvironment, Pass); \
+	}
+
+// What every pass reads: the buildings, the field, and the numbers of the bank it puts together (the prepare and scan passes are every
+// bank's: they read the banks' own table, FacadeBanks).
 BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeCommon, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FacadeBuildingsF)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeBuildingsU)
@@ -80,11 +114,12 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeCommon, )
 	SHADER_PARAMETER(FIntVector4, FacadeFieldBox)
 	SHADER_PARAMETER(uint32, FacadeFieldOn)
 	SHADER_PARAMETER(uint32, FacadeFieldStylesOn)
-	SHADER_PARAMETER(uint32, FacadeStyleBank)
+	SHADER_PARAMETER(uint32, FacadeBank)
+	SHADER_PARAMETER(uint32, FacadeNumBanks)
 	SHADER_PARAMETER(uint32, FacadeStyleKits)
+	SHADER_PARAMETER(uint32, FacadeCountsBase)
 	SHADER_PARAMETER(FVector4f, FacadeOrigin)
 	SHADER_PARAMETER(uint32, FacadeNumBuildings)
-	SHADER_PARAMETER(uint32, FacadeNumThreads)
 	SHADER_PARAMETER_ARRAY(FVector4f, FacadeSlotMin, [CSCity::FacadeSlots])
 	SHADER_PARAMETER_ARRAY(FVector4f, FacadeSlotSize, [CSCity::FacadeSlots])
 	SHADER_PARAMETER(FVector4f, FacadeShapeWeights)
@@ -111,26 +146,53 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeCommon, )
 	SHADER_PARAMETER(FUintVector4, FacadePipeCounts)
 END_SHADER_PARAMETER_STRUCT()
 
-class FCSCityFacadeMassCS : public FGlobalShader
+// Where the passes after the bank scan find a bank's buildings: its list, the thread each one's first bay is, its stats.
+BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeBankLists, )
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeBankList)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeBankFirst)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeBankStats)
+END_SHADER_PARAMETER_STRUCT()
+
+// Every building once a write: its bank (the style its walls vote for), its grid rounded to that kit's, its massing, and its box merged
+// into its bank's.
+class FCSCityFacadePrepareCS : public FGlobalShader
 {
 public:
-	DECLARE_GLOBAL_SHADER(FCSCityFacadeMassCS);
-	SHADER_USE_PARAMETER_STRUCT(FCSCityFacadeMassCS, FGlobalShader);
+	DECLARE_GLOBAL_SHADER(FCSCityFacadePrepareCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityFacadePrepareCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FacadeBanks)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, FacadeMassOut)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeBankStatsRW)
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("FACADE_PASS"), 0);
-	}
+	CSCITY_FACADE_SHADER(0)
 };
-IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeMassCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeMassCS", SF_Compute);
+IMPLEMENT_GLOBAL_SHADER(FCSCityFacadePrepareCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadePrepareCS", SF_Compute);
 
+// A thread a bank: its buildings listed, each with the thread its first bay is, and its dispatch.
+class FCSCityFacadeBankScanCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityFacadeBankScanCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityFacadeBankScanCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeBankListRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeBankFirstRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeBankStatsRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeBankArgs)
+	END_SHADER_PARAMETER_STRUCT()
+
+	CSCITY_FACADE_SHADER(7)
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeBankScanCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeBankScanCS", SF_Compute);
+
+// A bank's bays counted: FacadeCellCS as FACADE_PASS_COUNT, dispatched from the bank's arguments.
 class FCSCityFacadeCountCS : public FGlobalShader
 {
 public:
@@ -139,16 +201,13 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeBankLists, Lists)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeCounts)
+		RDG_BUFFER_ACCESS(FacadeIndirectArgs, ERHIAccess::IndirectArgs)
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("FACADE_PASS"), 1);
-	}
+	CSCITY_FACADE_SHADER(1)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeCountCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeCellCS", SF_Compute);
 
@@ -160,32 +219,27 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeBankLists, Lists)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER(FUintVector4, FacadeSlotIdsLo)
 		SHADER_PARAMETER(uint32, FacadeSlotIdsHi)
 		SHADER_PARAMETER(FUintVector4, FacadeCapacityLo)
 		SHADER_PARAMETER(uint32, FacadeCapacityHi)
+		SHADER_PARAMETER(FUintVector4, FacadeRunFirstLo)
+		SHADER_PARAMETER(uint32, FacadeRunFirstHi)
+		SHADER_PARAMETER(uint32, FacadeCursorBase)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows0)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows1)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows2)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows3)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows4)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter0)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter1)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter2)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter3)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter4)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeRunCursor)
 	END_SHADER_PARAMETER_STRUCT()
 
 	// The slots one dispatch writes (more would be more UAVs than a shader may have).
 	static constexpr int32 SlotsPerPass = 5;
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("FACADE_PASS"), 2);
-	}
+	CSCITY_FACADE_SHADER(2)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeModulesCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeCellCS", SF_Compute);
 
@@ -200,16 +254,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeAttachTables, )
 	SHADER_PARAMETER(float, AttachDensity)
 END_SHADER_PARAMETER_STRUCT()
 
-// A global shader of CSCityFacade.usf's attachment passes: its entry point and FACADE_PASS.
-#define CSCITY_FACADE_ATTACH_SHADER(Class, Pass) \
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); } \
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment) \
-	{ \
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment); \
-		OutEnvironment.SetDefine(TEXT("FACADE_PASS"), Pass); \
-	}
-
-// The pieces tried, counted per building (at its index + 1) and per mesh: FacadeAttachCS as FACADE_PASS_COUNT.
+// The pieces tried, counted per building (at its index + 1) and per mesh: FacadeAttachCS as FACADE_PASS_COUNT, a bank's bays.
 class FCSCityFacadeAttachCountCS : public FGlobalShader
 {
 public:
@@ -219,12 +264,14 @@ public:
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeAttachTables, Tables)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeBankLists, Lists)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeCounts)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, AttachOffsetsRW)
+		RDG_BUFFER_ACCESS(FacadeIndirectArgs, ERHIAccess::IndirectArgs)
 	END_SHADER_PARAMETER_STRUCT()
 
-	CSCITY_FACADE_ATTACH_SHADER(FCSCityFacadeAttachCountCS, 1)
+	CSCITY_FACADE_SHADER(1)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeAttachCountCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeAttachCS", SF_Compute);
 
@@ -240,7 +287,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, AttachOffsetsRW)
 	END_SHADER_PARAMETER_STRUCT()
 
-	CSCITY_FACADE_ATTACH_SHADER(FCSCityFacadeAttachScanCS, 4)
+	CSCITY_FACADE_SHADER(4)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeAttachScanCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeAttachScanCS", SF_Compute);
 
@@ -254,6 +301,7 @@ public:
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeAttachTables, Tables)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeBankLists, Lists)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, AttachOffsets)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, AttachCursor)
@@ -262,11 +310,11 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, AttachState)
 	END_SHADER_PARAMETER_STRUCT()
 
-	CSCITY_FACADE_ATTACH_SHADER(FCSCityFacadeAttachCS, 3)
+	CSCITY_FACADE_SHADER(3)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeAttachCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeAttachCS", SF_Compute);
 
-// A round of weighing the candidates whose boxes meet against each other.
+// A round of weighing the candidates whose boxes meet against each other, every bank's at once.
 class FCSCityFacadeAttachResolveCS : public FGlobalShader
 {
 public:
@@ -275,6 +323,7 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, AttachOffsets)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, AttachCursor)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AttachCandF)
@@ -289,11 +338,11 @@ public:
 	// Rounds a write runs: random priorities settle nearly every candidate in a handful, the last drops what is left.
 	static constexpr int32 Rounds = 8;
 
-	CSCITY_FACADE_ATTACH_SHADER(FCSCityFacadeAttachResolveCS, 5)
+	CSCITY_FACADE_SHADER(5)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeAttachResolveCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeAttachResolveCS", SF_Compute);
 
-// The kept candidates' meshes written, up to 5 meshes a run as the modules are.
+// A bank's kept candidates' meshes written, up to 5 meshes a run as the modules are.
 class FCSCityFacadeAttachWriteCS : public FGlobalShader
 {
 public:
@@ -302,6 +351,7 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityFacadeCommon, Common)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeMass)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AttachPiecesF)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, AttachPiecesU)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AttachCandF)
@@ -312,21 +362,43 @@ public:
 		SHADER_PARAMETER(uint32, FacadeSlotIdsHi)
 		SHADER_PARAMETER(FUintVector4, FacadeCapacityLo)
 		SHADER_PARAMETER(uint32, FacadeCapacityHi)
+		SHADER_PARAMETER(FUintVector4, FacadeRunFirstLo)
+		SHADER_PARAMETER(uint32, FacadeRunFirstHi)
+		SHADER_PARAMETER(uint32, FacadeCursorBase)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows0)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows1)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows2)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows3)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows4)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter0)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter1)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter2)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter3)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, FacadeCounter4)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeRunCursor)
 	END_SHADER_PARAMETER_STRUCT()
 
-	CSCITY_FACADE_ATTACH_SHADER(FCSCityFacadeAttachWriteCS, 6)
+	CSCITY_FACADE_SHADER(6)
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeAttachWriteCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeAttachWriteCS", SF_Compute);
+
+// Up to five runs hidden before a write fills them (CityEditGpu C7): what the write leaves of a run draws nothing.
+class FCSCityFacadeHideCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityFacadeHideCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityFacadeHideCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(FUintVector4, FacadeHideFirstLo)
+		SHADER_PARAMETER(uint32, FacadeHideFirstHi)
+		SHADER_PARAMETER(FUintVector4, FacadeHideCountLo)
+		SHADER_PARAMETER(uint32, FacadeHideCountHi)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows0)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows1)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows2)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows3)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, FacadeRows4)
+	END_SHADER_PARAMETER_STRUCT()
+
+	CSCITY_FACADE_SHADER(8)
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityFacadeHideCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityFacade.usf", "FacadeHideCS", SF_Compute);
 
 namespace CSCity
 {
@@ -394,9 +466,10 @@ void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool 
 	}
 	if (!Component || !IsValid(Component))
 	{
-		// Made at build time, never saved or copied.
+		// Made at build time, never saved or copied: not duplicated, and not exported with its owner to the text a copy and paste goes
+		// through (else the pasted owner gets one as its own, which is saved).
 		const FName Unique = MakeUniqueObjectName(&Owner, UCSGpuInstancedMeshComponent::StaticClass(), FName(*Name));
-		Component = NewObject<UCSGpuInstancedMeshComponent>(&Owner, Unique, RF_Transient | RF_DuplicateTransient);
+		Component = NewObject<UCSGpuInstancedMeshComponent>(&Owner, Unique, RF_Transient | RF_DuplicateTransient | RF_TextExportTransient);
 		if (Parent) Component->SetupAttachment(Parent);
 		Component->SetUsingAbsoluteLocation(!bFollowParent);
 		Component->SetUsingAbsoluteRotation(!bFollowParent);
@@ -418,8 +491,162 @@ void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool 
 	else Component->SetInstanceSourceGPU(Source);
 }
 
+// A family's rows on the render thread (CityEditGpu C7): its keys' runs back to back in the order they came (one key: its run is the whole
+// buffer), the counter its component draws by, the rows' capacity, and a serial that moves whenever the rows are another buffer.
+struct FFacadeFamilyGpu
+{
+	TRefCountPtr<FRDGPooledBuffer> Rows;
+	TRefCountPtr<FRDGPooledBuffer> Counter;
+	uint32 Capacity = 0;
+	uint32 Serial = 0;
+	TArray<TPair<FIntPoint, uint32>> Runs;
+	uint32 Total = 0;
+};
+
+// A page's part on the render thread (only that thread looks inside): each family's rows.
+class FFacadePageGpu
+{
+public:
+	TMap<int32, FFacadeFamilyGpu> Families;
+};
+
+// A family as a write (or a removal) leaves it: its rows, their serial, how many its component draws (one key: what the write counted;
+// several: every key's runs), and (one key) the mesh the write had for it.
+struct FFacadeFamilyLanded
+{
+	int32 Family = INDEX_NONE;
+	FFacadeGpu::FSlot Rows;
+	uint32 Serial = 0;
+	uint32 Count = 0;
+	TWeakObjectPtr<UStaticMesh> Mesh;
+};
+
+// An owner's facade output (CSCityFacade.h, CityEditGpu C7): its keys and their writes, its families (a component each, made the first time
+// one lands with rows), and their rows on the render thread. Game thread.
+class FFacadePage : public TSharedFromThis<FFacadePage>
+{
+public:
+	explicit FFacadePage(FFacadePageSetup InSetup) : Setup(MoveTemp(InSetup)) {}
+	~FFacadePage();
+
+	struct FKey
+	{
+		// The key's writes: the latest asked for, those on their way.
+		TSharedRef<FFacadeGpu> Gpu = MakeShared<FFacadeGpu>();
+		// The latest asked for has landed.
+		bool bWritten = false;
+		// Each bank's box (the page's frame) as its last landed write's prepare pass merged it, and its landed writes (tests).
+		TArray<FBox> Bounds;
+		uint32 Landings = 0;
+	};
+	struct FFamily
+	{
+		int32 Bank = 0;
+		int32 Slot = 0;
+		// Several keys: the mesh it is of (with the bank and the slot, what it is); one key: the latest write's, given at its landing.
+		TWeakObjectPtr<UStaticMesh> Mesh;
+		TWeakObjectPtr<UCSGpuInstancedMeshComponent> Component;
+		// The rows' serial its component holds.
+		uint32 Serial = 0;
+	};
+
+	FFacadePageSetup Setup;
+	TMap<FIntPoint, FKey> Keys;
+	TMap<int32, FFamily> Families;
+	int32 NextFamily = 0;
+	// One key: the banks its last landed write had (the components' runs, FacadeAllSlots a bank).
+	int32 Banks = 0;
+	TSharedRef<FFacadePageGpu> Gpu = MakeShared<FFacadePageGpu>();
+	// Removals on their way (several keys).
+	TSharedRef<FFacadeGpu> Removals = MakeShared<FFacadeGpu>();
+	bool bRetired = false;
+	bool bReleased = false;
+
+	// The family a bank's slot writes: one key, its (bank, slot), id bank x FacadeAllSlots + slot; several, its (bank, slot, mesh), made
+	// the first time it is asked for (none without a mesh). Ids are never given again.
+	int32 FamilyFor(int32 Bank, int32 Slot, UStaticMesh* Mesh)
+	{
+		if (!Setup.bManyKeys)
+		{
+			const int32 Id = Bank * FacadeAllSlots + Slot;
+			FFamily& Family = Families.FindOrAdd(Id);
+			Family.Bank = Bank;
+			Family.Slot = Slot;
+			return Id;
+		}
+		if (!Mesh) return INDEX_NONE;
+		for (const TPair<int32, FFamily>& Pair : Families) if (Pair.Value.Bank == Bank && Pair.Value.Slot == Slot && Pair.Value.Mesh.Get() == Mesh) return Pair.Key;
+		const int32 Id = NextFamily++;
+		FFamily& Family = Families.Add(Id);
+		Family.Bank = Bank;
+		Family.Slot = Slot;
+		Family.Mesh = Mesh;
+		return Id;
+	}
+
+	// The components, to their owner: one key, a bank's FacadeAllSlots (null where none); several, every one, in the order they were made.
+	void Publish() const
+	{
+		if (!Setup.OnComponents) return;
+		TArray<UCSGpuInstancedMeshComponent*> Out;
+		if (!Setup.bManyKeys)
+		{
+			Out.SetNumZeroed(Banks * FacadeAllSlots);
+			for (const TPair<int32, FFamily>& Pair : Families) if (Out.IsValidIndex(Pair.Key)) Out[Pair.Key] = Pair.Value.Component.Get();
+		}
+		else
+		{
+			TArray<int32> Ids;
+			Families.GetKeys(Ids);
+			Ids.Sort();
+			for (const int32 Id : Ids) if (UCSGpuInstancedMeshComponent* Component = Families[Id].Component.Get()) Out.Add(Component);
+		}
+		Setup.OnComponents(Out);
+	}
+
+	// Every write on its way comes to nothing.
+	void Supersede()
+	{
+		for (TPair<FIntPoint, FKey>& Pair : Keys) Pair.Value.Gpu->Latest.fetch_add(1, std::memory_order_acq_rel);
+	}
+
+	// The rows go on the render thread, after whatever is queued there; writes from now on lay theirs out anew.
+	void DropRows()
+	{
+		ENQUEUE_RENDER_COMMAND(CSCityFacadePageRows)([Old = Gpu](FRHICommandListImmediate&) { Old->Families.Reset(); });
+		Gpu = MakeShared<FFacadePageGpu>();
+	}
+
+	// Every component destroyed, every key and family forgotten, the rows let go.
+	void Clear()
+	{
+		Supersede();
+		for (TPair<int32, FFamily>& Pair : Families) if (UCSGpuInstancedMeshComponent* Component = Pair.Value.Component.Get()) Component->DestroyComponent();
+		Families.Reset();
+		Keys.Reset();
+		Banks = 0;
+		DropRows();
+		Publish();
+	}
+};
+
+FFacadePage::~FFacadePage()
+{
+	// Its components are its owner's (they go with it, or with the network's page tile); its rows go on the render thread.
+	Supersede();
+	ENQUEUE_RENDER_COMMAND(CSCityFacadePageGone)([Old = Gpu](FRHICommandListImmediate&) { Old->Families.Reset(); });
+}
+
 namespace
 {
+// The groups for Threads threads of a pass of CSCityFacade.usf: 64 a group, in rows of FacadeGroupRow (FacadeThreadIndex), so that no
+// dimension is past 65535. None for no threads (whoever dispatches skips those).
+FIntVector CSCityFacade_Groups(uint32 Threads)
+{
+	const uint32 Groups = FMath::DivideAndRoundUp(Threads, 64u);
+	return FIntVector(int32(FMath::Min(Groups, FacadeGroupRow)), int32(FMath::Min(FMath::DivideAndRoundUp(Groups, FacadeGroupRow), 65535u)), 1);
+}
+
 // A facade slot's capacity for Count instances (CityEditGpu A10): steps of 2^k and 1.5 x 2^k from 32, the smallest with a quarter more room
 // than Count; what it holds is kept while Count stays between a quarter of it and all of it. A component is given a new source, and on the
 // Nanite path a new proxy (its GPU-Scene slots are the capacity), only when its capacity moves; a write of about the same size keeps it.
@@ -512,9 +739,6 @@ struct FCSCityFacadeConstants
 	FVector4f PipeOdds = FVector4f::Zero();
 	FVector4f PipeSizes = FVector4f::Zero();
 	FUintVector4 PipeCounts = FUintVector4(0u, 0u, 0u, 0u);
-	// Not the kit's: which bank of a write with style kits this is, and how many style kits it has (0: no vote).
-	uint32 StyleBank = 0;
-	uint32 StyleKits = 0;
 };
 
 FCSCityFacadeConstants CSCityFacade_Constants(const FFacadeKitShape& Shape)
@@ -568,56 +792,112 @@ FCSCityFacadeConstants CSCityFacade_Constants(const FFacadeKitShape& Shape)
 	return Out;
 }
 
-// One write, from the game thread to the render thread and back.
+// What the prepare pass takes of a bank's kit (FacadeBankRows rows: CSCityFacade.usf's FacadeLoadBank), the same numbers the cell passes
+// get from the bank's constants: its bays, storeys and parapet; its footprint weights and stacking odds; its plinth's sink and how far its
+// modules stand out of the walls, its least storeys for a setback and an overhang's bays; which of the slots the massing and the box ask
+// about it has.
+void CSCityFacade_BankRows(const FFacadeKitShape& Shape, TArray<FVector4f>& Out)
+{
+	const EFacadeSlot Asked[] = { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow, EFacadeSlot::Platform };
+	uint32 Has = 0;
+	for (int32 Bit = 0; Bit < int32(UE_ARRAY_COUNT(Asked)); Bit++) if (Shape.bHas[int32(Asked[Bit])]) Has |= 1u << Bit;
+	const double Expand = 200.0 + (Shape.Attach.IsOn() ? double(Shape.Attach.Reach) : 0.0);
+	Out.Add(FVector4f(float(Shape.Bay), float(Shape.Storey), float(Shape.GroundHeight()), float(Shape.Parapet)));
+	Out.Add(FVector4f(Shape.ShapeWeights[0], Shape.ShapeWeights[1], Shape.ShapeWeights[2], Shape.ShapeWeights[3]));
+	Out.Add(FVector4f(Shape.ShapeWeights[4], Shape.SetbackChance, Shape.PodiumChance, Shape.OverhangChance));
+	Out.Add(FVector4f(float(Shape.PlinthSink), float(Expand), FMath::AsFloat(uint32(Shape.MinSetbackStoreys)), FMath::AsFloat(uint32(FMath::Max(Shape.OverhangBays, 1)))));
+	Out.Add(FVector4f(FMath::AsFloat(Has), 0.0f, 0.0f, 0.0f));
+}
+
+// A float back from FacadeOrdered (CSCityFacade.usf): the uint that orders as the float does.
+float CSCityFacade_Unordered(uint32 Ordered)
+{
+	return FMath::AsFloat((Ordered & 0x80000000u) != 0u ? Ordered & 0x7FFFFFFFu : ~Ordered);
+}
+
+// A bank's attachment tables on the GPU: uploaded with the count graph, kept for the modules graph.
+struct FCSCityFacadeAttachBuffers
+{
+	TRefCountPtr<FRDGPooledBuffer> PiecesF;
+	TRefCountPtr<FRDGPooledBuffer> PiecesU;
+	TRefCountPtr<FRDGPooledBuffer> Tris;
+	TRefCountPtr<FRDGPooledBuffer> Regions;
+};
+
+// One write, every bank of it, from the game thread to the render thread and back (CityEditGpu B6, CSCityFacade.h): the buildings go up
+// once; the prepare pass votes, rounds and draws each one's massing once, and merges its box into its bank's; the bank scan lists each
+// bank's buildings; then each bank runs its own buildings' bays only. One readback brings every bank's counts and box.
 struct FFacadeJob : public FGpuWrite
 {
 	virtual void Look(FRHICommandListImmediate& RHICmdList) override;
 	virtual void Land() override;
 
+	// The buildings with a box, relative to Origin (CSCityFacade_Inputs).
 	TArray<FVector4f> BuildingsF;
 	TArray<FUintVector4> BuildingsU;
-	FCSCityFacadeConstants Constants;
 	FVector Origin = FVector::ZeroVector;
-	uint32 NumThreads = 0;
 	TSharedPtr<FFacadeFieldGpu> Field;
+	// Its banks' kits (held while it is), their numbers for the cell passes, and the prepare pass's table of them.
+	TArray<TSharedRef<const FFacadeKitTables>> Kits;
+	TArray<FCSCityFacadeConstants> Constants;
+	TArray<FVector4f> BankRows;
 	bool bReadMass = false;
-	bool bReadRows = false;
-	// The kit's attachments, when it has any that can go on.
-	FFacadeAttachKit Attach;
-	bool bAttach = false;
-	// The slots it writes (Gpu's own, or one of its banks for a style kit after the first) and which bank of how many it is: it lands
-	// in the components from FacadeAllSlots * Bank on.
-	TSharedPtr<FFacadeGpu> SlotGpu;
-	int32 Bank = 0;
-	int32 Banks = 1;
+	// Tests: the bank whose modules and attachments are read back (INDEX_NONE: none).
+	int32 ReadBank = INDEX_NONE;
 
-	// Render thread, until it lands. Counts: the modules a slot, then the candidates each attachment mesh may get; AttachTotal
-	// the tries in all, and AttachOffsets each building's run of candidates, from the count graph to the modules graph.
+	int32 NumBuildings() const { return BuildingsU.Num(); }
+	int32 NumBanks() const { return Kits.Num(); }
+	const FFacadeAttachKit& Attach(int32 Bank) const { return Kits[Bank]->Shape.Attach; }
+	bool HasAttach(int32 Bank) const { return Attach(Bank).IsOn(); }
+	void SetBanks(TConstArrayView<TSharedRef<const FFacadeKitTables>> InKits)
+	{
+		Kits.Append(InKits.GetData(), InKits.Num());
+		for (const TSharedRef<const FFacadeKitTables>& Kit : Kits)
+		{
+			Constants.Add(CSCityFacade_Constants(Kit->Shape));
+			CSCityFacade_BankRows(Kit->Shape, BankRows);
+		}
+	}
+
+	// Render thread, until it lands: what the count graph leaves the modules graph.
+	TRefCountPtr<FRDGPooledBuffer> BuildingsFBuffer;
+	TRefCountPtr<FRDGPooledBuffer> BuildingsUBuffer;
+	TRefCountPtr<FRDGPooledBuffer> MassBuffer;
+	TRefCountPtr<FRDGPooledBuffer> BankList;
+	TRefCountPtr<FRDGPooledBuffer> BankFirst;
+	TRefCountPtr<FRDGPooledBuffer> BankStats;
+	TRefCountPtr<FRDGPooledBuffer> AttachOffsets;
+	TArray<FCSCityFacadeAttachBuffers> AttachBuffers;
+	// What came back: each bank's (FacadeAllSlots modules and attachment meshes' candidates at most, its buildings, threads, box), the
+	// tries in all, the massing (bReadMass), and the counts each bank's components land with (an attachment mesh's 0 unless they ran).
 	FRHIGPUBufferReadback* CountsReadback = nullptr;
 	FRHIGPUBufferReadback* MassReadback = nullptr;
-	FRHIGPUBufferReadback* RowsReadback[FacadeSlots] = {};
-	uint32 Counts[FacadeAllSlots] = {};
+	TArray<FFacadeBankResult> Results;
 	uint32 AttachTotal = 0;
-	TRefCountPtr<FRDGPooledBuffer> AttachOffsets;
 	TArray<FUintVector4> Mass;
-	TArray<FVector4f> Rows[FacadeSlots];
-	FFacadeGpu::FSlot Landed[FacadeAllSlots];
-	// Tests (bReadRows): the candidates, their final states, and the instances written to each attachment mesh.
+	TArray<uint32> LandCounts;
+	// The page it writes into (CityEditGpu C7): its key there, the family of each bank's slot (INDEX_NONE: none, several keys and no mesh),
+	// and the page's rows on the render thread; what the modules graph left each family it touched.
+	TWeakPtr<FFacadePage> Page;
+	TSharedPtr<FFacadePageGpu> PageGpu;
+	FIntPoint Key = FIntPoint::ZeroValue;
+	bool bManyKeys = false;
+	TArray<int32> FamilyIds;
+	TArray<FFacadeFamilyLanded> FamiliesLanded;
+	bool bModulesRan = false;
+	// Tests (ReadBank): its modules' rows, the candidates and their final states, the cursors (the instances written to its attachment
+	// meshes).
+	FRHIGPUBufferReadback* RowsReadback[FacadeSlots] = {};
 	FRHIGPUBufferReadback* AttachReadback[3] = {};
-	FRHIGPUBufferReadback* AttachWrittenReadback[FacadeAttachSlots] = {};
+	FRHIGPUBufferReadback* CursorReadback = nullptr;
+	TArray<FVector4f> Rows[FacadeSlots];
 	TArray<FVector4f> AttachCandF;
 	TArray<FUintVector4> AttachCandU;
 	TArray<uint32> AttachState;
 	uint32 AttachWritten[FacadeAttachSlots] = {};
 
-	// Game thread, where it lands.
-	TWeakObjectPtr<AActor> Owner;
-	TWeakObjectPtr<USceneComponent> Parent;
-	FString Name;
-	bool bFollowParent = false;
-	FBox Bounds = FBox(ForceInit);
-	TWeakObjectPtr<UStaticMesh> Meshes[FacadeAllSlots];
-	FFacadeComponents Components;
+	// Game thread, where it lands: each bank's slots' meshes (FacadeAllSlots a bank), and who wants the massing.
+	TArray<TWeakObjectPtr<UStaticMesh>> Meshes;
 	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing;
 
 	virtual ~FFacadeJob() override
@@ -625,37 +905,48 @@ struct FFacadeJob : public FGpuWrite
 		TArray<FRHIGPUBufferReadback*> Readbacks;
 		if (CountsReadback) Readbacks.Add(CountsReadback);
 		if (MassReadback) Readbacks.Add(MassReadback);
+		if (CursorReadback) Readbacks.Add(CursorReadback);
 		for (FRHIGPUBufferReadback* Readback : RowsReadback) if (Readback) Readbacks.Add(Readback);
 		for (FRHIGPUBufferReadback* Readback : AttachReadback) if (Readback) Readbacks.Add(Readback);
-		for (FRHIGPUBufferReadback* Readback : AttachWrittenReadback) if (Readback) Readbacks.Add(Readback);
-		if (Readbacks.Num() == 0 && !AttachOffsets.IsValid()) return;
-		// The readbacks and the buffer the two graphs share go on the render thread.
-		ENQUEUE_RENDER_COMMAND(CSCityFacadeReadbacks)([Readbacks = MoveTemp(Readbacks), Offsets = MoveTemp(AttachOffsets)](FRHICommandListImmediate&) mutable
+		TArray<TRefCountPtr<FRDGPooledBuffer>> Buffers = { MoveTemp(BuildingsFBuffer), MoveTemp(BuildingsUBuffer), MoveTemp(MassBuffer), MoveTemp(BankList), MoveTemp(BankFirst), MoveTemp(BankStats), MoveTemp(AttachOffsets) };
+		for (FCSCityFacadeAttachBuffers& Bank : AttachBuffers) for (TRefCountPtr<FRDGPooledBuffer>* Buffer : { &Bank.PiecesF, &Bank.PiecesU, &Bank.Tris, &Bank.Regions }) Buffers.Add(MoveTemp(*Buffer));
+		Buffers.RemoveAll([](const TRefCountPtr<FRDGPooledBuffer>& Buffer) { return !Buffer.IsValid(); });
+		if (Readbacks.Num() == 0 && Buffers.Num() == 0) return;
+		// The readbacks and the buffers the two graphs share go on the render thread.
+		ENQUEUE_RENDER_COMMAND(CSCityFacadeReadbacks)([Readbacks = MoveTemp(Readbacks), Buffers = MoveTemp(Buffers)](FRHICommandListImmediate&) mutable
 		{
 			for (FRHIGPUBufferReadback* Readback : Readbacks) delete Readback;
-			Offsets.SafeRelease();
+			Buffers.Reset();
 		});
 	}
 };
 
-// What every pass reads: the buildings and the field.
-void CSCityFacade_Common(FRDGBuilder& GraphBuilder, const FFacadeJob& Job, FCSCityFacadeCommon& Out)
+// The write's buffers as one graph has them.
+struct FCSCityFacadeInputs
 {
-	Out.FacadeBuildingsF = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Job.BuildingsF, TEXT("CSCityFacade.BuildingsF"), false, true).SRV;
-	Out.FacadeBuildingsU = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Job.BuildingsU, TEXT("CSCityFacade.BuildingsU"), false, true).SRV;
-	const FFieldBinding Field = BindField(GraphBuilder, Job.Field.Get());
-	Out.FacadeFieldTable = Field.Table;
-	Out.FacadeFieldPages = Field.Pages;
-	Out.FacadeFieldStyles = Field.Styles;
-	Out.FacadeFieldBox = Field.Box;
-	Out.FacadeFieldOn = Field.On;
-	Out.FacadeFieldStylesOn = Field.StylesOn;
-	Out.FacadeStyleBank = Job.Constants.StyleBank;
-	Out.FacadeStyleKits = Job.Constants.StyleKits;
+	FRDGBufferSRVRef BuildingsF = nullptr;
+	FRDGBufferSRVRef BuildingsU = nullptr;
+	FFieldBinding Field;
+};
+
+// What every pass reads, as Bank's passes read it: the buildings, the field and that bank's kit's numbers.
+void CSCityFacade_Common(const FFacadeJob& Job, const FCSCityFacadeInputs& In, int32 Bank, FCSCityFacadeCommon& Out)
+{
+	Out.FacadeBuildingsF = In.BuildingsF;
+	Out.FacadeBuildingsU = In.BuildingsU;
+	Out.FacadeFieldTable = In.Field.Table;
+	Out.FacadeFieldPages = In.Field.Pages;
+	Out.FacadeFieldStyles = In.Field.Styles;
+	Out.FacadeFieldBox = In.Field.Box;
+	Out.FacadeFieldOn = In.Field.On;
+	Out.FacadeFieldStylesOn = In.Field.StylesOn;
+	Out.FacadeBank = uint32(Bank);
+	Out.FacadeNumBanks = uint32(Job.NumBanks());
+	Out.FacadeStyleKits = uint32(Job.NumBanks() - 1);
+	Out.FacadeCountsBase = uint32(Bank * (FacadeAllSlots + 1));
 	Out.FacadeOrigin = FVector4f(FVector3f(Job.Origin), 0.0f);
-	Out.FacadeNumBuildings = uint32(Job.BuildingsU.Num());
-	Out.FacadeNumThreads = Job.NumThreads;
-	const FCSCityFacadeConstants& C = Job.Constants;
+	Out.FacadeNumBuildings = uint32(Job.NumBuildings());
+	const FCSCityFacadeConstants& C = Job.Constants[Bank];
 	for (int32 Slot = 0; Slot < FacadeSlots; Slot++)
 	{
 		Out.FacadeSlotMin[Slot] = C.SlotMin[Slot];
@@ -685,172 +976,490 @@ void CSCityFacade_Common(FRDGBuilder& GraphBuilder, const FFacadeJob& Job, FCSCi
 	Out.FacadePipeCounts = C.PipeCounts;
 }
 
-// What the passes that try pieces read: the kit's attachments, uploaded.
-void CSCityFacade_AttachTables(FRDGBuilder& GraphBuilder, const FFacadeJob& Job, FCSCityFacadeAttachTables& Out)
+// What the passes that try pieces read of a bank's attachments: its tables (as this graph has them) and its numbers.
+void CSCityFacade_AttachTables(FRDGBuilder& GraphBuilder, const FFacadeAttachKit& Attach, FRDGBufferRef PiecesF, FRDGBufferRef PiecesU, FRDGBufferRef Tris, FRDGBufferRef Regions, FCSCityFacadeAttachTables& Out)
 {
-	const FFacadeAttachKit& Attach = Job.Attach;
-	Out.AttachPiecesF = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Attach.PiecesF, TEXT("CSCityFacade.AttachPiecesF"), false, true).SRV;
-	Out.AttachPiecesU = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Attach.PiecesU, TEXT("CSCityFacade.AttachPiecesU"), false, true).SRV;
-	Out.AttachTris = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Attach.Tris, TEXT("CSCityFacade.AttachTris"), false, true).SRV;
-	Out.AttachRegions = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Attach.Regions, TEXT("CSCityFacade.AttachRegions"), false, true).SRV;
+	Out.AttachPiecesF = GraphBuilder.CreateSRV(PiecesF);
+	Out.AttachPiecesU = GraphBuilder.CreateSRV(PiecesU);
+	Out.AttachTris = GraphBuilder.CreateSRV(Tris);
+	Out.AttachRegions = GraphBuilder.CreateSRV(Regions);
 	for (int32 Slot = 0; Slot < FacadeSlots; Slot++) Out.AttachSlotRegions[Slot] = Attach.SlotRegions[Slot];
 	Out.AttachNumPieces = uint32(Attach.PiecesU.Num());
 	Out.AttachDensity = Attach.Density;
 }
 
-FRDGBufferRef CSCityFacade_AddMass(FRDGBuilder& GraphBuilder, const FCSCityFacadeCommon& Common, const FFacadeJob& Job)
-{
-	FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), uint32(Job.BuildingsU.Num()) * 4u);
-	Desc.Usage |= EBufferUsageFlags::SourceCopy;
-	FRDGBufferRef Mass = GraphBuilder.CreateBuffer(Desc, TEXT("CSCityFacade.Mass"));
-	FCSCityFacadeMassCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityFacadeMassCS::FParameters>();
-	Params->Common = Common;
-	Params->FacadeMassOut = GraphBuilder.CreateUAV(Mass);
-	TShaderMapRef<FCSCityFacadeMassCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Mass"), Shader, Params, FComputeShaderUtils::GetGroupCount(Job.BuildingsU.Num(), 64));
-	return Mass;
-}
+// Tests: the times a prepare pass was run (once a write, whatever its banks).
+std::atomic<int64> GCSCityFacade_Prepares { 0 };
 
-// The buildings' massing and how many modules each slot gets, on their way back; with attachments, the pieces tried too, per
-// mesh and per building, and each building's run of candidates kept for the modules graph.
+// The count graph: the buildings up once; the prepare pass (each building's bank, grid, massing and box); the bank scan; each bank's
+// bays counted, and their attachments' tries, dispatched from the bank's own arguments; the tries made into runs. What comes back, in
+// one readback: each bank's counts (FacadeAllSlots + 1: modules a slot, candidates an attachment mesh may get, the tries), then each
+// bank's stats (its buildings, threads, box). What the modules graph takes is kept.
 void CSCityFacade_RunCount(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job)
 {
+	GCSCityFacade_Prepares.fetch_add(1, std::memory_order_relaxed);
+	const uint32 Buildings = uint32(Job.NumBuildings());
+	const uint32 Banks = uint32(Job.NumBanks());
 	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.Count"));
-	FCSCityFacadeCommon Common;
-	CSCityFacade_Common(GraphBuilder, Job, Common);
-	FRDGBufferRef Mass = CSCityFacade_AddMass(GraphBuilder, Common, Job);
-	// The modules a slot, the candidates an attachment mesh may get, the tries in all.
-	const uint32 NumCounts = FacadeAllSlots + 1;
-	FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumCounts);
-	Desc.Usage |= EBufferUsageFlags::SourceCopy;
-	FRDGBufferRef Counts = GraphBuilder.CreateBuffer(Desc, TEXT("CSCityFacade.Counts"));
-	FRDGBufferUAVRef CountsUAV = GraphBuilder.CreateUAV(Counts);
+	const FRDGBufferRef BuildingsF = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Job.BuildingsF, TEXT("CSCityFacade.BuildingsF"), false, true).Buffer;
+	const FRDGBufferRef BuildingsU = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Job.BuildingsU, TEXT("CSCityFacade.BuildingsU"), false, true).Buffer;
+	const FRDGBufferSRVRef BankRows = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Job.BankRows, TEXT("CSCityFacade.Banks"), false, true).SRV;
+	FRDGBufferDesc MassDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Buildings * 4u);
+	MassDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Mass = GraphBuilder.CreateBuffer(MassDesc, TEXT("CSCityFacade.Mass"));
+	FRDGBufferDesc StatsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Banks * FacadeBankStatWords);
+	StatsDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Stats = GraphBuilder.CreateBuffer(StatsDesc, TEXT("CSCityFacade.BankStats"));
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Stats), 0u);
+	const FRDGBufferRef List = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Banks * Buildings), TEXT("CSCityFacade.BankList"));
+	const FRDGBufferRef First = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Banks * Buildings), TEXT("CSCityFacade.BankFirst"));
+	const FRDGBufferRef Args = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(Banks), TEXT("CSCityFacade.BankArgs"));
+	FCSCityFacadeInputs In;
+	In.BuildingsF = GraphBuilder.CreateSRV(BuildingsF);
+	In.BuildingsU = GraphBuilder.CreateSRV(BuildingsU);
+	In.Field = BindField(GraphBuilder, Job.Field.Get());
+
+	// Every building's bank, grid, massing and box.
+	FCSCityFacadePrepareCS::FParameters* Prepare = GraphBuilder.AllocParameters<FCSCityFacadePrepareCS::FParameters>();
+	CSCityFacade_Common(Job, In, 0, Prepare->Common);
+	Prepare->FacadeBanks = BankRows;
+	Prepare->FacadeMassOut = GraphBuilder.CreateUAV(Mass);
+	Prepare->FacadeBankStatsRW = GraphBuilder.CreateUAV(Stats);
+	TShaderMapRef<FCSCityFacadePrepareCS> PrepareShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Prepare"), PrepareShader, Prepare, CSCityFacade_Groups(Buildings));
+
+	// Each bank's buildings listed, with the thread each one's first bay is, and its dispatch.
+	FCSCityFacadeBankScanCS::FParameters* Scan = GraphBuilder.AllocParameters<FCSCityFacadeBankScanCS::FParameters>();
+	CSCityFacade_Common(Job, In, 0, Scan->Common);
+	Scan->FacadeMass = GraphBuilder.CreateSRV(Mass);
+	Scan->FacadeBankListRW = GraphBuilder.CreateUAV(List);
+	Scan->FacadeBankFirstRW = GraphBuilder.CreateUAV(First);
+	Scan->FacadeBankStatsRW = GraphBuilder.CreateUAV(Stats);
+	Scan->FacadeBankArgs = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Args, PF_R32_UINT));
+	TShaderMapRef<FCSCityFacadeBankScanCS> ScanShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.BankScan"), ScanShader, Scan, FComputeShaderUtils::GetGroupCount(int32(Banks), 64));
+
+	FCSCityFacadeBankLists Lists;
+	Lists.FacadeBankList = GraphBuilder.CreateSRV(List);
+	Lists.FacadeBankFirst = GraphBuilder.CreateSRV(First);
+	Lists.FacadeBankStats = GraphBuilder.CreateSRV(Stats);
+	const uint32 CountWords = Banks * uint32(FacadeAllSlots + 1);
+	FRDGBufferDesc CountsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CountWords);
+	CountsDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Counts = GraphBuilder.CreateBuffer(CountsDesc, TEXT("CSCityFacade.Counts"));
+	const FRDGBufferUAVRef CountsUAV = GraphBuilder.CreateUAV(Counts);
 	AddClearUAVPass(GraphBuilder, CountsUAV, 0u);
-	FCSCityFacadeCountCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityFacadeCountCS::FParameters>();
-	Params->Common = Common;
-	Params->FacadeMass = GraphBuilder.CreateSRV(Mass);
-	Params->FacadeCounts = CountsUAV;
-	TShaderMapRef<FCSCityFacadeCountCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Count"), Shader, Params, FComputeShaderUtils::GetGroupCount(int32(Job.NumThreads), 64));
-	if (Job.bAttach)
+	bool bAttach = false;
+	for (uint32 Bank = 0; Bank < Banks; Bank++) bAttach |= Job.HasAttach(int32(Bank));
+	FRDGBufferRef Offsets = nullptr;
+	FRDGBufferUAVRef OffsetsUAV = nullptr;
+	if (bAttach)
 	{
-		FRDGBufferRef Offsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Job.BuildingsU.Num()) + 1u), TEXT("CSCityFacade.AttachOffsets"));
-		FRDGBufferUAVRef OffsetsUAV = GraphBuilder.CreateUAV(Offsets);
+		Offsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Buildings + 1u), TEXT("CSCityFacade.AttachOffsets"));
+		OffsetsUAV = GraphBuilder.CreateUAV(Offsets);
 		AddClearUAVPass(GraphBuilder, OffsetsUAV, 0u);
-		FCSCityFacadeAttachCountCS::FParameters* Count = GraphBuilder.AllocParameters<FCSCityFacadeAttachCountCS::FParameters>();
-		Count->Common = Common;
-		CSCityFacade_AttachTables(GraphBuilder, Job, Count->Tables);
+	}
+	Job.AttachBuffers.SetNum(int32(Banks));
+	TShaderMapRef<FCSCityFacadeCountCS> CountShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	TShaderMapRef<FCSCityFacadeAttachCountCS> AttachCountShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	for (uint32 Bank = 0; Bank < Banks; Bank++)
+	{
+		const uint32 ArgsOffset = Bank * sizeof(FRHIDispatchIndirectParameters);
+		FCSCityFacadeCountCS::FParameters* Count = GraphBuilder.AllocParameters<FCSCityFacadeCountCS::FParameters>();
+		CSCityFacade_Common(Job, In, int32(Bank), Count->Common);
+		Count->Lists = Lists;
 		Count->FacadeMass = GraphBuilder.CreateSRV(Mass);
 		Count->FacadeCounts = CountsUAV;
-		Count->AttachOffsetsRW = OffsetsUAV;
-		TShaderMapRef<FCSCityFacadeAttachCountCS> CountShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachCount"), CountShader, Count, FComputeShaderUtils::GetGroupCount(int32(Job.NumThreads), 64));
-		FCSCityFacadeAttachScanCS::FParameters* Scan = GraphBuilder.AllocParameters<FCSCityFacadeAttachScanCS::FParameters>();
-		Scan->Common = Common;
-		Scan->AttachOffsetsRW = OffsetsUAV;
-		TShaderMapRef<FCSCityFacadeAttachScanCS> ScanShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachScan"), ScanShader, Scan, FIntVector(1, 1, 1));
-		GraphBuilder.QueueBufferExtraction(Offsets, &Job.AttachOffsets, ERHIAccess::SRVMask);
-	}
-	Job.CountsReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.CountsReadback"));
-	AddEnqueueCopyPass(GraphBuilder, Job.CountsReadback, Counts, sizeof(uint32) * NumCounts);
-	if (Job.bReadMass)
-	{
-		Job.MassReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.MassReadback"));
-		AddEnqueueCopyPass(GraphBuilder, Job.MassReadback, Mass, sizeof(FUintVector4) * 4u * uint32(Job.BuildingsU.Num()));
-	}
-	GraphBuilder.Execute();
-}
-
-// The counts are back: each slot's buffers grown or let go, and the modules written. The massing is drawn again: the seeds and the
-// field are the same, so that is what was counted, and if the field has changed a later write is on its way and the capacity holds.
-// With attachments, then: the tries fitted into candidates in their buildings' runs, the candidates weighed against each other a
-// round at a time, and the kept ones written to their meshes' slots.
-void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job)
-{
-	FFacadeGpu& Gpu = Job.SlotGpu ? *Job.SlotGpu : *Job.Gpu;
-	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.Modules"));
-	const bool bAttach = Job.bAttach && Job.AttachTotal > 0 && Job.AttachOffsets.IsValid();
-	TArray<int32> Used;
-	TArray<int32> AttachUsed;
-	FRDGBufferRef Rows[FacadeAllSlots] = {};
-	FRDGBufferRef Counters[FacadeAllSlots] = {};
-	for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++)
-	{
-		FFacadeGpu::FSlot& One = Gpu.Slots[Slot];
-		const uint32 Count = Slot < FacadeSlots || bAttach ? Job.Counts[Slot] : 0u;
-		CSCityFacade_GrowSlot(One, Count);
-		if (Count == 0) continue;
-		(Slot < FacadeSlots ? Used : AttachUsed).Add(Slot);
-		Rows[Slot] = GraphBuilder.RegisterExternalBuffer(One.Rows, TEXT("CSCityFacade.Rows"));
-		Counters[Slot] = GraphBuilder.RegisterExternalBuffer(One.Counter, TEXT("CSCityFacade.Counter"));
-		// The component never clears it: a write starts from none.
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counters[Slot], PF_R32_UINT)), 0u);
-	}
-	// Up to 5 slots' rows and counters to a pass (their ids less Base); a pass short of slots binds a scratch buffer pair in the
-	// rest (cleared, never written: no slot maps there).
-	FRDGBufferRef SpareRows = nullptr;
-	FRDGBufferRef SpareCounter = nullptr;
-	auto BindSlots = [&](TConstArrayView<int32> Slots, uint32 Base, FRDGBufferUAVRef* const* RowUAVs, FRDGBufferUAVRef* const* CounterUAVs, FUintVector4& IdsLo, uint32& IdsHi, FUintVector4& CapacityLo, uint32& CapacityHi)
-	{
-		uint32 Ids[FCSCityFacadeModulesCS::SlotsPerPass] = { MAX_uint32, MAX_uint32, MAX_uint32, MAX_uint32, MAX_uint32 };
-		uint32 Capacity[FCSCityFacadeModulesCS::SlotsPerPass] = {};
-		for (int32 Local = 0; Local < FCSCityFacadeModulesCS::SlotsPerPass; Local++)
-		{
-			FRDGBufferRef RowBuffer;
-			FRDGBufferRef CounterBuffer;
-			if (Local < Slots.Num())
-			{
-				const int32 Slot = Slots[Local];
-				RowBuffer = Rows[Slot];
-				CounterBuffer = Counters[Slot];
-				Ids[Local] = uint32(Slot) - Base;
-				Capacity[Local] = Gpu.Slots[Slot].Capacity;
-			}
-			else
-			{
-				if (!SpareRows)
-				{
-					SpareRows = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), CS_GPU_INSTANCED_ROW_FLOAT4S), TEXT("CSCityFacade.SpareRows"));
-					SpareCounter = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("CSCityFacade.SpareCounter"));
-					AddClearUAVFloatPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(SpareRows, PF_A32B32G32R32F)), 0.0f);
-					AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(SpareCounter, PF_R32_UINT)), 0u);
-				}
-				RowBuffer = SpareRows;
-				CounterBuffer = SpareCounter;
-			}
-			*RowUAVs[Local] = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(RowBuffer, PF_A32B32G32R32F));
-			*CounterUAVs[Local] = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(CounterBuffer, PF_R32_UINT));
-		}
-		IdsLo = FUintVector4(Ids[0], Ids[1], Ids[2], Ids[3]);
-		IdsHi = Ids[4];
-		CapacityLo = FUintVector4(Capacity[0], Capacity[1], Capacity[2], Capacity[3]);
-		CapacityHi = Capacity[4];
-	};
-	FCSCityFacadeCommon Common;
-	FRDGBufferSRVRef MassSRV = nullptr;
-	if (Used.Num() > 0 || bAttach)
-	{
-		CSCityFacade_Common(GraphBuilder, Job, Common);
-		MassSRV = GraphBuilder.CreateSRV(CSCityFacade_AddMass(GraphBuilder, Common, Job));
-	}
-	TShaderMapRef<FCSCityFacadeModulesCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-	for (int32 First = 0; First < Used.Num(); First += FCSCityFacadeModulesCS::SlotsPerPass)
-	{
-		const int32 Count = FMath::Min(FCSCityFacadeModulesCS::SlotsPerPass, Used.Num() - First);
-		FCSCityFacadeModulesCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityFacadeModulesCS::FParameters>();
-		Params->Common = Common;
-		Params->FacadeMass = MassSRV;
-		FRDGBufferUAVRef* RowUAVs[FCSCityFacadeModulesCS::SlotsPerPass] = { &Params->FacadeRows0, &Params->FacadeRows1, &Params->FacadeRows2, &Params->FacadeRows3, &Params->FacadeRows4 };
-		FRDGBufferUAVRef* CounterUAVs[FCSCityFacadeModulesCS::SlotsPerPass] = { &Params->FacadeCounter0, &Params->FacadeCounter1, &Params->FacadeCounter2, &Params->FacadeCounter3, &Params->FacadeCounter4 };
-		BindSlots(MakeArrayView(Used).Slice(First, Count), 0u, RowUAVs, CounterUAVs, Params->FacadeSlotIdsLo, Params->FacadeSlotIdsHi, Params->FacadeCapacityLo, Params->FacadeCapacityHi);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Modules %d of %d slots", Count, Used.Num()), Shader, Params, FComputeShaderUtils::GetGroupCount(int32(Job.NumThreads), 64));
+		Count->FacadeIndirectArgs = Args;
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Count bank %u", Bank), CountShader, Count, Args, ArgsOffset);
+		if (!Job.HasAttach(int32(Bank))) continue;
+		// The bank's attachment tables, up once for both graphs.
+		const FFacadeAttachKit& Attach = Job.Attach(int32(Bank));
+		const FRDGBufferRef PiecesF = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Attach.PiecesF, TEXT("CSCityFacade.AttachPiecesF"), false, true).Buffer;
+		const FRDGBufferRef PiecesU = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Attach.PiecesU, TEXT("CSCityFacade.AttachPiecesU"), false, true).Buffer;
+		const FRDGBufferRef Tris = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Attach.Tris, TEXT("CSCityFacade.AttachTris"), false, true).Buffer;
+		const FRDGBufferRef Regions = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Attach.Regions, TEXT("CSCityFacade.AttachRegions"), false, true).Buffer;
+		FCSCityFacadeAttachBuffers& Kept = Job.AttachBuffers[int32(Bank)];
+		GraphBuilder.QueueBufferExtraction(PiecesF, &Kept.PiecesF, ERHIAccess::SRVMask);
+		GraphBuilder.QueueBufferExtraction(PiecesU, &Kept.PiecesU, ERHIAccess::SRVMask);
+		GraphBuilder.QueueBufferExtraction(Tris, &Kept.Tris, ERHIAccess::SRVMask);
+		GraphBuilder.QueueBufferExtraction(Regions, &Kept.Regions, ERHIAccess::SRVMask);
+		FCSCityFacadeAttachCountCS::FParameters* Tries = GraphBuilder.AllocParameters<FCSCityFacadeAttachCountCS::FParameters>();
+		CSCityFacade_Common(Job, In, int32(Bank), Tries->Common);
+		CSCityFacade_AttachTables(GraphBuilder, Attach, PiecesF, PiecesU, Tris, Regions, Tries->Tables);
+		Tries->Lists = Lists;
+		Tries->FacadeMass = GraphBuilder.CreateSRV(Mass);
+		Tries->FacadeCounts = CountsUAV;
+		Tries->AttachOffsetsRW = OffsetsUAV;
+		Tries->FacadeIndirectArgs = Args;
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachCount bank %u", Bank), AttachCountShader, Tries, Args, ArgsOffset);
 	}
 	if (bAttach)
 	{
+		FCSCityFacadeAttachScanCS::FParameters* Runs = GraphBuilder.AllocParameters<FCSCityFacadeAttachScanCS::FParameters>();
+		CSCityFacade_Common(Job, In, 0, Runs->Common);
+		Runs->AttachOffsetsRW = OffsetsUAV;
+		TShaderMapRef<FCSCityFacadeAttachScanCS> RunsShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachScan"), RunsShader, Runs, FIntVector(1, 1, 1));
+		GraphBuilder.QueueBufferExtraction(Offsets, &Job.AttachOffsets, ERHIAccess::SRVMask);
+	}
+
+	// Back in one go: the counts, then the banks' stats.
+	const uint32 StatWords = Banks * uint32(FacadeBankStatWords);
+	FRDGBufferDesc ReadoutDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CountWords + StatWords);
+	ReadoutDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Readout = GraphBuilder.CreateBuffer(ReadoutDesc, TEXT("CSCityFacade.Readout"));
+	AddCopyBufferPass(GraphBuilder, Readout, 0, Counts, 0, uint64(CountWords) * sizeof(uint32));
+	AddCopyBufferPass(GraphBuilder, Readout, uint64(CountWords) * sizeof(uint32), Stats, 0, uint64(StatWords) * sizeof(uint32));
+	Job.CountsReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.CountsReadback"));
+	AddEnqueueCopyPass(GraphBuilder, Job.CountsReadback, Readout, (CountWords + StatWords) * sizeof(uint32));
+	if (Job.bReadMass)
+	{
+		Job.MassReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.MassReadback"));
+		AddEnqueueCopyPass(GraphBuilder, Job.MassReadback, Mass, sizeof(FUintVector4) * 4u * Buildings);
+	}
+	GraphBuilder.QueueBufferExtraction(BuildingsF, &Job.BuildingsFBuffer, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(BuildingsU, &Job.BuildingsUBuffer, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(Mass, &Job.MassBuffer, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(List, &Job.BankList, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(First, &Job.BankFirst, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(Stats, &Job.BankStats, ERHIAccess::SRVMask);
+	GraphBuilder.Execute();
+}
+
+// Render thread: the counts and stats, and the massing if asked for, read once they are back. False while they are not; State 2 when they
+// could not be read.
+bool CSCityFacade_ParseCounts(FFacadeJob& Job)
+{
+	if (!Job.CountsReadback || !Job.CountsReadback->IsReady() || (Job.MassReadback && !Job.MassReadback->IsReady())) return false;
+	const int32 Banks = Job.NumBanks();
+	const uint32 CountWords = uint32(Banks) * uint32(FacadeAllSlots + 1);
+	const uint32 Words = CountWords + uint32(Banks) * uint32(FacadeBankStatWords);
+	const uint32* Back = static_cast<const uint32*>(Job.CountsReadback->Lock(Words * sizeof(uint32)));
+	if (!Back)
+	{
+		Job.State.store(2, std::memory_order_release);
+		return false;
+	}
+	Job.Results.SetNum(Banks);
+	Job.AttachTotal = 0;
+	for (int32 Bank = 0; Bank < Banks; Bank++)
+	{
+		FFacadeBankResult& Result = Job.Results[Bank];
+		const uint32* Counts = Back + Bank * (FacadeAllSlots + 1);
+		FMemory::Memcpy(Result.Counts, Counts, sizeof(Result.Counts));
+		Result.Tries = Counts[FacadeAllSlots];
+		const uint32* Stats = Back + CountWords + Bank * FacadeBankStatWords;
+		Result.Buildings = int32(Stats[0]);
+		Result.Threads = int32(Stats[1]);
+		Result.LeftOut = int32(Stats[8]);
+		if (Result.LeftOut > 0) UE_LOG(LogCSRoadNet, Warning, TEXT("CSCityFacade: %d buildings left out of a write's bank %d: past the most bays a bank may run in one (%u)"), Result.LeftOut, Bank, Stats[1]);
+		Result.Bounds = Result.Buildings > 0 ? FBox(FVector(CSCityFacade_Unordered(~Stats[2]), CSCityFacade_Unordered(~Stats[3]), CSCityFacade_Unordered(~Stats[4])),
+			FVector(CSCityFacade_Unordered(Stats[5]), CSCityFacade_Unordered(Stats[6]), CSCityFacade_Unordered(Stats[7]))) : FBox(ForceInit);
+		if (Job.HasAttach(Bank)) Job.AttachTotal += Result.Tries;
+	}
+	Job.CountsReadback->Unlock();
+	if (Job.MassReadback)
+	{
+		const uint32 Bytes = sizeof(FUintVector4) * 4u * uint32(Job.NumBuildings());
+		if (const void* MassBack = Job.MassReadback->Lock(Bytes))
+		{
+			Job.Mass.SetNumUninitialized(Job.NumBuildings() * 4);
+			FMemory::Memcpy(Job.Mass.GetData(), MassBack, Bytes);
+			Job.MassReadback->Unlock();
+		}
+	}
+	return true;
+}
+
+// Lays out Key's run of a family for Rows rows (0: none) on the render thread (CityEditGpu C7), moving the other keys' runs as it must, all in
+// Graph. Several keys: the runs back to back; when they outgrow the buffer a new one at the next capacity step, the runs before and after
+// Key's copied over; else what comes after Key's run moved by a copy through a scratch buffer when its length changes; none left, the rows
+// let go. One key: its run is the whole buffer at A10's capacity steps (the room past its count is what a write may append past it, as
+// before C7), nothing copied. Returns the rows as Graph has them (null: none left), and the run's first row and its length.
+FRDGBufferRef CSCityFacade_PlaceRun(FRDGBuilder& GraphBuilder, FFacadeFamilyGpu& Family, const FIntPoint& Key, uint32 Rows, bool bManyKeys, uint32& OutFirst, uint32& OutLength)
+{
+	constexpr uint64 RowBytes = CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f);
+	OutFirst = 0;
+	OutLength = 0;
+	// New rows come with a counter of their own: until the write lands, the component draws the rows it has by their own counter (the old
+	// rows by the new count would draw rows past what they hold).
+	auto Allocate = [&Family](uint32 Capacity)
+	{
+		FRDGBufferDesc RowsDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), Capacity * CS_GPU_INSTANCED_ROW_FLOAT4S);
+		RowsDesc.Usage |= EBufferUsageFlags::SourceCopy;
+		Family.Rows = AllocatePooledBuffer(RowsDesc, TEXT("CSCity.Rows"));
+		FRDGBufferDesc CounterDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
+		CounterDesc.Usage |= EBufferUsageFlags::SourceCopy;
+		Family.Counter = AllocatePooledBuffer(CounterDesc, TEXT("CSCity.Counter"));
+		Family.Capacity = Capacity;
+		Family.Serial++;
+	};
+	auto Release = [&Family]()
+	{
+		Family.Rows = nullptr;
+		Family.Counter = nullptr;
+		Family.Capacity = 0;
+		Family.Runs.Reset();
+		Family.Total = 0;
+		Family.Serial++;
+	};
+	if (!bManyKeys)
+	{
+		const uint32 Capacity = CSCityFacade_Capacity(Family.Rows.IsValid() ? Family.Capacity : 0u, Rows);
+		if (Capacity == 0)
+		{
+			Release();
+			return nullptr;
+		}
+		if (!Family.Rows.IsValid() || Family.Capacity != Capacity) Allocate(Capacity);
+		Family.Runs.Reset();
+		Family.Runs.Emplace(Key, Rows);
+		Family.Total = Rows;
+		OutLength = Family.Capacity;
+		return GraphBuilder.RegisterExternalBuffer(Family.Rows, TEXT("CSCityFacade.Rows"));
+	}
+	int32 Run = INDEX_NONE;
+	uint32 First = 0;
+	for (int32 Index = 0; Index < Family.Runs.Num() && Run == INDEX_NONE; Index++)
+	{
+		if (Family.Runs[Index].Key == Key) Run = Index;
+		else First += Family.Runs[Index].Value;
+	}
+	const uint32 Old = Run != INDEX_NONE ? Family.Runs[Run].Value : 0u;
+	// A key with no run starts after every other's: nothing comes after it.
+	const uint32 Tail = Family.Total - First - Old;
+	const uint32 Total = Family.Total - Old + Rows;
+	if (Total == 0)
+	{
+		Release();
+		return nullptr;
+	}
+	FRDGBufferRef Buffer = Family.Rows.IsValid() ? GraphBuilder.RegisterExternalBuffer(Family.Rows, TEXT("CSCityFacade.Rows")) : nullptr;
+	if (!Buffer || Total > Family.Capacity)
+	{
+		const FRDGBufferRef Was = Buffer;
+		Allocate(CSCityFacade_Capacity(0u, Total));
+		Buffer = GraphBuilder.RegisterExternalBuffer(Family.Rows, TEXT("CSCityFacade.Rows"));
+		if (Was && First > 0) AddCopyBufferPass(GraphBuilder, Buffer, 0, Was, 0, First * RowBytes);
+		if (Was && Tail > 0) AddCopyBufferPass(GraphBuilder, Buffer, (First + Rows) * RowBytes, Was, (First + Old) * RowBytes, Tail * RowBytes);
+	}
+	else if (Rows != Old && Tail > 0)
+	{
+		FRDGBufferDesc MovedDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), Tail * CS_GPU_INSTANCED_ROW_FLOAT4S);
+		MovedDesc.Usage |= EBufferUsageFlags::SourceCopy;
+		const FRDGBufferRef Moved = GraphBuilder.CreateBuffer(MovedDesc, TEXT("CSCityFacade.RunsMoved"));
+		AddCopyBufferPass(GraphBuilder, Moved, 0, Buffer, (First + Old) * RowBytes, Tail * RowBytes);
+		AddCopyBufferPass(GraphBuilder, Buffer, (First + Rows) * RowBytes, Moved, 0, Tail * RowBytes);
+	}
+	if (Run != INDEX_NONE && Rows == 0) Family.Runs.RemoveAt(Run);
+	else if (Run != INDEX_NONE) Family.Runs[Run].Value = Rows;
+	else if (Rows > 0) Family.Runs.Emplace(Key, Rows);
+	Family.Total = Total;
+	OutFirst = First;
+	OutLength = Rows;
+	return Buffer;
+}
+
+// Whether a family's rows have a run of Key.
+bool CSCityFacade_HoldsRun(const FFacadeFamilyGpu& Family, const FIntPoint& Key)
+{
+	return Family.Runs.ContainsByPredicate([&Key](const TPair<FIntPoint, uint32>& Run) { return Run.Key == Key; });
+}
+
+// The counts are back: each family the write touches has its run of the key laid out for its count (CityEditGpu C7: the families the key
+// had runs in that this write no longer writes lose them), several keys' runs hidden first, and each bank's modules written into its runs
+// from its own bays, with the massing, the buildings and the banks' lists the count graph left (nothing drawn or uploaded again). With
+// attachments, then: each bank's tries fitted into candidates in their buildings' runs, every bank's candidates weighed against each other a
+// round at a time, and each bank's kept ones written to its meshes' runs. Then each family's counter: several keys, all its runs; one key,
+// what the write appended.
+void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job)
+{
+	const int32 Banks = Job.NumBanks();
+	const uint32 Buildings = uint32(Job.NumBuildings());
+	FFacadePageGpu& Page = *Job.PageGpu;
+	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.Modules"));
+	constexpr int32 PerPass = FCSCityFacadeModulesCS::SlotsPerPass;
+	const bool bAttach = Job.AttachTotal > 0 && Job.AttachOffsets.IsValid();
+	const bool bInputs = Job.MassBuffer.IsValid() && Job.Results.Num() == Banks;
+	// What each of a bank's slots gets: its count (an attachment mesh's only if its bank's attachments ran).
+	TArray<bool> bBankAttach;
+	bBankAttach.SetNumZeroed(Banks);
+	Job.LandCounts.SetNumZeroed(Banks * FacadeAllSlots);
+	for (int32 Bank = 0; Bank < Banks; Bank++)
+	{
+		bBankAttach[Bank] = bAttach && Job.HasAttach(Bank) && Job.AttachBuffers.IsValidIndex(Bank) && Job.AttachBuffers[Bank].PiecesF.IsValid();
+		for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++)
+		{
+			const int32 At = Bank * FacadeAllSlots + Slot;
+			Job.LandCounts[At] = bInputs && Job.FamilyIds[At] != INDEX_NONE && (Slot < FacadeSlots || bBankAttach[Bank]) ? Job.Results[Bank].Counts[Slot] : 0u;
+		}
+	}
+	// Each family the write touches, its run laid out: those of the write's slots (with anything, or with a run of the key to give up),
+	// then those the key had runs in that the write no longer has.
+	struct FUse
+	{
+		FRDGBufferRef Rows = nullptr;
+		uint32 First = 0;
+		uint32 Length = 0;
+	};
+	TArray<FUse> Uses;
+	Uses.SetNum(Banks * FacadeAllSlots);
+	TMap<int32, FRDGBufferRef> Touched;
+	auto Place = [&](int32 Family, uint32 Count, FUse* Use)
+	{
+		FFacadeFamilyGpu& Rows = Page.Families.FindOrAdd(Family);
+		uint32 First = 0;
+		uint32 Length = 0;
+		const FRDGBufferRef Buffer = CSCityFacade_PlaceRun(GraphBuilder, Rows, Job.Key, Count, Job.bManyKeys, First, Length);
+		Touched.Add(Family, Buffer);
+		if (Use && Buffer && Count > 0)
+		{
+			Use->Rows = Buffer;
+			Use->First = First;
+			Use->Length = Length;
+		}
+	};
+	TSet<int32> Planned;
+	for (int32 At = 0; At < Banks * FacadeAllSlots; At++)
+	{
+		const int32 Family = Job.FamilyIds[At];
+		if (Family == INDEX_NONE) continue;
+		Planned.Add(Family);
+		const FFacadeFamilyGpu* Rows = Page.Families.Find(Family);
+		if (Job.LandCounts[At] > 0 || (Rows && CSCityFacade_HoldsRun(*Rows, Job.Key))) Place(Family, Job.LandCounts[At], &Uses[At]);
+	}
+	TArray<int32> Gone;
+	for (const TPair<int32, FFacadeFamilyGpu>& Pair : Page.Families) if (!Planned.Contains(Pair.Key) && CSCityFacade_HoldsRun(Pair.Value, Job.Key)) Gone.Add(Pair.Key);
+	for (const int32 Family : Gone) Place(Family, 0u, nullptr);
+	// The write's cursors, a uint a bank's slot.
+	FRDGBufferDesc CursorDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Banks * FacadeAllSlots));
+	CursorDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Cursor = GraphBuilder.CreateBuffer(CursorDesc, TEXT("CSCityFacade.RunCursor"));
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Cursor), 0u);
+	// A pass's locals short of runs write a scratch buffer: cleared, never written (nothing maps there).
+	FRDGBufferRef SpareRows = nullptr;
+	auto Spare = [&]()
+	{
+		if (!SpareRows)
+		{
+			SpareRows = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), CS_GPU_INSTANCED_ROW_FLOAT4S), TEXT("CSCityFacade.SpareRows"));
+			AddClearUAVFloatPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(SpareRows, PF_A32B32G32R32F)), 0.0f);
+		}
+		return SpareRows;
+	};
+	// Several keys: each run hidden before the write fills it, so that what it leaves of the run draws nothing.
+	if (Job.bManyKeys)
+	{
+		TArray<int32> Runs;
+		for (int32 At = 0; At < Uses.Num(); At++) if (Uses[At].Rows && Uses[At].Length > 0) Runs.Add(At);
+		TShaderMapRef<FCSCityFacadeHideCS> HideShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		for (int32 First = 0; First < Runs.Num(); First += PerPass)
+		{
+			FCSCityFacadeHideCS::FParameters* Hide = GraphBuilder.AllocParameters<FCSCityFacadeHideCS::FParameters>();
+			FRDGBufferUAVRef* RowUAVs[PerPass] = { &Hide->FacadeRows0, &Hide->FacadeRows1, &Hide->FacadeRows2, &Hide->FacadeRows3, &Hide->FacadeRows4 };
+			uint32 Firsts[PerPass] = {};
+			uint32 Lengths[PerPass] = {};
+			uint32 Most = 0;
+			for (int32 Local = 0; Local < PerPass; Local++)
+			{
+				FRDGBufferRef Buffer;
+				if (First + Local < Runs.Num())
+				{
+					const FUse& Use = Uses[Runs[First + Local]];
+					Buffer = Use.Rows;
+					Firsts[Local] = Use.First;
+					Lengths[Local] = Use.Length;
+					Most = FMath::Max(Most, Use.Length);
+				}
+				else Buffer = Spare();
+				*RowUAVs[Local] = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Buffer, PF_A32B32G32R32F));
+			}
+			Hide->FacadeHideFirstLo = FUintVector4(Firsts[0], Firsts[1], Firsts[2], Firsts[3]);
+			Hide->FacadeHideFirstHi = Firsts[4];
+			Hide->FacadeHideCountLo = FUintVector4(Lengths[0], Lengths[1], Lengths[2], Lengths[3]);
+			Hide->FacadeHideCountHi = Lengths[4];
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Hide %d runs", FMath::Min(PerPass, Runs.Num() - First)), HideShader, Hide, CSCityFacade_Groups(Most));
+		}
+	}
+	// Up to 5 of a bank's slots' runs to a pass (their ids less Base), each through its cursor.
+	auto BindRuns = [&](int32 Bank, TConstArrayView<int32> Slots, uint32 Base, FRDGBufferUAVRef* const* RowUAVs, FUintVector4& IdsLo, uint32& IdsHi, FUintVector4& LengthLo, uint32& LengthHi, FUintVector4& FirstLo, uint32& FirstHi)
+	{
+		uint32 Ids[PerPass] = { MAX_uint32, MAX_uint32, MAX_uint32, MAX_uint32, MAX_uint32 };
+		uint32 Lengths[PerPass] = {};
+		uint32 Firsts[PerPass] = {};
+		for (int32 Local = 0; Local < PerPass; Local++)
+		{
+			FRDGBufferRef Buffer;
+			if (Local < Slots.Num())
+			{
+				const FUse& Use = Uses[Bank * FacadeAllSlots + Slots[Local]];
+				Buffer = Use.Rows;
+				Ids[Local] = uint32(Slots[Local]) - Base;
+				Lengths[Local] = Use.Length;
+				Firsts[Local] = Use.First;
+			}
+			else Buffer = Spare();
+			*RowUAVs[Local] = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Buffer, PF_A32B32G32R32F));
+		}
+		IdsLo = FUintVector4(Ids[0], Ids[1], Ids[2], Ids[3]);
+		IdsHi = Ids[4];
+		LengthLo = FUintVector4(Lengths[0], Lengths[1], Lengths[2], Lengths[3]);
+		LengthHi = Lengths[4];
+		FirstLo = FUintVector4(Firsts[0], Firsts[1], Firsts[2], Firsts[3]);
+		FirstHi = Firsts[4];
+	};
+	TArray<TArray<int32>> Used;
+	TArray<TArray<int32>> AttachUsed;
+	Used.SetNum(Banks);
+	AttachUsed.SetNum(Banks);
+	bool bAny = bAttach;
+	for (int32 Bank = 0; Bank < Banks; Bank++)
+	{
+		for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++)
+		{
+			if (!Uses[Bank * FacadeAllSlots + Slot].Rows) continue;
+			(Slot < FacadeSlots ? Used[Bank] : AttachUsed[Bank]).Add(Slot);
+			bAny = true;
+		}
+	}
+	FCSCityFacadeInputs In;
+	FCSCityFacadeBankLists Lists;
+	FRDGBufferSRVRef MassSRV = nullptr;
+	if (bAny && bInputs)
+	{
+		In.BuildingsF = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BuildingsFBuffer, TEXT("CSCityFacade.BuildingsF")));
+		In.BuildingsU = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BuildingsUBuffer, TEXT("CSCityFacade.BuildingsU")));
+		In.Field = BindField(GraphBuilder, Job.Field.Get());
+		MassSRV = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.MassBuffer, TEXT("CSCityFacade.Mass")));
+		Lists.FacadeBankList = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankList, TEXT("CSCityFacade.BankList")));
+		Lists.FacadeBankFirst = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankFirst, TEXT("CSCityFacade.BankFirst")));
+		Lists.FacadeBankStats = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankStats, TEXT("CSCityFacade.BankStats")));
+	}
+	TShaderMapRef<FCSCityFacadeModulesCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	for (int32 Bank = 0; Bank < Banks && MassSRV; Bank++)
+	{
+		const int32 Threads = Job.Results[Bank].Threads;
+		if (Threads <= 0) continue;
+		for (int32 First = 0; First < Used[Bank].Num(); First += PerPass)
+		{
+			const int32 Count = FMath::Min(PerPass, Used[Bank].Num() - First);
+			FCSCityFacadeModulesCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityFacadeModulesCS::FParameters>();
+			CSCityFacade_Common(Job, In, Bank, Params->Common);
+			Params->Lists = Lists;
+			Params->FacadeMass = MassSRV;
+			Params->FacadeRunCursor = GraphBuilder.CreateUAV(Cursor);
+			Params->FacadeCursorBase = uint32(Bank * FacadeAllSlots);
+			FRDGBufferUAVRef* RowUAVs[PerPass] = { &Params->FacadeRows0, &Params->FacadeRows1, &Params->FacadeRows2, &Params->FacadeRows3, &Params->FacadeRows4 };
+			BindRuns(Bank, MakeArrayView(Used[Bank]).Slice(First, Count), 0u, RowUAVs, Params->FacadeSlotIdsLo, Params->FacadeSlotIdsHi, Params->FacadeCapacityLo, Params->FacadeCapacityHi, Params->FacadeRunFirstLo, Params->FacadeRunFirstHi);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Modules bank %d, %d of %d slots", Bank, Count, Used[Bank].Num()), Shader, Params, CSCityFacade_Groups(uint32(Threads)));
+		}
+	}
+	if (bAttach && MassSRV)
+	{
 		const uint32 Total = Job.AttachTotal;
 		FRDGBufferRef Offsets = GraphBuilder.RegisterExternalBuffer(Job.AttachOffsets, TEXT("CSCityFacade.AttachOffsets"));
-		FRDGBufferRef Cursor = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Job.BuildingsU.Num())), TEXT("CSCityFacade.AttachCursor"));
+		FRDGBufferRef AttachCursor = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Buildings), TEXT("CSCityFacade.AttachCursor"));
 		FRDGBufferDesc CandFDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Total * 3u);
 		FRDGBufferDesc CandUDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Total);
 		FRDGBufferDesc StateDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Total);
@@ -858,60 +1467,84 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 		FRDGBufferRef CandF = GraphBuilder.CreateBuffer(CandFDesc, TEXT("CSCityFacade.AttachCandF"));
 		FRDGBufferRef CandU = GraphBuilder.CreateBuffer(CandUDesc, TEXT("CSCityFacade.AttachCandU"));
 		const FRDGBufferRef States[2] = { GraphBuilder.CreateBuffer(StateDesc, TEXT("CSCityFacade.AttachStateA")), GraphBuilder.CreateBuffer(StateDesc, TEXT("CSCityFacade.AttachStateB")) };
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Cursor), 0u);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(AttachCursor), 0u);
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(States[0]), 0u);
-		// The tries fitted to the walls: each that fits a candidate, in its building's run.
-		FCSCityFacadeAttachCS::FParameters* Fit = GraphBuilder.AllocParameters<FCSCityFacadeAttachCS::FParameters>();
-		Fit->Common = Common;
-		CSCityFacade_AttachTables(GraphBuilder, Job, Fit->Tables);
-		Fit->FacadeMass = MassSRV;
-		Fit->AttachOffsets = GraphBuilder.CreateSRV(Offsets);
-		Fit->AttachCursor = GraphBuilder.CreateUAV(Cursor);
-		Fit->AttachCandF = GraphBuilder.CreateUAV(CandF);
-		Fit->AttachCandU = GraphBuilder.CreateUAV(CandU);
-		Fit->AttachState = GraphBuilder.CreateUAV(States[0]);
+		// Each bank's tables, as the count graph uploaded them.
+		TArray<FCSCityFacadeAttachTables> Tables;
+		Tables.SetNum(Banks);
+		float Reach = 0.0f;
+		for (int32 Bank = 0; Bank < Banks; Bank++)
+		{
+			if (!bBankAttach[Bank]) continue;
+			const FCSCityFacadeAttachBuffers& Kept = Job.AttachBuffers[Bank];
+			CSCityFacade_AttachTables(GraphBuilder, Job.Attach(Bank), GraphBuilder.RegisterExternalBuffer(Kept.PiecesF), GraphBuilder.RegisterExternalBuffer(Kept.PiecesU),
+				GraphBuilder.RegisterExternalBuffer(Kept.Tris), GraphBuilder.RegisterExternalBuffer(Kept.Regions), Tables[Bank]);
+			Reach = FMath::Max(Reach, Job.Attach(Bank).Reach);
+		}
+		// Each bank's tries fitted to its walls: each that fits a candidate, in its building's run.
 		TShaderMapRef<FCSCityFacadeAttachCS> FitShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachFit"), FitShader, Fit, FComputeShaderUtils::GetGroupCount(int32(Job.NumThreads), 64));
-		// The rounds, each reading one state buffer and writing the other; the last leaves them in the first.
+		for (int32 Bank = 0; Bank < Banks; Bank++)
+		{
+			if (!bBankAttach[Bank] || Job.Results[Bank].Threads <= 0) continue;
+			FCSCityFacadeAttachCS::FParameters* Fit = GraphBuilder.AllocParameters<FCSCityFacadeAttachCS::FParameters>();
+			CSCityFacade_Common(Job, In, Bank, Fit->Common);
+			Fit->Tables = Tables[Bank];
+			Fit->Lists = Lists;
+			Fit->FacadeMass = MassSRV;
+			Fit->AttachOffsets = GraphBuilder.CreateSRV(Offsets);
+			Fit->AttachCursor = GraphBuilder.CreateUAV(AttachCursor);
+			Fit->AttachCandF = GraphBuilder.CreateUAV(CandF);
+			Fit->AttachCandU = GraphBuilder.CreateUAV(CandU);
+			Fit->AttachState = GraphBuilder.CreateUAV(States[0]);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachFit bank %d", Bank), FitShader, Fit, CSCityFacade_Groups(uint32(Job.Results[Bank].Threads)));
+		}
+		// The rounds, every bank's candidates at once, each round reading one state buffer and writing the other; the last leaves them
+		// in the first.
 		TShaderMapRef<FCSCityFacadeAttachResolveCS> ResolveShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		for (int32 Round = 0; Round < FCSCityFacadeAttachResolveCS::Rounds; Round++)
 		{
 			FCSCityFacadeAttachResolveCS::FParameters* Resolve = GraphBuilder.AllocParameters<FCSCityFacadeAttachResolveCS::FParameters>();
-			Resolve->Common = Common;
+			CSCityFacade_Common(Job, In, 0, Resolve->Common);
+			Resolve->FacadeMass = MassSRV;
 			Resolve->AttachOffsets = GraphBuilder.CreateSRV(Offsets);
-			Resolve->AttachCursor = GraphBuilder.CreateSRV(Cursor);
+			Resolve->AttachCursor = GraphBuilder.CreateSRV(AttachCursor);
 			Resolve->AttachCandF = GraphBuilder.CreateSRV(CandF);
 			Resolve->AttachCandU = GraphBuilder.CreateSRV(CandU);
 			Resolve->AttachStateIn = GraphBuilder.CreateSRV(States[Round & 1]);
 			Resolve->AttachStateOut = GraphBuilder.CreateUAV(States[(Round + 1) & 1]);
 			Resolve->AttachTotal = Total;
 			Resolve->AttachFinal = Round + 1 == FCSCityFacadeAttachResolveCS::Rounds ? 1u : 0u;
-			Resolve->AttachReach = Job.Attach.Reach;
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachResolve %d", Round), ResolveShader, Resolve, FComputeShaderUtils::GetGroupCount(int32(Total), 64));
+			Resolve->AttachReach = Reach;
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachResolve %d", Round), ResolveShader, Resolve, CSCityFacade_Groups(Total));
 		}
 		static_assert((FCSCityFacadeAttachResolveCS::Rounds & 1) == 0, "the rounds leave the states in the first buffer");
 		const FRDGBufferRef Final = States[0];
-		// The kept ones written, 5 meshes a pass, from the pieces the fit uploaded.
-		const FRDGBufferSRVRef PiecesF = Fit->Tables.AttachPiecesF;
-		const FRDGBufferSRVRef PiecesU = Fit->Tables.AttachPiecesU;
+		// Each bank's kept ones written into its meshes' runs, 5 meshes a pass, from the pieces its tables have.
 		TShaderMapRef<FCSCityFacadeAttachWriteCS> WriteShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		for (int32 First = 0; First < AttachUsed.Num(); First += FCSCityFacadeModulesCS::SlotsPerPass)
+		for (int32 Bank = 0; Bank < Banks; Bank++)
 		{
-			const int32 Count = FMath::Min(FCSCityFacadeModulesCS::SlotsPerPass, AttachUsed.Num() - First);
-			FCSCityFacadeAttachWriteCS::FParameters* Write = GraphBuilder.AllocParameters<FCSCityFacadeAttachWriteCS::FParameters>();
-			Write->Common = Common;
-			Write->AttachPiecesF = PiecesF;
-			Write->AttachPiecesU = PiecesU;
-			Write->AttachCandF = GraphBuilder.CreateSRV(CandF);
-			Write->AttachCandU = GraphBuilder.CreateSRV(CandU);
-			Write->AttachState = GraphBuilder.CreateSRV(Final);
-			Write->AttachTotal = Total;
-			FRDGBufferUAVRef* RowUAVs[FCSCityFacadeModulesCS::SlotsPerPass] = { &Write->FacadeRows0, &Write->FacadeRows1, &Write->FacadeRows2, &Write->FacadeRows3, &Write->FacadeRows4 };
-			FRDGBufferUAVRef* CounterUAVs[FCSCityFacadeModulesCS::SlotsPerPass] = { &Write->FacadeCounter0, &Write->FacadeCounter1, &Write->FacadeCounter2, &Write->FacadeCounter3, &Write->FacadeCounter4 };
-			BindSlots(MakeArrayView(AttachUsed).Slice(First, Count), uint32(FacadeSlots), RowUAVs, CounterUAVs, Write->FacadeSlotIdsLo, Write->FacadeSlotIdsHi, Write->FacadeCapacityLo, Write->FacadeCapacityHi);
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachWrite %d of %d meshes", Count, AttachUsed.Num()), WriteShader, Write, FComputeShaderUtils::GetGroupCount(int32(Total), 64));
+			if (!bBankAttach[Bank]) continue;
+			for (int32 First = 0; First < AttachUsed[Bank].Num(); First += PerPass)
+			{
+				const int32 Count = FMath::Min(PerPass, AttachUsed[Bank].Num() - First);
+				FCSCityFacadeAttachWriteCS::FParameters* Write = GraphBuilder.AllocParameters<FCSCityFacadeAttachWriteCS::FParameters>();
+				CSCityFacade_Common(Job, In, Bank, Write->Common);
+				Write->FacadeMass = MassSRV;
+				Write->AttachPiecesF = Tables[Bank].AttachPiecesF;
+				Write->AttachPiecesU = Tables[Bank].AttachPiecesU;
+				Write->AttachCandF = GraphBuilder.CreateSRV(CandF);
+				Write->AttachCandU = GraphBuilder.CreateSRV(CandU);
+				Write->AttachState = GraphBuilder.CreateSRV(Final);
+				Write->AttachTotal = Total;
+				Write->FacadeRunCursor = GraphBuilder.CreateUAV(Cursor);
+				Write->FacadeCursorBase = uint32(Bank * FacadeAllSlots + FacadeSlots);
+				FRDGBufferUAVRef* RowUAVs[PerPass] = { &Write->FacadeRows0, &Write->FacadeRows1, &Write->FacadeRows2, &Write->FacadeRows3, &Write->FacadeRows4 };
+				BindRuns(Bank, MakeArrayView(AttachUsed[Bank]).Slice(First, Count), uint32(FacadeSlots), RowUAVs, Write->FacadeSlotIdsLo, Write->FacadeSlotIdsHi, Write->FacadeCapacityLo, Write->FacadeCapacityHi,
+					Write->FacadeRunFirstLo, Write->FacadeRunFirstHi);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.AttachWrite bank %d, %d of %d meshes", Bank, Count, AttachUsed[Bank].Num()), WriteShader, Write, CSCityFacade_Groups(Total));
+			}
 		}
-		if (Job.bReadRows)
+		if (Job.ReadBank != INDEX_NONE)
 		{
 			const FRDGBufferRef Read[3] = { CandF, CandU, Final };
 			const uint32 Bytes[3] = { Total * 3u * uint32(sizeof(FVector4f)), Total * uint32(sizeof(FUintVector4)), Total * uint32(sizeof(uint32)) };
@@ -922,30 +1555,48 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 			}
 		}
 	}
-	if (Job.bReadRows)
+	// Each family's counter: several keys, every run it holds; one key, what the write appended (as before C7, past its count if the write
+	// found more than it counted, within the capacity's room).
+	for (const TPair<int32, FRDGBufferRef>& Pair : Touched)
 	{
-		for (const int32 Slot : Used)
-		{
-			Job.RowsReadback[Slot] = new FRHIGPUBufferReadback(TEXT("CSCityFacade.RowsReadback"));
-			AddEnqueueCopyPass(GraphBuilder, Job.RowsReadback[Slot], Rows[Slot], Job.Counts[Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f));
-		}
-		for (const int32 Slot : AttachUsed)
-		{
-			Job.AttachWrittenReadback[Slot - FacadeSlots] = new FRHIGPUBufferReadback(TEXT("CSCityFacade.AttachWrittenReadback"));
-			AddEnqueueCopyPass(GraphBuilder, Job.AttachWrittenReadback[Slot - FacadeSlots], Counters[Slot], sizeof(uint32));
-		}
+		const FFacadeFamilyGpu& Rows = Page.Families.FindChecked(Pair.Key);
+		if (!Pair.Value || !Rows.Counter.IsValid()) continue;
+		const FRDGBufferRef Counter = GraphBuilder.RegisterExternalBuffer(Rows.Counter, TEXT("CSCityFacade.Counter"));
+		if (Job.bManyKeys) AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), Rows.Total);
+		else AddCopyBufferPass(GraphBuilder, Counter, 0, Cursor, uint64(Pair.Key) * sizeof(uint32), sizeof(uint32));
+		// The instanced components' passes only read them, and leave their state to whoever wrote them.
+		GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
+		GraphBuilder.SetBufferAccessFinal(Pair.Value, ERHIAccess::SRVMask);
 	}
-	// The instanced components' passes only read them, and leave their state to whoever wrote them.
-	for (const TArray<int32>* Slots : { &Used, &AttachUsed })
+	if (Job.ReadBank >= 0 && Job.ReadBank < Banks)
 	{
-		for (const int32 Slot : *Slots)
+		for (int32 Slot = 0; Slot < FacadeSlots; Slot++)
 		{
-			GraphBuilder.SetBufferAccessFinal(Rows[Slot], ERHIAccess::SRVMask);
-			GraphBuilder.SetBufferAccessFinal(Counters[Slot], ERHIAccess::SRVMask);
+			const FUse& Use = Uses[Job.ReadBank * FacadeAllSlots + Slot];
+			if (!Use.Rows) continue;
+			Job.RowsReadback[Slot] = new FRHIGPUBufferReadback(TEXT("CSCityFacade.RowsReadback"));
+			AddEnqueueCopyPass(GraphBuilder, Job.RowsReadback[Slot], Use.Rows, Job.LandCounts[Job.ReadBank * FacadeAllSlots + Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f));
 		}
+		Job.CursorReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.CursorReadback"));
+		AddEnqueueCopyPass(GraphBuilder, Job.CursorReadback, Cursor, uint32(Banks * FacadeAllSlots) * sizeof(uint32));
 	}
 	GraphBuilder.Execute();
-	for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++) Job.Landed[Slot] = Gpu.Slots[Slot];
+	// What each family it touched came to, for the components when it lands.
+	Job.FamiliesLanded.Reset();
+	for (const TPair<int32, FRDGBufferRef>& Pair : Touched)
+	{
+		const FFacadeFamilyGpu& Rows = Page.Families.FindChecked(Pair.Key);
+		FFacadeFamilyLanded& Landed = Job.FamiliesLanded.AddDefaulted_GetRef();
+		Landed.Family = Pair.Key;
+		Landed.Rows.Rows = Rows.Rows;
+		Landed.Rows.Counter = Rows.Counter;
+		Landed.Rows.Capacity = Rows.Capacity;
+		Landed.Serial = Rows.Serial;
+		if (Job.bManyKeys) Landed.Count = Rows.Total;
+		else if (Job.LandCounts.IsValidIndex(Pair.Key)) Landed.Count = Job.LandCounts[Pair.Key];
+		if (!Job.bManyKeys && Job.Meshes.IsValidIndex(Pair.Key)) Landed.Mesh = Job.Meshes[Pair.Key];
+	}
+	Job.bModulesRan = true;
 }
 
 // On the render thread: the counts, if they are back, and on with the write.
@@ -953,29 +1604,7 @@ void FFacadeJob::Look(FRHICommandListImmediate& RHICmdList)
 {
 	FFacadeJob& Job = *this;
 	if (Job.State.load(std::memory_order_relaxed) != 0) return;
-	if (Job.NumThreads > 0)
-	{
-		if (!Job.CountsReadback || !Job.CountsReadback->IsReady() || (Job.MassReadback && !Job.MassReadback->IsReady())) return;
-		const void* CountsBack = Job.CountsReadback->Lock(sizeof(uint32) * (FacadeAllSlots + 1));
-		if (!CountsBack)
-		{
-			Job.State.store(2, std::memory_order_release);
-			return;
-		}
-		FMemory::Memcpy(Job.Counts, CountsBack, sizeof(uint32) * FacadeAllSlots);
-		Job.AttachTotal = static_cast<const uint32*>(CountsBack)[FacadeAllSlots];
-		Job.CountsReadback->Unlock();
-		if (Job.MassReadback)
-		{
-			const uint32 Bytes = sizeof(FUintVector4) * 4u * uint32(Job.BuildingsU.Num());
-			if (const void* MassBack = Job.MassReadback->Lock(Bytes))
-			{
-				Job.Mass.SetNumUninitialized(Job.BuildingsU.Num() * 4);
-				FMemory::Memcpy(Job.Mass.GetData(), MassBack, Bytes);
-				Job.MassReadback->Unlock();
-			}
-		}
-	}
+	if (Job.NumBuildings() > 0 && !CSCityFacade_ParseCounts(Job)) return;
 	if (Job.Serial != Job.Gpu->Latest.load(std::memory_order_acquire))
 	{
 		Job.State.store(2, std::memory_order_release);
@@ -1012,22 +1641,17 @@ FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 	return Out;
 }
 
-// A write's inputs: the kit's numbers and each building with a box, a thread per bay.
-void CSCityFacade_Inputs(const FFacadeKitShape& Shape, TConstArrayView<FFacadeBuilding> Buildings, const FVector& Origin, FFacadeJob& Job)
+// A write's buildings as the passes take them: each with a box, relative to Origin. Its grid and storeys are the GPU's to round (with the
+// kit of the bank its walls vote for), and its threads the bank scan's to count.
+void CSCityFacade_Inputs(TConstArrayView<FFacadeBuilding> Buildings, const FVector& Origin, FFacadeJob& Job)
 {
-	Job.Constants = CSCityFacade_Constants(Shape);
 	Job.Origin = Origin;
-	Job.Attach = Shape.Attach;
-	Job.bAttach = Shape.Attach.IsOn();
 	Job.BuildingsF.Reserve(Buildings.Num() * 3);
 	Job.BuildingsU.Reserve(Buildings.Num());
 	for (const FFacadeBuilding& Building : Buildings)
 	{
 		const FBlock& Block = Building.Block;
 		if (Block.Width <= 0.0 || Block.Depth <= 0.0 || Block.Height <= 0.0) continue;
-		const int32 NX = FMath::Clamp(FMath::RoundToInt32(Block.Width / Shape.Bay), 1, 64);
-		const int32 NY = FMath::Clamp(FMath::RoundToInt32(Block.Depth / Shape.Bay), 1, 64);
-		const int32 S = FMath::Clamp(FMath::RoundToInt32(Block.Height / Shape.Storey), 1, 0xFFFF);
 		const FVector Base = Block.Base - Origin;
 		const FVector2D Front = Block.Front.GetSafeNormal();
 		Job.BuildingsF.Add(FVector4f(float(Base.X), float(Base.Y), float(Base.Z), float(Building.Drop)));
@@ -1036,8 +1660,7 @@ void CSCityFacade_Inputs(const FFacadeKitShape& Shape, TConstArrayView<FFacadeBu
 		// An air block: bit 16, and the storey it starts at in the 3 bits over it.
 		const uint32 Airborne = Building.bAirborne ? (1u << 16) | (uint32(FMath::Clamp(Building.AirStorey, 0, 7)) << 17) : 0u;
 		const uint32 Asked = uint32(Building.Shape) | (uint32(Building.Stack) << 4) | (uint32(Building.Overhang) << 8) | (Building.bLockMassing ? 1u << 12 : 0u) | (uint32(Building.CornerStyle) << 13) | Airborne;
-		Job.BuildingsU.Add(FUintVector4(Building.Seed, uint32(NX) | (uint32(NY) << 8) | (uint32(S) << 16), Asked, Job.NumThreads));
-		Job.NumThreads += uint32(NX * NY);
+		Job.BuildingsU.Add(FUintVector4(Building.Seed, FMath::AsUInt(float(Block.Height)), Asked, 0u));
 	}
 }
 
@@ -1046,30 +1669,112 @@ TArray<TSharedRef<FGpuWrite>> GGpuWrites;
 bool GGpuWritesTicking = false;
 std::atomic<bool> GGpuWritesLooking { false };
 
-// Game thread: the components take what landed.
+// Game thread: a page's families take what a write or a removal left them (CityEditGpu C7). Each one's component is made the first time it
+// has rows (LandSlot), given new rows when they are another buffer, else told they changed; one whose rows are older than its component's
+// (a later write landed first) is only told. Its box: several keys, every key's box of its bank; one key, the write's (Results). Several
+// keys' components are named after the family's bank and slot.
+void CSCityFacade_LandFamilies(FFacadePage& Page, AActor& Target, TConstArrayView<FFacadeFamilyLanded> Entries, const FVector& Origin, TConstArrayView<FFacadeBankResult> Results)
+{
+	for (const FFacadeFamilyLanded& Entry : Entries)
+	{
+		FFacadePage::FFamily* Family = Page.Families.Find(Entry.Family);
+		if (!Family) continue;
+		TObjectPtr<UCSGpuInstancedMeshComponent> Component = Family->Component.Get();
+		if (Entry.Serial < Family->Serial)
+		{
+			if (Component) Component->NotifyInstanceSourceChanged();
+			continue;
+		}
+		FBox Needed = !Page.Setup.bManyKeys && Results.IsValidIndex(Family->Bank) ? Results[Family->Bank].Bounds : FBox(ForceInit);
+		if (Page.Setup.bManyKeys) for (const TPair<FIntPoint, FFacadePage::FKey>& Key : Page.Keys) if (Key.Value.Bounds.IsValidIndex(Family->Bank)) Needed += Key.Value.Bounds[Family->Bank];
+		// The box it holds, kept while it holds this write (CSCityFacade_StableBounds): with the same buffers, the write lands as a notice.
+		const FBox Kept = IsValid(Component) ? Component->GetInstanceSourceGPU().LocalBounds : FBox(ForceInit);
+		if (!Page.Setup.bManyKeys) Family->Mesh = Entry.Mesh;
+		const FString Name = Page.Setup.bManyKeys ? FString::Printf(TEXT("%s_%d_%d"), *Page.Setup.Name, Family->Bank, Family->Slot) : Page.Setup.Name;
+		LandSlot(Target, Page.Setup.Parent.Get(), Name, Page.Setup.bFollowParent, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, CSCityFacade_StableBounds(Needed, Kept), Family->Mesh.Get(),
+			Entry.Count, Entry.Rows, Component);
+		Family->Component = Component;
+		Family->Serial = Entry.Serial;
+	}
+}
+
+// A key's runs taken out of a page of several keys (CityEditGpu C7, RemoveFacadeKey): the runs after them moved up and each family's counter
+// set in a graph of its own, run the next time the city's writes are looked at (no readback), then its families landed as a write's are.
+struct FFacadeRemoval : public FGpuWrite
+{
+	TWeakPtr<FFacadePage> Page;
+	TSharedPtr<FFacadePageGpu> PageGpu;
+	FIntPoint Key = FIntPoint::ZeroValue;
+	TArray<FFacadeFamilyLanded> FamiliesLanded;
+
+	virtual void Look(FRHICommandListImmediate& RHICmdList) override
+	{
+		if (State.load(std::memory_order_relaxed) != 0) return;
+		TArray<int32> Held;
+		for (const TPair<int32, FFacadeFamilyGpu>& Pair : PageGpu->Families) if (CSCityFacade_HoldsRun(Pair.Value, Key)) Held.Add(Pair.Key);
+		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.Removal"));
+		for (const int32 Family : Held)
+		{
+			FFacadeFamilyGpu& Rows = PageGpu->Families.FindChecked(Family);
+			uint32 First = 0;
+			uint32 Length = 0;
+			const FRDGBufferRef Buffer = CSCityFacade_PlaceRun(GraphBuilder, Rows, Key, 0u, /*bManyKeys*/ true, First, Length);
+			if (Buffer && Rows.Counter.IsValid())
+			{
+				const FRDGBufferRef Counter = GraphBuilder.RegisterExternalBuffer(Rows.Counter, TEXT("CSCityFacade.Counter"));
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), Rows.Total);
+				GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
+				GraphBuilder.SetBufferAccessFinal(Buffer, ERHIAccess::SRVMask);
+			}
+			FFacadeFamilyLanded& Landed = FamiliesLanded.AddDefaulted_GetRef();
+			Landed.Family = Family;
+			Landed.Rows.Rows = Rows.Rows;
+			Landed.Rows.Counter = Rows.Counter;
+			Landed.Rows.Capacity = Rows.Capacity;
+			Landed.Serial = Rows.Serial;
+			Landed.Count = Rows.Total;
+		}
+		GraphBuilder.Execute();
+		State.store(1, std::memory_order_release);
+	}
+
+	virtual void Land() override
+	{
+		const TSharedPtr<FFacadePage> Pinned = Page.Pin();
+		if (!Pinned.IsValid() || Pinned->bReleased || Pinned->bRetired) return;
+		AActor* Target = Pinned->Setup.Owner.Get();
+		if (!IsValid(Target)) return;
+		CSCityFacade_LandFamilies(*Pinned, *Target, FamiliesLanded, Pinned->Setup.Origin, {});
+		Pinned->Publish();
+	}
+};
+
+// Game thread: the page's families take what the write left them, and the key counts as written once its latest write is in.
 void FFacadeJob::Land()
 {
 	FFacadeJob& Job = *this;
-	if (Job.Serial != Job.Gpu->Latest.load(std::memory_order_acquire)) return;
-	AActor* Target = Job.Owner.Get();
-	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>* Held = Job.Components ? Job.Components() : nullptr;
-	if (!IsValid(Target) || !Held) return;
-	// Each bank lands in its own run; the first lets go of the runs of banks the write no longer has.
-	const int32 First = FacadeAllSlots * Job.Bank;
-	if (Job.Bank == 0)
+	const TSharedPtr<FFacadePage> Pinned = Job.Page.Pin();
+	if (!Pinned.IsValid() || Pinned->bReleased || Pinned->bRetired || !Job.bModulesRan) return;
+	FFacadePage& Into = *Pinned;
+	AActor* Target = Into.Setup.Owner.Get();
+	if (!IsValid(Target)) return;
+	FFacadePage::FKey* Held = Into.Keys.Find(Job.Key);
+	// Its boxes: its rows are in, whether or not a later write of it is on its way.
+	if (Held && Job.Results.Num() == Job.NumBanks())
 	{
-		for (int32 Index = FacadeAllSlots * Job.Banks; Index < Held->Num(); Index++) if ((*Held)[Index]) (*Held)[Index]->DestroyComponent();
-		if (Held->Num() > FacadeAllSlots * Job.Banks) Held->SetNum(FacadeAllSlots * Job.Banks);
+		Held->Bounds.SetNum(Job.NumBanks());
+		for (int32 Bank = 0; Bank < Job.NumBanks(); Bank++) Held->Bounds[Bank] = Job.Results[Bank].Bounds;
 	}
-	if (Held->Num() < First + FacadeAllSlots) Held->SetNum(First + FacadeAllSlots);
-	for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++)
+	const bool bLatest = Job.Serial == Job.Gpu->Latest.load(std::memory_order_acquire);
+	if (bLatest && !Into.Setup.bManyKeys) Into.Banks = Job.NumBanks();
+	CSCityFacade_LandFamilies(Into, *Target, Job.FamiliesLanded, Job.Origin, Job.Results);
+	if (Held && bLatest)
 	{
-		TObjectPtr<UCSGpuInstancedMeshComponent>& Component = (*Held)[First + Slot];
-		// The box it holds, kept while it holds this write (CSCityFacade_StableBounds): with the same buffers, the write lands as a notice.
-		const FBox Kept = IsValid(Component) ? Component->GetInstanceSourceGPU().LocalBounds : FBox(ForceInit);
-		LandSlot(*Target, Job.Parent.Get(), Job.Name, Job.bFollowParent, Job.Origin, CSCityFacade_StableBounds(Job.Bounds, Kept), Job.Meshes[Slot].Get(), Job.Counts[Slot], Job.Landed[Slot], Component);
+		Held->bWritten = true;
+		Held->Landings++;
 	}
-	if (Job.OnMassing && Job.Mass.Num() > 0)
+	Into.Publish();
+	if (bLatest && Job.OnMassing && Job.Mass.Num() > 0)
 	{
 		TArray<FFacadeMassing> Massing;
 		for (int32 Row = 0; Row + 4 <= Job.Mass.Num(); Row += 4) Massing.Add(CSCityFacade_Massing(&Job.Mass[Row]));
@@ -1247,79 +1952,144 @@ uint32 FFacadeLayout::Modules() const
 	return Sum;
 }
 
-FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits,
-	TConstArrayView<FFacadeBuilding> Others)
+namespace
 {
-	FFacadeLayout Out;
+// A job that puts Buildings together with Banks (a kit's tables a bank, the write's own kit first), relative to the origin, for whoever
+// waits for it (tests, tools): nothing lands anywhere.
+TSharedRef<FFacadeJob> CSCityFacade_WaitedJob(TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field)
+{
 	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
-	TArray<FFacadeBuilding> All;
-	All.Add(Building);
-	All.Append(Others.GetData(), Others.Num());
-	CSCityFacade_Inputs(Kit, All, FVector::ZeroVector, *Job);
-	if (Job->NumThreads == 0) return Out;
-	Job->Constants.StyleBank = uint32(FMath::Max(StyleBank, 0));
-	Job->Constants.StyleKits = uint32(FMath::Clamp(StyleKits, 0, ACSCityFieldActor::MaxBuildingStyle));
+	CSCityFacade_Inputs(Buildings, FVector::ZeroVector, *Job);
+	Job->SetBanks(Banks);
 	Job->Field = Field;
 	Job->Gpu = MakeShared<FFacadeGpu>();
 	Job->Serial = 1;
 	Job->Gpu->Latest = 1;
+	// Its rows are a page of its own with one key, which no component draws.
+	Job->PageGpu = MakeShared<FFacadePageGpu>();
+	Job->Meshes.SetNum(Banks.Num() * FacadeAllSlots);
+	Job->FamilyIds.SetNum(Banks.Num() * FacadeAllSlots);
+	for (int32 Family = 0; Family < Job->FamilyIds.Num(); Family++) Job->FamilyIds[Family] = Family;
 	Job->bReadMass = true;
-	Job->bReadRows = true;
-	ENQUEUE_RENDER_COMMAND(CSCityFacadeLayout)([Job](FRHICommandListImmediate& RHICmdList)
+	return Job;
+}
+
+// Kit as every bank of a write with StyleKits style kits (so that each building votes as in such a write, and is put together from Kit).
+TArray<TSharedRef<const FFacadeKitTables>> CSCityFacade_SameKit(const FFacadeKitShape& Kit, int32 StyleKits)
+{
+	const TSharedRef<FFacadeKitTables> Tables = MakeShared<FFacadeKitTables>();
+	Tables->Shape = Kit;
+	TArray<TSharedRef<const FFacadeKitTables>> Banks;
+	for (int32 Bank = 0; Bank <= FMath::Clamp(StyleKits, 0, ACSCityFieldActor::MaxBuildingStyle); Bank++) Banks.Add(Tables);
+	return Banks;
+}
+
+// Waits for a readback to be ready (render thread), then copies Bytes of it Into.
+void CSCityFacade_ReadWaited(FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)
+{
+	if (!Readback || Bytes == 0) return;
+	for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
+	if (const void* Data = Readback->Lock(Bytes))
+	{
+		FMemory::Memcpy(Into, Data, Bytes);
+		Readback->Unlock();
+	}
+}
+
+// Runs the count graph and waits for what it reads back (each bank's counts, stats and the massing); with bModules, the modules graph too,
+// and waits for the rows and attachments of Job's ReadBank.
+void CSCityFacade_RunWaited(const TSharedRef<FFacadeJob>& Job, bool bModules)
+{
+	if (Job->NumBuildings() == 0) return;
+	ENQUEUE_RENDER_COMMAND(CSCityFacadeWaited)([Job, bModules](FRHICommandListImmediate& RHICmdList)
 	{
 		CSCityFacade_RunCount(RHICmdList, *Job);
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
+		bool bParsed = false;
+		for (int32 Round = 0; Round < 1000 && !bParsed && Job->State.load() == 0; Round++)
 		{
-			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) FPlatformProcess::Sleep(0.001f);
+			bParsed = CSCityFacade_ParseCounts(*Job);
+			if (!bParsed) FPlatformProcess::Sleep(0.001f);
 		}
+		if (!bParsed || !bModules) return;
+		CSCityFacade_RunModules(RHICmdList, *Job);
+		Job->State.store(1);
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
 		for (int32 Slot = 0; Slot < FacadeSlots; Slot++)
 		{
-			FRHIGPUBufferReadback* Readback = Job->RowsReadback[Slot];
-			if (!Readback) continue;
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-			const uint32 Rows = Job->Counts[Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S;
-			if (const void* Data = Readback->Lock(Rows * sizeof(FVector4f)))
-			{
-				Job->Rows[Slot].SetNumUninitialized(int32(Rows));
-				FMemory::Memcpy(Job->Rows[Slot].GetData(), Data, Rows * sizeof(FVector4f));
-				Readback->Unlock();
-			}
+			if (!Job->RowsReadback[Slot]) continue;
+			const uint32 Rows = Job->LandCounts[Job->ReadBank * FacadeAllSlots + Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S;
+			Job->Rows[Slot].SetNumUninitialized(int32(Rows));
+			CSCityFacade_ReadWaited(Job->RowsReadback[Slot], Rows * sizeof(FVector4f), Job->Rows[Slot].GetData());
 		}
-		// The attachments' candidates, their final states, and the instances written to each attachment mesh.
-		auto Read = [](FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)
-		{
-			if (!Readback || Bytes == 0) return;
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-			if (const void* Data = Readback->Lock(Bytes))
-			{
-				FMemory::Memcpy(Into, Data, Bytes);
-				Readback->Unlock();
-			}
-		};
 		if (Job->AttachReadback[0])
 		{
 			const uint32 Total = Job->AttachTotal;
 			Job->AttachCandF.SetNumZeroed(int32(Total * 3u));
 			Job->AttachCandU.SetNumZeroed(int32(Total));
 			Job->AttachState.SetNumZeroed(int32(Total));
-			Read(Job->AttachReadback[0], Total * 3u * uint32(sizeof(FVector4f)), Job->AttachCandF.GetData());
-			Read(Job->AttachReadback[1], Total * uint32(sizeof(FUintVector4)), Job->AttachCandU.GetData());
-			Read(Job->AttachReadback[2], Total * uint32(sizeof(uint32)), Job->AttachState.GetData());
+			CSCityFacade_ReadWaited(Job->AttachReadback[0], Total * 3u * uint32(sizeof(FVector4f)), Job->AttachCandF.GetData());
+			CSCityFacade_ReadWaited(Job->AttachReadback[1], Total * uint32(sizeof(FUintVector4)), Job->AttachCandU.GetData());
+			CSCityFacade_ReadWaited(Job->AttachReadback[2], Total * uint32(sizeof(uint32)), Job->AttachState.GetData());
 		}
-		for (int32 Slot = 0; Slot < FacadeAttachSlots; Slot++) Read(Job->AttachWrittenReadback[Slot], sizeof(uint32), &Job->AttachWritten[Slot]);
+		// The instances written to each attachment mesh: their cursors.
+		if (Job->CursorReadback)
+		{
+			TArray<uint32> Cursors;
+			Cursors.SetNumZeroed(Job->NumBanks() * FacadeAllSlots);
+			CSCityFacade_ReadWaited(Job->CursorReadback, uint32(Cursors.Num()) * sizeof(uint32), Cursors.GetData());
+			for (int32 Slot = 0; Slot < FacadeAttachSlots; Slot++) Job->AttachWritten[Slot] = Cursors[Job->ReadBank * FacadeAllSlots + FacadeSlots + Slot];
+		}
 	});
 	FlushRenderingCommands();
-	if (Job->Mass.Num() >= 4) Out.Massing = CSCityFacade_Massing(Job->Mass.GetData());
+}
+
+// Each building's massing as the job drew it (none for one with no box), as bank StyleBank of StyleKits style kits has it: a building that
+// voted for another bank's style has no tiers there (StyleKits 0: every building is the write's).
+TArray<FFacadeMassing> CSCityFacade_BankMassing(const FFacadeJob& Job, TConstArrayView<FFacadeBuilding> Buildings, int32 StyleBank, int32 StyleKits)
+{
+	TArray<FFacadeMassing> Out;
+	Out.SetNum(Buildings.Num());
+	int32 Row = 0;
+	for (int32 Index = 0; Index < Buildings.Num(); Index++)
+	{
+		const FBlock& Block = Buildings[Index].Block;
+		if (Block.Width <= 0.0 || Block.Depth <= 0.0 || Block.Height <= 0.0) continue;
+		if (Row + 4 <= Job.Mass.Num())
+		{
+			Out[Index] = CSCityFacade_Massing(&Job.Mass[Row]);
+			if (StyleKits > 0 && Out[Index].Style != StyleBank) Out[Index].Tiers.Reset();
+		}
+		Row += 4;
+	}
+	return Out;
+}
+}
+
+FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits,
+	TConstArrayView<FFacadeBuilding> Others)
+{
+	FFacadeLayout Out;
+	TArray<FFacadeBuilding> All;
+	All.Add(Building);
+	All.Append(Others.GetData(), Others.Num());
+	const TArray<TSharedRef<const FFacadeKitTables>> Banks = CSCityFacade_SameKit(Kit, StyleKits);
+	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, All, Field);
+	if (Job->NumBuildings() == 0) return Out;
+	const int32 Bank = FMath::Clamp(StyleBank, 0, Banks.Num() - 1);
+	Job->ReadBank = Bank;
+	CSCityFacade_RunWaited(Job, /*bModules*/ true);
+	const TArray<FFacadeMassing> Massing = CSCityFacade_BankMassing(*Job, All, Bank, Banks.Num() - 1);
+	if (Massing.Num() > 0) Out.Massing = Massing[0];
 	const FBlock& Block = Building.Block;
 	const FVector2D Front = Block.Front.GetSafeNormal();
 	const FVector2D AxisX(Front.Y, -Front.X);
-	// The kept pieces (state 2; 0 is a run's unused end), in the building's frame.
+	// The kept pieces of this bank's buildings (state 2; 0 is a run's unused end), in the building's frame.
 	auto ToBuilding = [&Block, &Front, &AxisX](const FVector& P) { const FVector2D D(P - Block.Base); return FVector(D.Dot(AxisX), D.Dot(Front), P.Z - Block.Base.Z); };
+	auto IsBank = [&Job, Bank](uint32 Index) { return Job->Mass.IsValidIndex(int32(Index) * 4 + 1) && Job->Mass[int32(Index) * 4 + 1].Z == uint32(Bank); };
 	for (int32 K = 0; K < Job->AttachState.Num(); K++)
 	{
+		if (!IsBank(Job->AttachCandU[K].Y)) continue;
 		if (Job->AttachState[K] != 0u) Out.AttachCandidates++;
 		if (Job->AttachState[K] != 2u) continue;
 		const FVector4f& F0 = Job->AttachCandF[K * 3];
@@ -1328,7 +2098,7 @@ FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bu
 		const FVector2D Into(F0.W, F1.W);
 		FFacadeAttachmentPlaced& Placed = Out.Attachments.AddDefaulted_GetRef();
 		const int32 Piece = int32(Job->AttachCandU[K].X);
-		Placed.Entry = Job->Attach.Entries.IsValidIndex(Piece) ? Job->Attach.Entries[Piece] : INDEX_NONE;
+		Placed.Entry = Kit.Attach.Entries.IsValidIndex(Piece) ? Kit.Attach.Entries[Piece] : INDEX_NONE;
 		Placed.Anchor = ToBuilding(FVector(F2.X, F2.Y, F2.Z));
 		Placed.Out = -FVector(Into.Dot(AxisX), Into.Dot(Front), 0.0);
 		Placed.Centre = ToBuilding(FVector(F0.X, F0.Y, F0.Z));
@@ -1338,7 +2108,7 @@ FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bu
 	FMemory::Memcpy(Out.AttachWritten, Job->AttachWritten, sizeof(Out.AttachWritten));
 	for (int32 Slot = 0; Slot < FacadeSlots; Slot++)
 	{
-		Out.Counts[Slot] = Job->Counts[Slot];
+		Out.Counts[Slot] = Job->Results.IsValidIndex(Bank) ? Job->Results[Bank].Counts[Slot] : 0u;
 		const TArray<FVector4f>& Rows = Job->Rows[Slot];
 		const FBox& Bounds = Kit.Bounds[Slot];
 		for (int32 Row = 0; Row + CS_GPU_INSTANCED_ROW_FLOAT4S <= Rows.Num(); Row += CS_GPU_INSTANCED_ROW_FLOAT4S)
@@ -1391,134 +2161,162 @@ FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bui
 
 TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits)
 {
-	TArray<FFacadeMassing> Out;
-	Out.SetNum(Buildings.Num());
-	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
-	CSCityFacade_Inputs(Kit, Buildings, FVector::ZeroVector, *Job);
-	if (Job->NumThreads == 0) return Out;
+	const TArray<TSharedRef<const FFacadeKitTables>> Banks = CSCityFacade_SameKit(Kit, StyleKits);
+	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, Buildings, Field);
 	// Only the massing: the count graph draws it and reads it back; nothing is written.
-	Job->bAttach = false;
-	Job->Constants.StyleBank = uint32(FMath::Max(StyleBank, 0));
-	Job->Constants.StyleKits = uint32(FMath::Clamp(StyleKits, 0, ACSCityFieldActor::MaxBuildingStyle));
-	Job->Field = Field;
-	Job->Gpu = MakeShared<FFacadeGpu>();
-	Job->bReadMass = true;
-	ENQUEUE_RENDER_COMMAND(CSCityFacadeMass)([Job](FRHICommandListImmediate& RHICmdList)
+	CSCityFacade_RunWaited(Job, /*bModules*/ false);
+	return CSCityFacade_BankMassing(*Job, Buildings, FMath::Clamp(StyleBank, 0, Banks.Num() - 1), Banks.Num() - 1);
+}
+
+TArray<FFacadeBankResult> FacadeBanksForTest(TConstArrayView<FFacadeKitShape> Banks, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field, TArray<FFacadeMassing>* OutMassing)
+{
+	TArray<TSharedRef<const FFacadeKitTables>> Tables;
+	for (const FFacadeKitShape& Shape : Banks.Slice(0, FMath::Min(Banks.Num(), FacadeMaxBanks)))
 	{
-		CSCityFacade_RunCount(RHICmdList, *Job);
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		FRHIGPUBufferReadback* Readback = Job->MassReadback;
-		if (!Readback) return;
-		for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-		const uint32 Bytes = sizeof(FUintVector4) * 4u * uint32(Job->BuildingsU.Num());
-		if (const void* Data = Readback->Lock(Bytes))
-		{
-			Job->Mass.SetNumUninitialized(Job->BuildingsU.Num() * 4);
-			FMemory::Memcpy(Job->Mass.GetData(), Data, Bytes);
-			Readback->Unlock();
-		}
-	});
-	FlushRenderingCommands();
-	// Four rows a building that has a box (as CSCityFacade_Inputs took them).
-	int32 Row = 0;
-	for (int32 Index = 0; Index < Buildings.Num(); Index++)
+		const TSharedRef<FFacadeKitTables> One = MakeShared<FFacadeKitTables>();
+		One->Shape = Shape;
+		Tables.Add(One);
+	}
+	if (Tables.Num() == 0) return {};
+	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Tables, Buildings, Field);
+	CSCityFacade_RunWaited(Job, /*bModules*/ false);
+	if (OutMassing) *OutMassing = CSCityFacade_BankMassing(*Job, Buildings, 0, 0);
+	return Job->Results;
+}
+
+int64 FacadePreparesForTest()
+{
+	return GCSCityFacade_Prepares.load(std::memory_order_relaxed);
+}
+
+TSharedRef<FFacadePage> MakeFacadePage(FFacadePageSetup Setup)
+{
+	return MakeShared<FFacadePage>(MoveTemp(Setup));
+}
+
+EFacadeKeyState FacadeKeyState(const FFacadePage& Page, const FIntPoint& Key)
+{
+	const FFacadePage::FKey* Held = Page.Keys.Find(Key);
+	if (!Held) return EFacadeKeyState::None;
+	if (Held->Gpu->InFlight > 0) return EFacadeKeyState::Pending;
+	return Held->bWritten ? EFacadeKeyState::Written : EFacadeKeyState::None;
+}
+
+bool FacadePagePending(const FFacadePage& Page)
+{
+	if (Page.Removals->InFlight > 0) return true;
+	for (const TPair<FIntPoint, FFacadePage::FKey>& Pair : Page.Keys) if (Pair.Value.Gpu->InFlight > 0) return true;
+	return false;
+}
+
+int32 FacadePageKeys(const FFacadePage& Page)
+{
+	return Page.Keys.Num();
+}
+
+uint32 FacadeKeyLandings(const FFacadePage& Page, const FIntPoint& Key)
+{
+	const FFacadePage::FKey* Held = Page.Keys.Find(Key);
+	return Held ? Held->Landings : 0u;
+}
+
+TArray<UCSGpuInstancedMeshComponent*> FacadePageComponents(const FFacadePage& Page)
+{
+	TArray<UCSGpuInstancedMeshComponent*> Out;
+	for (const TPair<int32, FFacadePage::FFamily>& Pair : Page.Families) if (UCSGpuInstancedMeshComponent* Component = Pair.Value.Component.Get()) Out.Add(Component);
+	return Out;
+}
+
+TArray<FFacadeFamilyForTest> FacadePageFamiliesForTest(const FFacadePage& Page)
+{
+	TArray<int32> Ids;
+	Page.Families.GetKeys(Ids);
+	Ids.Sort();
+	TArray<FFacadeFamilyForTest> Out;
+	for (const int32 Id : Ids)
 	{
-		const FBlock& Block = Buildings[Index].Block;
-		if (Block.Width <= 0.0 || Block.Depth <= 0.0 || Block.Height <= 0.0) continue;
-		if (Row + 4 <= Job->Mass.Num()) Out[Index] = CSCityFacade_Massing(&Job->Mass[Row]);
-		Row += 4;
+		const FFacadePage::FFamily& Family = Page.Families.FindChecked(Id);
+		FFacadeFamilyForTest& One = Out.AddDefaulted_GetRef();
+		One.Bank = Family.Bank;
+		One.Slot = Family.Slot;
+		One.Mesh = Family.Mesh.Get();
+		One.Component = Family.Component.Get();
 	}
 	return Out;
 }
 
-bool FacadeWritePending(const TSharedPtr<FFacadeGpu>& Gpu)
-{
-	return Gpu && Gpu->InFlight > 0;
-}
-
-void WriteFacade(AActor& Owner, USceneComponent* Parent, const FString& Name, const FVector& Origin, const UCSCityFacadeKit& Kit, TConstArrayView<FFacadeBuilding> Buildings,
-	FFacadeComponents Components, TSharedPtr<FFacadeGpu>& Gpu, bool bFollowParent, TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing,
-	TConstArrayView<const UCSCityFacadeKit*> StyleKits)
-{
-	TArray<TSharedRef<const FFacadeKitTables>> Banks;
-	const int32 NumStyles = FMath::Min(StyleKits.Num(), ACSCityFieldActor::MaxBuildingStyle);
-	Banks.Add(KitTablesNow(Kit));
-	for (int32 Style = 0; Style < NumStyles; Style++) Banks.Add(StyleKits[Style] ? KitTablesNow(*StyleKits[Style]) : Banks[0]);
-	WriteFacade(Owner, Parent, Name, Origin, Banks, Buildings, MoveTemp(Components), Gpu, bFollowParent, MoveTemp(OnMassing));
-}
-
-void WriteFacade(AActor& Owner, USceneComponent* Parent, const FString& Name, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> KitBanks,
-	TConstArrayView<FFacadeBuilding> Buildings, FFacadeComponents Components, TSharedPtr<FFacadeGpu>& Gpu, bool bFollowParent,
+void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> KitBanks, TConstArrayView<FFacadeBuilding> Buildings,
 	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing)
 {
-	if (KitBanks.Num() == 0) return;
-	if (!Gpu) Gpu = MakeShared<FFacadeGpu>();
-	const int32 Banks = FMath::Min(KitBanks.Num(), 1 + ACSCityFieldActor::MaxBuildingStyle);
-	const int32 NumStyles = Banks - 1;
-	// A bank of slots a style kit; banks a write no longer has go with their buffers (their components until the first bank lands).
-	if (Gpu->Banks.Num() > Banks - 1) Gpu->Banks.SetNum(Banks - 1);
-	while (Gpu->Banks.Num() < Banks - 1) Gpu->Banks.Add(MakeShared<FFacadeGpu>());
-	const uint32 Serial = Gpu->Latest.fetch_add(1, std::memory_order_acq_rel) + 1u;
-	TSharedPtr<FFacadeFieldGpu> FieldGpu;
-	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(Owner.GetWorld())) FieldGpu = Field->GpuField();
+	AActor* Owner = Page.Setup.Owner.Get();
+	if (Page.bReleased || Page.bRetired || KitBanks.Num() == 0 || !IsValid(Owner)) return;
+	FFacadePage::FKey& Held = Page.Keys.FindOrAdd(Key);
+	const int32 Banks = FMath::Min(KitBanks.Num(), FacadeMaxBanks);
+	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
+	// Several keys: every key's rows are relative to the page's origin.
+	CSCityFacade_Inputs(Buildings, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, *Job);
+	Job->SetBanks(KitBanks.Slice(0, Banks));
+	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(Owner->GetWorld())) Job->Field = Field->GpuField();
+	Job->Gpu = Held.Gpu;
+	Job->Serial = Held.Gpu->Latest.fetch_add(1, std::memory_order_acq_rel) + 1u;
+	Job->Page = Page.AsShared();
+	Job->PageGpu = Page.Gpu;
+	Job->Key = Key;
+	Job->bManyKeys = Page.Setup.bManyKeys;
+	Job->bReadMass = bool(OnMassing);
+	Job->OnMassing = MoveTemp(OnMassing);
+	// Each bank's slots' meshes where its kit has them, the attachments' when they go on (FFacadeKitTables::Meshes), and their families.
+	Job->Meshes.SetNum(Banks * FacadeAllSlots);
+	Job->FamilyIds.Init(INDEX_NONE, Banks * FacadeAllSlots);
 	for (int32 Bank = 0; Bank < Banks; Bank++)
 	{
-		const FFacadeKitTables& Tables = *KitBanks[Bank];
-		const FFacadeKitShape& Shape = Tables.Shape;
-		const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
-		CSCityFacade_Inputs(Shape, Buildings, Origin, *Job);
-		Job->Constants.StyleBank = uint32(Bank);
-		Job->Constants.StyleKits = uint32(NumStyles);
-		Job->Field = FieldGpu;
-		Job->Gpu = Gpu;
-		Job->SlotGpu = Bank == 0 ? Gpu : Gpu->Banks[Bank - 1];
-		Job->Bank = Bank;
-		Job->Banks = Banks;
-		Job->Serial = Serial;
-		Job->bReadMass = bool(OnMassing);
-		Job->Owner = &Owner;
-		Job->Parent = Parent;
-		Job->Name = Name;
-		Job->bFollowParent = bFollowParent;
-		// The last bank takes them; the others a copy.
-		Job->Components = Bank + 1 < Banks ? Components : MoveTemp(Components);
-		if (OnMassing) Job->OnMassing = Bank + 1 < Banks ? OnMassing : MoveTemp(OnMassing);
-		// The modules' meshes where the kit has them, the attachments' when they go on (FFacadeKitTables::Meshes).
-		for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++) Job->Meshes[Slot] = Tables.Meshes[Slot];
-
-		// The boxes they may fill: the parapet over the top and the modules' thickness round them, the platform in front, and under the
-		// base as far as the plane of the ground goes over the box and the room in front, and the sink below that. An air block from the
-		// storey it starts at to its parapet, its soffits under it.
-		const bool bPlatform = Shape.bHas[int32(EFacadeSlot::Platform)];
-		for (const FFacadeBuilding& Building : Buildings)
+		for (int32 Slot = 0; Slot < FacadeAllSlots; Slot++)
 		{
-			const FBlock& Block = Building.Block;
-			if (Block.Width <= 0.0 || Block.Depth <= 0.0 || Block.Height <= 0.0) continue;
-			const FVector Base = Block.Base - Origin;
-			const FVector2D Front = Block.Front.GetSafeNormal();
-			const int32 Storeys = FMath::Max(FMath::RoundToInt32(Block.Height / Shape.Storey), 1);
-			const double Room = bPlatform && !Building.bAirborne ? Building.FrontRoom : 0.0;
-			const FVector2D Half = FVector2D(FMath::Abs(Front.Y) * Block.Width + FMath::Abs(Front.X) * Block.Depth, FMath::Abs(Front.X) * Block.Width + FMath::Abs(Front.Y) * Block.Depth) * 0.5 + FVector2D(Room);
-			double Low = -(FMath::Abs(Building.Drop) + FMath::Abs(Building.DropX) * Block.Width + FMath::Abs(Building.DropY) * (Block.Depth + Building.FrontRoom) + Shape.PlinthSink);
-			double Top = Shape.StoreyBase(Storeys) + Shape.Parapet;
-			if (Building.bAirborne)
-			{
-				const double Lift = Shape.StoreyBase(FMath::Clamp(Building.AirStorey, 0, 7));
-				Low = Lift - 100.0;
-				Top = Lift + Storeys * Shape.Storey + Shape.Parapet;
-			}
-			Job->Bounds += FBox(FVector(Base.X - Half.X, Base.Y - Half.Y, Base.Z + Low), FVector(Base.X + Half.X, Base.Y + Half.Y, Base.Z + Top));
+			UStaticMesh* Mesh = KitBanks[Bank]->Meshes[Slot];
+			Job->Meshes[Bank * FacadeAllSlots + Slot] = Mesh;
+			Job->FamilyIds[Bank * FacadeAllSlots + Slot] = Page.FamilyFor(Bank, Slot, Mesh);
 		}
-		// And whatever stands out of the walls.
-		if (Job->Bounds.IsValid) Job->Bounds = Job->Bounds.ExpandBy(200.0 + (Job->bAttach ? double(Shape.Attach.Reach) : 0.0));
-
-		// Braced: the macro is more than one statement.
-		if (Job->NumThreads > 0)
-		{
-			ENQUEUE_RENDER_COMMAND(CSCityFacadeCount)([Job](FRHICommandListImmediate& RHICmdList) { CSCityFacade_RunCount(RHICmdList, *Job); });
-		}
-		AddGpuWrite(Job);
 	}
+	// Braced: the macro is more than one statement.
+	if (Job->NumBuildings() > 0)
+	{
+		ENQUEUE_RENDER_COMMAND(CSCityFacadeCount)([Job](FRHICommandListImmediate& RHICmdList) { CSCityFacade_RunCount(RHICmdList, *Job); });
+	}
+	AddGpuWrite(Job);
+}
+
+void RemoveFacadeKey(FFacadePage& Page, const FIntPoint& Key)
+{
+	FFacadePage::FKey Gone;
+	if (!Page.Keys.RemoveAndCopyValue(Key, Gone)) return;
+	// A write of it on its way comes to nothing.
+	Gone.Gpu->Latest.fetch_add(1, std::memory_order_acq_rel);
+	// One key, or the last one: everything goes at once, as a city building's components always did.
+	if (!Page.Setup.bManyKeys || Page.Keys.Num() == 0)
+	{
+		Page.Clear();
+		return;
+	}
+	const TSharedRef<FFacadeRemoval> Removal = MakeShared<FFacadeRemoval>();
+	Removal->Gpu = Page.Removals;
+	Removal->Page = Page.AsShared();
+	Removal->PageGpu = Page.Gpu;
+	Removal->Key = Key;
+	AddGpuWrite(Removal);
+}
+
+void RetireFacadePage(FFacadePage& Page)
+{
+	Page.bRetired = true;
+	Page.Supersede();
+}
+
+void ReleaseFacadePage(TSharedPtr<FFacadePage>& Page)
+{
+	if (!Page) return;
+	Page->Clear();
+	Page->bReleased = true;
+	Page.Reset();
 }
 
 void ReleaseFacade(TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>& Components, TSharedPtr<FFacadeGpu>& Gpu)

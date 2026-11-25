@@ -77,9 +77,9 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="ffast" x="1228" y="212.5">快 8×</text>
 </g>
 <line class="rule" x1="40" y1="236.0" x2="1360" y2="236.0"/>
-<g><title>其中楼宇布局：11-19 20–27 ms → 11-20 0.5–1.3 ms（快 29×）。C1：底稿常驻 GPU，只推导编辑附近的地块</title>
+<g><title>其中楼宇布局：11-19 20–27 ms → 11-20 0.5–1.3 ms（快 29×）。C1：底稿常驻 GPU，只推导编辑附近的楼块</title>
 <text class="t" x="40" y="258.0">其中楼宇布局</text>
-<text class="n" x="40" y="276.0">11-19 → 11-20　C1：底稿常驻 GPU，只推导编辑附近的地块</text>
+<text class="n" x="40" y="276.0">11-19 → 11-20　C1：底稿常驻 GPU，只推导编辑附近的楼块</text>
 <line class="conn" x1="749.9" y1="264.0" x2="966.5" y2="264.0"/>
 <path class="arrow" d="M749.9 264.0 l7 -4 v8 z"/>
 <rect class="before" x="969.5" y="259.0" width="24.4" height="10" rx="5"/>

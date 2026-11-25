@@ -4,6 +4,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityTerraceGpu.h"
+#include "CSRoadNet.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
 #include "LocalVertexFactory.h"
@@ -488,6 +489,11 @@ bool FPagePool::Dab(const FPageDab& InDab, const TMap<FIntPoint, uint32>* Also, 
 	// CityEditGpu B4 (wave 4 W): a polygon's and a fill's only on a pool of bits; a fill's values one a cell of its box.
 	if ((bPolygon || bFill) && Config.bFloat) return false;
 	if (bPolygon && InDab.Points.Num() < 3) return false;
+	if (bPolygon && InDab.Points.Num() > FPageDab::MaxPoints)
+	{
+		UE_LOG(LogCSRoadNet, Warning, TEXT("CSCity field: a polygon of %d corners not written (FPageDab::MaxPoints %d)"), InDab.Points.Num(), FPageDab::MaxPoints);
+		return false;
+	}
 	if (bFill && int64(InDab.Fill.Num()) != int64(InDab.Last.X - InDab.First.X + 1) * int64(InDab.Last.Y - InDab.First.Y + 1)) return false;
 	// A soft float: a cell goes from what it held (unset as 0), so it changes even one that held nothing. A float of no page is unset, which
 	// only taking it off (hard, below 0) keeps.
@@ -637,7 +643,7 @@ bool FPagePool::Dab(const FPageDab& InDab, const TMap<FIntPoint, uint32>* Also, 
 			Params->DabCells = GraphBuilder.CreateUAV(Layers[0]);
 			Params->DabSeen = GraphBuilder.CreateUAV(Layers[1]);
 			TShaderMapRef<FCSCityPropDabCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityPages.PropDab"), Shader, Params, FComputeShaderUtils::GetGroupCount(List.Num() * Config.Side * Config.Side, 64));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityPages.PropDab"), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(List.Num() * Config.Side * Config.Side, 64));
 		}
 		else
 		{
@@ -666,7 +672,7 @@ bool FPagePool::Dab(const FPageDab& InDab, const TMap<FIntPoint, uint32>* Also, 
 			Params->DabLayer1 = LayerUAV(1);
 			Params->DabLayer2 = LayerUAV(2);
 			TShaderMapRef<FCSCityFieldDabCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityPages.Dab"), Shader, Params, FComputeShaderUtils::GetGroupCount(int32(uint32(List.Num()) * Words), 64));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityPages.Dab"), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(uint32(List.Num()) * Words), 64));
 		}
 		for (const FRDGBufferRef One : Layers) GraphBuilder.SetBufferAccessFinal(One, ERHIAccess::SRVMask);
 		GraphBuilder.Execute();
@@ -915,7 +921,9 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 		Pages.Add(FUintVector4(Page.Views[0], Page.Views[1], Page.Views[2], Page.Views[3]));
 		Pages.Add(FUintVector4(Page.Views[4], (Page.bRight ? 1u : 0u) | (Page.bUp ? 2u : 0u), FMath::AsUInt(Corner.X), FMath::AsUInt(Corner.Y)));
 	}
-	const int32 Layer = Draw.Kind == EPageKind::Field ? FMath::Clamp(Draw.Layer, 0, Pool.Config.Layers - 1) : Draw.Kind == EPageKind::Props ? FMath::Clamp(Draw.Layer, 0, 2) : 0;
+	// CityEditGpu wave 8 L8: the building maps' layer is the byte of a cell's word (their pool has one layer).
+	const int32 Layer = Draw.Kind == EPageKind::Field ? FMath::Clamp(Draw.Layer, 0, Pool.Config.Layers - 1) : Draw.Kind == EPageKind::Props ? FMath::Clamp(Draw.Layer, 0, 2)
+		: Draw.Kind == EPageKind::Building ? FMath::Clamp(Draw.Layer, 0, 3) : 0;
 	// A cell's value where there is no page, as the shader reads one: a byte, sixteen bits, a float's.
 	const uint32 Empty = Draw.Kind == EPageKind::Terrace ? (Pool.Config.Empty & 0xFFFFu) : Draw.Kind == EPageKind::Field ? (Pool.Config.Empty & 0xFFu) : Pool.Config.Empty;
 	// The tangents every vertex has, packed as FDynamicMeshBuilder::AddVertex packs those the map's proxy gives it for its tiles.
@@ -941,9 +949,10 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 		if (!Fills) return;
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFieldMap.Preview"));
 		const uint32 NumPages = uint32(Pages.Num() / 2);
-		// The layer read: the props' cells are their first, a float4 a cell, the layer a component of it.
+		// The layer read: the props' cells are their first, a float4 a cell, the layer a component of it; the building maps' their only one, a
+		// word a cell, the layer a byte of it.
 		const bool bProps = Kind == EPageKind::Props;
-		const int32 PoolIndex = bProps ? 0 : Layer;
+		const int32 PoolIndex = bProps || Kind == EPageKind::Building ? 0 : Layer;
 		const bool bPool = Buffers && Buffers->Layers.IsValidIndex(PoolIndex) && Buffers->Layers[PoolIndex].IsValid();
 		FRDGBufferRef PoolLayer = bPool ? GraphBuilder.RegisterExternalBuffer(Buffers->Layers[PoolIndex]) : nullptr;
 		const bool bAny = NumPages > 0 && bPool && Palette.Num() > 0;
@@ -1013,7 +1022,7 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 					Out->MapColors = GraphBuilder.CreateUAV(VertexColors, PF_R32_UINT);
 					return Out;
 				};
-				const FIntVector Groups = bEdges ? FComputeShaderUtils::GetGroupCount(int32(NumPages * 2u * uint32(Config.Side + 1)), 64) : FComputeShaderUtils::GetGroupCount(int32(NumPages * uint32(Config.Side)), 64);
+				const FIntVector Groups = bEdges ? FComputeShaderUtils::GetGroupCountWrapped(int32(NumPages * 2u * uint32(Config.Side + 1)), 64) : FComputeShaderUtils::GetGroupCountWrapped(int32(NumPages * uint32(Config.Side)), 64);
 				TShaderMapRef<FCSCityFieldMapEdgesCS> EdgesShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 				TShaderMapRef<FCSCityFieldMapFillsCS> FillsShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 				TShaderMapRef<FCSCityFieldMapArgsCS> ArgsShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));

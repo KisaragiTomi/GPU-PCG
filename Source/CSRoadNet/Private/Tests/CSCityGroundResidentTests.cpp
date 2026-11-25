@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Components/SplineComponent.h"
+#include "Containers/Ticker.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFieldActor.h"
 #include "CSCityGround.h"
@@ -152,6 +153,21 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		Network->Rebuild();
 		Network->FinishWrites();
 	};
+	// CityEditGpu wave 8 T8: a road's change has the roads' stage work the terraces' cut and squaring out again without anything waiting for it
+	// (CSCityTerraceCut.h): the network writes the ground with them as they were, and again where they changed once the field has told it (its
+	// ticker's GroundChanged). The edit as the editor has it once that has settled (nothing to do while CSCity.TerraceRoadCut and
+	// CSCity.TerraceRoadSquare are off).
+	auto Settle = [&]()
+	{
+		for (int32 Round = 0; Round < 4; Round++)
+		{
+			Field->SettleTerracesForTest();
+			FTSTicker::GetCoreTicker().Tick(0.0f);
+			Build();
+			if (!ACSCityFieldActor::IsReadbackPending(World)) break;
+		}
+		Field->SettleTerracesForTest();
+	};
 	Build();
 	Network->FillGroundHeightMap();
 	// A terrace by the roads, and a building placed by hand beside the first (its block kept from the plots and the ground's props).
@@ -296,6 +312,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("road moved: the paths not"), Now[Kind(EGroundInput::Paths)], BeforeRoad[Kind(EGroundInput::Paths)]);
 		TestEqual(TEXT("road moved: the edges not"), Now[Kind(EGroundInput::TerraceEdges)], BeforeRoad[Kind(EGroundInput::TerraceEdges)]);
 	}
+	Settle();
 	Compare(TEXT("road moved"), 2);
 
 	// A triangle whose point squaring cuts off (the cells under it moved), far from the rest.
@@ -311,6 +328,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		const TArray<int32> Now = Uploads();
 		for (int32 Of = 0; Of < GroundInputKinds; Of++) TestTrue(FString::Printf(TEXT("another tile size: the %s uploaded again"), CSCityGroundResidentTests_Kinds[Of]), Now[Of] > BeforeSize[Of]);
 	}
+	Settle();
 	Compare(TEXT("another tile size"), 4);
 	return true;
 }

@@ -1,6 +1,6 @@
 // The city field's brush on the GPU (CityEditGpu G1, G4; CSCityFieldGpu.h): a dab writes the cells of the pages it reaches, in their slots
 // of a pool of the field's pages (the terraces' 0.5 m levels, 16 bits a cell; the 4 m field's three byte layers; the ground props' float
-// layers). A box tool is a dab too, of the cells of a box. The first time a stroke touches a page the page has a slot of the stroke's own:
+// layers; the four building maps, a 32-bit word a cell, a dab writing one byte of it by its mask). A box tool is a dab too, of the cells of a box. The first time a stroke touches a page the page has a slot of the stroke's own:
 // the thread first copies the page's word there, every layer (from the page's slot, from a page all one value, or what no page holds).
 //
 // FieldDabCS (the terraces and the 4 m field): a thread a word of each page listed. In the layer the dab writes, it sets the bits of
@@ -27,6 +27,17 @@
 #define DAB_BOX 1u
 #define DAB_POLYGON 2u
 #define DAB_FILL 3u
+// What a dab's loops take at most (the GPU rules of 2026-11-24): a polygon's corners (FPageDab: a polygon of more is not written), the layers
+// copied, the cells of a word. Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
+#define DAB_MAX_POINTS 4096u
+#define DAB_MAX_LAYERS 3u
+#define DAB_WRAP 128u
+
+// A thread's place in a 1D dispatch of 64-thread groups wrapped past 65535 groups: past the last item when it wraps.
+uint DabThreadOf(uint3 GroupId, uint GroupIndex)
+{
+	return (GroupId.x + (GroupId.z * DAB_WRAP + GroupId.y) * DAB_WRAP) * 64u + GroupIndex;
+}
 
 uint DabNumPages;
 uint DabWords;                              // a layer's words a page
@@ -91,8 +102,9 @@ bool DabInPolygon(uint Page, uint Cell)
 	const float2 Local = float2(float(Cell % DabSide), float(Cell / DabSide));
 	const float2 P = DabShapes[Page].xy + Local + 0.5;
 	bool bInside = false;
-	uint J = DabNumPoints - 1u;
-	for (uint I = 0u; I < DabNumPoints; I++)
+	const uint NumPoints = min(DabNumPoints, DAB_MAX_POINTS);
+	uint J = NumPoints - 1u;
+	for (uint I = 0u; I < NumPoints; I++)
 	{
 		const float2 A = DabPoints[I].xy;
 		const float2 B = DabPoints[J].xy;
@@ -103,11 +115,13 @@ bool DabInPolygon(uint Page, uint Cell)
 }
 
 [numthreads(64, 1, 1)]
-void FieldDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FieldDabCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Page = DispatchThreadId.x / DabWords;
+	const uint Thread = DabThreadOf(GroupId, GroupIndex);
+	const uint Words = max(DabWords, 1u);
+	const uint Page = Thread / Words;
 	if (Page >= DabNumPages) return;
-	const uint Word = DispatchThreadId.x - Page * DabWords;
+	const uint Word = Thread - Page * Words;
 	const uint4 Entry = DabPages[Page];
 	const uint Slot = Entry.x;
 	const uint Source = Entry.y;
@@ -115,7 +129,7 @@ void FieldDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// The stroke's first touch of the page: its cells into the stroke's slot first.
 	if (Source != Slot + 1u)
 	{
-		for (uint Layer = 0u; Layer < DabLayers; Layer++)
+		for (uint Layer = 0u; Layer < min(DabLayers, DAB_MAX_LAYERS); Layer++)
 		{
 			uint Copy = DabEmpty;
 			if ((Source & DAB_UNIFORM) != 0u) Copy = (Source & 0xFFFFu) | ((Source & 0xFFFFu) << 16);
@@ -123,9 +137,10 @@ void FieldDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			DabWrite(Layer, At, Copy);
 		}
 	}
-	// The cells of its word that are the dab's.
-	const uint PerWord = 32u / DabBits;
-	const uint CellMask = (1u << DabBits) - 1u;
+	// The cells of its word that are the dab's. A cell of 32 bits (the building maps') is the whole word: a shift by 32 is taken mod 32 in HLSL,
+	// which would make its mask 0 and write nothing (CityEditGpu wave 8 L8).
+	const uint PerWord = 32u / clamp(DabBits, 1u, 32u);
+	const uint CellMask = DabBits >= 32u ? 0xFFFFFFFFu : (1u << DabBits) - 1u;
 	const uint EmptyCell = DabEmpty & CellMask;
 	const uint Given = DabShape == DAB_FILL ? DabFill[Page * DabWords + Word] : 0u;
 	uint Value = DabRead(DabLayer, At);
@@ -154,12 +169,13 @@ void FieldDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 }
 #else
 [numthreads(64, 1, 1)]
-void PropDabCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void PropDabCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint PageCells = DabSide * DabSide;
-	const uint Page = DispatchThreadId.x / PageCells;
+	const uint Thread = DabThreadOf(GroupId, GroupIndex);
+	const uint PageCells = max(DabSide * DabSide, 1u);
+	const uint Page = Thread / PageCells;
 	if (Page >= DabNumPages) return;
-	const uint Cell = DispatchThreadId.x - Page * PageCells;
+	const uint Cell = Thread - Page * PageCells;
 	const uint4 Entry = DabPages[Page];
 	const uint Slot = Entry.x;
 	const uint Source = Entry.y;

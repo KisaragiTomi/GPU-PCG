@@ -4,6 +4,10 @@
 
 // As ACSCityFieldActor::CellCm.
 #define LOTS_FIELD_CELL 400.0
+// A float taken to a cell at most this far from the origin, NaN and Inf as the edge, so that no loop over cells runs away and no index wraps
+// (the GPU rules of 2026-11-24); the field cells a box's terms read at most each way (512 m: a building is far smaller).
+#define LOTS_MAX_CELL 16777216.0
+#define LOTS_MAX_FIELD_CELLS 128
 // What a term is of.
 #define LOTS_SALT_ROAD 1u
 #define LOTS_SALT_RESERVED 2u
@@ -12,6 +16,13 @@
 #define LOTS_SALT_SEED 5u
 #define LOTS_SALT_ID 6u
 #define LOTS_SALT_AIR 7u
+#define LOTS_SALT_CUT 8u
+
+// A cell's coordinates of P / Cell (floor), as floats first.
+int2 LotsCellCoords(float2 P, float Cell)
+{
+	return int2(clamp(floor(P / Cell), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+}
 
 // As CSCityGroundFingerprint.usf.
 uint LotsHash(uint X)
@@ -38,6 +49,49 @@ uint2 LotsMix4(uint2 H, uint4 V)
 {
 	return LotsMix(LotsMix(LotsMix(LotsMix(H, V.x), V.y), V.z), V.w);
 }
+
+// The field's four building maps (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h): a pass that reads them defines LOTS_BUILDING_READS to 1
+// first. A 4 m cell's word: density (%), size (m), storeys, facing a byte each, 0 not painted.
+#ifndef LOTS_BUILDING_READS
+#define LOTS_BUILDING_READS 0
+#endif
+#if LOTS_BUILDING_READS
+
+StructuredBuffer<uint> LotsBuildingTable;      // the copy's page table: a page's slot + 1, 0 none
+StructuredBuffer<uint> LotsBuildingCells;      // the pool: 256 words a slot, row by row
+int4 LotsBuildingBox;                          // the table's first page, its size
+uint LotsBuildingOn;
+int2 LotsBuildingOriginCell;                   // the frame's origin in 4 m cells
+
+#define LOTS_BUILDING_CELL 400.0
+#define LOTS_MAP_DENSITY 0u
+#define LOTS_MAP_SIZE 1u
+#define LOTS_MAP_STOREYS 2u
+#define LOTS_MAP_FACING 3u
+
+// A cell's word (world cells; 0 where nothing is painted).
+uint LotsBuildingWord(int2 Cell)
+{
+	if (LotsBuildingOn == 0u) return 0u;
+	const int2 Page = (Cell >> 4) - LotsBuildingBox.xy;
+	if (Page.x < 0 || Page.y < 0 || Page.x >= LotsBuildingBox.z || Page.y >= LotsBuildingBox.w) return 0u;
+	const uint Entry = LotsBuildingTable[uint(Page.y * LotsBuildingBox.z + Page.x)];
+	if (Entry == 0u) return 0u;
+	return LotsBuildingCells[(Entry - 1u) * 256u + uint((Cell.y & 15) * 16 + (Cell.x & 15))];
+}
+
+// The cell a point lies in (frame cm).
+int2 LotsBuildingCellOf(float2 P)
+{
+	return LotsBuildingOriginCell + LotsCellCoords(P, LOTS_BUILDING_CELL);
+}
+
+uint LotsBuildingByte(uint Word, uint Map)
+{
+	return (Word >> (Map * 8u)) & 255u;
+}
+
+#endif
 
 // The field's copy (CSCityGpuWrite.h), as CSCityGroundFingerprint.usf reads it: a pass that reads it defines LOTS_FIELD_READS to 1 first.
 #if LOTS_FIELD_READS
@@ -67,13 +121,15 @@ uint LotsFieldByte(StructuredBuffer<uint> Bytes, int Index)
 }
 
 // The facade cells (overhang, corner, building style) a building over the box Min..Max (frame cm) may read: its box and a cell round it (what
-// HashBox took), each set cell a term.
+// HashBox took), each set cell a term; LOTS_MAX_FIELD_CELLS each way at most (past them: a term of the cut).
 uint2 LotsFieldTerms(float2 Min, float2 Max)
 {
 	uint2 Field = uint2(0u, 0u);
 	if (LotsFieldOn == 0u) return Field;
-	const int2 First = LotsOriginFieldCell + int2(floor((Min - LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
-	const int2 Last = LotsOriginFieldCell + int2(floor((Max + LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	const int2 First = LotsOriginFieldCell + LotsCellCoords(Min - LOTS_FIELD_CELL, LOTS_FIELD_CELL);
+	const int2 End = LotsOriginFieldCell + LotsCellCoords(Max + LOTS_FIELD_CELL, LOTS_FIELD_CELL);
+	const int2 Last = min(End, First + int2(LOTS_MAX_FIELD_CELLS - 1, LOTS_MAX_FIELD_CELLS - 1));
+	if (any(End > Last)) Field += LotsStart(LOTS_SALT_CUT);
 	[loop] for (int Y = First.y; Y <= Last.y; Y++)
 	{
 		[loop] for (int X = First.x; X <= Last.x; X++)

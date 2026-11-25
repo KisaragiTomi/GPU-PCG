@@ -20,10 +20,17 @@
 // Its parent, ACSGpuMeshActor (CSGpuMeshActor.h), is that of every actor whose meshes switch between GPU meshes and Nanite
 // as they are edited (Tiny Glade's too): it holds the dirty flag (RequestRebuild is its RequestUpdate, run as RunUpdate once a
 // tick at most), bBakeNanite, and the pacing of the tiles' freezing (GetFreezableComponents: the tiles, when building in tiles).
+//
+// Two rebuilds (CityEditGpu wave 8 L8; the user's choice of 2026-11-23): Rebuild() builds what changed, now, and leaves the batch buildings'
+// base as it is (what C++, Python and the tests call); the details panel's Rebuild button (RebuildAndRelayout) also lays the base out again
+// from the roads there are then, so a road drawn since gets plots of its own (CSCityLotsGpu.h). A stroke of the field's building maps (density,
+// size, facing) is neither: the base is laid out again only where it changed, on the GPU, from the roads it was laid out from, with as many
+// rows as it had (FLotsGpu::Relayout).
 #pragma once
 
 #include "CoreMinimal.h"
 #include "CSCityAirBlockSettings.h"
+#include "CSCityLotHintSettings.h"
 #include "CSGpuMeshActor.h"
 #include "Engine/EngineTypes.h"
 #include "CSRoadNetworkActor.generated.h"
@@ -100,9 +107,17 @@ struct FGroundRoadUpdateStats;
 // CityEditGpu wave 7 T7
 struct FGroundSurface;
 struct FGroundBorder;
+// CityEditGpu wave 8 L8
+class FLotsGpu;
 }
 class UCSCityFacadeKit;
 class UCSCityGroundKit;
+// CityEditGpu wave 8 H8: the plot hints (CSCityLotHints.h).
+namespace CSCity
+{
+class FLotHints;
+class FLotsGpu;
+}
 
 USTRUCT()
 struct FCSRoadSplineSettings
@@ -184,6 +199,12 @@ struct FCSCityLotSettings
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1"))
 	float Vacancy = 0.0f;
 
+	/** The widest plot the city field's building size map can paint along a road; a wider size painted is taken as this. The narrowest is
+	 *  MinWidth and a Gap: every road has room for as many plots as that fits, fixed when the plots are laid out (the Rebuild button), so painting
+	 *  never adds rows. Wider plots reach further: edits near them derive more plots again. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "4", Units = "m"))
+	float SizeCap = 48.0f;
+
 	UPROPERTY(EditAnywhere, Category = "CS2 Road")
 	int32 Seed = 1;
 };
@@ -215,45 +236,22 @@ struct FCSCityGroundTile
 	uint64 PropHash = 0;
 };
 
-/** The batch buildings of one tile: instances only, no mesh of their own. */
+/** The batch buildings of one tile: instances only, no mesh of their own. With a kit, its modules are its runs in its page's components
+ *  (BuildingPages, CSCityFacade.h: CityEditGpu C7). */
 USTRUCT()
 struct FCSCityBuildingTile
 {
 	GENERATED_BODY()
 
-	/** With BuildingMeshes: one component for each mesh standing in the tile. */
+	/** With BuildingMeshes: one component for each mesh standing in the tile (its page holds them too, so that they retire with it). */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Instances;
-
-	/** Without: the facade kit's modules, a component per slot (null where the kit has none), written on the GPU. */
-	UPROPERTY(Transient)
-	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Facade;
-
-	/** Written with a kit: its components come when the write lands, if any. */
-	bool bFacadeWritten = false;
-
-	TSharedPtr<CSCity::FFacadeGpu> FacadeGpu;
 
 	// What its buildings came out as: equal hashes, same buildings.
 	uint64 Hash = 0;
 	int32 Buildings = 0;
 	// Air blocks over the street whose middle lies in it (written with its buildings).
 	int32 AirBlocks = 0;
-};
-
-/** The building tiles of a tile size the network no longer has, still drawn: they go once the tiles of the size it has now are written
- *  over them (as the road and ground tiles of an old size do: CSTiledMeshSet.h). */
-USTRUCT()
-struct FCSCityRetiredTile
-{
-	GENERATED_BODY()
-
-	UPROPERTY(Transient)
-	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Components;
-
-	// The square it covers in the network's ground plane (cm), and how many of the tiles over it were found written so far.
-	FBox2D Bounds = FBox2D(ForceInit);
-	int32 Cursor = 0;
 };
 
 UCLASS()
@@ -445,6 +443,12 @@ public:
 	/** Boxes over the streets along the plotted roads (CSCityAirLots.h), put together from the kits as the buildings are; with a kit only. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings", meta = (EditCondition = "bBatchBuildings"))
 	FCSCityAirBlockSettings AirBlocks;
+
+#if WITH_EDITORONLY_DATA
+	/** Editor only (CSCityLotHints.h): near the mouse, an outline box over each batch plot, fading where it lies behind what is drawn. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings", meta = (DisplayName = "Plot Hints", EditCondition = "bBatchBuildings"))
+	FCSCityLotHintSettings LotHints;
+#endif
 
 	/** Ground wherever the city field's height map (its terraces, ACSCityFieldActor) is painted, and nothing else bears on its height
 	 *  (CSCityGround.h): cut at the roads' surfaces, walled where its levels step and where it stands off a road's edge, written on the
@@ -691,8 +695,17 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	FString LastError;
 
-	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road")
+	/** Builds what changed, now (C++, Python and tests: the build an edit asks for, waited for). The batch buildings' base stays as it is: a road
+	 *  drawn since has no plots of its own (RebuildAndRelayout gives it some); where the field's building maps were painted it is laid out again
+	 *  there, from the roads it was laid out from (as many plots' rows as before). */
+	UFUNCTION(BlueprintCallable, Category = "CS2 Road")
 	void Rebuild();
+
+	/** Rebuild, laying the batch buildings' plots out again from the roads, building maps and lot settings there are now: a road drawn since the
+	 *  last layout gets plots of its own, and the roads there are now are the base's from then on (take one away and its plots come forward
+	 *  rather than give the old layout back); as many plots' rows as the roads there are now have room for. The details panel's Rebuild button. */
+	UFUNCTION(CallInEditor, Category = "CS2 Road", meta = (DisplayName = "Rebuild"))
+	void RebuildAndRelayout();
 
 	/** Paints the city field's height map (its terraces) once from the roads, where nothing is painted yet: every cell within the ground kit's
 	 *  Reach of a road, at the roads' height there plus what the field's elevation channel raises or lowers, to the nearest of the kit's levels
@@ -740,6 +753,13 @@ public:
 	bool IsPreviewPending() const;
 	// Tests: TileLots written into one building tile as a build writes them, with no roads and no prefab data.
 	void WriteBuildingTileForTest(const FIntPoint& Key, const TArray<CSCity::FLot>& TileLots);
+	// CityEditGpu C7. Tests: what changes when a building tile is written (its page's landed writes of it, its whole-mesh components and
+	// what they packed), by tile; its page's key; the pages (and those of a layout before, still drawn); a tile's buildings taken away as a
+	// build takes them.
+	TMap<FIntPoint, uint32> BuildingTileSerialsForTest() const;
+	FIntPoint BuildingPageKeyForTest(const FIntPoint& Tile) const;
+	int32 BuildingPagesForTest(int32* OutRetired = nullptr) const;
+	void RemoveBuildingTileForTest(const FIntPoint& Key);
 	// Tests: the spline roads (the garages' driveways after the drawn ones) and the network the last build in tiles made
 	// of them; null before one.
 	const TArray<CSRoad::FSplineRoad>* SplinesForTest() const { return LastSplines.Get(); }
@@ -1090,11 +1110,27 @@ private:
 	// By (column, row) of the network's ground plane, BuildingTileCm a tile.
 	UPROPERTY(Transient, NonTransactional)
 	TMap<FIntPoint, FCSCityBuildingTile> BuildingTiles;
-
-	// Those of a tile size that changed since, still drawn (ReleaseOldTiles), and the size BuildingTiles are of (cm; 0: none yet).
-	UPROPERTY(Transient, NonTransactional)
-	TArray<FCSCityRetiredTile> OldBuildingTiles;
+	// The size BuildingTiles are of (cm; 0: none yet).
 	double BuildingTilesCm = 0.0;
+
+	// CityEditGpu C7: the building tiles' pages (CSCityFacade.h), BuildingPageTilesInUse x BuildingPageTilesInUse tiles each, a set's tile
+	// a page (its Host the page, its Companions the page's components and the whole-mesh instances of its tiles). The page size is
+	// CSCity.BuildingPageTiles as the tiles were last laid out anew; a page of a layout before stays drawn until the new pages over it have
+	// landed (ReleaseOldTiles). A page keeps the world origin it was made with: the network moved, its tiles are written again (the layout's
+	// signature holds the placement) relative to it, as floats (about 0.06 cm off with the network 10 km away: CSCityFacade.h). Kept out of
+	// undo and copies, as RoadTiles.
+	UPROPERTY(Transient, DuplicateTransient, NonTransactional)
+	TObjectPtr<UCSTiledMeshSet> BuildingPages;
+	int32 BuildingPageTilesInUse = 0;
+	// The tiles laid out anew for TileCm: every page there is retires, and the page size is taken from the CVar.
+	void SyncBuildingPages(double TileCm);
+	// The page a building tile is in, and its key; null without content. While there is no page (nor one retired), the set is made and the
+	// page size taken as SyncBuildingPages does.
+	FCSMeshTile* BuildingPageFor(const FIntPoint& Tile, FIntPoint* OutPageKey = nullptr);
+	// A page's companions: its components and its tiles' whole-mesh instances.
+	void SyncPageCompanions(const FIntPoint& PageKey);
+	// A tile's buildings gone: its whole-mesh instances destroyed, its runs taken out of its page (the page goes with its last).
+	void DestroyBuildingTile(const FIntPoint& Key, FCSCityBuildingTile& Tile);
 
 	// By the ground's own (column, row): GroundTileCm squares of the world.
 	UPROPERTY(Transient, NonTransactional)
@@ -1114,14 +1150,28 @@ private:
 	TUniquePtr<FCSRoadBuildingInputs> BuildingInputs;
 
 	// CityEditGpu wave 4 L: the batch buildings' plots on the GPU (CityEditGpu C1, scheme one; CSCityLotsGpu.h has the rules): the base laid
-	// out once, the plots near an edit derived again on the GPU, the building tiles its fingerprints find changed written from what came back.
+	// out on the GPU (wave 8 L8), the plots near an edit derived again on the GPU, the building tiles its fingerprints find changed written from
+	// what came back.
 	struct FLotsGpuState;
 	TUniquePtr<FLotsGpuState> LotsGpu;
 	// Set while BuildBatchBuildings runs: what lands then is its to finish (no ground written, no build asked for, from the landing).
 	bool bLotsBuilding = false;
-	// A derive or a scan landed (game thread): the derives and scans whose both halves are back taken in the order they were started, the
-	// plots that came back put in, the tiles found changed written (a batch at most). StateId: the state they were started for.
+	// CityEditGpu wave 8 L8: the next build lays the base out again from what the network has then (RebuildAndRelayout).
+	bool bRelayoutLots = false;
+	// A layout, a derive or a scan landed (game thread): the layouts, derives and scans whose halves are back taken in the order they were
+	// started (a new base's rows listed, every plot of it derived and every tile looked at), the plots that came back put in, the tiles found
+	// changed written (a batch at most). StateId: the state they were started for.
 	void LandLots(uint32 StateId);
+	// A derive of the base's rows Rows and a scan of the building tiles Scanned, started with the latest build's inputs, landing on LandLots
+	// in the order they were started; bBase: the derive of every plot of a new base (its tiles count as written once it lands). bObstacles:
+	// what changed of the obstacles goes up even with nothing to derive or scan.
+	void StartLotsWork(TArray<int32>&& Rows, bool bBase, TSet<FIntPoint>&& Scanned, bool bObstacles);
+	// Every plot of a new base whose rows are back, derived, and every base tile's neighbourhood, every building tile and every pending one
+	// looked at; bEveryRow: every row, those with no plot too (their pieces go: a relayout's rows read back whole, FLotsGpu::Relist).
+	void StartBaseDerive(bool bEveryRow = false);
+	// CityEditGpu wave 8 L8: the base laid out again where the building maps changed (the boxes kept for it, FLotsGpu::Relayout), once its rows
+	// are back and no relayout is on its way; landing on LandLots, which derives the rows that changed again.
+	void StartRelayout();
 	// A batch of the tiles found changed and not written yet, nearest the camera first, written from the plots as they came back and the air
 	// blocks the scan laid out for them (CityEditGpu C2). Returns how many are left.
 	int32 WritePendingBuildingTiles();
@@ -1135,6 +1185,12 @@ public:
 	int32 LotBasesForTest() const;
 	int32 LotsDerivedForTest() const;
 	bool IsLotsPendingForTest() const;
+	// CityEditGpu wave 8 L8. Tests: how many times this base was laid out again where the building maps changed, the rows those times changed in
+	// all, and the candidate plots this base's layout and relayouts left out at the layout's limits (none in a sound layout).
+	FIntVector LotRelayoutsForTest() const;
+	// CityEditGpu wave 8 L8: the batch buildings' plots on the GPU as they are now (CSCityLotsGpu.h: the rows, the current set, the base tiles'
+	// bounds), for what reads them on the GPU (wave 8 H8's outlines); null with none (no batch buildings, no content). A new base is a new one.
+	const CSCity::FLotsGpu* CurrentLotsGpu() const;
 	// CityEditGpu C2. Tests: every air block in the building tiles (as written, by id); those the last scan with air blocks listed.
 	TArray<CSCity::FAirLot> AirLotsForTest() const;
 	int32 AirListedForTest() const;
@@ -1203,4 +1259,26 @@ private:
 	int32 WriteGroundPending(const FCSRoadGroundWrite& Write, bool bPropsOnly);
 	// One tile written as What says (its ground, its props), from Write.
 	void WriteGroundTile(const FIntPoint& Key, const FCSRoadGroundPending& What, const FCSRoadGroundWrite& Write);
+
+	// CityEditGpu wave 8 H8: the editor's plot hints (CSCityLotHints.h): an outline box over each batch plot near the mouse, drawn by one instanced
+	// component made on the network itself (never saved, copied or undone), its rows written on the GPU from the plots' current set whenever
+	// plots land (UpdateLotHints, from LandLots: fitted to a whole layout at its first landing, the hints' one wait), the mouse and the settings
+	// written into its custom primitive data each tick (TickLotHints, from TickWork, which also lets it go when there is nothing to show).
+#if WITH_EDITORONLY_DATA
+	UPROPERTY(Transient, DuplicateTransient, NonTransactional, TextExportTransient)
+	TObjectPtr<UCSGpuInstancedMeshComponent> LotHintComponent;
+	TSharedPtr<CSCity::FLotHints> LotHintState;
+#endif
+#if WITH_EDITOR
+	void UpdateLotHints(const CSCity::FLotsGpu* Lots);
+	void TickLotHints(const CSCity::FLotsGpu* Lots);
+public:
+	// Tests: the hints' component (null: none); a cursor taken in place of the mouse's (bValid false: the mouse's again); how many times the
+	// cursor was written into it and rows handed to it (each handover a wait); the boxes its rows hold.
+	UCSGpuInstancedMeshComponent* LotHintsForTest() const;
+	void SetLotHintCursorForTest(bool bValid, const FVector& Camera = FVector::ZeroVector, const FVector& Ray = FVector(0.0, 0.0, -1.0));
+	int32 LotHintCursorWritesForTest() const;
+	int32 LotHintHandoversForTest() const;
+	int32 LotHintCapacityForTest() const;
+#endif
 };

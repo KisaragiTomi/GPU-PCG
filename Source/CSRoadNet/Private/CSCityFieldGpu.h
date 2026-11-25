@@ -1,6 +1,7 @@
 // The city field's layers kept on the GPU, a 64 m page at a time in slots of a pool (CityEditGpu A1, G1, G4; CityEditGpu_Plan.md 3.4):
-// the terraces' 0.5 m cells (CSCityTerraceGpu.h), the 4 m field's three byte layers (FFieldResident: its cells, building styles and heights)
-// and the ground props' three floats a cell, kept as a float4 (FPropResident, CSCityFieldProps.h). The brush and the box tools write them
+// the terraces' 0.5 m cells (CSCityTerraceGpu.h), the 4 m field's three byte layers (FFieldResident: its cells, building styles and heights),
+// the ground props' three floats a cell, kept as a float4 (FPropResident, CSCityFieldProps.h), and (CityEditGpu wave 8 L8) the four building
+// maps, a 32-bit word a cell (FBuildingMapsResident, CSCityFieldBuildingMaps.h). The brush and the box tools write them
 // there (CSCityFieldBrush.usf); the CPU's copy, ACSCityFieldActor's pages, follows by readback and serves saving, undo and the readers that
 // are still on the CPU.
 //
@@ -52,12 +53,14 @@ namespace CSCity
 {
 class FFacadeFieldGpu;
 
-// The three pools, which a readback and the map's preview tell apart.
+// The pools, which a readback and the map's preview tell apart (CityEditGpu wave 8 L8: the four building maps', a word a cell,
+// CSCityFieldBuildingMaps.h).
 enum class EPageKind : uint8
 {
 	Field,
 	Terrace,
 	Props,
+	Building,
 };
 
 // A pool's buffers, a layer each (render thread, once the command that makes them has run).
@@ -93,9 +96,11 @@ public:
 // CityEditGpu B4 (wave 4 W), pools of bits only: a polygon's cells (First to Last the cells round it), those whose middles are inside Points (in
 // cells from First) by the crossings of a ray along +X, set as a box's are; a fill's, First to Last, each given its own value in Fill (row by row
 // over them; the pool's empty cell value where none is given), which it takes only where it holds the empty value (the terraces: no terrace).
-// A fill reaches only the pages it gives a cell of a value to. Fill is read while Dab runs, not kept.
+// A fill reaches only the pages it gives a cell of a value to. Fill is read while Dab runs, not kept. A polygon of more than MaxPoints corners
+// is not written (logged: the shader's DAB_MAX_POINTS, the GPU rules of 2026-11-24).
 struct FPageDab
 {
+	static constexpr int32 MaxPoints = 4096;
 	enum class EShape : uint8 { Disc, Box, Polygon, Fill };
 	EShape Shape = EShape::Disc;
 	FVector2D Centre = FVector2D::ZeroVector;
@@ -261,9 +266,10 @@ public:
 };
 
 // What the preview draws: the pool's kind and the layer it colours (the 4 m field: 0 cells, 1 building styles, 2 heights; the props: 0
-// type, 1 density, 2 dirt), the colours the map draws its tiles in (each a draw of the fills) and each value's place among them (a 4 m
-// byte's; the terraces' twelve bands, above 0 then below; a prop layer's sixteen tags or eleven tenths; MapNoSlot: not drawn), the pages,
-// the fills' height (the map's), the terraces' step and the edges' width (cm).
+// type, 1 density, 2 dirt; the building maps: the byte of a cell's word, CSCityFieldBuildingMaps.h), the colours the map draws its tiles in
+// (each a draw of the fills) and each value's place among them (a 4 m byte's, or a building map's; the terraces' twelve bands, above 0 then
+// below; a prop layer's sixteen tags or eleven tenths; MapNoSlot: not drawn), the pages, the fills' height (the map's), the terraces' step and
+// the edges' width (cm).
 struct FMapPreviewDraw
 {
 	EPageKind Kind = EPageKind::Field;

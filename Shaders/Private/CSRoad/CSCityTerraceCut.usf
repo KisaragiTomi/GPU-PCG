@@ -1,7 +1,8 @@
 // CityEditGpu wave 7 T7: terraces cut by roads, the largest piece kept. The passes and what each does: CSCityTerraceCut.h; the rule:
 // CSCityTerrace.h. Cells are in the layout of the painted pages, a slot a page (row by row): a cell's index is its slot x 16384 + its row x 128 +
 // its column. A cell's class (TCLevel): its level as painted in the low 16 bits (an int16's bits), then whether it is painted, under a road, cut,
-// a root of its block's region, of its block's piece, and (at a region's root) whether a piece of it is dropped.
+// a root of its block's region, of its block's piece, (at a region's root) whether a piece of it is dropped, whether the road over it runs on
+// its top (touches it), a root of its block's stretch, and (at a stretch's root) whether the road touches the stretch anywhere.
 #include "/Engine/Public/Platform.ush"
 
 #define TC_THREADS 64
@@ -20,7 +21,7 @@
 #define TC_BLOCK_ROUNDS 260u
 #define TC_VOTE_LEVELS 8u
 #define TC_SHARE_REACH 64
-#define TC_OUT_HEAD 6u
+#define TC_OUT_HEAD 7u
 
 #define TC_PAINTED 0x10000u
 #define TC_UNDER 0x20000u
@@ -28,17 +29,41 @@
 #define TC_ROOT_R 0x80000u
 #define TC_ROOT_P 0x100000u
 #define TC_HAS_DROP 0x200000u
+#define TC_TOUCH 0x400000u
+#define TC_ROOT_S 0x800000u
+#define TC_TOUCHED 0x1000000u
 
 #define TC_F_WORK 1u
 #define TC_F_QUAD 2u
 #define TC_F_VOTE 4u
 #define TC_F_DROPS 8u
 #define TC_F_CELLS 16u
+#define TC_F_CROSS 32u
 
 // TCCounters.
 #define TC_C_FLAGS 0u
 #define TC_C_DROPS 1u
 #define TC_C_CHANGED 2u
+#define TC_C_CROSS 3u
+
+// Road squaring's numbers (CSCity::TerraceCut's RoadSquare*): a level's edge fitted from the road out over this many cell sides at the most,
+// at least; the road's edge over this many each way from the crossing at the most, in all at least; how deep under a road a cut reaches (cells:
+// half the road's depth, sampled every half cell, and within LEAST .. MOST, more where the edge meets the road nearer square: SLOPE x tan of
+// the angle); how far past the edge's line its own cells go with the tip (cells); how far from the crossing's corner the two lines may meet
+// (cells); a tip's cut halved this many times at the most where another level is in its way; the cells a cut's box may hold.
+#define TC_RS_SIDE_MOST 24u
+#define TC_RS_SIDE_LEAST 8u
+#define TC_RS_EDGE_MOST 16u
+#define TC_RS_EDGE_LEAST 8u
+#define TC_RS_DEEP_LEAST 4.0f
+#define TC_RS_DEEP_MOST 10.0f
+#define TC_RS_DEEP_SLOPE 20.0f
+#define TC_RS_DEEP_SAMPLES 41
+#define TC_RS_MARGIN 1.25f
+#define TC_RS_NEAR 4.0f
+#define TC_RS_HALVINGS 6
+#define TC_RS_BOX_MOST 8192
+#define TC_RS_TIE 1e-5f
 
 StructuredBuffer<uint> TCPaintTable;      // the painted copy (CSCityTerraceGpu.h): an entry a page of TCPaintPages' box
 StructuredBuffer<uint> TCPaintPool;       // its cells, two to a word
@@ -57,6 +82,14 @@ float TCStep;
 float TCRise;
 uint TCCapDrops;
 uint TCCapCells;
+// Road squaring (11.): the crossings there is room for; SquareWidth, MaxSquareCut, Tolerance, MinPiece (cells; FTerraceVectorSettings'); the
+// cosine of CSCity::TerraceCut::RoadSquareDegrees (a crossing whose acute side is sharper than that is squared).
+uint TCCapCross;
+float TCSquareWidth;
+float TCMaxSquareCut;
+float TCTolerance;
+float TCMinPiece;
+float TCObliqueCos;
 
 RWStructuredBuffer<uint> TCLevel;         // a cell's class
 RWStructuredBuffer<uint> TCRoad;          // the least quad whose triangles take a cell's middle (TC_INVALID: none)
@@ -73,6 +106,10 @@ RWStructuredBuffer<uint> TCPrints;        // a candidate's sums (two words)
 RWStructuredBuffer<uint> TCCounters;
 RWStructuredBuffer<uint> TCOut;           // the readback: TC_OUT_HEAD words, a word a candidate, then the cells read back (two words each)
 RWStructuredBuffer<uint> TCOffsets;       // a candidate's first cell among those read back
+RWStructuredBuffer<uint4> TCCross;        // road squaring's crossings: the corner (world cell x, y as ints), the side's way from it, its key
+RWStructuredBuffer<float4> TCSquare;      // 3 a crossing: C, U; N, sin, cos; D, W, deep, the levels (acute | other << 16, as bits)
+RWStructuredBuffer<int4> TCSquareBox;     // a crossing's cut: its cells' box (world x0, y0, x1, y1; x1 < x0: no cut)
+RWStructuredBuffer<uint> TCWin;           // a cell's cut (its crossing's key + 1, the greatest; 0: none)
 
 // The commit (CommitTerraceCut): its own parameters.
 StructuredBuffer<uint> TCCommitPrints;    // the landed stage's sums
@@ -315,7 +352,7 @@ void TCRoadsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	}
 }
 
-// 3. A painted cell under a road: cut where the surface over its middle is TCRise or more off its top.
+// 3. A painted cell under a road: touched where the surface over its middle is within TCRise of its top (the road runs on its top there).
 [numthreads(TC_THREADS, 1, 1)]
 void TCClassifyCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
@@ -331,7 +368,7 @@ void TCClassifyCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (!TCInTriangle(P, C0, C1, C2, Z)) TCInTriangle(P, C0, C2, C3, Z);
 	precise const float Top = float(TCLevelOf(Class & 0xFFFFu)) * TCStep;
 	precise const float Off = abs(Z - Top);
-	TCLevel[I] = Class | TC_UNDER | (Off >= TCRise ? TC_CUT : 0u);
+	TCLevel[I] = Class | TC_UNDER | (Off < TCRise ? TC_TOUCH : 0u);
 }
 
 groupshared uint GsClass[TC_GROUP];
@@ -339,9 +376,14 @@ groupshared uint GsR[TC_GROUP];
 groupshared uint GsQ[TC_GROUP];
 groupshared uint GsChanged;
 
-// 4. A group a 16 x 16 block: its regions and pieces, each cell labelled with its own least cell.
-[numthreads(TC_GROUP, 1, 1)]
-void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+// The cells a labelling takes: the painted (regions and pieces) or, bUnder, those under roads (stretches, no pieces).
+uint TCTakes(bool bUnder)
+{
+	return bUnder ? TC_UNDER : TC_PAINTED;
+}
+
+// 4. A group a 16 x 16 block: its regions and pieces (bUnder: its stretches), each cell labelled with its own least cell.
+void TCBlock(uint3 Gid, uint3 GTid, bool bUnder)
 {
 	if (Gid.y >= TCNumSlots) return;
 	const uint T = GTid.x;
@@ -350,8 +392,8 @@ void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	const uint Base = Gid.y * TC_PAGE_SIZE + (Gid.x >> 3u) * 16u * 128u + (Gid.x & 7u) * 16u;
 	const uint I = Base + LY * 128u + LX;
 	const uint Class = TCLevel[I];
-	const bool bPainted = (Class & TC_PAINTED) != 0u;
-	const bool bPiece = bPainted && (Class & TC_CUT) == 0u;
+	const bool bPainted = (Class & TCTakes(bUnder)) != 0u;
+	const bool bPiece = !bUnder && bPainted && (Class & TC_CUT) == 0u;
 	const uint Me = Class & 0xFFFFu;
 	GsClass[T] = Class;
 	GsR[T] = bPainted ? T : TC_INVALID;
@@ -377,7 +419,7 @@ void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 				if (NX < 0 || NY < 0 || NX > 15 || NY > 15) continue;
 				const uint N = uint(NY) * 16u + uint(NX);
 				const uint NC = GsClass[N];
-				if ((NC & TC_PAINTED) == 0u || (NC & 0xFFFFu) != Me) continue;
+				if ((NC & TCTakes(bUnder)) == 0u || (NC & 0xFFFFu) != Me) continue;
 				NR = min(NR, GsR[N]);
 				if (bPiece && (NC & TC_CUT) == 0u) NQ = min(NQ, GsQ[N]);
 			}
@@ -398,7 +440,7 @@ void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	const uint R = GsR[T];
 	uint Out = Class;
 	TCRegion[I] = Base + (R >> 4u) * 128u + (R & 15u);
-	if (R == T) Out |= TC_ROOT_R;
+	if (R == T) Out |= bUnder ? TC_ROOT_S : TC_ROOT_R;
 	if (bPiece)
 	{
 		const uint Q = GsQ[T];
@@ -408,9 +450,14 @@ void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	TCLevel[I] = Out;
 }
 
-// 5. The cells on a block's right and lower edges joined to those across.
-[numthreads(TC_THREADS, 1, 1)]
-void TCUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+[numthreads(TC_GROUP, 1, 1)]
+void TCBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	TCBlock(Gid, GTid, false);
+}
+
+// 5. The cells on a block's right and lower edges joined to those across (bUnder: the stretches').
+void TCUnion(uint3 Gid, uint3 GTid, bool bUnder)
 {
 	if (Gid.y >= TCNumSlots) return;
 	const uint I = TC_CELL_INDEX(Gid, GTid);
@@ -418,7 +465,7 @@ void TCUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	const bool bDown = ((I >> 7u) & 15u) == 15u;
 	if (!bRight && !bDown) return;
 	const uint Class = TCLevel[I];
-	if ((Class & TC_PAINTED) == 0u) return;
+	if ((Class & TCTakes(bUnder)) == 0u) return;
 	const int2 Cell = TCCellOf(I);
 	[unroll] for (uint D = 0u; D < 2u; D++)
 	{
@@ -426,10 +473,16 @@ void TCUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 		const uint J = TCIndexOf(Cell + (D == 0u ? int2(1, 0) : int2(0, 1)));
 		if (J == TC_INVALID) continue;
 		const uint NC = TCLevel[J];
-		if ((NC & TC_PAINTED) == 0u || (NC & 0xFFFFu) != (Class & 0xFFFFu)) continue;
+		if ((NC & TCTakes(bUnder)) == 0u || (NC & 0xFFFFu) != (Class & 0xFFFFu)) continue;
 		TCUnite(false, I, J);
-		if ((Class & TC_CUT) == 0u && (NC & TC_CUT) == 0u) TCUnite(true, I, J);
+		if (!bUnder && (Class & TC_CUT) == 0u && (NC & TC_CUT) == 0u) TCUnite(true, I, J);
 	}
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	TCUnion(Gid, GTid, false);
 }
 
 // 6. Each block's roots to their sets' roots, then every cell (two hops: its block's root, then its set's).
@@ -452,6 +505,56 @@ void TCFlattenCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if ((Class & TC_PAINTED) == 0u) return;
 	TCRegion[I] = TCFind(false, I);
 	if ((Class & TC_CUT) == 0u) TCPiece[I] = TCFind(true, I);
+}
+
+// 3a. The stretches (the cells of one level under roads, 4-connected), labelled in TCRegion as the regions are after them (4 to 6, bUnder);
+// a stretch the road touches anywhere marked at its root; every cell of one it touches nowhere cut (the road runs off the level's top all along
+// it). The regions' labelling then writes TCRegion over every painted cell again.
+[numthreads(TC_GROUP, 1, 1)]
+void TCStretchBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	TCBlock(Gid, GTid, true);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCStretchUnionCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	TCUnion(Gid, GTid, true);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCStretchRootsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if ((TCLevel[I] & TC_ROOT_S) != 0u) TCRegion[I] = TCFind(false, I);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCStretchFlattenCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if ((TCLevel[I] & TC_UNDER) != 0u) TCRegion[I] = TCFind(false, I);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCTouchCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if ((TCLevel[I] & TC_TOUCH) != 0u) InterlockedOr(TCLevel[TCRegion[I]], TC_TOUCHED);
+}
+
+// Only a cell's own thread writes its class here, and a cut never changes the touched mark another thread reads at a root.
+[numthreads(TC_THREADS, 1, 1)]
+void TCCutCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const uint Class = TCLevel[I];
+	if ((Class & TC_UNDER) == 0u || (TCLevel[TCRegion[I]] & TC_TOUCHED) != 0u) return;
+	TCLevel[I] = Class | TC_CUT;
 }
 
 bool TCIsPieceCell(uint Class)
@@ -630,7 +733,468 @@ void TCShareCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (Pick != TC_KEEP) TCFinal[I] = Pick;
 }
 
-// 10. The cut copy's cells, two to a word.
+// ---------------------------------------------------------------------------------------------------------------------
+// 10. Road squaring (B4 (3), the user's ruling of 2026-11-23; CSCityTerraceCut.h has the rule and the steps): where a level's edge meets a road's
+// edge at a slant, the tip of its acute side off, square to the road's edge and on under the road a little, from the cells as cut (TCFinal).
+// Geometry in cells from the crossing's corner, the lines fitted from sums of half cells (ints); the CPU's twin does the same arithmetic one
+// operation at a time. A value within TC_RS_TIE of what it is tested against counts as on it, so that a float's last bit decides nothing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A world cell's level as cut (its bits; none off the layout), and whether a road that cuts is over it (no road off the layout).
+uint TCCutLevel(int2 C)
+{
+	const uint I = TCIndexOf(C);
+	return I == TC_INVALID ? TC_NONE_BITS : (TCFinal[I] & 0xFFFFu);
+}
+
+bool TCRoadAt(int2 C)
+{
+	const uint I = TCIndexOf(C);
+	return I != TC_INVALID && TCRoad[I] != TC_INVALID;
+}
+
+// The way a cell side goes from a corner (0 +x, 1 +y, 2 -x, 3 -y), and the cells on its left and its right.
+int2 TCWayOf(uint K)
+{
+	return K == 0u ? int2(1, 0) : (K == 1u ? int2(0, 1) : (K == 2u ? int2(-1, 0) : int2(0, -1)));
+}
+
+int2 TCLeftCell(int2 P, uint K)
+{
+	return P + (K == 0u ? int2(0, 0) : (K == 1u ? int2(-1, 0) : (K == 2u ? int2(-1, -1) : int2(0, -1))));
+}
+
+int2 TCRightCell(int2 P, uint K)
+{
+	return P + (K == 0u ? int2(0, -1) : (K == 1u ? int2(0, 0) : (K == 2u ? int2(-1, 0) : int2(-1, -1))));
+}
+
+// What a walk tells cells apart by: their levels as cut, or (bRoad) whether a road is over them.
+uint TCClassAt(int2 C, bool bRoad)
+{
+	return bRoad ? (TCRoadAt(C) ? 1u : 0u) : TCCutLevel(C);
+}
+
+// The side after (P, K) along a boundary with X on its left and Y on its right, from its end: false at a junction (a third class there), at a
+// contact (X and Y corner to corner), and (bRoad) where a cell beside it is off the layout (a road's edge is not known there).
+bool TCNextSide(inout int2 P, inout uint K, uint X, uint Y, bool bRoad)
+{
+	const int2 E = P + TCWayOf(K);
+	const int2 LC = TCLeftCell(E, K);
+	const int2 RC = TCRightCell(E, K);
+	if (bRoad && (TCIndexOf(LC) == TC_INVALID || TCIndexOf(RC) == TC_INVALID)) return false;
+	const uint AL = TCClassAt(LC, bRoad);
+	const uint AR = TCClassAt(RC, bRoad);
+	if ((AL != X && AL != Y) || (AR != X && AR != Y) || (AL == Y && AR == X)) return false;
+	P = E;
+	if (AL == Y) K = (K + 1u) & 3u;
+	else if (AR == X) K = (K + 3u) & 3u;
+	return true;
+}
+
+// Whether a road is over any of the four cells round a corner.
+bool TCCornerOnRoad(int2 Q)
+{
+	return TCRoadAt(Q + int2(-1, -1)) || TCRoadAt(Q + int2(0, -1)) || TCRoadAt(Q + int2(-1, 0)) || TCRoadAt(Q);
+}
+
+// A thread's points, half cells from its crossing's corner: the edge's (TC_RS_SIDE_MOST), then the road's edge's each way (TC_RS_EDGE_MOST).
+#define TC_RS_A 24u
+#define TC_RS_B 40u
+#define TC_RS_POINTS 56
+static int2 TCPts[TC_RS_POINTS];
+
+// The least squares line through TCPts' points First1 .. + Count1 and First2 .. + Count2 (half cells): its middle, its direction (unit; zero
+// where the points are all one) and how far the farthest is from it (half cells). From the points' sums, exact in ints.
+void TCFitLine(uint First1, uint Count1, uint First2, uint Count2, out float2 OutMid, out float2 OutDir, out float OutWorst)
+{
+	const uint Count = Count1 + Count2;
+	const int N = int(Count);
+	int Sx = 0;
+	int Sy = 0;
+	int Sxx = 0;
+	int Syy = 0;
+	int Sxy = 0;
+	for (uint J = 0u; J < Count; J++)
+	{
+		const int2 P = TCPts[J < Count1 ? First1 + J : First2 + (J - Count1)];
+		Sx += P.x;
+		Sy += P.y;
+		Sxx += P.x * P.x;
+		Syy += P.y * P.y;
+		Sxy += P.x * P.y;
+	}
+	precise const float Nf = float(N);
+	OutMid = float2(float(Sx) / Nf, float(Sy) / Nf);
+	OutDir = float2(0.0f, 0.0f);
+	OutWorst = 0.0f;
+	const int A = N * Sxx - Sx * Sx;
+	const int B = N * Sxy - Sx * Sy;
+	const int C = N * Syy - Sy * Sy;
+	precise const float T = float(A - C);
+	precise const float B2 = 2.0f * float(B);
+	precise const float R = sqrt(T * T + B2 * B2);
+	precise const float Vx = T >= 0.0f ? T + R : B2;
+	precise const float Vy = T >= 0.0f ? B2 : R - T;
+	precise const float L2 = Vx * Vx + Vy * Vy;
+	if (!(L2 > 0.0f)) return;
+	precise const float L = sqrt(L2);
+	OutDir = float2(Vx / L, Vy / L);
+	precise float Worst = 0.0f;
+	for (uint J = 0u; J < Count; J++)
+	{
+		const int2 P = TCPts[J < Count1 ? First1 + J : First2 + (J - Count1)];
+		precise const float Dev = abs(OutDir.x * float(N * P.y - Sy) - OutDir.y * float(N * P.x - Sx));
+		Worst = max(Worst, Dev);
+	}
+	OutWorst = Worst / Nf;
+}
+
+// 10a. A thread a cell: its sides (right and top; left and bottom too where the cell beyond is off the layout) where two levels meet with no
+// road over either cell and one end only at a road (a road over a cell round that corner): a crossing at that corner, listed with the side's
+// way from it and its key (the cell's index x 4 + the side), which says which crossing's cut a cell takes where two reach it.
+void TCSquareFindSide(uint I, int2 Cell, uint Side)
+{
+	const int2 P0 = Side == 0u ? Cell + int2(1, 0) : (Side == 1u ? Cell + int2(0, 1) : Cell);
+	const uint K = (Side == 0u || Side == 2u) ? 1u : 0u;
+	const int2 A = TCLeftCell(P0, K);
+	const int2 B = TCRightCell(P0, K);
+	if (TCRoadAt(A) || TCRoadAt(B) || TCCutLevel(A) == TCCutLevel(B)) return;
+	const int2 P1 = P0 + TCWayOf(K);
+	const bool bStart = TCCornerOnRoad(P0);
+	if (bStart == TCCornerOnRoad(P1)) return;
+	const int2 T = bStart ? P0 : P1;
+	uint Slot = 0u;
+	InterlockedAdd(TCCounters[TC_C_CROSS], 1u, Slot);
+	if (Slot >= TCCapCross)
+	{
+		TCFlag(TC_F_CROSS);
+		return;
+	}
+	TCCross[Slot] = uint4(asuint(T.x), asuint(T.y), bStart ? K : ((K + 2u) & 3u), I * 4u + Side);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCSquareFindCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	const int2 Cell = TCCellOf(I);
+	TCSquareFindSide(I, Cell, 0u);
+	TCSquareFindSide(I, Cell, 1u);
+	if (TCIndexOf(Cell + int2(-1, 0)) == TC_INVALID) TCSquareFindSide(I, Cell, 2u);
+	if (TCIndexOf(Cell + int2(0, -1)) == TC_INVALID) TCSquareFindSide(I, Cell, 3u);
+}
+
+// Whether a cell's middle (Q, cells from the corner) lies in a cut: within Deep of the road's edge into the road and W out of it, on the near
+// side of the line square to the road's edge D along it, and on the acute side of the level's edge or within Margin past it.
+bool TCSquareTakes(float2 Q, float2 C, float2 U, float2 N, float Sin, float Cos, float D, float W, float Deep, float Margin)
+{
+	precise const float Rx = Q.x - C.x;
+	precise const float Ry = Q.y - C.y;
+	precise const float Along = Rx * U.x + Ry * U.y;
+	precise const float Depth = Rx * N.x + Ry * N.y;
+	precise const float Side = Sin * Along + Cos * Depth;
+	return Depth >= -W - TC_RS_TIE && Depth <= Deep + TC_RS_TIE && Along <= D + TC_RS_TIE && Side >= -Margin - TC_RS_TIE;
+}
+
+// How far from its crossing's corner a cut's box may reach (cells): its corners are clamped to it before they become ints (a cut that gets
+// through the tests reaches some 130 cells at the most).
+#define TC_RS_BOX_REACH 4096.0f
+
+// The box of a cut's cells (world cells, a cell round it to spare): its corners in (along, depth), Least .. D by -W .. Deep, within
+// TC_RS_BOX_REACH of the corner (a NaN goes to the reach: min and max take the other operand).
+int4 TCSquareBoxOf(int2 T, float2 C, float2 U, float2 N, float Least, float D, float W, float Deep)
+{
+	float2 Lo = float2(TC_RS_BOX_REACH, TC_RS_BOX_REACH);
+	float2 Hi = float2(-TC_RS_BOX_REACH, -TC_RS_BOX_REACH);
+	[unroll] for (uint J = 0u; J < 4u; J++)
+	{
+		precise const float Along = (J & 1u) != 0u ? D : Least;
+		precise const float Depth = (J & 2u) != 0u ? Deep : -W;
+		precise const float Px = C.x + Along * U.x + Depth * N.x;
+		precise const float Py = C.y + Along * U.y + Depth * N.y;
+		Lo = min(Lo, float2(Px, Py));
+		Hi = max(Hi, float2(Px, Py));
+	}
+	Lo = clamp(Lo, -TC_RS_BOX_REACH, TC_RS_BOX_REACH);
+	Hi = clamp(Hi, -TC_RS_BOX_REACH, TC_RS_BOX_REACH);
+	return int4(T.x + int(floor(Lo.x)) - 1, T.y + int(floor(Lo.y)) - 1, T.x + int(ceil(Hi.x)) + 1, T.y + int(ceil(Hi.y)) + 1);
+}
+
+// A box's cells (its width in OutWidth), 0 where it is empty or holds more than TC_RS_BOX_MOST (each side tested first, so that the product
+// never overflows): what a loop over it goes round at the most.
+int TCSquareBoxCells(int4 Box, out int OutWidth)
+{
+	OutWidth = Box.z - Box.x + 1;
+	const int Height = Box.w - Box.y + 1;
+	if (OutWidth <= 0 || Height <= 0 || OutWidth > TC_RS_BOX_MOST || Height > TC_RS_BOX_MOST || OutWidth * Height > TC_RS_BOX_MOST) return 0;
+	return OutWidth * Height;
+}
+
+// Whether no other level lies off the road in a tip's way (its cut, the margin aside); a box too big counts as in the way.
+bool TCSquareClear(int2 T, float2 C, float2 U, float2 N, float Sin, float Cos, float D, float W, float Deep, uint La, uint Lo)
+{
+	precise const float Least = (-Cos * Deep) / Sin;
+	const int4 Box = TCSquareBoxOf(T, C, U, N, Least, D, W, Deep);
+	int Width = 0;
+	const int Cells = TCSquareBoxCells(Box, Width);
+	if (Cells == 0) return false;
+	for (int K = 0; K < Cells; K++)
+	{
+		const int2 Cell = int2(Box.x + K % Width, Box.y + K / Width);
+		if (TCRoadAt(Cell)) continue;
+		const uint Level = TCCutLevel(Cell);
+		if (Level == La || Level == Lo) continue;
+		if (TCSquareTakes(float2(Cell - T) + 0.5f, C, U, N, Sin, Cos, D, W, Deep, 0.0f)) return false;
+	}
+	return true;
+}
+
+// 10b. A thread a crossing: its cut, or none (an empty box). The level's edge fitted from the road out (as far as its sides stay within
+// Tolerance of one line, TC_RS_SIDE_MOST at the most, TC_RS_SIDE_LEAST at least), the road's edge through the corner (both ways, as many sides
+// each way as stay within Tolerance, TC_RS_EDGE_LEAST in all at least); where they meet near the corner, at a slant (the acute side sharper
+// than RoadSquareDegrees) and the road off the acute side's top by the rise: the tip cut square to the road's edge where it is SquareWidth
+// across (nearer the point where MaxSquareCut along the road, the edge's fitted sides or the road's edge's run come short of that, or another
+// level is in the way), on under the road half the road's depth there (TC_RS_DEEP_MOST at the most).
+[numthreads(TC_THREADS, 1, 1)]
+void TCSquareCutCS(uint3 DTid : SV_DispatchThreadID)
+{
+	const uint Id = DTid.x;
+	if (Id >= min(TCCounters[TC_C_CROSS], TCCapCross)) return;
+	TCSquareBox[Id] = int4(0, 0, -1, -1);
+	const uint4 Cross = TCCross[Id];
+	const int2 T = int2(asint(Cross.x), asint(Cross.y));
+	const uint X = TCCutLevel(TCLeftCell(T, Cross.z));
+	const uint Y = TCCutLevel(TCRightCell(T, Cross.z));
+	// The level's edge.
+	int2 P = T;
+	uint K = Cross.z;
+	TCPts[0] = 2 * (P - T) + TCWayOf(K);
+	uint NE = 1u;
+	for (uint S = 1u; S < TC_RS_SIDE_MOST; S++)
+	{
+		int2 NP = P;
+		uint NK = K;
+		if (!TCNextSide(NP, NK, X, Y, false)) break;
+		if (TCRoadAt(TCLeftCell(NP, NK)) || TCRoadAt(TCRightCell(NP, NK))) break;
+		TCPts[NE] = 2 * (NP - T) + TCWayOf(NK);
+		float2 M;
+		float2 V;
+		float Worst;
+		TCFitLine(0u, NE + 1u, 0u, 0u, M, V, Worst);
+		if (Worst > 2.0f * TCTolerance + TC_RS_TIE) break;
+		P = NP;
+		K = NK;
+		NE++;
+	}
+	if (NE < TC_RS_SIDE_LEAST) return;
+	float2 MidE;
+	float2 DirE;
+	float WorstE;
+	TCFitLine(0u, NE, 0u, 0u, MidE, DirE, WorstE);
+	// The road's edge: its two sides at the corner (a road over one cell, not the other), walked away from it.
+	uint Found = 0u;
+	uint KA = 0u;
+	uint KB = 0u;
+	[unroll] for (uint J = 0u; J < 4u; J++)
+	{
+		const int2 LC = TCLeftCell(T, J);
+		const int2 RC = TCRightCell(T, J);
+		if (TCIndexOf(LC) == TC_INVALID || TCIndexOf(RC) == TC_INVALID || TCRoadAt(LC) == TCRoadAt(RC)) continue;
+		if (Found == 0u) KA = J;
+		else KB = J;
+		Found++;
+	}
+	if (Found != 2u) return;
+	uint NA = 0u;
+	uint NB = 0u;
+	[unroll] for (uint Walker = 0u; Walker < 2u; Walker++)
+	{
+		const uint First = Walker == 0u ? TC_RS_A : TC_RS_B;
+		uint KK = Walker == 0u ? KA : KB;
+		int2 Q = T;
+		const uint RX = TCRoadAt(TCLeftCell(T, KK)) ? 1u : 0u;
+		TCPts[First] = 2 * (Q - T) + TCWayOf(KK);
+		uint Count = 1u;
+		for (uint S = 1u; S < TC_RS_EDGE_MOST; S++)
+		{
+			if (!TCNextSide(Q, KK, RX, 1u - RX, true)) break;
+			TCPts[First + Count] = 2 * (Q - T) + TCWayOf(KK);
+			Count++;
+		}
+		if (Walker == 0u) NA = Count;
+		else NB = Count;
+	}
+	float2 MidR = float2(0.0f, 0.0f);
+	float2 DirR = float2(0.0f, 0.0f);
+	uint TA = 0u;
+	uint TB = 0u;
+	bool bEdge = false;
+	for (uint Take = TC_RS_EDGE_MOST; Take > 0u && !bEdge; Take--)
+	{
+		TA = min(Take, NA);
+		TB = min(Take, NB);
+		if (TA + TB < TC_RS_EDGE_LEAST) break;
+		float Worst;
+		TCFitLine(TC_RS_A, TA, TC_RS_B, TB, MidR, DirR, Worst);
+		bEdge = Worst <= 2.0f * TCTolerance + TC_RS_TIE;
+	}
+	if (!bEdge) return;
+	// Cells from the corner: the edge's way out (away from the road), the road's edge's way, across it into the road, along it into the acute
+	// side (U), and the angle between the edge and U.
+	precise const float2 Me = MidE * 0.5f;
+	precise const float2 Mr = MidR * 0.5f;
+	const int2 Out = TCPts[NE - 1u] - TCPts[0];
+	precise float2 De = DirE;
+	if (De.x * float(Out.x) + De.y * float(Out.y) < 0.0f) De = -De;
+	precise float2 N = float2(-DirR.y, DirR.x);
+	if (N.x * De.x + N.y * De.y > 0.0f) N = -N;
+	precise const float2 U = De.x * DirR.x + De.y * DirR.y >= 0.0f ? DirR : -DirR;
+	precise const float Cos = De.x * U.x + De.y * U.y;
+	precise const float Sin = -(De.x * N.x + De.y * N.y);
+	if (!(Cos > TCObliqueCos) || !(Sin > 0.0f)) return;
+	// Where the lines meet, near the corner.
+	precise const float Den = De.x * DirR.y - De.y * DirR.x;
+	precise const float Gx = Mr.x - Me.x;
+	precise const float Gy = Mr.y - Me.y;
+	precise const float Along = (Gx * DirR.y - Gy * DirR.x) / Den;
+	precise const float2 C = float2(Me.x + De.x * Along, Me.y + De.y * Along);
+	// Written so that a NaN goes: whatever follows (the probe, the depth, the box) is then within reach of the corner.
+	if (!(abs(C.x) <= TC_RS_NEAR) || !(abs(C.y) <= TC_RS_NEAR)) return;
+	// The acute side's level (U lies on its side of the edge) and the other.
+	const bool bLeft = De.x * U.y - De.y * U.x > 0.0f;
+	const uint La = bLeft ? X : Y;
+	const uint Lo = bLeft ? Y : X;
+	// Only where the road stands off the acute side's top by the rise (a wall between them; none has no top): the road there, a cell in.
+	precise const float2 At = float2(C.x + N.x * 0.5f + U.x * 0.5f, C.y + N.y * 0.5f + U.y * 0.5f);
+	const int2 Probe = T + int2(int(floor(At.x)), int(floor(At.y)));
+	const uint PI = TCIndexOf(Probe);
+	if (PI == TC_INVALID || TCRoad[PI] == TC_INVALID) return;
+	if (La != TC_NONE_BITS)
+	{
+		float3 C0, C1, C2, C3;
+		TCQuadOf(TCRoad[PI], C0, C1, C2, C3);
+		const float2 M = TCMiddle(Probe);
+		float Z = 0.0f;
+		if (!TCInTriangle(M, C0, C1, C2, Z)) TCInTriangle(M, C0, C2, C3, Z);
+		precise const float Top = float(TCLevelOf(La)) * TCStep;
+		precise const float Off = abs(Z - Top);
+		if (Off < TCRise) return;
+	}
+	// How far the edge's fitted sides and the road's edge's run go on from where they meet.
+	precise float Le = 0.0f;
+	for (uint J = 0u; J < NE; J++)
+	{
+		precise const float Ax = float(TCPts[J].x) * 0.5f - C.x;
+		precise const float Ay = float(TCPts[J].y) * 0.5f - C.y;
+		Le = max(Le, Ax * De.x + Ay * De.y);
+	}
+	precise float Lr = 0.0f;
+	for (uint J = 0u; J < TA + TB; J++)
+	{
+		const int2 Pt = TCPts[J < TA ? TC_RS_A + J : TC_RS_B + (J - TA)];
+		precise const float Ax = float(Pt.x) * 0.5f - C.x;
+		precise const float Ay = float(Pt.y) * 0.5f - C.y;
+		Lr = max(Lr, Ax * U.x + Ay * U.y);
+	}
+	// The tip: SquareWidth across, at most MaxSquareCut along the road, within the fitted runs.
+	precise float W = TCSquareWidth;
+	precise float D = W * Cos / Sin;
+	if (D > TCMaxSquareCut)
+	{
+		D = TCMaxSquareCut;
+		W = D * Sin / Cos;
+	}
+	if (W > Le * Sin)
+	{
+		W = Le * Sin;
+		D = W * Cos / Sin;
+	}
+	if (D > Lr)
+	{
+		D = Lr;
+		W = D * Sin / Cos;
+	}
+	// Under the road: half its depth along N from where the lines meet, at least TC_RS_DEEP_LEAST where the road is that deep and more the nearer
+	// square the edge meets the road (where the cut's line differs least from the edge's, so that the fit of the cells takes in the most of it).
+	int Samples = 0;
+	for (int J = 0; J < TC_RS_DEEP_SAMPLES; J++)
+	{
+		precise const float Depth = 0.25f + 0.5f * float(J);
+		const int2 Cell = T + int2(int(floor(C.x + N.x * Depth)), int(floor(C.y + N.y * Depth)));
+		if (!TCRoadAt(Cell)) break;
+		Samples++;
+	}
+	precise const float Steep = TC_RS_DEEP_SLOPE * Sin / Cos;
+	precise const float Deep = min(0.25f * float(Samples), max(TC_RS_DEEP_LEAST, min(TC_RS_DEEP_MOST, Steep)));
+	// Another level in the way off the road: halved.
+	bool bClear = false;
+	for (int H = 0; H <= TC_RS_HALVINGS && !bClear; H++)
+	{
+		if (W < TCMinPiece) return;
+		bClear = TCSquareClear(T, C, U, N, Sin, Cos, D, W, Deep, La, Lo);
+		if (bClear) break;
+		W *= 0.5f;
+		D *= 0.5f;
+	}
+	if (!bClear) return;
+	precise const float Least = (-TC_RS_MARGIN - Cos * Deep) / Sin;
+	const int4 Box = TCSquareBoxOf(T, C, U, N, Least, D, W, Deep);
+	int Width = 0;
+	if (TCSquareBoxCells(Box, Width) == 0) return;
+	TCSquare[Id * 3u] = float4(C, U);
+	TCSquare[Id * 3u + 1u] = float4(N, Sin, Cos);
+	TCSquare[Id * 3u + 2u] = float4(D, W, Deep, asfloat(La | (Lo << 16u)));
+	TCSquareBox[Id] = Box;
+}
+
+// 10c. A thread a crossing: the cells of its level in its cut, each marked with the greatest key of the cuts that take it; then the cells a
+// crossing's key won to its other level.
+void TCSquareCells(uint Id, bool bMove)
+{
+	if (Id >= min(TCCounters[TC_C_CROSS], TCCapCross)) return;
+	const int4 Box = TCSquareBox[Id];
+	if (Box.z < Box.x) return;
+	const uint4 Cross = TCCross[Id];
+	const int2 T = int2(asint(Cross.x), asint(Cross.y));
+	const float4 S0 = TCSquare[Id * 3u];
+	const float4 S1 = TCSquare[Id * 3u + 1u];
+	const float4 S2 = TCSquare[Id * 3u + 2u];
+	const uint Levels = asuint(S2.w);
+	const uint La = Levels & 0xFFFFu;
+	const uint Lo = Levels >> 16u;
+	const uint Win = Cross.w + 1u;
+	int Width = 0;
+	const int Cells = TCSquareBoxCells(Box, Width);
+	for (int K = 0; K < Cells; K++)
+	{
+		const int2 Cell = int2(Box.x + K % Width, Box.y + K / Width);
+		const uint I = TCIndexOf(Cell);
+		if (I == TC_INVALID) continue;
+		if (bMove)
+		{
+			if (TCWin[I] == Win) TCFinal[I] = Lo;
+			continue;
+		}
+		if ((TCFinal[I] & 0xFFFFu) != La) continue;
+		if (TCSquareTakes(float2(Cell - T) + 0.5f, S0.xy, S0.zw, S1.xy, S1.z, S1.w, S2.x, S2.y, S2.z, TC_RS_MARGIN)) InterlockedMax(TCWin[I], Win);
+	}
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCSquareMarkCS(uint3 DTid : SV_DispatchThreadID)
+{
+	TCSquareCells(DTid.x, false);
+}
+
+[numthreads(TC_THREADS, 1, 1)]
+void TCSquareMoveCS(uint3 DTid : SV_DispatchThreadID)
+{
+	TCSquareCells(DTid.x, true);
+}
+
+// 11. The cut copy's cells, two to a word.
 [numthreads(TC_THREADS, 1, 1)]
 void TCPackCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
@@ -641,6 +1205,13 @@ void TCPackCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 }
 
 groupshared uint GsSum[3];
+
+// A terrace tile's cells a side, as the CPU decodes the readback (CSCity::TerraceCut::TileSideOf): within 16 .. 4096, so that a tile's loops
+// (S x S cells, TC_GROUP a round) stay within 65,536 rounds a thread whatever the parameter holds.
+uint TCTileSide()
+{
+	return uint(clamp(TCTileCells, 16, 4096));
+}
 
 // Whether a tile's cell K (row by row) is moved, and its level now.
 bool TCMovedIn(int2 Tile, uint S, uint K, out uint Now, out int2 Cell)
@@ -661,7 +1232,7 @@ void TCPrintCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (C >= TCNumCandidates) return;
 	const uint4 Cand = TCCandidates[C];
 	const int2 Tile = int2(int(Cand.x), int(Cand.y));
-	const uint S = uint(TCTileCells);
+	const uint S = TCTileSide();
 	if (GTid.x == 0u)
 	{
 		GsSum[0] = 0u;
@@ -735,6 +1306,7 @@ void TCOutScanCS(uint3 GTid : SV_GroupThreadID)
 	TCOut[3] = TCNumCandidates;
 	TCOut[4] = TCCounters[TC_C_DROPS];
 	TCOut[5] = TCNumSlots;
+	TCOut[6] = TCCounters[TC_C_CROSS];
 }
 
 groupshared uint GsAt;
@@ -750,7 +1322,7 @@ void TCOutCellsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (Count == 0u || Offset + Count > TCCapCells) return;
 	const uint4 Cand = TCCandidates[C];
 	const int2 Tile = int2(int(Cand.x), int(Cand.y));
-	const uint S = uint(TCTileCells);
+	const uint S = TCTileSide();
 	if (GTid.x == 0u) GsAt = 0u;
 	GroupMemoryBarrierWithGroupSync();
 	const uint Head = TC_OUT_HEAD + TCNumCandidates;

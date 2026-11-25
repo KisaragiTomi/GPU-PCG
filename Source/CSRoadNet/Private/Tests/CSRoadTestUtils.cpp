@@ -42,12 +42,14 @@ TArray<FVector3f> InstanceCorners(const UCSGpuInstancedMeshComponent* Component)
 	};
 	if (Component->HasInstanceSourceGPU())
 	{
-		// Written on the GPU: the rows read back (blocking), each its axes and origin in component space.
+		// Written on the GPU: the rows read back (blocking), each its axes and origin in component space. A hidden row (its origin's w
+		// below 0: the rest of a facade page's run its write did not fill, CityEditGpu C7) is not drawn, and has no corners.
 		TArray<FVector4f> Rows;
 		if (!Component->DebugReadInstanceRowsSync(Rows)) return Out;
 		const FTransform ToWorld = Component->GetComponentTransform();
 		for (int32 Row = 0; Row + CS_GPU_INSTANCED_ROW_FLOAT4S <= Rows.Num(); Row += CS_GPU_INSTANCED_ROW_FLOAT4S)
 		{
+			if (Rows[Row + 3].W < 0.0f) continue;
 			const FVector X(Rows[Row]), Y(Rows[Row + 1]), Z(Rows[Row + 2]), O(Rows[Row + 3]);
 			Corners([&](const FVector& P) { return ToWorld.TransformPosition(X * P.X + Y * P.Y + Z * P.Z + O); });
 		}

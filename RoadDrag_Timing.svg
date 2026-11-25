@@ -250,7 +250,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <rect x="36.0" y="950.0" width="432.0" height="76.0" rx="5" class="card"/>
 <text x="48.0" y="972.0" class="t">C1 方案一：楼宇布局</text>
 <text x="48.0" y="994.0" class="s">开局排一次、常驻显存，之后只投射、切割</text>
-<text x="48.0" y="1013.0" class="s">受影响的地块 → 每轮 20–27 ms 的大头</text>
+<text x="48.0" y="1013.0" class="s">受影响的楼块 → 每轮 20–27 ms 的大头</text>
 <rect x="484.0" y="950.0" width="432.0" height="76.0" rx="5" class="card"/>
 <text x="496.0" y="972.0" class="t">B1：路面检测上 GPU</text>
 <text x="496.0" y="994.0" class="s">每条路的输出指纹在 GPU 上算、比，</text>

@@ -17,10 +17,12 @@
 
 #include "/Engine/Public/Platform.ush"
 
-// MapKind.
+// MapKind (CSCity::EPageKind).
 #define MAP_FIELD 0u
 #define MAP_TERRACE 1u
 #define MAP_PROPS 2u
+// CityEditGpu wave 8 L8: the four building maps, a word a cell, MapLayer the byte of it the map shows.
+#define MAP_BUILDING 3u
 // A terrace page all one level (CSCity::TerraceUniformEntry), a terrace cell with none (CSCity::TerraceNone's 16 bits).
 #define MAP_UNIFORM 0x80000000u
 #define MAP_NO_TERRACE 0x8000u
@@ -31,9 +33,14 @@
 #define MAP_NO_SLOT 0xFFFFFFFFu
 // An edge's height over the higher level's top (cm), as the CPU's outlines.
 #define MAP_EDGE_LIFT 10.0
+// What the passes' loops take at most (the GPU rules of 2026-11-24): a page's cells a side (the terraces' 128), the colours. Wrapped 1D
+// dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
+#define MAP_MAX_SIDE 256u
+#define MAP_MAX_SLOTS 4096u
+#define MAP_WRAP 128u
 
 uint MapKind;
-uint MapLayer;                                // the prop layer coloured (0 type, 1 density, 2 dirt)
+uint MapLayer;                                // the layer coloured (the props: 0 type, 1 density, 2 dirt; the building maps: the byte)
 uint MapNumPages;
 uint MapSide;                                 // cells a side of a page
 uint MapWords;                                // a layer's words a page
@@ -59,12 +66,25 @@ RWBuffer<uint> MapTangents;                   // two a vertex
 RWBuffer<float> MapTexCoords;                 // two a vertex
 RWBuffer<uint> MapColors;                     // one a vertex
 
-// A cell's value through a view: its byte, its level's 16 bits, or its prop layer's float's bits.
+// A thread's place in a 1D dispatch of 64-thread groups wrapped past 65535 groups: past the last item when it wraps.
+uint MapThreadOf(uint3 GroupId, uint GroupIndex)
+{
+	return (GroupId.x + (GroupId.z * MAP_WRAP + GroupId.y) * MAP_WRAP) * 64u + GroupIndex;
+}
+
+// A page's cells a side, as the loops take it.
+uint MapSideOf()
+{
+	return clamp(MapSide, 1u, MAP_MAX_SIDE);
+}
+
+// A cell's value through a view: its byte, its level's 16 bits, its prop layer's float's bits, or its building map's byte.
 uint MapValue(uint View, uint Cell)
 {
 	if (View == 0u) return MapEmpty;
 	if (MapKind == MAP_TERRACE && (View & MAP_UNIFORM) != 0u) return View & 0xFFFFu;
 	if (MapKind == MAP_PROPS) return asuint(MapPropCells[(View - 1u) * MapSide * MapSide + Cell][MapLayer]);
+	if (MapKind == MAP_BUILDING) return (MapPool[(View - 1u) * MapWords + Cell] >> (MapLayer * 8u)) & 255u;
 	const uint Base = (View - 1u) * MapWords;
 	if (MapKind == MAP_FIELD) return (MapPool[Base + (Cell >> 2)] >> ((Cell & 3u) * 8u)) & 255u;
 	return (MapPool[Base + (Cell >> 1)] >> ((Cell & 1u) * 16u)) & 0xFFFFu;
@@ -79,7 +99,7 @@ int MapLevel(uint Value)
 // A cell's colour as the CPU's map has it: its place in MapPalette, or MAP_NO_SLOT.
 uint MapSlot(uint Value)
 {
-	if (MapKind == MAP_FIELD) return MapSlotOf[Value & 255u];
+	if (MapKind == MAP_FIELD || MapKind == MAP_BUILDING) return MapSlotOf[Value & 255u];
 	if (MapKind == MAP_TERRACE)
 	{
 		if (Value == MAP_NO_TERRACE) return MAP_NO_SLOT;
@@ -124,24 +144,26 @@ void MapQuad(uint Slot, float2 Min, float2 Max, float Z)
 }
 
 [numthreads(64, 1, 1)]
-void MapFillsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void MapFillsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Page = DispatchThreadId.x / MapSide;
+	const uint Thread = MapThreadOf(GroupId, GroupIndex);
+	const uint Side = MapSideOf();
+	const uint Page = Thread / Side;
 	if (Page >= MapNumPages) return;
-	const uint Row = DispatchThreadId.x - Page * MapSide;
+	const uint Row = Thread - Page * Side;
 	const uint View = MapPages[2u * Page].x;
 	const float2 Corner = asfloat(MapPages[2u * Page + 1u].zw);
 	// A run: cells of one level (the terraces, as the CPU's map runs them), or of one colour (the other layers).
 	uint X = 0u;
-	while (X < MapSide)
+	while (X < Side)
 	{
-		const uint Value = MapValue(View, Row * MapSide + X);
+		const uint Value = MapValue(View, Row * Side + X);
 		const uint Slot = MapSlot(Value);
 		const uint Key = MapKind == MAP_TERRACE ? Value : Slot;
 		uint End = X + 1u;
-		while (End < MapSide)
+		while (End < Side)
 		{
-			const uint Next = MapValue(View, Row * MapSide + End);
+			const uint Next = MapValue(View, Row * Side + End);
 			if ((MapKind == MAP_TERRACE ? Next : MapSlot(Next)) != Key) break;
 			End++;
 		}
@@ -153,7 +175,7 @@ void MapFillsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // A cell's level, X and Y from -1 to Side: off the page, its neighbour's (the corners round it are never asked for).
 int MapLevelAt(uint4 Views, uint Upper, int X, int Y)
 {
-	const int N = int(MapSide);
+	const int N = int(MapSideOf());
 	uint View = Views.x;
 	if (X < 0)
 	{
@@ -179,28 +201,30 @@ int MapLevelAt(uint4 Views, uint Upper, int X, int Y)
 }
 
 [numthreads(64, 1, 1)]
-void MapEdgesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void MapEdgesCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
-	const uint Lines = MapSide + 1u;
-	const uint Page = DispatchThreadId.x / (2u * Lines);
+	const uint Thread = MapThreadOf(GroupId, GroupIndex);
+	const uint Side = MapSideOf();
+	const uint Lines = Side + 1u;
+	const uint Page = Thread / (2u * Lines);
 	if (Page >= MapNumPages) return;
-	const uint Rest = DispatchThreadId.x - Page * 2u * Lines;
+	const uint Rest = Thread - Page * 2u * Lines;
 	// Axis 0: the sides between columns Across - 1 and Across (a line along Y); 1: between rows (along X).
 	const uint Axis = Rest / Lines;
 	const uint Across = Rest - Axis * Lines;
 	const uint4 Views = MapPages[2u * Page];
 	const uint4 Info = MapPages[2u * Page + 1u];
-	if (Across == MapSide && (Info.y & (Axis == 0u ? MAP_RIGHT : MAP_UP)) != 0u) return;
+	if (Across == Side && (Info.y & (Axis == 0u ? MAP_RIGHT : MAP_UP)) != 0u) return;
 	const float2 Corner = asfloat(Info.zw);
 	const float Half = MapEdgeWidth * 0.5;
 	const float Line = float(Across) * MapCellSize;
 	int Run = -1;
 	int RunKey = 0;
-	for (uint Along = 0u; Along <= MapSide; Along++)
+	for (uint Along = 0u; Along <= Side; Along++)
 	{
 		bool bSide = false;
 		int Key = 0;
-		if (Along < MapSide)
+		if (Along < Side)
 		{
 			const int A = Axis == 0u ? MapLevelAt(Views, Info.x, int(Across) - 1, int(Along)) : MapLevelAt(Views, Info.x, int(Along), int(Across) - 1);
 			const int B = Axis == 0u ? MapLevelAt(Views, Info.x, int(Across), int(Along)) : MapLevelAt(Views, Info.x, int(Along), int(Across));
@@ -229,7 +253,7 @@ void MapEdgesCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 void MapArgsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
 	uint Offset = 0u;
-	for (uint Slot = 0u; Slot < MapSlots; Slot++)
+	for (uint Slot = 0u; Slot < min(MapSlots, MAP_MAX_SLOTS); Slot++)
 	{
 		const uint Room = Offset < MapCapacity ? min(MapCounts[3u * Slot], MapCapacity - Offset) : 0u;
 		MapCounts[3u * Slot + 1u] = Offset;

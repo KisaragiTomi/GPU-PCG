@@ -1,0 +1,98 @@
+// The editor's outline boxes over a road network's batch plots (CSCityLotHints.h has the rules).
+//
+// LotHintsWriteCS: a thread a piece of the plots' current set (CSCityLotsGpu.h: LOTS_PIECES pieces a base row, LOTS_PIECE_STRIDE rows a piece,
+// as CSCityLots.usf's LotsWritePiece writes them). A piece with fewer than three corners is none (an empty slot, a row let go, a row past
+// those written); every other one takes a slot of the instance rows (UCSGpuInstancedMeshComponent's layout, CSGpuSharedLayout.ush) by an
+// atomic and writes its box there: the unit box [-0.5, 0.5]^2 x [0, 1] carried onto the box round its corners in its own frame (along its
+// front, towards its road), from the lowest ground under its plinth to its top. Which slot a box takes changes from run to run; nothing reads
+// the slots in order (the component compacts what it draws with atomics as well).
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
+
+// As CSCityLots.usf's LOTS_PIECES and LOTS_PIECE_STRIDE.
+#define HINT_PIECES 3u
+#define HINT_PIECE_STRIDE 7u
+
+StructuredBuffer<uint4> HintDerived;           // the plots' current set
+uint HintNumPieces;                            // its rows x HINT_PIECES
+uint HintCapacity;                             // the boxes HintRows holds
+uint HintGroupsX;
+float HintMinHeight;                           // a box no lower than this (cm)
+RWBuffer<float4> HintRows;                     // CS_GPU_INSTANCED_ROW_FLOAT4S a box
+RWBuffer<uint> HintCounter;                    // [0]: the boxes found (past HintCapacity the component's cull clamps it)
+
+// A number in (0, 1] drawn from a plot's id: the instance's [3].w, which below zero would hide it.
+float HintRandom(uint2 Id)
+{
+	uint H = (Id.x * 0x9E3779B1u) ^ (Id.y + 0x7F4A7C15u);
+	H ^= H >> 16;
+	H *= 0x85EBCA6Bu;
+	H ^= H >> 13;
+	H *= 0xC2B2AE35u;
+	H ^= H >> 16;
+	return (float(H >> 8) + 1.0) / 16777216.0;
+}
+
+[numthreads(64, 1, 1)]
+void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Piece = (GroupId.y * HintGroupsX + GroupId.x) * 64u + Thread;
+	if (Piece >= HintNumPieces) return;
+	const uint Row = Piece * HINT_PIECE_STRIDE;
+	const uint4 R6 = HintDerived[Row + 6u];
+	const uint Corners = R6.z;
+	if (Corners < 3u) return;
+	const uint4 R0 = HintDerived[Row];
+	const uint4 R1 = HintDerived[Row + 1u];
+	const uint4 R2 = HintDerived[Row + 2u];
+	const uint4 R3 = HintDerived[Row + 3u];
+	const uint4 R4 = HintDerived[Row + 4u];
+	const uint4 R5 = HintDerived[Row + 5u];
+
+	// Its frame: along its front (Front turned clockwise, its building's +X) and towards its road (Front).
+	const float2 Centre = asfloat(R2.xy);
+	float2 Toward = asfloat(R2.zw);
+	if (dot(Toward, Toward) < 1.0e-6) Toward = float2(0.0, 1.0);
+	Toward = normalize(Toward);
+	const float2 Along = float2(Toward.y, -Toward.x);
+
+	// The box round its corners in that frame (the fourth only with four).
+	float2 Lo = float2(1.0e30, 1.0e30);
+	float2 Hi = float2(-1.0e30, -1.0e30);
+	const float2 Points[4] = { asfloat(R0.xy), asfloat(R0.zw), asfloat(R1.xy), asfloat(R1.zw) };
+	[unroll] for (uint K = 0u; K < 4u; K++)
+	{
+		if (K < Corners)
+		{
+			const float2 D = Points[K] - Centre;
+			const float2 P = float2(dot(D, Along), dot(D, Toward));
+			Lo = min(Lo, P);
+			Hi = max(Hi, P);
+		}
+	}
+	const float Width = max(Hi.x - Lo.x, 1.0);
+	const float Depth = max(Hi.y - Lo.y, 1.0);
+	const float2 Middle = Centre + Along * (0.5 * (Lo.x + Hi.x)) + Toward * (0.5 * (Lo.y + Hi.y));
+
+	// Up from the lowest ground under it (the plane Drop + DropX x + DropY y below its base, from the middle of its Width by Depth rectangle;
+	// none until it is seated) to its top.
+	const float Base = asfloat(R3.z);
+	const float Drop = asfloat(R4.w) + abs(asfloat(R5.x)) * 0.5 * asfloat(R3.x) + abs(asfloat(R5.y)) * 0.5 * asfloat(R3.y);
+	const float Bottom = Base - max(Drop, 0.0);
+	const float Top = Base + max(asfloat(R3.w), HintMinHeight);
+	const float Tall = Top - Bottom;
+	// A piece whose numbers are not finite takes no slot: nothing of it reaches the component's cull or its vertices.
+	if (!all(isfinite(float4(Middle, Bottom, Tall))) || !isfinite(Width) || !isfinite(Depth)) return;
+
+	uint Slot;
+	InterlockedAdd(HintCounter[0], 1u, Slot);
+	if (Slot >= HintCapacity) return;
+	const uint At = Slot * CS_GPU_INSTANCED_ROW_FLOAT4S;
+	// The instance-to-component rows (.w 0: the engine reads it as the hit proxy and selection), its origin and draw, its culling sphere.
+	HintRows[At + 0u] = float4(Along * Width, 0.0, 0.0);
+	HintRows[At + 1u] = float4(Toward * Depth, 0.0, 0.0);
+	HintRows[At + 2u] = float4(0.0, 0.0, Tall, 0.0);
+	HintRows[At + 3u] = float4(Middle, Bottom, HintRandom(R5.zw));
+	HintRows[At + 4u] = float4(Middle, Bottom + 0.5 * Tall, 0.5 * sqrt(Width * Width + Depth * Depth + Tall * Tall));
+}

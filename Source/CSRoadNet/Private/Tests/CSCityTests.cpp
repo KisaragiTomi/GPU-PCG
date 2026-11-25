@@ -61,19 +61,14 @@ bool CSCityTests_SameLots(const TArray<CSCity::FLot>& A, const TArray<CSCity::FL
 	return true;
 }
 
-// Each building tile (its components' name without the number), with what changes when its instances are written: a
-// component made anew, or its instances packed again.
+// Each building tile, with what changes when it is written: its write landed in its page (CityEditGpu C7: a page's components hold
+// several tiles' runs, so a tile is told apart by its page, not by a component), or a whole-mesh component made anew or packed again.
 TMap<FString, uint32> CSCityTests_BuildingSerials(ACSRoadNetworkActor* Network)
 {
 	// Writes still on their way count once landed.
 	CSMeshWrite::LandMeshWrites();
 	TMap<FString, uint32> Out;
-	for (const UCSGpuInstancedMeshComponent* Component : CSRoadTest::Built<UCSGpuInstancedMeshComponent>(Network))
-	{
-		if (!Component->GetName().StartsWith(TEXT("BuildingTile"))) continue;
-		uint32& Serial = Out.FindOrAdd(Component->GetFName().GetPlainNameString());
-		Serial = HashCombine(Serial, HashCombine(GetTypeHash(Component), uint32(Component->GetInstancePackSerial())));
-	}
+	for (const TPair<FIntPoint, uint32>& Pair : Network->BuildingTileSerialsForTest()) Out.Add(FString::Printf(TEXT("BuildingTile_%d_%d"), Pair.Key.X, Pair.Key.Y), Pair.Value);
 	return Out;
 }
 

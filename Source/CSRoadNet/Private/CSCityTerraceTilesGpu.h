@@ -254,6 +254,9 @@ struct FTerraceOutlineRun
 	// whether it is a road's change alone (no tile noted): nothing waits for that (ACSCityFieldActor::IsReadbackPending does not count it).
 	TSharedPtr<FTerraceCutRunInfo> Cut;
 	bool bRoadOnly = false;
+	// CityEditGpu wave 8 T8: the field's count of road changes when it started (ACSCityFieldActor::RoadWrites): one since leaves the cut stale
+	// once this run is taken, and the next run takes the roads as they are then.
+	uint32 RoadWrites = 0;
 };
 
 // What the CPU does of a run (CSCityTerraceTilesGpu.cpp), with no RDG in it: shared with the offline check that runs the shader as C++.

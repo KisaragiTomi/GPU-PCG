@@ -1,18 +1,25 @@
 // Terraces cut by roads, the largest piece kept (CityEditGpu wave 7 T7, the user's ruling of 2026-11-22; CSCityTerrace.h's rulings have the rule
-// and its numbers): how it is worked out. A stage at the head of every GPU outline run (CSCityTerraceTilesGpu.h) works it out over every painted
+// and its numbers), and a level's edge squared where a road cuts it at a slant (CityEditGpu wave 8 T8, B4 (3), the user's ruling of 2026-11-23;
+// below): how they are worked out. A stage at the head of every GPU outline run (CSCityTerraceTilesGpu.h) works them out over every painted
 // page and writes the cut copy of the pages, which the run's vectorizer reads in place of the painted copy; CutTerracesByRoads, its twin on the
-// CPU, works it out the same, cell for cell (the CPU path's, CSCity.TerraceTilesGpu 0, and the fallback where a stage does not come back whole).
-// The cells it moves are the field's (ACSCityFieldActor, CSCityFieldActor.h), under those squaring moves: TerraceAt, the ground's copy of the
-// cells and both vectorizers read the cells as cut; the painted cells stay as painted.
+// CPU, works them out the same, cell for cell (the CPU path's, CSCity.TerraceTilesGpu 0, and the fallback where a stage does not come back
+// whole). The cells it moves are the field's (ACSCityFieldActor, CSCityFieldActor.h), under those squaring moves: TerraceAt, the ground's copy
+// of the cells and both vectorizers read the cells as cut; the painted cells stay as painted.
 #pragma once
 
 // The stage's passes (CSCityTerraceCut.usf; a thread a cell unless said). A cell's index: its page's slot x 16384 + its row x 128 + its column,
 // the slots the painted pages row by row (the layout); a cell's class: its level as painted, then whether it is painted, under a road, cut.
+// What a stage does is its desc's Work: the cut (WorkCut, CSCity.TerraceRoadCut: 3 to 9) and road squaring (WorkSquare, CSCity.TerraceRoad-
+// Square: 10); the passes of a part it does not do are not run.
 //  1. Unpack: each cell's level from the painted copy, the rest cleared.
 //  2. Roads: a group a quad: the cells of the layout whose middles its two triangles take (GroundRoadAt's test, its arithmetic), each the least
 //     quad's (InterlockedMin); of its box's cells only those of each row within a cell of where its edges cross the row (a long road at a slant
-//     fills little of its box), past QuadCells of them FlagQuad. 3. Classify: a cell under a road is cut where the surface there (the first
-//     triangle that takes the middle) is TerraceCutRise or more above or below its top.
+//     fills little of its box), past QuadCells of them FlagQuad. 3. Classify: a painted cell under a road is touched where the surface there
+//     (the first triangle that takes the middle) is within TerraceCutRise of its top (the road runs on its top there).
+//  3a. Stretches (the cells of one level under roads, 4-connected): StretchBlock, StretchUnion, StretchRoots, StretchFlatten label them as 4 to
+//     6 below label the regions (in TCRegion, which the regions' labelling then writes over again); Touch marks a stretch touched anywhere at its
+//     root; Cut cuts every cell of a stretch touched nowhere (the road runs off the level's top all along it). A stretch touched anywhere is not
+//     cut at all: the road runs onto that level there, as a road climbing onto a terrace or running over its own filled ground does.
 //  4. Block: a group a 16 x 16 block, in groupshared memory: its regions (one level, 4-connected) and pieces (also uncut), each cell labelled
 //     with the least cell of its own (the least label of its neighbours, then its label's, a round; 260 rounds at the most); the block's roots
 //     marked. 5. Union: the cells on a block's right and lower edges joined to those across (union-find by atomic min: a set's root is its least
@@ -24,9 +31,56 @@
 //  9. Move: a dropped piece's cells to its level. Share: each cut cell of a region with a piece dropped goes with the piece nearest along its
 //     row and its column (ShareReach cells each way, through the region's cut cells only), the kept one on a tie, else the least root: to a
 //     dropped one's level, so that the edge the cut makes lies under the road, not along its edge.
-//  10. Pack: the cut copy's pages, a slot a page of the layout. Print: a group a tile compared: two 32-bit sums over its cells the cut moved
+//  10. Road squaring (B4 (3), the rule below), from the cells as cut. SquareFind: a cell's sides (right and top; left and bottom where the cell
+//     beyond is off the layout) where two levels meet with no road over either cell and one end only at a road (a road over one of the four
+//     cells round that corner): a crossing at that corner, listed (InterlockedAdd; past the room, FlagCross) with its key (the cell's index x 4
+//     + the side). SquareCut: a thread a crossing works its cut out (below) or none. SquareMark: a thread a crossing, over its cut's box: each
+//     cell of its acute level in its cut marked with the greatest key of the cuts that take it (InterlockedMax), so that where two cuts reach a
+//     cell the result is the same whatever order the crossings were listed in; SquareMove: each cell a crossing's key won to its other level.
+//  11. Pack: the cut copy's pages, a slot a page of the layout. Print: a group a tile compared: two 32-bit sums over its cells the cut moved
 //     (where, and to which level), against the field's table (a fresh slot: none moved); the tiles whose sums differ are the changed. OutScan,
 //     OutCells: each tile read back (the run's, and the changed) and its moved cells.
+//
+// Road squaring (CityEditGpu wave 8 T8, B4 (3); the user's ruling of 2026-11-23: "where a carriageway cuts a terrace at a slant, the terrace's
+// edge at the roadside is squared"). Where a level's edge (two levels side by side as cut, outside the roads) meets a road's edge (the edge of
+// the cells under the roads that cut) at a slant, the tip of its acute side is cut off square to the road's edge, as squaring cuts a corner
+// sharper than a right angle (CSCityTerrace.h): where the tip is SquareWidth (3 m) across, never more than MaxSquareCut (10 m) along the road
+// from the point, the tip to the level on the edge's other side. Worked out from the cells, before any outline is traced, so that the CPU's and
+// the GPU's vectorizers trace the same cells (as the tiles' cuts across a border are, CSCityTerraceTiles.h): the edge squared is a fitted edge,
+// square to the road's edge to a degree or so. How:
+//  - The level's edge is fitted from the road out: its cell sides from the crossing as far as they stay within Tolerance (0.7 cells) of one
+//    least squares line, RoadSquareSideMost (24) at the most; under RoadSquareSideLeast (8, 4 m) it is not squared (its way is not known). It
+//    stops at a junction (a third level), at a contact and where it meets a road again.
+//  - The road's edge is fitted from the cells under the roads (no quad's outline: the cells are what the cut and the ground read), through the
+//    crossing's corner both ways, as many sides each way (RoadSquareEdgeMost, 16, at the most) as stay within Tolerance of one line, at least
+//    RoadSquareEdgeLeast (8) in all; a curved road's edge so comes out its tangent there.
+//  - Oblique: the angle on the acute side between the level's edge and the road's edge under RoadSquareDegrees (87 degrees: within SnapDegrees,
+//    3, of square counts as square, as the vectorizer snaps a line within 3 degrees of square to a direction; a road at right angles to an
+//    edge changes nothing, and the fit of a staircase that is square comes out within a degree or so of it).
+//  - Only where the road stands off the acute side's top by TerraceCutRise or more (a wall between the tip and the road, as the cut's rule;
+//    the surface half a cell into the road from where the lines meet): where the acute side runs flush with the road there is no corner to
+//    see. No terrace (none) has no top: it counts as off.
+//  - The cut: square to the road's edge where the tip is SquareWidth across (along the road SquareWidth / tan of the angle from the point),
+//    nearer the point where that is past MaxSquareCut along the road or past the fitted runs of either edge; halved (6 times at the most) while
+//    a third level off the road lies in the tip; none under MinPiece (a cell) across. The tip's cells (the acute level's) go to the other level,
+//    and with them the acute level's cells under the road between the cut's line and the edge's line, down to half the road's depth there and
+//    RoadSquareDeepLeast .. RoadSquareDeepMost (2 to 5 m; RoadSquareDeepSlope x tan of the angle between, deeper the nearer square): the edge
+//    so goes on square to the road under it, then back to where it ran, out of sight, and no edge runs along the road's own edge. The acute
+//    level's cells within RoadSquareMargin (1.25 cells) past the edge's fitted line go too (the staircase's teeth), so that no sliver of them is
+//    left.
+//  - How square it comes out (City.TerraceRoadSquare, 11-24): the outline is fitted to the cells (Tolerance 0.7 cells), so the edge's line before
+//    the cut takes in the cut's first cells, Tolerance / sin of the turn there (4 cells at 10 degrees off square), and the fit of what is left
+//    of the cut's staircase decides the angle at the road: a slant of 30, 45 and 60 degrees came out 89.0, 90.0 and 89.3; 80 degrees came out
+//    84.7 with the cut 2 m under the road, which is why it goes deeper the nearer square. Within a few degrees of square the cut is all taken in
+//    and the edge stays about as it was: squaring it there would need the outlines' fit to know the roads (CSCityTerraceTiles.h), not done.
+//  - Every crossing is worked out from the cells as cut alone (not from another's cut); where two cuts take a cell the one with the greater key
+//    wins. Derived only: the painted cells stay, and a road moved or deleted takes its squaring with it. CSCity.TerraceRoadSquare 0 leaves the
+//    edges as the cells have them.
+//  - Every loop has a fixed bound (the walks, the fits, the halvings, a cut's box: RoadSquareBoxMost cells, each side tested first so that no
+//    product overflows, more and the crossing is left as it is, on both sides; its corners within RoadSquareBoxReach of the crossing before they
+//    become ints, and a NaN where the lines meet drops the crossing); only the room for crossings grows (FlagCross: run again with more, past
+//    MostCross the CPU's twin). A stage over more than MostSlots painted pages is not run on the GPU (its cell passes would go past 65,535
+//    groups a dispatch, and its buffers, ~42 bytes a cell, past ~260 MB): the CPU works the tiles out, a warning logged.
 // The table is written only when a run lands (CommitTerraceCut), with the sums of the tiles whose neighbourhoods the run worked out, so that a
 // run let go of before it lands leaves the table as it was.
 // A road's change alone (a network's roads changed, no terrace cell written: ACSCityFieldActor::RoadsChanged) starts a run with no tile noted:
@@ -37,9 +91,13 @@
 // ground would wait for a run besides its own GPU work. It lands by the field's ticker (or the next reader that takes the outlines), and on the
 // field's next tick GroundChanged tells whatever stands where the cut changed (the tiles are in the outline log too): the ground there is
 // written again then. So after a road's move the ground near it is written once with the cut as it was, and again, a few frames later, where
-// the cut changed. A stroke or a box meanwhile makes a run of its own, which carries the cut, and which the networks wait for as ever. Every loop whose length the data decides counts against a cap (FlagWork, FlagQuad),
-// or against the room it has (FlagVote, FlagDrops, FlagCells: run again with more room, past MostDrops, MostCells the CPU's twin); a stage
-// flagged so is dropped with its run, and the CPU works the tiles out.
+// the cut changed. One such run at a time (CityEditGpu wave 8 T8): a road's change while one is on its way starts none; that one lands and is
+// taken (the cut as the roads were when it started), and the next, started then, takes the roads as they are, every change meanwhile with it:
+// a road dragged keeps one run on the GPU, not one a round, each let go of by the next. A stroke or a box meanwhile makes a run of its own,
+// which carries the cut, and which the networks wait for as ever. Every
+// loop whose length the data decides counts against a cap (FlagWork, FlagQuad), or against the room it has (FlagVote, FlagDrops, FlagCells,
+// FlagCross: run again with more room, past MostDrops, MostCells, MostCross the CPU's twin); a stage flagged so is dropped with its run, and
+// the CPU works the tiles out.
 
 #include "CoreMinimal.h"
 #include "CSCityGround.h"
@@ -60,8 +118,42 @@ inline double TerraceCutRise(double TerraceStep) { return 0.5 * TerraceStep; }
 
 namespace TerraceCut
 {
+// What a stage works out (FTerraceCutStageDesc::Work, CutTerracesByRoads' Work): the cut (CSCity.TerraceRoadCut), road squaring
+// (CSCity.TerraceRoadSquare).
+enum EWork : uint32
+{
+	WorkCut = 1u,
+	WorkSquare = 2u,
+	WorkAll = 3u,
+};
 // How far a cut cell looks along its row and its column for the piece it goes with (cells).
 inline constexpr int32 ShareReach = 64;
+// Road squaring (above; the shader's TC_RS_*): the angle under which a crossing's acute side is squared (degrees), and the numbers of its fits,
+// its cut and its caps (cells and cell sides).
+inline constexpr double RoadSquareDegrees = 87.0;
+inline constexpr uint32 RoadSquareSideMost = 24;
+inline constexpr uint32 RoadSquareSideLeast = 8;
+inline constexpr uint32 RoadSquareEdgeMost = 16;
+inline constexpr uint32 RoadSquareEdgeLeast = 8;
+inline constexpr float RoadSquareDeepLeast = 4.0f;
+inline constexpr float RoadSquareDeepMost = 10.0f;
+inline constexpr float RoadSquareDeepSlope = 20.0f;
+inline constexpr int32 RoadSquareDeepSamples = 41;
+inline constexpr float RoadSquareMargin = 1.25f;
+inline constexpr float RoadSquareNear = 4.0f;
+inline constexpr int32 RoadSquareHalvings = 6;
+inline constexpr int32 RoadSquareBoxMost = 8192;
+inline constexpr float RoadSquareBoxReach = 4096.0f;
+inline constexpr float RoadSquareTie = 1e-5f;
+inline constexpr float RoadSquareMinPiece = 1.0f;
+// The room for crossings a stage has at first and the most it grows to.
+inline constexpr uint32 FirstCross = 4096;
+inline constexpr uint32 MostCross = 1u << 16;
+// The cosine of RoadSquareDegrees as both sides take it (a float: a crossing whose acute side's cosine is more is squared).
+inline float RoadSquareCos() { return float(FMath::Cos(FMath::DegreesToRadians(RoadSquareDegrees))); }
+// The most painted pages a stage runs on the GPU (above), and a terrace tile's cells a side as the stage takes it (the shader's TCTileSide).
+inline constexpr int32 MostSlots = 384;
+inline int32 TileSideOf(int32 TileCells) { return FMath::Clamp(TileCells, 16, 4096); }
 // The caps (the shader's TC_*): a find's hops, a union's tries, the cells a quad's rows take over the layout (a road 40 m wide and 400 m long in
 // one straight quad), a block's rounds.
 inline constexpr uint32 FindHops = 4096;
@@ -76,7 +168,7 @@ inline constexpr uint32 MostDrops = 1u << 16;
 inline constexpr uint32 FirstCells = 1u << 16;
 inline constexpr uint32 MostCells = 1u << 22;
 // The words of the readback before the candidates' (TC_OUT_HEAD).
-inline constexpr uint32 OutHead = 6u;
+inline constexpr uint32 OutHead = 7u;
 // What a stage ran out of or went past (the shader's TC_F_*).
 enum EFlag : uint32
 {
@@ -85,12 +177,14 @@ enum EFlag : uint32
 	FlagVote = 4u,
 	FlagDrops = 8u,
 	FlagCells = 16u,
+	FlagCross = 32u,
 };
 }
 
 // The CPU's twin of the stage (above): Pages every painted page (any order), CellAt their cells as painted; Quads the roads that cut, in their
-// order (world cm); TerraceStep the field's. The cells the rule moves, each one's level now (TerraceNone: none).
-FTerraceMoved CutTerracesByRoads(TFunctionRef<int16(int32, int32)> CellAt, TConstArrayView<FIntPoint> Pages, TConstArrayView<FGroundSurface> Quads, double TerraceStep);
+// order (world cm); TerraceStep the field's; Work what it works out (TerraceCut::EWork). The cells it moves, each one's level now (TerraceNone:
+// none).
+FTerraceMoved CutTerracesByRoads(TFunctionRef<int16(int32, int32)> CellAt, TConstArrayView<FIntPoint> Pages, TConstArrayView<FGroundSurface> Quads, double TerraceStep, uint32 Work = TerraceCut::WorkAll);
 
 // A field's sums of each terrace tile's cut cells, kept on the GPU between its runs: the slots on the game thread, the buffer (two words a slot)
 // on the render thread.
@@ -141,6 +235,7 @@ struct FTerraceCutStageDesc
 {
 	TArray<FIntPoint> Pages;
 	TArray<FGroundSurface> Quads;
+	uint32 Work = TerraceCut::WorkAll;
 	double TerraceStep = 75.0;
 	int32 TileCells = 72;
 	TSharedPtr<FTerraceCutTable::FGpu> Table;
@@ -196,6 +291,9 @@ private:
 	uint32 NumQuads = 0;
 	uint32 CapDrops = TerraceCut::FirstDrops;
 	uint32 CapCells = TerraceCut::FirstCells;
+	uint32 CapCross = TerraceCut::FirstCross;
+	// More painted pages than TerraceCut::MostSlots: not run, never whole (the CPU works the tiles out).
+	bool bTooBig = false;
 	FRHIGPUBufferReadback* Readback = nullptr;
 	uint32 ReadWords = 0;
 	TRefCountPtr<FRDGPooledBuffer> Prints;

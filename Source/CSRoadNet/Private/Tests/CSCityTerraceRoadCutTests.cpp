@@ -589,7 +589,7 @@ bool FCSCityTerraceRoadCutFieldTest::RunTest(const FString& Parameters)
 		Field->TerracePageBoxes(Boxes);
 		TArray<FIntPoint> Pages;
 		for (const FBox2D& Box : Boxes) Pages.Add(FIntPoint(FMath::FloorToInt32(Box.Min.X / (TerracePageCells * TerraceCellCm) + 0.5), FMath::FloorToInt32(Box.Min.Y / (TerracePageCells * TerraceCellCm) + 0.5)));
-		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, Quads, double(Field->TerraceStep));
+		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, Quads, double(Field->TerraceStep), ACSCityFieldActor::TerraceRoadWork());
 		const TMap<FIntPoint, int16> Got = Field->TerraceCutCellsForTest();
 		int32 Differ = Cpu.Num() == Got.Num() ? 0 : 1;
 		for (const TPair<FIntPoint, int16>& Pair : Cpu)

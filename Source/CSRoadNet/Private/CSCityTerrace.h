@@ -24,8 +24,10 @@
 // fit collapses to a point with sharp corners - goes, its cells to the level round it. Earlier rulings this follows (2026-11-09/10): corners
 // square, small angles filled with a big rectangle, never a sliver. The painted cells stay as they were painted: the cells
 // under a piece cut off are moved to its new level beside them (FTerraceMoved), so that where the ground reads the cells
-// (further than CSCityGround.usf's TERRACE_EDGE_REACH from an edge) it agrees with the outlines. Not squared: where a terrace's
-// edge meets a road's edge at a slant (the road is not the map's; CSCityGround.h).
+// (further than CSCityGround.usf's TERRACE_EDGE_REACH from an edge) it agrees with the outlines. Where a terrace's edge meets a road's
+// edge at a slant (the road is not the map's), the outlines do not square it: the roads' stage does, in the cells before they are traced
+// (the user, 2026-11-23: "where a carriageway cuts a terrace at a slant, square the terrace's edge at the roadside"; CSCityTerraceCut.h,
+// CSCity.TerraceRoadSquare).
 //
 // Roads cut terraces, the largest piece kept (the user, 2026-11-22: "after a road cuts a terrace, if it is in two pieces, keep the largest";
 // CityEditGpu wave 7 T7, CSCityTerraceCut.h works it out). A terrace here is a region: the cells of one painted level joined side to side
@@ -36,8 +38,12 @@
 // ground shows a wall. Not every road cell, because the fill paints under the roads too, at their height rounded to a level, so every road
 // would split the level it lies on: on L_NCCornerTest (its 568,706 cells and its road surfaces, offline, 11-22) cutting at every road cell
 // split 16 of its 60 regions and moved 24 pieces, 95,507 cells (23,900 m2), to another level; with the rise, 1 region splits, 2 pieces of 33
-// cells. The pieces are the region's cells off the cut, joined side to side, so pieces still joined anywhere off it (round a road's end, over
-// a road on the terrace's top) are one. The piece with the most cells stays; of equal ones, the one whose first cell comes first (pages row by
+// cells. And not cell by cell but a stretch at a time (T7, 11-22, after the ground's tests failed with the cut on: a road over its own filled
+// ground steps through its levels, each up to a whole step off the road at its ends): the cells of one level under roads, joined side to side,
+// are cut only where the road runs off that level's top all along the stretch; a stretch the road runs on the top of anywhere (the road
+// climbing onto the level there) is not cut at all. The pieces are the region's cells off the cut, joined side to side, so pieces still joined
+// anywhere off it (round a road's end, over a road on the terrace's top) are one. The piece with the most cells stays; of equal ones, the one
+// whose first cell comes first (pages row by
 // row, then cells row by row). Every other piece goes to the level round it: the level most of its sides beyond the region face, a painted one
 // before none, then the lower; one with no side but the road's (ringed by it) stays as it is. The region's cells under the cut go each with
 // the piece nearest along its row and its column (TerraceCut::ShareReach, 64 cells each way; the kept piece on a tie, then the first), so that

@@ -1,0 +1,1961 @@
+// The batch buildings' base laid out on the GPU (CityEditGpu wave 8 L8; CSCityLotsLayoutGpu.h has the rules, the layouts and the numbers):
+// CSCity::LayoutLots (CSCityLayout.cpp) in its two halves, neither of which depends on the order things are done in.
+//
+// LAYOUT_PASS (set by the C++) picks the entry, each with its own parameters:
+//  0 LayoutGridCountCS, 1 LayoutGridScanCS, 2 LayoutGridFillCS: items binned by their boxes into a hashed grid of 32 m cells (count, offsets,
+//    fill): the roads' segments, the reserved plots (grown by half a Gap with bFill), the candidates (by the box they keep rivals in).
+//  3 LayoutSlotsCS: a thread an anchor side: its slots (where each lies along the anchor, half its width; the building maps' sizes, density
+//    and facing in them), a candidate address each.
+//  4 LayoutCandidateCS: a thread group a candidate address: the plot LayoutLots makes of its slot (Fit with bFill, Finish, Place), or none.
+//  5 LayoutResolveCS: a thread a candidate: the candidates drawn before it that are in its way, as they were drawn; with bFill it comes forward
+//    a Gap short of them all, else it goes; then vacancy; written as a base row (CSCityLotsGpu.cpp's layout) and its base tile.
+// Laid out again where the maps changed (relayout): only the sides a box reaches get their slots and candidates made again, every candidate
+// gives way again, and only the rows that come out otherwise than they were are written, and listed.
+//  6 LayoutOrderCountCS, 7 LayoutOrderScanCS, 8 LayoutOrderFillCS: the rows with a plot by base tile (count, starts, fill).
+// Across threads only minima, flags and lists sorted before they are read, so that the order the threads run in never shows.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef LAYOUT_PASS
+#define LAYOUT_PASS 0
+#endif
+
+// The field's building maps (CSCityLotsCommon.ush, CSCityFieldBuildingMaps.h), which the slots and the candidates read.
+#define LOTS_BUILDING_READS (LAYOUT_PASS == 3 || LAYOUT_PASS == 4)
+#include "CSCityLotsCommon.ush"
+
+// As CSCityLotsLayoutGpu.cpp.
+#define LAYOUT_ANCHOR_STRIDE 4u
+#define LAYOUT_SEGMENT_STRIDE 3u
+#define LAYOUT_RESERVED_STRIDE 5u
+#define LAYOUT_SLOT_STRIDE 3u
+#define LAYOUT_CANDIDATE_STRIDE 9u
+#define LAYOUT_BASE_STRIDE 8u
+#define LAYOUT_GRID_SIDE 512
+#define LAYOUT_GRID_BUCKETS 262144u
+// The cells an item is binned in at most each way (a box past 2 km keeps to its first 64), and that a query looks at.
+#define LAYOUT_MAX_ITEM_CELLS 64
+#define LAYOUT_MAX_QUERY_CELLS 16
+// What is looked at at most: a bucket's items, an anchor's points and slots a side, the points a segment is made into, a candidate's
+// segments, front stretches taken, reserved plots and rivals.
+#define LAYOUT_MAX_BUCKET 8192u
+#define LAYOUT_MAX_POINTS 4096u
+#define LAYOUT_MAX_SLOTS 8192u
+#define LAYOUT_MAX_STEPS 64u
+#define LAYOUT_MAX_SEGMENTS 2048u
+#define LAYOUT_MAX_TAKEN 512u
+#define LAYOUT_MAX_KEPT 32u
+#define LAYOUT_MAX_BEFORE 32u
+#define LAYOUT_SLOPES 13u
+#define LAYOUT_FLAT 6u
+#define LAYOUT_CLAIM_VERTS 12u
+#define LAYOUT_NONE 3.0e38
+// Two front stretches this near as wide count as as wide, and of those the one nearer the slot's middle by more than this is taken (LayoutLots:
+// 1e-6 cm and exactly, under a float's rounding here; two as near as one another keep the first, as LayoutLots does with two exactly so).
+#define LAYOUT_TIE 0.01
+// The counts (CSCityLotsLayoutGpu.h's ELotsLayoutStat).
+#define LAYOUT_STAT_CANDIDATES 0u
+#define LAYOUT_STAT_SEGMENTS 1u
+#define LAYOUT_STAT_TAKEN 2u
+#define LAYOUT_STAT_KEPT 3u
+#define LAYOUT_STAT_BEFORE 4u
+#define LAYOUT_STAT_GRID 5u
+#define LAYOUT_STAT_PLOTS 6u
+#define LAYOUT_STAT_CELLS 7u
+#define LAYOUT_STAT_CHANGED 8u
+// The building maps in the layout (CSCityLotsLayoutGpu.h): an anchor side's sizes a metre apart at most this many; the boxes a laying out
+// again looks at; a slot's facing key with nothing painted (the same for all: only the drawn priority tells them apart); how much more a
+// plot faces the way painted than the plots of another road (facing it) before it keeps none of that road's claim.
+#define LAYOUT_MAX_SAMPLES 8192u
+#define LAYOUT_MAX_BOXES 64u
+#define LAYOUT_FACING_NEUTRAL 32768u
+#define LAYOUT_FACING_MARGIN 0.25
+// A side's flags (LayoutSideFlags): its candidates made again; its slots changed.
+#define LAYOUT_SIDE_TOUCHED 1u
+#define LAYOUT_SIDE_CHANGED 2u
+// The base tiles the rows are listed by at most (CSCityLotsLayoutGpu.h's LotsIndexRectOf keeps the rectangle to them).
+#define LAYOUT_MAX_TILE_CELLS 4194304u
+// Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
+#define LAYOUT_WRAP 128u
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Shared.
+// ---------------------------------------------------------------------------------------------------------------------
+
+float LayoutInvCell;                           // 1 / the grid's cell (cm)
+
+// A grid cell's bucket: 512 x 512 of them, repeating every 512 cells (16.4 km).
+uint LayoutBucket(int2 Cell)
+{
+	return uint(Cell.x & (LAYOUT_GRID_SIDE - 1)) + uint(Cell.y & (LAYOUT_GRID_SIDE - 1)) * uint(LAYOUT_GRID_SIDE);
+}
+
+int2 LayoutCellOf(float2 P)
+{
+	return int2(clamp(floor(P * LayoutInvCell), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+}
+
+// A thread's place in a 1D dispatch of 64-thread groups wrapped past 65535 groups (GetGroupCountWrapped): past the last item when it wraps.
+uint LayoutThreadOf(uint3 GroupId, uint GroupIndex)
+{
+	return (GroupId.x + (GroupId.z * LAYOUT_WRAP + GroupId.y) * LAYOUT_WRAP) * 64u + GroupIndex;
+}
+
+// The cells a box takes, Most at most each way.
+void LayoutCellsOf(float2 Min, float2 Max, int Most, out int2 First, out int2 Last)
+{
+	First = LayoutCellOf(Min);
+	Last = min(LayoutCellOf(Max), First + int2(Most - 1, Most - 1));
+}
+
+// 64-bit words as (low, high): splitmix64, what LayoutLots draws every choice from, exactly.
+uint2 LayoutMul32(uint A, uint B)
+{
+	const uint A0 = A & 0xFFFFu;
+	const uint A1 = A >> 16u;
+	const uint B0 = B & 0xFFFFu;
+	const uint B1 = B >> 16u;
+	const uint P00 = A0 * B0;
+	const uint P01 = A0 * B1;
+	const uint P10 = A1 * B0;
+	const uint P11 = A1 * B1;
+	const uint Mid = (P00 >> 16u) + (P01 & 0xFFFFu) + (P10 & 0xFFFFu);
+	return uint2((P00 & 0xFFFFu) | (Mid << 16u), P11 + (P01 >> 16u) + (P10 >> 16u) + (Mid >> 16u));
+}
+
+uint2 LayoutMul64(uint2 A, uint2 B)
+{
+	uint2 P = LayoutMul32(A.x, B.x);
+	P.y += A.y * B.x + A.x * B.y;
+	return P;
+}
+
+uint2 LayoutAdd64(uint2 A, uint2 B)
+{
+	const uint Low = A.x + B.x;
+	return uint2(Low, A.y + B.y + (Low < A.x ? 1u : 0u));
+}
+
+// Shifted right by N, 0 < N < 32.
+uint2 LayoutShr64(uint2 A, uint N)
+{
+	return uint2((A.x >> N) | (A.y << (32u - N)), A.y >> N);
+}
+
+uint2 LayoutMix64(uint2 X)
+{
+	X = LayoutAdd64(X, uint2(0x7F4A7C15u, 0x9E3779B9u));
+	X = LayoutMul64(X ^ LayoutShr64(X, 30u), uint2(0x1CE4E5B9u, 0xBF58476Du));
+	X = LayoutMul64(X ^ LayoutShr64(X, 27u), uint2(0x133111EBu, 0x94D049BBu));
+	return X ^ LayoutShr64(X, 31u);
+}
+
+bool LayoutLess64(uint2 A, uint2 B)
+{
+	return A.y != B.y ? A.y < B.y : A.x < B.x;
+}
+
+// [0, 1) from a mixed word: its top 24 bits (LayoutLots takes 53).
+float LayoutUnit(uint2 Mixed)
+{
+	return float(Mixed.y >> 8u) * (1.0 / 16777216.0);
+}
+
+// CSCity::LotId.
+uint2 LayoutLotId(uint2 Anchor, uint Slot, bool bRight)
+{
+	return LayoutMix64(Anchor ^ LayoutMix64(uint2(Slot * 2u + (bRight ? 1u : 0u), 0u)));
+}
+
+// A float as a uint that sorts as the float does (an atomic minimum), and back.
+uint LayoutOrdered(float F)
+{
+	const uint U = asuint(F);
+	return (U & 0x80000000u) != 0u ? ~U : U | 0x80000000u;
+}
+
+float LayoutUnordered(uint K)
+{
+	return asfloat((K & 0x80000000u) != 0u ? K & 0x7FFFFFFFu : ~K);
+}
+
+float LayoutCross(float2 A, float2 B)
+{
+	return A.x * B.y - A.y * B.x;
+}
+
+// FVector2D::GetSafeNormal.
+float2 LayoutSafeNormal(float2 V)
+{
+	const float Square = dot(V, V);
+	return Square > 1.0e-8 ? V / sqrt(Square) : float2(0.0, 0.0);
+}
+
+// FMath::ClosestPointOnSegment2D.
+float2 LayoutClosest(float2 P, float2 A, float2 B)
+{
+	const float2 Segment = B - A;
+	const float Dot1 = dot(P - A, Segment);
+	if (Dot1 <= 0.0) return A;
+	const float Dot2 = dot(Segment, Segment);
+	if (Dot2 <= Dot1) return B;
+	return A + Segment * (Dot1 / Dot2);
+}
+
+// Convex polygons, counter-clockwise, eight corners at most (CSCityLayout.h's Contains, Overlap and the layout's Distance and Apart).
+bool LayoutContains(float2 P[8], uint N, float2 Q)
+{
+	if (N < 3u) return false;
+	for (uint I = 0u; I < N; I++)
+	{
+		const uint J = I + 1u == N ? 0u : I + 1u;
+		if (LayoutCross(P[J] - P[I], Q - P[I]) < 0.0) return false;
+	}
+	return true;
+}
+
+float LayoutDistance(float2 P[8], uint N, float2 Q)
+{
+	if (LayoutContains(P, N, Q)) return 0.0;
+	float Best = LAYOUT_NONE;
+	for (uint I = 0u; I < N; I++)
+	{
+		const uint J = I + 1u == N ? 0u : I + 1u;
+		Best = min(Best, distance(Q, LayoutClosest(Q, P[I], P[J])));
+	}
+	return Best;
+}
+
+float2 LayoutProject(float2 P[8], uint N, float2 Axis)
+{
+	float2 Range = float2(LAYOUT_NONE, -LAYOUT_NONE);
+	for (uint I = 0u; I < N; I++)
+	{
+		const float D = dot(P[I], Axis);
+		Range = float2(min(Range.x, D), max(Range.y, D));
+	}
+	return Range;
+}
+
+// Two polygons share area (separating axes; touching is not overlapping).
+bool LayoutOverlap(float2 A[8], uint NA, float2 B[8], uint NB)
+{
+	if (NA < 2u || NB < 2u) return false;
+	for (uint Which = 0u; Which < 2u; Which++)
+	{
+		const uint N = Which == 0u ? NA : NB;
+		for (uint I = 0u; I < N; I++)
+		{
+			const uint J = I + 1u == N ? 0u : I + 1u;
+			const float2 Edge = Which == 0u ? A[J] - A[I] : B[J] - B[I];
+			if (dot(Edge, Edge) < 1.0e-12) continue;
+			const float2 Axis = LayoutSafeNormal(float2(-Edge.y, Edge.x));
+			const float2 RangeA = LayoutProject(A, NA, Axis);
+			const float2 RangeB = LayoutProject(B, NB, Axis);
+			if (RangeA.y <= RangeB.x + 1.0e-3 || RangeB.y <= RangeA.x + 1.0e-3) return false;
+		}
+	}
+	return true;
+}
+
+// No overlap, and no corner of one within Gap of a side of the other.
+bool LayoutApart(float2 A[8], uint NA, float2 B[8], uint NB, float Gap)
+{
+	if (LayoutOverlap(A, NA, B, NB)) return false;
+	const float Gap2 = Gap * Gap;
+	for (uint Which = 0u; Which < 2u; Which++)
+	{
+		const uint NFrom = Which == 0u ? NA : NB;
+		const uint NTo = Which == 0u ? NB : NA;
+		for (uint I = 0u; I < NFrom; I++)
+		{
+			const float2 P = Which == 0u ? A[I] : B[I];
+			for (uint K = 0u; K < NTo; K++)
+			{
+				const uint L = K + 1u == NTo ? 0u : K + 1u;
+				const float2 E0 = Which == 0u ? B[K] : A[K];
+				const float2 E1 = Which == 0u ? B[L] : A[L];
+				const float2 D = P - LayoutClosest(P, E0, E1);
+				if (dot(D, D) < Gap2) return false;
+			}
+		}
+	}
+	return true;
+}
+
+void LayoutBoxOf(float2 P[8], uint N, out float2 Min, out float2 Max)
+{
+	Min = float2(LAYOUT_NONE, LAYOUT_NONE);
+	Max = float2(-LAYOUT_NONE, -LAYOUT_NONE);
+	for (uint I = 0u; I < N; I++)
+	{
+		Min = min(Min, P[I]);
+		Max = max(Max, P[I]);
+	}
+}
+
+// FBox2D::Intersect: touching boxes meet.
+bool LayoutBoxesMeet(float2 MinA, float2 MaxA, float2 MinB, float2 MaxB)
+{
+	return !(MinA.x > MaxB.x || MinB.x > MaxA.x || MinA.y > MaxB.y || MinB.y > MaxA.y);
+}
+
+bool LayoutBefore(float2 A, float2 B)
+{
+	return A.x != B.x ? A.x < B.x : A.y < B.y;
+}
+
+// The two in order (lowest x, then y, first).
+void LayoutOrder2(inout float2 A, inout float2 B)
+{
+	if (!LayoutBefore(B, A)) return;
+	const float2 T = A;
+	A = B;
+	B = T;
+}
+
+// CSCity::ConvexHull of four points (Andrew's monotone chain): counter-clockwise from the lowest x (then y), points within 1e-3 cm of the one
+// before them in that order dropped, points on a side dropped; the corners' count.
+uint LayoutHull4(float2 Q0, float2 Q1, float2 Q2, float2 Q3, out float2 Out[8])
+{
+	// Sorted (a sorting network of four).
+	LayoutOrder2(Q0, Q1);
+	LayoutOrder2(Q2, Q3);
+	LayoutOrder2(Q0, Q2);
+	LayoutOrder2(Q1, Q3);
+	LayoutOrder2(Q1, Q2);
+	const float2 P[4] = { Q0, Q1, Q2, Q3 };
+	float2 U[4] = { P[0], P[0], P[0], P[0] };
+	uint N = 1u;
+	[unroll] for (uint K = 1u; K < 4u; K++)
+	{
+		const float2 D = U[N - 1u] - P[K];
+		if (dot(D, D) > 1.0e-6) U[N++] = P[K];
+	}
+	Out = (float2[8])0;
+	if (N < 3u)
+	{
+		for (uint C = 0u; C < N; C++) Out[C] = U[C];
+		return N;
+	}
+	float2 H[8] = (float2[8])0;
+	int Count = 0;
+	for (uint A = 0u; A < N; A++)
+	{
+		[loop] while (Count >= 2 && LayoutCross(H[Count - 1] - H[Count - 2], U[A] - H[Count - 2]) <= 0.0) Count--;
+		H[Count++] = U[A];
+	}
+	const int Lower = Count + 1;
+	for (int B = int(N) - 2; B >= 0; B--)
+	{
+		[loop] while (Count >= Lower && LayoutCross(H[Count - 1] - H[Count - 2], U[B] - H[Count - 2]) <= 0.0) Count--;
+		H[Count++] = U[B];
+	}
+	Count--;
+	for (int C2 = 0; C2 < Count; C2++) Out[C2] = H[C2];
+	return uint(Count);
+}
+
+// A plot in its frame (LayoutLots' Shape): its front's middle, along its road, the stretch S0..S1 of its front it takes, its back T = A + B S.
+uint LayoutShape(float2 Front, float2 Along, float S0, float S1, float A, float B, out float2 Out[8])
+{
+	const float2 Back = float2(-Along.y, Along.x);
+	const float2 Left = Front + Along * S0;
+	const float2 Right = Front + Along * S1;
+	return LayoutHull4(Left, Right, Right + Back * (A + B * S1), Left + Back * (A + B * S0), Out);
+}
+
+// A plot written as a base row (CSCityLotsGpu.cpp's SetBase, LotsBase): its frame from the middle of its front, its back at either side
+// (the corners well behind the front), how far it may grow forward, its id and corners, the middle of its Width by Depth rectangle.
+void LayoutBaseRows(float2 Corners[8], uint N, float2 Centre, float2 Front, float Width, float Depth, float4 Heights, float4 Drops, uint2 Id, float Deepest,
+	out uint4 Rows[LAYOUT_BASE_STRIDE])
+{
+	const float2 X = float2(Front.y, -Front.x);
+	const float2 O = Centre + Front * (Depth * 0.5);
+	float Left = Depth;
+	float Right = Depth;
+	bool bLeft = false;
+	bool bRight = false;
+	for (uint I = 0u; I < N; I++)
+	{
+		const float2 Offset = Corners[I] - O;
+		const float S = dot(Offset, X);
+		const float T = -dot(Offset, Front);
+		if (T <= Depth * 0.25) continue;
+		if (S < 0.0)
+		{
+			Left = bLeft ? max(Left, T) : T;
+			bLeft = true;
+		}
+		else
+		{
+			Right = bRight ? max(Right, T) : T;
+			bRight = true;
+		}
+	}
+	const float BackA = 0.5 * (Left + Right);
+	const float BackB = Width > 0.0 ? (Right - Left) / Width : 0.0;
+	Rows[0] = asuint(float4(O, Front));
+	Rows[1] = asuint(float4(Width, BackA, BackB, max(0.0, Deepest - Depth)));
+	Rows[2] = asuint(Heights);
+	Rows[3] = asuint(Drops);
+	Rows[4] = uint4(Id, min(N, 4u), 1u);
+	Rows[5] = asuint(float4(Corners[0], Corners[1]));
+	Rows[6] = asuint(float4(Corners[2], Corners[3]));
+	Rows[7] = asuint(float4(Centre, Width, Depth));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 0-2: the grid.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LAYOUT_PASS == 0 || LAYOUT_PASS == 2
+
+StructuredBuffer<uint4> LayoutGridSource;      // the items: segments, reserved plots or candidates (LayoutGridMode 0, 1, 2)
+uint LayoutGridMode;
+uint LayoutGridNumItems;
+float LayoutGridGrow;                          // what a reserved plot's or a candidate's box is grown by
+
+// An item's box; false for none (a candidate that is no plot, a reserved plot of fewer than three corners).
+bool LayoutGridItemBox(uint Item, out float2 Min, out float2 Max)
+{
+	Min = float2(0.0, 0.0);
+	Max = float2(0.0, 0.0);
+	if (LayoutGridMode == 0u)
+	{
+		const uint4 Row = LayoutGridSource[Item * LAYOUT_SEGMENT_STRIDE];
+		Min = min(asfloat(Row.xy), asfloat(Row.zw));
+		Max = max(asfloat(Row.xy), asfloat(Row.zw));
+		return true;
+	}
+	float2 P[8] = (float2[8])0;
+	uint N = 0u;
+	if (LayoutGridMode == 1u)
+	{
+		N = min(LayoutGridSource[Item * LAYOUT_RESERVED_STRIDE].x, 8u);
+		[unroll] for (uint Row = 0u; Row < 4u; Row++)
+		{
+			const uint4 W = LayoutGridSource[Item * LAYOUT_RESERVED_STRIDE + 1u + Row];
+			P[Row * 2u] = asfloat(W.xy);
+			P[Row * 2u + 1u] = asfloat(W.zw);
+		}
+		if (N < 3u) return false;
+	}
+	else
+	{
+		const uint4 Flags = LayoutGridSource[Item * LAYOUT_CANDIDATE_STRIDE + 8u];
+		if ((Flags.x & 1u) == 0u) return false;
+		N = min(Flags.y, 4u);
+		const uint4 R2 = LayoutGridSource[Item * LAYOUT_CANDIDATE_STRIDE + 2u];
+		const uint4 R3 = LayoutGridSource[Item * LAYOUT_CANDIDATE_STRIDE + 3u];
+		P[0] = asfloat(R2.xy);
+		P[1] = asfloat(R2.zw);
+		P[2] = asfloat(R3.xy);
+		P[3] = asfloat(R3.zw);
+	}
+	LayoutBoxOf(P, N, Min, Max);
+	Min -= LayoutGridGrow;
+	Max += LayoutGridGrow;
+	return true;
+}
+
+#endif
+
+#if LAYOUT_PASS == 0
+
+RWStructuredBuffer<uint> LayoutGridCounts;
+
+[numthreads(64, 1, 1)]
+void LayoutGridCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Item = LayoutThreadOf(GroupId, GroupIndex);
+	if (Item >= LayoutGridNumItems) return;
+	float2 Min, Max;
+	if (!LayoutGridItemBox(Item, Min, Max)) return;
+	int2 First, Last;
+	LayoutCellsOf(Min, Max, LAYOUT_MAX_ITEM_CELLS, First, Last);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++) InterlockedAdd(LayoutGridCounts[LayoutBucket(int2(X, Y))], 1u);
+	}
+}
+
+#endif
+
+#if LAYOUT_PASS == 1
+
+StructuredBuffer<uint> LayoutGridCountsIn;
+RWStructuredBuffer<uint> LayoutGridOffsetsRW;  // LAYOUT_GRID_BUCKETS + 1: where each bucket's items start, then how many there are
+
+groupshared uint GsPartial[1024];
+
+// One group: each thread sums 256 buckets, the group scans the sums, each thread writes its buckets' offsets.
+[numthreads(1024, 1, 1)]
+void LayoutGridScanCS(uint Thread : SV_GroupIndex)
+{
+	const uint Per = LAYOUT_GRID_BUCKETS / 1024u;
+	uint Sum = 0u;
+	for (uint I = 0u; I < Per; I++) Sum += LayoutGridCountsIn[Thread * Per + I];
+	GsPartial[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < 1024u; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? GsPartial[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsPartial[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint Run = GsPartial[Thread] - Sum;
+	for (uint J = 0u; J < Per; J++)
+	{
+		LayoutGridOffsetsRW[Thread * Per + J] = Run;
+		Run += LayoutGridCountsIn[Thread * Per + J];
+	}
+	if (Thread == 1023u) LayoutGridOffsetsRW[LAYOUT_GRID_BUCKETS] = Run;
+}
+
+#endif
+
+#if LAYOUT_PASS == 2
+
+StructuredBuffer<uint> LayoutGridOffsets;
+RWStructuredBuffer<uint> LayoutGridCursor;
+RWStructuredBuffer<uint> LayoutGridItemsRW;
+RWStructuredBuffer<uint> LayoutStatsRW;
+uint LayoutGridCapacity;
+
+[numthreads(64, 1, 1)]
+void LayoutGridFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Item = LayoutThreadOf(GroupId, GroupIndex);
+	if (Item >= LayoutGridNumItems) return;
+	float2 Min, Max;
+	if (!LayoutGridItemBox(Item, Min, Max)) return;
+	int2 First, Last;
+	LayoutCellsOf(Min, Max, LAYOUT_MAX_ITEM_CELLS, First, Last);
+	// A box past its first cells each way: binned in none past them (counted).
+	if (any(LayoutCellOf(Max) > Last)) InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CELLS], 1u);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = LayoutBucket(int2(X, Y));
+			uint Index;
+			InterlockedAdd(LayoutGridCursor[Bucket], 1u, Index);
+			const uint At = LayoutGridOffsets[Bucket] + Index;
+			if (At < LayoutGridCapacity) LayoutGridItemsRW[At] = Item;
+			else InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_GRID], 1u);
+		}
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3: the slots.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LAYOUT_PASS == 3
+
+StructuredBuffer<uint4> LayoutAnchors;         // LAYOUT_ANCHOR_STRIDE an anchor (CSCityLotsLayoutGpu.cpp's PackLotsLayout)
+StructuredBuffer<float4> LayoutAnchorPoints;   // an anchor's points: x, y (relative to the origin), z, the length along it to there
+StructuredBuffer<float4> LayoutBoxes;          // laying out again: the boxes the maps changed in (relative to the origin: min, max)
+RWStructuredBuffer<uint4> LayoutSlotsRW;       // LAYOUT_SLOT_STRIDE a candidate address (LayoutPutSlot)
+RWStructuredBuffer<uint> LayoutSideFlagsRW;    // an anchor side (two an anchor): LAYOUT_SIDE_*
+uint LayoutNumAnchors;
+float4 LayoutSlotSizes;                        // Gap, the front band's depth (MinDepth), the narrowest size painted (MinWidth and Gap), SizeCap
+uint4 LayoutSlotFlags;                         // bFill, laying out again, the boxes, 0
+float LayoutSideReach;                         // how far from an anchor its plots and what they read lie
+
+// Where the anchor is a distance along it (its points' running length in w), the segment searched from Cursor on (moved on, never back).
+void LayoutAlong(uint First, uint Count, float Distance, inout uint Cursor, out float2 P, out float2 Normal)
+{
+	[loop] while (Cursor + 2u < Count && LayoutAnchorPoints[First + Cursor + 1u].w < Distance) Cursor++;
+	const float4 P0 = LayoutAnchorPoints[First + Cursor];
+	const float4 P1 = LayoutAnchorPoints[First + Cursor + 1u];
+	P = lerp(P0.xy, P1.xy, (Distance - P0.w) / max(P1.w - P0.w, 1.0e-6));
+	const float2 Tangent = LayoutSafeNormal(P1.xy - P0.xy);
+	Normal = float2(-Tangent.y, Tangent.x);
+}
+
+// The size painted at a point (cm, clamped to what a plot can be), else Default.
+float LayoutSizeAt(float2 P, float Default, inout bool bSized)
+{
+	const uint Byte = LotsBuildingByte(LotsBuildingWord(LotsBuildingCellOf(P)), LOTS_MAP_SIZE);
+	if (Byte == 0u) return Default;
+	bSized = true;
+	return clamp(float(Byte) * 100.0, LayoutSlotSizes.z, LayoutSlotSizes.w);
+}
+
+// A slot's records: (anchor, side, slot, used), (where it lies along the anchor, half its width less a Gap, half the width its building may
+// take, its depth's scale), (facing key, facing score, 0, facing painted). Laying out again, one the same as it was is left as it is.
+void LayoutPutSlot(uint Address, uint4 R0, uint4 R1, uint4 R2, bool bRelayout, inout bool bChanged)
+{
+	const uint Row = Address * LAYOUT_SLOT_STRIDE;
+	if (bRelayout && all(LayoutSlotsRW[Row] == R0) && all(LayoutSlotsRW[Row + 1u] == R1) && all(LayoutSlotsRW[Row + 2u] == R2)) return;
+	LayoutSlotsRW[Row] = R0;
+	LayoutSlotsRW[Row + 1u] = R1;
+	LayoutSlotsRW[Row + 2u] = R2;
+	bChanged = true;
+}
+
+// A used slot from From to To along the anchor (At its middle, Half half its width less a Gap) and what the maps paint over its front band
+// (its length by the band's depth, in from its plots' fronts): its density (unpainted: all of it) gives the half width its building takes
+// (none less than half the slot's least width, at its middle; the rest green), its facing (the painted directions summed, when they mostly
+// agree) the key its plot is drawn first by and the score it keeps another road's claim off with. Its depth's scale: the sizes along it to
+// the anchor's frontage. The density summed in whole percent: a band with none painted is all of it exactly, as with no maps at all (11-24:
+// summed as floats and divided, N / N came out a float under 1 on the AMD iGPU, a division being no exact one on a GPU, and every plot of a
+// network with any map painted came out a hair narrower).
+void LayoutUseSlot(uint Address, uint Anchor, uint Side, uint K, float At, float Half, float From, float To, float DepthScale, uint FirstPoint, uint NumPoints,
+	float SideSign, float Inner, float SlotMinWidth, inout uint BandCursor, inout uint FrontCursor, bool bRelayout, inout bool bChanged)
+{
+	float Density = 1.0;
+	uint FacingKey = LAYOUT_FACING_NEUTRAL;
+	float Score = 0.0;
+	uint Painted = 0u;
+	if (LotsBuildingOn != 0u)
+	{
+		const float Band = LayoutSlotSizes.y;
+		const uint NumS = uint(clamp(ceil((To - From) / LOTS_BUILDING_CELL), 1.0, 64.0));
+		const uint NumT = uint(clamp(ceil(Band / LOTS_BUILDING_CELL), 1.0, 16.0));
+		uint Percent = 0u;
+		float2 Facing = float2(0.0, 0.0);
+		uint Faced = 0u;
+		for (uint I = 0u; I < NumS; I++)
+		{
+			float2 P, Normal;
+			LayoutAlong(FirstPoint, NumPoints, From + (float(I) + 0.5) * (To - From) / float(NumS), BandCursor, P, Normal);
+			for (uint J = 0u; J < NumT; J++)
+			{
+				const uint Word = LotsBuildingWord(LotsBuildingCellOf(P + Normal * (SideSign * (Inner + (float(J) + 0.5) * Band / float(NumT)))));
+				const uint Dense = LotsBuildingByte(Word, LOTS_MAP_DENSITY);
+				Percent += Dense == 0u ? 100u : Dense;
+				const uint Yaw = LotsBuildingByte(Word, LOTS_MAP_FACING);
+				if (Yaw == 0u) continue;
+				const float Radians = float(Yaw - 1u) * (6.283185307 / 255.0);
+				Facing += float2(cos(Radians), sin(Radians));
+				Faced++;
+			}
+		}
+		const uint Full = 100u * NumS * NumT;
+		Density = Percent >= Full ? 1.0 : float(Percent) / float(Full);
+		const float Strength = length(Facing);
+		if (Faced > 0u && Strength >= 0.5 * float(Faced))
+		{
+			float2 P, Normal;
+			LayoutAlong(FirstPoint, NumPoints, At, FrontCursor, P, Normal);
+			Score = clamp(dot(-Normal * SideSign, Facing / Strength), -1.0, 1.0);
+			FacingKey = 1u + uint(round((Score + 1.0) * 0.5 * 65534.0));
+			Painted = 1u;
+		}
+	}
+	const float Target = Density >= 1.0 ? Half : min(Half, max(0.5 * SlotMinWidth, Density * Half));
+	LayoutPutSlot(Address, uint4(Anchor, Side, K, 1u), asuint(float4(At, Half, Target, DepthScale)), uint4(FacingKey, asuint(Score), 0u, Painted), bRelayout, bChanged);
+}
+
+// An anchor side's slots (a thread each). The sizes painted along it make its slots: unpainted, LayoutLots' split (N slots Pitch apart from its
+// start); painted, the side by U, the integral of 1 / size along it (an unpainted metre the anchor's frontage): filled, N the nearest whole
+// number of U (none on an anchor shorter than its least slot and a Gap; the whole units of U where a share would leave a slot under the least
+// size), each slot an equal share of U; else one slot a whole unit of U, the rest left. The two sides each their own. Then each slot's density and facing (LayoutUseSlot); the addresses past the slots unused. Laying out
+// again, only the sides a box reaches are looked at, and what is as it was is not written.
+[numthreads(64, 1, 1)]
+void LayoutSlotsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Thread = LayoutThreadOf(GroupId, GroupIndex);
+	const uint Anchor = Thread >> 1u;
+	const uint Side = Thread & 1u;
+	if (Anchor >= LayoutNumAnchors) return;
+	const uint4 A1 = LayoutAnchors[Anchor * LAYOUT_ANCHOR_STRIDE + 1u];
+	const uint4 A2 = LayoutAnchors[Anchor * LAYOUT_ANCHOR_STRIDE + 2u];
+	const uint4 A3 = LayoutAnchors[Anchor * LAYOUT_ANCHOR_STRIDE + 3u];
+	const uint SideIndex = Anchor * 2u + Side;
+	const uint Capacity = min(A3.w, LAYOUT_MAX_SLOTS);
+	const uint First = A3.z + Side * A3.w;
+	const uint FirstPoint = A2.x;
+	const uint NumPoints = min(A2.y, LAYOUT_MAX_POINTS);
+	const bool bSide = (A2.z & (Side == 0u ? 1u : 2u)) != 0u && NumPoints >= 2u;
+	const bool bRelayout = LayoutSlotFlags.y != 0u;
+	if (bRelayout)
+	{
+		float2 Min = float2(LAYOUT_NONE, LAYOUT_NONE);
+		float2 Max = float2(-LAYOUT_NONE, -LAYOUT_NONE);
+		for (uint I = 0u; I < NumPoints; I++)
+		{
+			const float2 P = LayoutAnchorPoints[FirstPoint + I].xy;
+			Min = min(Min, P);
+			Max = max(Max, P);
+		}
+		Min -= LayoutSideReach;
+		Max += LayoutSideReach;
+		bool bMeets = false;
+		const uint NumBoxes = min(LayoutSlotFlags.z, LAYOUT_MAX_BOXES);
+		for (uint B = 0u; B < NumBoxes && !bMeets; B++) bMeets = LayoutBoxesMeet(Min, Max, LayoutBoxes[B].xy, LayoutBoxes[B].zw);
+		if (!bMeets)
+		{
+			LayoutSideFlagsRW[SideIndex] = 0u;
+			return;
+		}
+	}
+	const float Gap = LayoutSlotSizes.x;
+	const float SideSign = Side == 0u ? 1.0 : -1.0;
+	const float Inner = asfloat(A1.x);
+	const float SlotMinWidth = asfloat(A1.z);
+	const float Frontage = asfloat(A1.w);
+	const float Pitch = asfloat(A3.x);
+	const float Length = asfloat(A3.y);
+	const bool bFill = LayoutSlotFlags.x != 0u;
+	const uint NumSamples = uint(clamp(ceil(Length / 100.0), 0.0, float(LAYOUT_MAX_SAMPLES)));
+	// The sizes painted along the side, 2 m in from its plots' fronts, a metre apart; the least of them.
+	float U = 0.0;
+	float Least = LAYOUT_NONE;
+	bool bSized = false;
+	if (bSide && LotsBuildingOn != 0u)
+	{
+		uint Cursor = 0u;
+		for (uint I = 0u; I < NumSamples; I++)
+		{
+			const float Start = float(I) * 100.0;
+			const float Step = min(100.0, Length - Start);
+			float2 P, Normal;
+			LayoutAlong(FirstPoint, NumPoints, Start + 0.5 * Step, Cursor, P, Normal);
+			const float Size = LayoutSizeAt(P + Normal * (SideSign * (Inner + 200.0)), Frontage, bSized);
+			U += Step / Size;
+			Least = min(Least, Size);
+		}
+	}
+	uint Slots = bSide ? min(A2.w, Capacity) : 0u;
+	if (bSized)
+	{
+		// Filled, N the nearest whole number of U; but a share of U under one where the least size is painted would make a slot narrower than
+		// the least plot and a Gap (its plot left out): then the whole units of U.
+		const float Units = clamp(U, 0.0, float(LAYOUT_MAX_SLOTS));
+		uint N = bFill ? (Length < SlotMinWidth + Gap ? 0u : max(1u, uint(round(Units)))) : uint(floor(Units));
+		if (bFill && N > 1u && float(N) > Units && Least * Units / float(N) < LayoutSlotSizes.z) N = max(1u, uint(floor(Units)));
+		Slots = min(N, Capacity);
+	}
+	bool bChanged = false;
+	uint K = 0u;
+	uint BandCursor = 0u;
+	uint FrontCursor = 0u;
+	if (!bSized)
+	{
+		// LayoutLots' split.
+		const float Half = (Pitch - Gap) * 0.5;
+		for (; K < Slots; K++)
+		{
+			const float At = (float(K) + 0.5) * Pitch;
+			LayoutUseSlot(First + K, Anchor, Side, K, At, Half, At - Pitch * 0.5, At + Pitch * 0.5, 1.0, FirstPoint, NumPoints, SideSign, Inner, SlotMinWidth, BandCursor,
+				FrontCursor, bRelayout, bChanged);
+		}
+	}
+	else if (Slots > 0u)
+	{
+		// The slots' ends where U reaches each share, a sample's metre split where one falls in it; each slot's sizes summed for its depth.
+		uint Cursor = 0u;
+		float From = 0.0;
+		float Reached = 0.0;
+		float Weighted = 0.0;
+		for (uint I = 0u; I < NumSamples && K < Slots; I++)
+		{
+			const float Start = float(I) * 100.0;
+			const float Step = min(100.0, Length - Start);
+			float2 P, Normal;
+			LayoutAlong(FirstPoint, NumPoints, Start + 0.5 * Step, Cursor, P, Normal);
+			bool bUnused = false;
+			const float Size = LayoutSizeAt(P + Normal * (SideSign * (Inner + 200.0)), Frontage, bUnused);
+			float Left = Step;
+			[loop] while (K < Slots && Left > 0.0)
+			{
+				const float Share = bFill ? float(K + 1u) * U / float(Slots) : float(K + 1u);
+				if (Reached + Left / Size < Share)
+				{
+					Reached += Left / Size;
+					Weighted += Size * Left;
+					break;
+				}
+				const float Into = (Share - Reached) * Size;
+				const float To = Start + (Step - Left) + Into;
+				Weighted += Size * Into;
+				Reached = Share;
+				Left -= Into;
+				const float Span = max(To - From, 1.0);
+				LayoutUseSlot(First + K, Anchor, Side, K, 0.5 * (From + To), 0.5 * (To - From - Gap), From, To, Weighted / Span / Frontage, FirstPoint, NumPoints, SideSign,
+					Inner, SlotMinWidth, BandCursor, FrontCursor, bRelayout, bChanged);
+				K++;
+				From = To;
+				Weighted = 0.0;
+			}
+		}
+		// Filled, the last slot ends at the anchor's end (what a float's rounding left of U short).
+		if (bFill && K < Slots)
+		{
+			const float Span = max(Length - From, 1.0);
+			LayoutUseSlot(First + K, Anchor, Side, K, 0.5 * (From + Length), 0.5 * (Length - From - Gap), From, Length, Weighted / Span / Frontage, FirstPoint, NumPoints,
+				SideSign, Inner, SlotMinWidth, BandCursor, FrontCursor, bRelayout, bChanged);
+			K++;
+		}
+	}
+	for (; K < Capacity; K++) LayoutPutSlot(First + K, uint4(Anchor, Side, K, 0u), uint4(0u, 0u, 0u, 0u), uint4(LAYOUT_FACING_NEUTRAL, 0u, 0u, 0u), bRelayout, bChanged);
+	LayoutSideFlagsRW[SideIndex] = LAYOUT_SIDE_TOUCHED | (bChanged ? LAYOUT_SIDE_CHANGED : 0u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4: a candidate.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LAYOUT_PASS == 4
+
+StructuredBuffer<uint4> LayoutSlots;           // LAYOUT_SLOT_STRIDE a candidate address (LayoutSlotsCS's LayoutPutSlot)
+StructuredBuffer<uint> LayoutSideFlags;        // an anchor side: LAYOUT_SIDE_* (laying out again, a candidate of a side not touched stays as it is)
+uint LayoutRelayout;
+StructuredBuffer<uint4> LayoutAnchors;
+StructuredBuffer<float4> LayoutAnchorPoints;   // an anchor's points: x, y (relative to the origin), z, the length along it to there
+StructuredBuffer<uint4> LayoutSegments;        // LAYOUT_SEGMENT_STRIDE a road segment (CSCityLotsLayoutGpu.cpp's PackRoad)
+StructuredBuffer<uint> LayoutSegmentOffsets;
+StructuredBuffer<uint> LayoutSegmentItems;
+StructuredBuffer<uint4> LayoutReserved;        // LAYOUT_RESERVED_STRIDE a reserved plot (CSCity::PackPolygonRows)
+StructuredBuffer<uint> LayoutReservedOffsets;
+StructuredBuffer<uint> LayoutReservedItems;
+StructuredBuffer<uint> LayoutTerrainPlayable;  // the snapshot's two height maps, two R16 a uint (CSRoad::GpuTerrainMap)
+StructuredBuffer<uint> LayoutTerrainWorld;
+RWStructuredBuffer<uint4> LayoutCandidatesRW;  // LAYOUT_CANDIDATE_STRIDE a candidate address
+RWStructuredBuffer<uint> LayoutStatsRW;
+uint LayoutNumAddresses;
+uint LayoutGroupsX;
+uint LayoutSegmentCapacity;
+uint LayoutReservedCapacity;
+float4 LayoutSizes0;                           // Gap, the least a filled plot's shallow side keeps, the deepest a plot can be, FillDepth
+float4 LayoutSizes1;                           // MinDepth, MaxDepth, MinHeight, MaxHeight
+float4 LayoutSizes2;                           // MinSize, the farthest a road point keeps a plot, the farthest it claims, Frontage less a Gap
+uint4 LayoutFlags;                             // bFill, a plinth, the terrain, 0
+float LayoutKeptGrow;                          // what the reserved plots' boxes were binned grown by (half a Gap with bFill)
+uint2 LayoutSeed;                              // the layout's seed, mixed
+float4 LayoutTerrainPlayableOffsetSize;        // the maps' offsets and sizes (Unity metres), their sizes in samples, the heights' scale and offset
+float4 LayoutTerrainWorldOffsetSize;
+int4 LayoutTerrainDims;
+float2 LayoutTerrainHeightScaleOffset;
+float4 LayoutToUnity;                          // a point relative to the origin to the terrain's x (c, per x, per y) and z (c, then...
+float4 LayoutToUnity2;                         // ...per x, per y)
+float4 LayoutWorldZ;                           // the world z over a point at a terrain height: c, per x, per y, per metre of height
+
+// A road's segment as LayoutLots makes it into points: as many steps as it does (worked out on the CPU), one point more on a road's last.
+struct FLayoutSegment
+{
+	float2 A;
+	float2 B;
+	float2 Tangent;
+	float HalfWidth;
+	float Setback;
+	float Reach;
+	uint2 Group;
+	uint Steps;
+	uint Count;
+	bool bZoned;
+};
+
+FLayoutSegment LayoutReadSegment(uint Segment)
+{
+	const uint4 R0 = LayoutSegments[Segment * LAYOUT_SEGMENT_STRIDE];
+	const uint4 R1 = LayoutSegments[Segment * LAYOUT_SEGMENT_STRIDE + 1u];
+	const uint4 R2 = LayoutSegments[Segment * LAYOUT_SEGMENT_STRIDE + 2u];
+	FLayoutSegment S;
+	S.A = asfloat(R0.xy);
+	S.B = asfloat(R0.zw);
+	S.Tangent = LayoutSafeNormal(S.B - S.A);
+	S.HalfWidth = asfloat(R1.x);
+	S.Setback = asfloat(R1.y);
+	S.Reach = asfloat(R1.z);
+	S.Group = R2.xy;
+	S.Steps = max(R2.z, 1u);
+	S.Count = min(S.Steps + ((R2.w & 2u) != 0u ? 1u : 0u), LAYOUT_MAX_STEPS);
+	S.bZoned = (R2.w & 1u) != 0u;
+	return S;
+}
+
+uint LayoutReadReserved(uint Plot, out float2 P[8])
+{
+	P = (float2[8])0;
+	[unroll] for (uint Row = 0u; Row < 4u; Row++)
+	{
+		const uint4 W = LayoutReserved[Plot * LAYOUT_RESERVED_STRIDE + 1u + Row];
+		P[Row * 2u] = asfloat(W.xy);
+		P[Row * 2u + 1u] = asfloat(W.zw);
+	}
+	return min(LayoutReserved[Plot * LAYOUT_RESERVED_STRIDE].x, 8u);
+}
+
+// The terrain (the snapshot's FSavedTerrain::Sample over its two maps, as CSRoadGeometryCommon.ush's SampleTerrainMap).
+float LayoutTexel(bool bWorld, int Width, int2 Texel)
+{
+	const uint Index = uint(Texel.y * Width + Texel.x);
+	const uint Word = bWorld ? LayoutTerrainWorld[Index >> 1u] : LayoutTerrainPlayable[Index >> 1u];
+	return float((Word >> ((Index & 1u) * 16u)) & 0xFFFFu);
+}
+
+float LayoutTerrainMap(bool bWorld, float2 Offset, float2 Size, int Width, int Height, float2 PointXZ)
+{
+	const float2 P = (PointXZ - Offset) / Size * float2(float(Width), float(Height)) - 0.5;
+	const int2 F = int2(clamp(floor(P), -1.0, float2(float(Width), float(Height))));
+	const int2 Edge = max(int2(Width, Height) - 1, int2(0, 0));
+	const int2 A = clamp(F, int2(0, 0), Edge);
+	const int2 B = clamp(F + 1, int2(0, 0), Edge);
+	const float2 T = saturate(P - float2(A));
+	const float Row0 = lerp(LayoutTexel(bWorld, Width, A), LayoutTexel(bWorld, Width, int2(B.x, A.y)), T.x);
+	const float Row1 = lerp(LayoutTexel(bWorld, Width, int2(A.x, B.y)), LayoutTexel(bWorld, Width, B), T.x);
+	return lerp(Row0, Row1, T.y) * LayoutTerrainHeightScaleOffset.x / 65535.0 + LayoutTerrainHeightScaleOffset.y;
+}
+
+float LayoutTerrain(float2 PointXZ)
+{
+	const float2 P = (PointXZ - LayoutTerrainPlayableOffsetSize.xy) / LayoutTerrainPlayableOffsetSize.zw * float2(LayoutTerrainDims.xy) - 0.5;
+	const bool bOutside = any(P < 0.0) || any(P >= float2(LayoutTerrainDims.xy - 1));
+	if (bOutside) return LayoutTerrainMap(true, LayoutTerrainWorldOffsetSize.xy, LayoutTerrainWorldOffsetSize.zw, LayoutTerrainDims.z, LayoutTerrainDims.w, PointXZ);
+	return LayoutTerrainMap(false, LayoutTerrainPlayableOffsetSize.xy, LayoutTerrainPlayableOffsetSize.zw, LayoutTerrainDims.x, LayoutTerrainDims.y, PointXZ);
+}
+
+// The ground's world z under a point (relative to the origin): the network's GroundAt.
+float LayoutGround(float2 P)
+{
+	const float2 PointXZ = float2(LayoutToUnity.x + LayoutToUnity.y * P.x + LayoutToUnity.z * P.y, LayoutToUnity.w + LayoutToUnity2.x * P.x + LayoutToUnity2.y * P.y);
+	return LayoutWorldZ.x + LayoutWorldZ.y * P.x + LayoutWorldZ.z * P.y + LayoutWorldZ.w * LayoutTerrain(PointXZ);
+}
+
+// CSCity::LotRoadHeight.
+float LayoutRoadHeight(float2 Centre, float2 Front, float Width, float FHS, float FHE, float2 P)
+{
+	const float2 AlongX = float2(Front.y, -Front.x);
+	const float X = dot(P - Centre, AlongX);
+	return Width > 0.0 ? lerp(FHS, FHE, X / Width + 0.5) : 0.5 * (FHS + FHE);
+}
+
+// The anchor's height a distance along it (LayoutLots' HeightAlong).
+float LayoutHeightAlong(uint First, uint Count, float Distance)
+{
+	uint K = 0u;
+	[loop] while (K + 2u < Count && LayoutAnchorPoints[First + K + 1u].w < Distance) K++;
+	const float4 P0 = LayoutAnchorPoints[First + K];
+	const float4 P1 = LayoutAnchorPoints[First + K + 1u];
+	const float Span = max(P1.w - P0.w, 1.0e-6);
+	return lerp(P0.z, P1.z, clamp((Distance - P0.w) / Span, 0.0, 1.0));
+}
+
+// LayoutLots' ClearLimit: in the plot's frame, the farthest back its back (slant B) may lie with the plot outside the disc of Radius about
+// (SR, TR), the disc clear of the front.
+float LayoutClearLimit(float SR, float TR, float Radius, float B, float S0, float S1)
+{
+	float Limit = LAYOUT_NONE;
+	if (TR + Radius <= 0.0) return Limit;
+	const float Slant = sqrt(1.0 + B * B);
+	const float FootS = SR + B * Radius / Slant;
+	const float FootT = TR - Radius / Slant;
+	if (FootS >= S0 && FootS <= S1 && FootT >= 0.0) Limit = TR - B * SR - Radius * Slant;
+	[unroll] for (uint C = 0u; C < 2u; C++)
+	{
+		const float Corner = C == 0u ? S0 : S1;
+		const float Off = Corner - SR;
+		if (abs(Off) >= Radius) continue;
+		const float Low = TR - sqrt(Radius * Radius - Off * Off);
+		if (Low >= 0.0) Limit = min(Limit, Low - B * Corner);
+	}
+	return Limit;
+}
+
+float LayoutSlope(uint J)
+{
+	return (float(J) - float(LAYOUT_FLAT)) * 0.25;
+}
+
+// What of a polygon (S as x, T as y) lies where A S + B T + C <= 0 (LayoutLots' Keep).
+void LayoutKeep(inout float2 P[LAYOUT_CLAIM_VERTS], inout uint N, float A, float B, float C)
+{
+	float2 Out[LAYOUT_CLAIM_VERTS] = (float2[LAYOUT_CLAIM_VERTS])0;
+	uint M = 0u;
+	for (uint I = 0u; I < N; I++)
+	{
+		const float2 Q = P[I];
+		const float2 R = P[I + 1u == N ? 0u : I + 1u];
+		const float DQ = A * Q.x + B * Q.y + C;
+		const float DR = A * R.x + B * R.y + C;
+		if (DQ <= 0.0 && M < LAYOUT_CLAIM_VERTS) Out[M++] = Q;
+		if ((DQ <= 0.0) != (DR <= 0.0) && M < LAYOUT_CLAIM_VERTS) Out[M++] = Q + (R - Q) * (DQ / (DQ - DR));
+	}
+	P = Out;
+	N = M;
+}
+
+groupshared float2 GsFront;
+groupshared float2 GsAlong;
+groupshared float GsSlotHalf;
+groupshared float GsMinWidth;
+groupshared float GsS0;
+groupshared float GsS1;
+groupshared float GsA;
+groupshared float GsB;
+groupshared uint2 GsGroup;
+groupshared uint GsNumSeg;
+groupshared uint GsSeg[LAYOUT_MAX_SEGMENTS];
+groupshared uint GsNumKept;
+groupshared uint GsKept[LAYOUT_MAX_KEPT];
+groupshared uint GsNumTaken;
+groupshared float GsTakenX[LAYOUT_MAX_TAKEN];
+groupshared float GsTakenY[LAYOUT_MAX_TAKEN];
+groupshared uint GsClear[LAYOUT_SLOPES];
+groupshared uint GsClaim[LAYOUT_SLOPES];
+// Why it is no plot: 1 its slot holds none, 2 too many segments, 4 too many stretches taken, 8 too many reserved plots, 16 what it looks at
+// past the cells a query looks at.
+groupshared uint GsFail;
+groupshared uint GsBad;
+groupshared float2 GsTried[8];
+groupshared uint GsTriedN;
+// Shrink's state (thread 0's): what is tried next, which try it is (0 the back as far as it may lie, 1 the least, 2-25 halving, 26 done).
+groupshared uint GsPhase;
+groupshared float GsTest;
+groupshared float GsLow;
+groupshared float GsHigh;
+// Its slot's facing (LayoutSlotsCS): painted (1), its score.
+groupshared uint GsFaced;
+groupshared float GsFacing;
+
+// Whether the plot keeps the claim of another road's point P off (the building maps' facing, CityEditGpu wave 8 L8): it faces the way painted
+// more than that road's plots facing it do, by LAYOUT_FACING_MARGIN, theirs read where their fronts' band is, off P towards the plot (unpainted
+// there: 0). With its facing unpainted it never does (LayoutLots' claims).
+bool LayoutClaimKeptOff(float2 P, float2 Tangent, float HalfWidth, float Setback)
+{
+	if (GsFaced == 0u) return false;
+	float2 Toward = float2(-Tangent.y, Tangent.x);
+	if (dot(Toward, GsFront - P) < 0.0) Toward = -Toward;
+	const uint Yaw = LotsBuildingByte(LotsBuildingWord(LotsBuildingCellOf(P + Toward * (HalfWidth + Setback + 200.0))), LOTS_MAP_FACING);
+	float Theirs = 0.0;
+	if (Yaw != 0u)
+	{
+		const float Radians = float(Yaw - 1u) * (6.283185307 / 255.0);
+		Theirs = dot(-Toward, float2(cos(Radians), sin(Radians)));
+	}
+	return GsFacing > Theirs + LAYOUT_FACING_MARGIN;
+}
+
+// The ground a road claims for its own: the slot (S within SlotHalf, T from a Gap in front to the deepest a plot can be and a Gap) where it
+// lies within Reach of the point along the road and nearer that road's front than the plot's (LayoutLots' Fit).
+uint LayoutClaimed(float2 Offset, float2 Tangent, float Reach, float Claim, out float2 P[LAYOUT_CLAIM_VERTS])
+{
+	const float2 Along = GsAlong;
+	const float2 Back = float2(-Along.y, Along.x);
+	const float2 Normal = float2(-Tangent.y, Tangent.x);
+	const float U = dot(Tangent, Along);
+	const float V = dot(Tangent, Back);
+	const float W = -dot(Tangent, Offset);
+	const float NU = dot(Normal, Along);
+	const float NV = dot(Normal, Back);
+	const float NW = -dot(Normal, Offset);
+	const float Low = -LayoutSizes0.x;
+	const float High = LayoutSizes0.z + LayoutSizes0.x;
+	const float SlotHalf = GsSlotHalf;
+	P = (float2[LAYOUT_CLAIM_VERTS])0;
+	P[0] = float2(-SlotHalf, Low);
+	P[1] = float2(SlotHalf, Low);
+	P[2] = float2(SlotHalf, High);
+	P[3] = float2(-SlotHalf, High);
+	uint N = 4u;
+	LayoutKeep(P, N, U, V, W - Reach);
+	LayoutKeep(P, N, -U, -V, -W - Reach);
+	LayoutKeep(P, N, NU, NV - 1.0, NW - Claim);
+	LayoutKeep(P, N, -NU, -NV - 1.0, -NW - Claim);
+	return N;
+}
+
+void LayoutTake(float From, float To)
+{
+	uint At;
+	InterlockedAdd(GsNumTaken, 1u, At);
+	if (At >= LAYOUT_MAX_TAKEN) return;
+	GsTakenX[At] = From;
+	GsTakenY[At] = To;
+}
+
+// The segments (and reserved plots) in the cells of a box, each once: listed in the first of the box's cells it is binned in. True when the
+// box takes more cells than a query looks at (what lies past them unseen).
+bool LayoutGatherSegments(float2 Min, float2 Max, uint Thread)
+{
+	int2 First, Last;
+	LayoutCellsOf(Min, Max, LAYOUT_MAX_QUERY_CELLS, First, Last);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = LayoutBucket(int2(X, Y));
+			const uint Begin = LayoutSegmentOffsets[Bucket];
+			const uint End = min(min(LayoutSegmentOffsets[Bucket + 1u], Begin + LAYOUT_MAX_BUCKET), LayoutSegmentCapacity);
+			for (uint I = Begin + Thread; I < End; I += 64u)
+			{
+				const uint Item = LayoutSegmentItems[I];
+				const uint4 Row = LayoutSegments[Item * LAYOUT_SEGMENT_STRIDE];
+				int2 ItemFirst, ItemLast;
+				LayoutCellsOf(min(asfloat(Row.xy), asfloat(Row.zw)), max(asfloat(Row.xy), asfloat(Row.zw)), LAYOUT_MAX_ITEM_CELLS, ItemFirst, ItemLast);
+				// Another cell's segment in the same bucket, or one listed in an earlier cell.
+				if (X < ItemFirst.x || Y < ItemFirst.y || X > ItemLast.x || Y > ItemLast.y) continue;
+				const int2 Home = max(ItemFirst, First);
+				if (Home.x != X || Home.y != Y) continue;
+				uint At;
+				InterlockedAdd(GsNumSeg, 1u, At);
+				if (At < LAYOUT_MAX_SEGMENTS) GsSeg[At] = Item;
+			}
+		}
+	}
+	return any(LayoutCellOf(Max) > Last);
+}
+
+bool LayoutGatherKept(float2 Min, float2 Max, uint Thread)
+{
+	int2 First, Last;
+	LayoutCellsOf(Min, Max, LAYOUT_MAX_QUERY_CELLS, First, Last);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = LayoutBucket(int2(X, Y));
+			const uint Begin = LayoutReservedOffsets[Bucket];
+			const uint End = min(min(LayoutReservedOffsets[Bucket + 1u], Begin + LAYOUT_MAX_BUCKET), LayoutReservedCapacity);
+			for (uint I = Begin + Thread; I < End; I += 64u)
+			{
+				const uint Item = LayoutReservedItems[I];
+				float2 P[8];
+				const uint N = LayoutReadReserved(Item, P);
+				float2 BoxMin, BoxMax;
+				LayoutBoxOf(P, N, BoxMin, BoxMax);
+				int2 ItemFirst, ItemLast;
+				LayoutCellsOf(BoxMin - LayoutKeptGrow, BoxMax + LayoutKeptGrow, LAYOUT_MAX_ITEM_CELLS, ItemFirst, ItemLast);
+				if (X < ItemFirst.x || Y < ItemFirst.y || X > ItemLast.x || Y > ItemLast.y) continue;
+				const int2 Home = max(ItemFirst, First);
+				if (Home.x != X || Home.y != Y) continue;
+				uint At;
+				InterlockedAdd(GsNumKept, 1u, At);
+				if (At < LAYOUT_MAX_KEPT) GsKept[At] = Item;
+			}
+		}
+	}
+	return any(LayoutCellOf(Max) > Last);
+}
+
+// One try of a shape (GsTried): a road point within its clearance of it (half the road's setback from its edge), or a reserved plot nearer than
+// half a Gap (bFill: Fit's Shrink) or over it (else, its box meeting the shape's); this thread's share, into GsBad.
+void LayoutTry(uint Thread, uint NumSeg, uint NumKept, bool bFill)
+{
+	float2 Shape[8] = (float2[8])0;
+	[unroll] for (uint C = 0u; C < 8u; C++) Shape[C] = GsTried[C];
+	const uint N = GsTriedN;
+	float2 Min, Max;
+	LayoutBoxOf(Shape, N, Min, Max);
+	bool bBad = false;
+	for (uint I = Thread; I < NumSeg && !bBad; I += 64u)
+	{
+		const FLayoutSegment S = LayoutReadSegment(GsSeg[I]);
+		const float Reach = S.HalfWidth + S.Setback * 0.5;
+		for (uint K = 0u; K < S.Count && !bBad; K++)
+		{
+			const float2 P = lerp(S.A, S.B, float(K) / float(S.Steps));
+			if (P.x > Min.x - Reach && P.x < Max.x + Reach && P.y > Min.y - Reach && P.y < Max.y + Reach && LayoutDistance(Shape, N, P) < Reach) bBad = true;
+		}
+	}
+	for (uint J = Thread; J < NumKept && !bBad; J += 64u)
+	{
+		float2 Plot[8];
+		const uint M = LayoutReadReserved(GsKept[J], Plot);
+		if (bFill)
+		{
+			bBad = !LayoutApart(Plot, M, Shape, N, LayoutSizes0.x * 0.5);
+			continue;
+		}
+		float2 PlotMin, PlotMax;
+		LayoutBoxOf(Plot, M, PlotMin, PlotMax);
+		bBad = LayoutBoxesMeet(PlotMin, PlotMax, Min, Max) && LayoutOverlap(Plot, M, Shape, N);
+	}
+	if (bBad) InterlockedOr(GsBad, 1u);
+}
+
+void LayoutWriteNoCandidate(uint Address)
+{
+	for (uint Row = 0u; Row < LAYOUT_CANDIDATE_STRIDE; Row++) LayoutCandidatesRW[Address * LAYOUT_CANDIDATE_STRIDE + Row] = uint4(0u, 0u, 0u, 0u);
+}
+
+[numthreads(64, 1, 1)]
+void LayoutCandidateCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Address = GroupId.y * LayoutGroupsX + GroupId.x;
+	if (Address >= LayoutNumAddresses) return;
+	const uint4 Slot = LayoutSlots[Address * LAYOUT_SLOT_STRIDE];
+	// Laying out again: a side no box reached keeps its candidates as they are.
+	if (LayoutRelayout != 0u && (LayoutSideFlags[Slot.x * 2u + Slot.y] & LAYOUT_SIDE_TOUCHED) == 0u) return;
+	// Where its slot lies (At), half its width less a Gap, half the width the slot's density gives its building, its depth's scale; its facing.
+	const float4 SlotAt = asfloat(LayoutSlots[Address * LAYOUT_SLOT_STRIDE + 1u]);
+	const uint4 SlotFacing = LayoutSlots[Address * LAYOUT_SLOT_STRIDE + 2u];
+	if (Slot.w == 0u)
+	{
+		if (Thread == 0u) LayoutWriteNoCandidate(Address);
+		return;
+	}
+	const bool bFill = LayoutFlags.x != 0u;
+	const float Gap = LayoutSizes0.x;
+	const float MinFill = LayoutSizes0.y;
+	const float Deepest = LayoutSizes0.z;
+	const float FillDepth = LayoutSizes0.w;
+	const uint4 A0 = LayoutAnchors[Slot.x * LAYOUT_ANCHOR_STRIDE];
+	const uint4 A1 = LayoutAnchors[Slot.x * LAYOUT_ANCHOR_STRIDE + 1u];
+	const uint4 A2 = LayoutAnchors[Slot.x * LAYOUT_ANCHOR_STRIDE + 2u];
+	const uint FirstPoint = A2.x;
+	const uint NumPoints = min(A2.y, LAYOUT_MAX_POINTS);
+	const float Side = Slot.y == 0u ? 1.0 : -1.0;
+	const float At = SlotAt.x;
+	const uint2 Id = LayoutLotId(A0.xy, Slot.z, Side > 0.0);
+	// The depth drawn, scaled by the sizes painted along the slot (1 unpainted), the deepest a plot can be at most.
+	const float Depth = min(lerp(LayoutSizes1.x, LayoutSizes1.y, LayoutUnit(LayoutMix64(Id ^ LayoutSeed ^ uint2(1u, 0u)))) * SlotAt.w, Deepest);
+
+	// Where its slot's middle lies on the anchor (thread 0's: it walks the points).
+	if (Thread == 0u)
+	{
+		uint Segment = 0u;
+		[loop] while (Segment + 2u < NumPoints && LayoutAnchorPoints[FirstPoint + Segment + 1u].w < At) Segment++;
+		const float4 P0 = LayoutAnchorPoints[FirstPoint + Segment];
+		const float4 P1 = LayoutAnchorPoints[FirstPoint + Segment + 1u];
+		const float2 Position = lerp(P0.xy, P1.xy, (At - P0.w) / max(P1.w - P0.w, 1.0e-6));
+		const float2 Tangent = LayoutSafeNormal(P1.xy - P0.xy);
+		const float2 Normal = float2(-Tangent.y, Tangent.x);
+		GsFront = Position + Normal * (Side * asfloat(A1.x));
+		GsAlong = Tangent * Side;
+		// The slot as its density leaves it for the building (all of it unpainted), about its middle.
+		GsSlotHalf = SlotAt.z;
+		GsMinWidth = asfloat(A1.z);
+		GsS0 = -SlotAt.z;
+		GsS1 = SlotAt.z;
+		GsA = Depth;
+		GsB = 0.0;
+		GsGroup = A0.zw;
+		GsFaced = SlotFacing.w;
+		GsFacing = asfloat(SlotFacing.y);
+		GsNumSeg = 0u;
+		GsNumKept = 0u;
+		GsNumTaken = 0u;
+		GsFail = 0u;
+		GsBad = 0u;
+		for (uint J = 0u; J < LAYOUT_SLOPES; J++)
+		{
+			GsClear[J] = LayoutOrdered(LAYOUT_NONE);
+			GsClaim[J] = LayoutOrdered(LAYOUT_NONE);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// What it looks at: the roads' segments within reach of its strip (its slot, back as deep as a plot can be), the reserved plots whose
+	// boxes meet the strip.
+	const float2 Front = GsFront;
+	const float2 Along = GsAlong;
+	const float2 Back = float2(-Along.y, Along.x);
+	const float SlotHalf = GsSlotHalf;
+	float2 StripMin = Front - Along * SlotHalf;
+	float2 StripMax = StripMin;
+	{
+		const float2 Corners[3] = { Front + Along * SlotHalf, Front - Along * SlotHalf + Back * Deepest, Front + Along * SlotHalf + Back * Deepest };
+		[unroll] for (uint C = 0u; C < 3u; C++)
+		{
+			StripMin = min(StripMin, Corners[C]);
+			StripMax = max(StripMax, Corners[C]);
+		}
+	}
+	const float Reach = LayoutSizes2.z + Deepest + Gap;
+	const bool bSegmentsCut = LayoutGatherSegments(StripMin - Reach, StripMax + Reach, Thread);
+	const bool bKeptCut = LayoutGatherKept(StripMin, StripMax, Thread);
+	GroupMemoryBarrierWithGroupSync();
+	if (Thread == 0u)
+	{
+		if (GsNumSeg > LAYOUT_MAX_SEGMENTS)
+		{
+			GsFail |= 2u;
+			InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_SEGMENTS], 1u);
+		}
+		if (GsNumKept > LAYOUT_MAX_KEPT)
+		{
+			GsFail |= 8u;
+			InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_KEPT], 1u);
+		}
+		if (bSegmentsCut || bKeptCut)
+		{
+			GsFail |= 16u;
+			InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CELLS], 1u);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const uint NumSeg = min(GsNumSeg, LAYOUT_MAX_SEGMENTS);
+	const uint NumKept = min(GsNumKept, LAYOUT_MAX_KEPT);
+
+	// Fit (bFill): what of its front's first MinFill a road's clearance, another road's ground (a Gap short, across too) or a reserved plot
+	// takes.
+	bool bFit = bFill && GsFail == 0u;
+	if (bFit)
+	{
+		const float FrontBand = MinFill + Gap * 0.5;
+		for (uint I = Thread; I < NumSeg; I += 64u)
+		{
+			const FLayoutSegment S = LayoutReadSegment(GsSeg[I]);
+			const bool bClaims = S.bZoned && any(S.Group != GsGroup);
+			for (uint K = 0u; K < S.Count; K++)
+			{
+				const float2 Offset = lerp(S.A, S.B, float(K) / float(S.Steps)) - Front;
+				const float PS = dot(Offset, Along);
+				const float PT = dot(Offset, Back);
+				const float Radius = S.HalfWidth + S.Setback * 0.5;
+				if (PT + Radius > 0.0 && PT - Radius < MinFill) LayoutTake(PS - Radius, PS + Radius);
+				if (!bClaims || LayoutClaimKeptOff(Front + Offset, S.Tangent, S.HalfWidth, S.Setback)) continue;
+				float2 Claimed[LAYOUT_CLAIM_VERTS];
+				uint N = LayoutClaimed(Offset, S.Tangent, S.Reach, S.HalfWidth + S.Setback, Claimed);
+				if (N < 3u) continue;
+				LayoutKeep(Claimed, N, 0.0, 1.0, -FrontBand);
+				if (N < 3u) continue;
+				float2 Across = float2(LAYOUT_NONE, -LAYOUT_NONE);
+				for (uint C = 0u; C < N; C++) Across = float2(min(Across.x, Claimed[C].x), max(Across.y, Claimed[C].x));
+				LayoutTake(Across.x - Gap * 0.5, Across.y + Gap * 0.5);
+			}
+		}
+		for (uint R = Thread; R < NumKept; R += 64u)
+		{
+			float2 Plot[8];
+			const uint M = LayoutReadReserved(GsKept[R], Plot);
+			float2 PlotMin, PlotMax;
+			LayoutBoxOf(Plot, M, PlotMin, PlotMax);
+			if (!LayoutBoxesMeet(PlotMin - LayoutKeptGrow, PlotMax + LayoutKeptGrow, StripMin, StripMax)) continue;
+			float2 Across = float2(LAYOUT_NONE, -LAYOUT_NONE);
+			float2 Deep = Across;
+			for (uint C = 0u; C < M; C++)
+			{
+				const float2 Offset = Plot[C] - Front;
+				Across = float2(min(Across.x, dot(Offset, Along)), max(Across.y, dot(Offset, Along)));
+				Deep = float2(min(Deep.x, dot(Offset, Back)), max(Deep.y, dot(Offset, Back)));
+			}
+			if (Deep.y + Gap * 0.5 > 0.0 && Deep.x - Gap * 0.5 < MinFill) LayoutTake(Across.x - Gap * 0.5, Across.y + Gap * 0.5);
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (Thread == 0u && bFit && GsNumTaken > LAYOUT_MAX_TAKEN)
+	{
+		GsFail |= 4u;
+		InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_TAKEN], 1u);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	bFit = bFit && GsFail == 0u;
+
+	// The taken stretches by where they start (a bitonic sort, padded past the last).
+	const uint NumTaken = bFit ? min(GsNumTaken, LAYOUT_MAX_TAKEN) : 0u;
+	uint Size = 1u;
+	[loop] while (Size < NumTaken) Size <<= 1u;
+	for (uint Pad = NumTaken + Thread; Pad < Size; Pad += 64u)
+	{
+		GsTakenX[Pad] = LAYOUT_NONE;
+		GsTakenY[Pad] = LAYOUT_NONE;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Block = 2u; Block <= Size; Block <<= 1u)
+	{
+		for (uint Stride = Block >> 1u; Stride > 0u; Stride >>= 1u)
+		{
+			for (uint E = Thread; E < Size; E += 64u)
+			{
+				const uint Mate = E ^ Stride;
+				if (Mate <= E) continue;
+				const bool bAscending = (E & Block) == 0u;
+				const float XE = GsTakenX[E];
+				const float XM = GsTakenX[Mate];
+				if ((XE > XM) != bAscending) continue;
+				const float YE = GsTakenY[E];
+				GsTakenX[E] = XM;
+				GsTakenY[E] = GsTakenY[Mate];
+				GsTakenX[Mate] = XE;
+				GsTakenY[Mate] = YE;
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
+	}
+
+	// The widest stretch of the front left, the nearer the slot's middle of two as wide (thread 0).
+	if (Thread == 0u && bFit)
+	{
+		float S0 = 0.0;
+		float S1 = 0.0;
+		float From = -SlotHalf;
+		[loop] for (uint I = 0u; I <= NumTaken; I++)
+		{
+			const float To = I < NumTaken ? min(GsTakenX[I], SlotHalf) : SlotHalf;
+			const bool bWider = To - From > S1 - S0 + LAYOUT_TIE;
+			const bool bAsWide = abs((To - From) - (S1 - S0)) <= LAYOUT_TIE && abs(From + To) < abs(S0 + S1) - LAYOUT_TIE;
+			if (To > From && (bWider || bAsWide))
+			{
+				S0 = From;
+				S1 = To;
+			}
+			if (I < NumTaken) From = max(From, GsTakenY[I]);
+			if (From >= SlotHalf) break;
+		}
+		GsS0 = S0;
+		GsS1 = S1;
+		if (S1 - S0 < GsMinWidth) GsFail |= 1u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	bFit = bFit && GsFail == 0u;
+
+	// The back's limits at each of the 13 slants: the roads' clearance (every point), the other roads' claims (their corners).
+	if (bFit)
+	{
+		const float S0 = GsS0;
+		const float S1 = GsS1;
+		float Clear[LAYOUT_SLOPES];
+		float Claim[LAYOUT_SLOPES];
+		[unroll] for (uint J = 0u; J < LAYOUT_SLOPES; J++)
+		{
+			Clear[J] = LAYOUT_NONE;
+			Claim[J] = LAYOUT_NONE;
+		}
+		for (uint I = Thread; I < NumSeg; I += 64u)
+		{
+			const FLayoutSegment S = LayoutReadSegment(GsSeg[I]);
+			const bool bClaims = S.bZoned && any(S.Group != GsGroup);
+			for (uint K = 0u; K < S.Count; K++)
+			{
+				const float2 Offset = lerp(S.A, S.B, float(K) / float(S.Steps)) - Front;
+				const float PS = dot(Offset, Along);
+				const float PT = dot(Offset, Back);
+				const float Radius = S.HalfWidth + S.Setback * 0.5;
+				[unroll] for (uint J1 = 0u; J1 < LAYOUT_SLOPES; J1++) Clear[J1] = min(Clear[J1], LayoutClearLimit(PS, PT, Radius, LayoutSlope(J1), S0, S1));
+				if (!bClaims || LayoutClaimKeptOff(Front + Offset, S.Tangent, S.HalfWidth, S.Setback)) continue;
+				float2 Claimed[LAYOUT_CLAIM_VERTS];
+				uint N = LayoutClaimed(Offset, S.Tangent, S.Reach, S.HalfWidth + S.Setback, Claimed);
+				if (N < 3u) continue;
+				LayoutKeep(Claimed, N, -1.0, 0.0, S0);
+				LayoutKeep(Claimed, N, 1.0, 0.0, -S1);
+				for (uint C = 0u; C < N; C++)
+				{
+					[unroll] for (uint J2 = 0u; J2 < LAYOUT_SLOPES; J2++) Claim[J2] = min(Claim[J2], Claimed[C].y - LayoutSlope(J2) * Claimed[C].x);
+				}
+			}
+		}
+		[unroll] for (uint J3 = 0u; J3 < LAYOUT_SLOPES; J3++)
+		{
+			InterlockedMin(GsClear[J3], LayoutOrdered(Clear[J3]));
+			InterlockedMin(GsClaim[J3], LayoutOrdered(Claim[J3]));
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// The back: as far as the drawn depth with room to FillDepth flat, else the slant with the most ground (thread 0); then Shrink.
+	if (Thread == 0u)
+	{
+		GsPhase = 26u;
+		if (bFit)
+		{
+			const float S0 = GsS0;
+			const float S1 = GsS1;
+			const float LimitFlat = min(LayoutUnordered(GsClaim[LAYOUT_FLAT]) - Gap * 0.5, LayoutUnordered(GsClear[LAYOUT_FLAT]));
+			float A = Depth;
+			float B = 0.0;
+			bool bAny = true;
+			if (LimitFlat >= FillDepth) A = min(Depth, LimitFlat);
+			else
+			{
+				const float Middle = (S0 + S1) * 0.5;
+				float Best = -LAYOUT_NONE;
+				bAny = false;
+				for (uint J = 0u; J < LAYOUT_SLOPES; J++)
+				{
+					const float Slope = LayoutSlope(J);
+					const float Limit = min(LayoutUnordered(GsClaim[J]) - Gap * 0.5 * sqrt(1.0 + Slope * Slope), LayoutUnordered(GsClear[J]));
+					const float Deep = max(Slope * S0, Slope * S1);
+					const float Try = min(Limit, FillDepth - Deep);
+					const float Score = (S1 - S0) * (Try + Slope * Middle - 0.05 * abs(Slope) * LayoutSizes2.w);
+					if (Try + min(Slope * S0, Slope * S1) < MinFill || Score <= Best) continue;
+					Best = Score;
+					A = Try;
+					B = Slope;
+					bAny = true;
+				}
+			}
+			if (!bAny) GsFail |= 1u;
+			else
+			{
+				GsA = A;
+				GsB = B;
+				// Shrink: the back as far as A or nearer, its shallow side MinFill or more, clear.
+				const float Low = A - (A + min(B * S0, B * S1)) + MinFill;
+				if (A < Low) GsFail |= 1u;
+				else
+				{
+					GsHigh = A;
+					GsLow = Low;
+					GsTest = A;
+					GsPhase = 0u;
+				}
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Round = 0u; Round < 26u; Round++)
+	{
+		if (Thread == 0u && GsPhase < 26u)
+		{
+			float2 Shape[8];
+			GsTriedN = LayoutShape(Front, Along, GsS0, GsS1, GsTest, GsB, Shape);
+			[unroll] for (uint C = 0u; C < 8u; C++) GsTried[C] = Shape[C];
+			GsBad = 0u;
+		}
+		GroupMemoryBarrierWithGroupSync();
+		const bool bTrying = GsPhase < 26u;
+		if (bTrying) LayoutTry(Thread, NumSeg, NumKept, true);
+		GroupMemoryBarrierWithGroupSync();
+		if (Thread == 0u && bTrying)
+		{
+			const bool bBad = GsBad != 0u;
+			if (GsPhase == 0u)
+			{
+				if (!bBad) GsPhase = 26u;
+				else
+				{
+					GsPhase = 1u;
+					GsTest = GsLow;
+				}
+			}
+			else if (GsPhase == 1u)
+			{
+				if (bBad)
+				{
+					GsFail |= 1u;
+					GsPhase = 26u;
+				}
+				else
+				{
+					GsPhase = 2u;
+					GsTest = (GsLow + GsHigh) * 0.5;
+				}
+			}
+			else
+			{
+				if (bBad) GsHigh = GsTest;
+				else GsLow = GsTest;
+				GsPhase++;
+				if (GsPhase < 26u) GsTest = (GsLow + GsHigh) * 0.5;
+				else GsA = GsLow;
+			}
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	// Finish: its shape; without bFill clear of every road and reserved plot, or none.
+	if (Thread == 0u && GsFail == 0u)
+	{
+		float2 Shape[8];
+		GsTriedN = LayoutShape(Front, Along, GsS0, GsS1, GsA, GsB, Shape);
+		[unroll] for (uint C = 0u; C < 8u; C++) GsTried[C] = Shape[C];
+		GsBad = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (!bFill && GsFail == 0u) LayoutTry(Thread, NumSeg, NumKept, false);
+	GroupMemoryBarrierWithGroupSync();
+	if (Thread != 0u) return;
+	if (GsFail != 0u || GsBad != 0u)
+	{
+		LayoutWriteNoCandidate(Address);
+		return;
+	}
+
+	// Its heights, size and place (thread 0).
+	const float S0 = GsS0;
+	const float S1 = GsS1;
+	const float A = GsA;
+	const float B = GsB;
+	float2 Corners[8];
+	const uint NumCorners = LayoutShape(Front, Along, S0, S1, A, B, Corners);
+	const float Width = S1 - S0;
+	const float LotDepth = A + min(B * S0, B * S1);
+	const float2 LotFront = -Back;
+	const float2 Centre = Front + Along * ((S0 + S1) * 0.5) + Back * (LotDepth * 0.5);
+	uint Segment = 0u;
+	[loop] while (Segment + 2u < NumPoints && LayoutAnchorPoints[FirstPoint + Segment + 1u].w < At) Segment++;
+	const float4 P0 = LayoutAnchorPoints[FirstPoint + Segment];
+	const float4 P1 = LayoutAnchorPoints[FirstPoint + Segment + 1u];
+	float Base = lerp(P0.z, P1.z, (At - P0.w) / max(P1.w - P0.w, 1.0e-6));
+	const float FHS = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S1);
+	const float FHE = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S0);
+	const float Height = lerp(LayoutSizes1.z, LayoutSizes1.w, LayoutUnit(LayoutMix64(Id ^ LayoutSeed ^ uint2(2u, 0u))));
+	if (Width < LayoutSizes2.x || LotDepth < LayoutSizes2.x)
+	{
+		LayoutWriteNoCandidate(Address);
+		return;
+	}
+	// Place (the network's): on the snapshot's terrain no road more than 3 m above or below the ground under its corners; with a plinth seated
+	// at the top of the road along its front, the ground under it as the terrain or the road's heights; else half a metre into the ground.
+	float4 Drops = float4(asfloat(A1.y), 0.0, 0.0, 0.0);
+	const bool bTerrain = LayoutFlags.z != 0u;
+	float Lowest = LAYOUT_NONE;
+	if (bTerrain)
+	{
+		float Highest = -LAYOUT_NONE;
+		for (uint C = 0u; C < NumCorners; C++)
+		{
+			const float Ground = LayoutGround(Corners[C]);
+			Lowest = min(Lowest, Ground);
+			Highest = max(Highest, Ground);
+		}
+		if (Base - Highest > 300.0 || Lowest - Base > 300.0)
+		{
+			LayoutWriteNoCandidate(Address);
+			return;
+		}
+	}
+	if (LayoutFlags.y != 0u)
+	{
+		Base = max(FHS, FHE);
+		const float2 HalfX = float2(LotFront.y, -LotFront.x) * (Width * 0.5);
+		const float2 HalfY = LotFront * (LotDepth * 0.5);
+		const float2 Points[4] = { Centre - HalfX + HalfY, Centre + HalfX + HalfY, Centre - HalfX - HalfY, Centre + HalfX - HalfY };
+		float Under[4];
+		[unroll] for (uint C = 0u; C < 4u; C++) Under[C] = Base - (bTerrain ? LayoutGround(Points[C]) : LayoutRoadHeight(Centre, LotFront, Width, FHS, FHE, Points[C]));
+		Drops.y = 0.25 * (Under[0] + Under[1] + Under[2] + Under[3]);
+		Drops.z = Width > 0.0 ? 0.5 * (Under[1] + Under[3] - Under[0] - Under[2]) / Width : 0.0;
+		Drops.w = LotDepth > 0.0 ? 0.5 * (Under[0] + Under[1] - Under[2] - Under[3]) / LotDepth : 0.0;
+	}
+	else Base = bTerrain ? Lowest - 50.0 : Base - 50.0;
+	const uint2 Priority = LayoutMix64(Id ^ LayoutSeed ^ uint2(5u, 0u));
+	const uint Row = Address * LAYOUT_CANDIDATE_STRIDE;
+	LayoutCandidatesRW[Row] = asuint(float4(Front, Along));
+	LayoutCandidatesRW[Row + 1u] = asuint(float4(S0, S1, A, B));
+	LayoutCandidatesRW[Row + 2u] = asuint(float4(Corners[0], Corners[1]));
+	LayoutCandidatesRW[Row + 3u] = asuint(float4(Corners[2], Corners[3]));
+	LayoutCandidatesRW[Row + 4u] = asuint(float4(Centre, Width, LotDepth));
+	LayoutCandidatesRW[Row + 5u] = asuint(float4(Base, Height, FHS, FHE));
+	LayoutCandidatesRW[Row + 6u] = asuint(Drops);
+	LayoutCandidatesRW[Row + 7u] = uint4(Id, Priority);
+	LayoutCandidatesRW[Row + 8u] = uint4(1u, min(NumCorners, 4u), SlotFacing.x, 0u);
+	InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CANDIDATES], 1u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5: the give-way.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LAYOUT_PASS == 5
+
+StructuredBuffer<uint4> LayoutCandidates;
+StructuredBuffer<uint> LayoutCandidateOffsets;
+StructuredBuffer<uint> LayoutCandidateItems;
+RWStructuredBuffer<uint4> LayoutBaseRW;        // LAYOUT_BASE_STRIDE a candidate address: its plot as a base row, or none (all 0)
+RWStructuredBuffer<uint4> LayoutRegistryRW;    // a candidate address: (1 with a plot, its base tile's x, y (int), 0), or all 0
+RWStructuredBuffer<uint> LayoutStatsRW;
+RWStructuredBuffer<uint4> LayoutChangedRW;     // laying out again: each row that changed, (row, its registry's first three), in no order
+RWStructuredBuffer<uint> LayoutChangedRowsRW;  // the same rows alone (what the base pass of them takes)
+uint LayoutChangedCapacity;
+uint LayoutNumAddresses;
+uint LayoutCandidateCapacity;
+float4 LayoutSizes0;                           // Gap, the least a filled plot's shallow side keeps, the deepest a plot can be, FillDepth
+uint4 LayoutFlags;                             // bFill, vacancy, laying out again, 0
+float LayoutRivalGrow;                         // what the candidates' boxes were binned grown by (a Gap with bFill)
+uint LayoutSeedRaw;                            // FLotSettings::Seed, as LotVacant takes it
+uint2 LayoutVacancy;                           // a plot is left empty when its draw (53 bits) is under this
+float4 LayoutTileFrame;                        // the network's tile frame at the origin, along x (CSCityLots.usf's LotsTileFrame)
+float4 LayoutTileFrame2;                       // along y, 1 / the tile's side
+
+// The building tile a point (relative to the origin) is in, as CSCityLots.usf's LotsTileOf has it.
+int2 LayoutTileOf(float2 P)
+{
+	const float2 Local = LayoutTileFrame.xy + LayoutTileFrame.zw * P.x + LayoutTileFrame2.xy * P.y;
+	return int2(clamp(floor(float2(Local.x, -Local.y) * LayoutTileFrame2.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+}
+
+uint LayoutReadCorners(uint C, out float2 P[8])
+{
+	P = (float2[8])0;
+	const uint4 R2 = LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 2u];
+	const uint4 R3 = LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 3u];
+	P[0] = asfloat(R2.xy);
+	P[1] = asfloat(R2.zw);
+	P[2] = asfloat(R3.xy);
+	P[3] = asfloat(R3.zw);
+	return min(LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 8u].y, 4u);
+}
+
+// A row and its registry written. Laying out again, one the same as it was is left as it is; one that changed is listed (past the list's room
+// it is counted only: LAYOUT_STAT_CHANGED above the room).
+void LayoutPutBase(uint C, uint4 Rows[LAYOUT_BASE_STRIDE], uint4 Registry)
+{
+	if (LayoutFlags.z != 0u)
+	{
+		bool bSame = all(LayoutRegistryRW[C] == Registry);
+		[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) bSame = bSame && all(LayoutBaseRW[C * LAYOUT_BASE_STRIDE + R] == Rows[R]);
+		if (bSame) return;
+		uint Index;
+		InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CHANGED], 1u, Index);
+		if (Index < LayoutChangedCapacity)
+		{
+			LayoutChangedRW[Index] = uint4(C, Registry.xyz);
+			LayoutChangedRowsRW[Index] = C;
+		}
+	}
+	[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) LayoutBaseRW[C * LAYOUT_BASE_STRIDE + R] = Rows[R];
+	LayoutRegistryRW[C] = Registry;
+}
+
+void LayoutWriteNoBase(uint C)
+{
+	uint4 Rows[LAYOUT_BASE_STRIDE];
+	[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) Rows[R] = uint4(0u, 0u, 0u, 0u);
+	LayoutPutBase(C, Rows, uint4(0u, 0u, 0u, 0u));
+}
+
+// Whether Rival stands in Plot's way: with bFill nearer than a Gap (a centimetre spared), else overlapping.
+bool LayoutInTheWay(float2 Rival[8], uint NR, float2 Plot[8], uint NP, bool bFill)
+{
+	return bFill ? !LayoutApart(Rival, NR, Plot, NP, max(LayoutSizes0.x - 1.0, 0.0)) : LayoutOverlap(Rival, NR, Plot, NP);
+}
+
+[numthreads(64, 1, 1)]
+void LayoutResolveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint C = LayoutThreadOf(GroupId, GroupIndex);
+	if (C >= LayoutNumAddresses) return;
+	if ((LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 8u].x & 1u) == 0u)
+	{
+		LayoutWriteNoBase(C);
+		return;
+	}
+	const bool bFill = LayoutFlags.x != 0u;
+	float2 Mine[8];
+	const uint NM = LayoutReadCorners(C, Mine);
+	float2 Min, Max;
+	LayoutBoxOf(Mine, NM, Min, Max);
+	const uint4 Keys = LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 7u];
+	const uint Facing = LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 8u].z;
+
+	// The candidates drawn before it (the facing painted, then priority, then id) that are in its way, each once (listed in the first of its
+	// box's cells both take).
+	uint Before[LAYOUT_MAX_BEFORE];
+	uint NumBefore = 0u;
+	bool bOverflow = false;
+	int2 First, Last;
+	LayoutCellsOf(Min, Max, LAYOUT_MAX_QUERY_CELLS, First, Last);
+	// Its box past the cells a query looks at: a rival past them unseen, no plot (counted).
+	if (any(LayoutCellOf(Max) > Last))
+	{
+		InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CELLS], 1u);
+		LayoutWriteNoBase(C);
+		return;
+	}
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = LayoutBucket(int2(X, Y));
+			const uint Begin = LayoutCandidateOffsets[Bucket];
+			const uint End = min(min(LayoutCandidateOffsets[Bucket + 1u], Begin + LAYOUT_MAX_BUCKET), LayoutCandidateCapacity);
+			for (uint I = Begin; I < End; I++)
+			{
+				const uint Other = LayoutCandidateItems[I];
+				if (Other == C) continue;
+				const uint4 OtherKeys = LayoutCandidates[Other * LAYOUT_CANDIDATE_STRIDE + 7u];
+				const uint OtherFacing = LayoutCandidates[Other * LAYOUT_CANDIDATE_STRIDE + 8u].z;
+				const bool bFirst = OtherFacing != Facing ? OtherFacing > Facing
+					: any(OtherKeys.zw != Keys.zw) ? LayoutLess64(Keys.zw, OtherKeys.zw) : LayoutLess64(Keys.xy, OtherKeys.xy);
+				if (!bFirst) continue;
+				float2 Rival[8];
+				const uint NR = LayoutReadCorners(Other, Rival);
+				float2 RivalMin, RivalMax;
+				LayoutBoxOf(Rival, NR, RivalMin, RivalMax);
+				RivalMin -= LayoutRivalGrow;
+				RivalMax += LayoutRivalGrow;
+				int2 OtherFirst, OtherLast;
+				LayoutCellsOf(RivalMin, RivalMax, LAYOUT_MAX_ITEM_CELLS, OtherFirst, OtherLast);
+				if (X < OtherFirst.x || Y < OtherFirst.y || X > OtherLast.x || Y > OtherLast.y) continue;
+				const int2 Home = max(OtherFirst, First);
+				if (Home.x != X || Home.y != Y) continue;
+				if (!LayoutBoxesMeet(RivalMin, RivalMax, Min, Max) || !LayoutInTheWay(Rival, NR, Mine, NM, bFill)) continue;
+				if (NumBefore < LAYOUT_MAX_BEFORE) Before[NumBefore++] = Other;
+				else bOverflow = true;
+			}
+		}
+	}
+	if (bOverflow)
+	{
+		InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_BEFORE], 1u);
+		LayoutWriteNoBase(C);
+		return;
+	}
+
+	const uint Row = C * LAYOUT_CANDIDATE_STRIDE;
+	const float4 Frame = asfloat(LayoutCandidates[Row]);
+	const float4 Stretch = asfloat(LayoutCandidates[Row + 1u]);
+	float4 Lot = asfloat(LayoutCandidates[Row + 4u]);
+	const float4 Heights = asfloat(LayoutCandidates[Row + 5u]);
+	float4 Drops = asfloat(LayoutCandidates[Row + 6u]);
+	float2 Corners[8] = Mine;
+	uint NumCorners = NM;
+	if (NumBefore > 0u)
+	{
+		// None stands as drawn: with bFill it comes forward a Gap short of all of them (Shrink), else it goes.
+		if (!bFill)
+		{
+			LayoutWriteNoBase(C);
+			return;
+		}
+		const float S0 = Stretch.x;
+		const float S1 = Stretch.y;
+		const float B = Stretch.w;
+		float High = Stretch.z;
+		float Low = High - (High + min(B * S0, B * S1)) + LayoutSizes0.y;
+		bool bGiven = High >= Low;
+		float Given = High;
+		for (uint Phase = 0u; Phase < 26u && bGiven; Phase++)
+		{
+			const float Test = Phase == 0u ? High : Phase == 1u ? Low : (Low + High) * 0.5;
+			float2 Tried[8];
+			const uint NT = LayoutShape(Frame.xy, Frame.zw, S0, S1, Test, B, Tried);
+			bool bHits = false;
+			for (uint K = 0u; K < NumBefore && !bHits; K++)
+			{
+				float2 Rival[8];
+				const uint NR = LayoutReadCorners(Before[K], Rival);
+				bHits = LayoutInTheWay(Rival, NR, Tried, NT, true);
+			}
+			if (Phase == 0u)
+			{
+				if (!bHits) break;
+				continue;
+			}
+			if (Phase == 1u)
+			{
+				bGiven = !bHits;
+				continue;
+			}
+			if (bHits) High = Test;
+			else Low = Test;
+			Given = Low;
+		}
+		if (!bGiven)
+		{
+			LayoutWriteNoBase(C);
+			return;
+		}
+		const float DepthBefore = Lot.w;
+		NumCorners = LayoutShape(Frame.xy, Frame.zw, S0, S1, Given, B, Corners);
+		const float2 Back = float2(-Frame.w, Frame.z);
+		Lot.w = Given + min(B * S0, B * S1);
+		Lot.xy = Frame.xy + Frame.zw * ((S0 + S1) * 0.5) + Back * (Lot.w * 0.5);
+		// Its middle came forward: the plane under it is the same one.
+		Drops.y += Drops.w * (DepthBefore - Lot.w) * 0.5;
+	}
+	const uint2 Id = Keys.xy;
+	if (LayoutFlags.y != 0u)
+	{
+		const uint2 Draw = LayoutShr64(LayoutMix64(Id ^ uint2(LayoutSeedRaw, 0u) ^ uint2(7u, 0u)), 11u);
+		if (LayoutLess64(Draw, LayoutVacancy))
+		{
+			LayoutWriteNoBase(C);
+			return;
+		}
+	}
+	uint4 Rows[LAYOUT_BASE_STRIDE];
+	LayoutBaseRows(Corners, NumCorners, Lot.xy, float2(Frame.w, -Frame.z), Lot.z, Lot.w, Heights, Drops, Id, LayoutSizes0.z, Rows);
+	LayoutPutBase(C, Rows, uint4(1u, asuint(LayoutTileOf(Lot.xy)), 0u));
+	InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_PLOTS], 1u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 6-8: the rows with a plot by base tile (what a tile's fingerprint reads, CSCityLots.usf's LotsTilePrintCS).
+// ---------------------------------------------------------------------------------------------------------------------
+#if LAYOUT_PASS == 6 || LAYOUT_PASS == 8
+
+StructuredBuffer<uint4> LayoutRegistry;
+uint LayoutNumRows;
+int4 LayoutIndexRect;                          // the first base tile, how many each way
+
+// A base tile's place in the rectangle (past its edge: the edge's).
+uint LayoutIndexCell(int2 Tile)
+{
+	const int2 T = clamp(Tile - LayoutIndexRect.xy, int2(0, 0), LayoutIndexRect.zw - int2(1, 1));
+	return uint(T.y * LayoutIndexRect.z + T.x);
+}
+
+#endif
+
+#if LAYOUT_PASS == 6
+
+RWStructuredBuffer<uint> LayoutTileCounts;
+
+[numthreads(64, 1, 1)]
+void LayoutOrderCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Row = LayoutThreadOf(GroupId, GroupIndex);
+	if (Row >= LayoutNumRows) return;
+	const uint4 Entry = LayoutRegistry[Row];
+	if (Entry.x == 0u) return;
+	InterlockedAdd(LayoutTileCounts[LayoutIndexCell(asint(Entry.yz))], 1u);
+}
+
+#endif
+
+#if LAYOUT_PASS == 7
+
+StructuredBuffer<uint> LayoutTileCountsIn;
+RWStructuredBuffer<uint2> LayoutTileIndexRW;   // a base tile: where its rows start in the order, how many
+uint LayoutNumCells;
+
+groupshared uint GsSums[1024];
+
+// One group: each thread sums its share of the tiles, the group scans the sums, each thread writes its tiles' starts.
+[numthreads(1024, 1, 1)]
+void LayoutOrderScanCS(uint Thread : SV_GroupIndex)
+{
+	// The rectangle's tiles, at most LAYOUT_MAX_TILE_CELLS (AddLotsOrderPasses keeps it to them).
+	const uint NumCells = min(LayoutNumCells, LAYOUT_MAX_TILE_CELLS);
+	const uint Per = (NumCells + 1023u) / 1024u;
+	uint Sum = 0u;
+	for (uint I = 0u; I < Per; I++)
+	{
+		const uint Cell = Thread * Per + I;
+		if (Cell < NumCells) Sum += LayoutTileCountsIn[Cell];
+	}
+	GsSums[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < 1024u; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? GsSums[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsSums[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint Run = GsSums[Thread] - Sum;
+	for (uint J = 0u; J < Per; J++)
+	{
+		const uint Cell = Thread * Per + J;
+		if (Cell >= NumCells) break;
+		const uint Count = LayoutTileCountsIn[Cell];
+		LayoutTileIndexRW[Cell] = uint2(Run, Count);
+		Run += Count;
+	}
+}
+
+#endif
+
+#if LAYOUT_PASS == 8
+
+StructuredBuffer<uint2> LayoutTileIndex;
+RWStructuredBuffer<uint> LayoutTileCursor;
+RWStructuredBuffer<uint> LayoutOrderRW;        // the rows with a plot, each tile's together (in no order within it: what reads them sums)
+
+[numthreads(64, 1, 1)]
+void LayoutOrderFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Row = LayoutThreadOf(GroupId, GroupIndex);
+	if (Row >= LayoutNumRows) return;
+	const uint4 Entry = LayoutRegistry[Row];
+	if (Entry.x == 0u) return;
+	const uint Cell = LayoutIndexCell(asint(Entry.yz));
+	uint Index;
+	InterlockedAdd(LayoutTileCursor[Cell], 1u, Index);
+	LayoutOrderRW[LayoutTileIndex[Cell].x + Index] = Row;
+}
+
+#endif

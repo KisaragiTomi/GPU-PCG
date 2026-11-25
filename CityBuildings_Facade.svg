@@ -94,7 +94,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <rect class="n-data" x="40.0" y="126" width="273.3333333333333" height="70" rx="8"/>
 <text class="nt" x="54.0" y="152">路网的批量楼 tile</text>
 <text class="cd" x="54.0" y="172">WriteBuildingTile</text>
-<text class="nd" x="54.0" y="189">地块的楼 + 悬空体量</text>
+<text class="nd" x="54.0" y="189">楼块的楼 + 悬空体量</text>
 <rect class="n-data" x="333.3333333333333" y="126" width="273.3333333333333" height="70" rx="8"/>
 <text class="nt" x="347.3333333333333" y="152">沿街楼带</text>
 <text class="cd" x="347.3333333333333" y="172">ACSCityStreetActor</text>
