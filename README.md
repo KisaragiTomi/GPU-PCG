@@ -1,10 +1,10 @@
 # GPU-PCG
 
-GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural meshes, terrain, vine growth, shallow water simulation, Nanite HLOD, and Tiny Glade-inspired building tools.
+GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural meshes, terrain, vine growth, shallow water simulation, cloth, Nanite HLOD, Tiny Glade-inspired building tools, a GPU port of the Cities: Skylines II road system with a city builder on top, and ML-driven rock scattering on landscapes.
 
 > **Requirements:** Unreal Engine 5.7 built from source · Win64. Research / production prototype.
 
-面向 **Unreal Engine 5.7** 的程序化内容生成（PCG）工具集。插件以 **GPU Compute Shader** 与 **Geometry Script** 为核心，提供 GPU 常驻网格对象层（CSMesh）、GPU 浅水模拟、藤蔓/空间竞争生长（Space Colonization）、Tiny Glade 式交互房屋与地面、体素网格生成、Landscape 与 Foliage 编辑等一系列关卡制作与地形装饰工具。
+面向 **Unreal Engine 5.7** 的程序化内容生成（PCG）工具集。插件以 **GPU Compute Shader** 与 **Geometry Script** 为核心，提供 GPU 常驻网格对象层（CSMesh）、GPU 浅水模拟、藤蔓/空间竞争生长（Space Colonization）、Tiny Glade 式交互房屋与地面、Cities: Skylines II 道路系统的 GPU 移植与其上的城市编辑（批量楼、立面套件、台地地面）、MLScatter 学习式地形散石、GPU 布料、体素网格生成、Landscape 与 Foliage 编辑等一系列关卡制作与地形装饰工具。
 
 > **状态**：研究 / 生产原型阶段。当前经过验证、可直接打开运行的测试内容见下方 [可运行的测试场景](#可运行的测试场景)；其余 `Content/` 目录为开发过程资产，未必可靠。
 
@@ -18,7 +18,7 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 | --- | --- |
 | ![Procedural spline wall with vine growth in Unreal Engine](Docs/Result/TinyGladeSplineWall_Curve.jpg) | ![GPU shallow water simulation in Unreal Engine](Docs/Result/ShallowWater0.png) |
 
-更多演示包括交互房屋与地面、藤蔓生长和 Nanite HLOD，见 [可运行的测试场景](#可运行的测试场景)。
+更多演示包括交互房屋与地面、藤蔓生长、Nanite HLOD、道路与城市以及 MLScatter 散石，见 [可运行的测试场景](#可运行的测试场景)。
 
 ---
 
@@ -46,10 +46,11 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 | 项目 | 要求 |
 |------|------|
 | 引擎 | **Unreal Engine 5.7，源码编译版**（`Need ue5.7 build from source`） |
-| 平台 | **Win64**（`ComputeShaderGenerator` / `PCGEditorProcess` / `EditorShortcuts` 仅在 Win64 加载） |
-| 依赖引擎插件 | GeometryProcessing、GeometryScripting、ModelingToolsEditorMode、EditorScriptingUtilities、Landmass、ProxyLODPlugin（`.uplugin` 已声明） |
+| 平台 | **Win64**（`ComputeShaderGenerator` / `CSRoadNet` / `PlaneDeformInference` / `PCGEditorProcess` / `EditorShortcuts` 仅在 Win64 加载）；MLScatter 的推理还要 **D3D12** RHI（DirectML 直接使用 D3D12 资源） |
+| 依赖引擎插件 | GeometryProcessing、GeometryScripting、ModelingToolsEditorMode、EditorScriptingUtilities、Landmass、ProxyLODPlugin、NNERuntimeORT（`.uplugin` 已声明；NNERuntimeORT 给 MLScatter 提供 ONNX Runtime） |
 | 引擎插件模块 | `ProxyLODMeshReduction`：`GeometryScriptExtraEditor` 直接链接，用于 VDB 转网格与体素 CSG。它属于引擎的 `ProxyLODPlugin`，该插件引擎默认不启用，由 `.uplugin` 显式启用（只对 Editor 目标） |
-| 第三方库 | OpenVDB、IntelTBB、Blosc、zlib（引擎 ThirdParty）；UVAtlas、DirectXMesh（`ProxyLODPlugin` 自带，插件代码不直接调用）；DX12 / `D3D12RHI`（Win64，显存预算查 DXGI 实时预算）。均随引擎提供，无需额外安装 |
+| 第三方库 | OpenVDB、IntelTBB、Blosc、zlib（引擎 ThirdParty）；UVAtlas、DirectXMesh（`ProxyLODPlugin` 自带，插件代码不直接调用）；DX12 / `D3D12RHI`（Win64，显存预算查 DXGI 实时预算）；DirectML（`PlaneDeformInference` 链接）。均随引擎提供，无需额外安装 |
+| 外部数据 | `CSRoadNet` 建路要读 `Data/CS2Road/`（CS2 预制件 `Prefabs/`、Palmsland 快照与高度图、测试金标 `Golden/`，约 400 MB），Palmsland 关卡另需 `Content/CS2Roads/`（约 640 MB）。两者都从游戏提取，**不在仓库里**；缺预制件时路网报 `prefabs.json, raw-prefabs.json or pieces.bin missing`，不建路。预制件目录也可用路网的 `AssetDirectory` 或环境变量 `CS2ROADLAB`（指向 RoadLab 检出，读其 `Assets/CS2`）另指 |
 
 之所以需要**源码编译的引擎**：多个模块直接链接引擎渲染层（`Renderer`/`RenderCore`/`RHI`）与 OpenVDB 等 ThirdParty，并使用自定义全局 Shader，Launcher 版引擎无法编译。
 
@@ -57,13 +58,15 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 
 ## 模块总览
 
-`.uplugin` 注册了 4 个模块。依赖方向：`GeometryScriptExtraEditor` 依赖 `ComputeShaderGenerator`，`PCGEditorProcess` 依赖前两者，`EditorShortcuts` 独立。
+`.uplugin` 注册了 6 个模块。依赖方向：`GeometryScriptExtraEditor` 与 `CSRoadNet` 依赖 `ComputeShaderGenerator`，`PCGEditorProcess` 依赖前三者；`PlaneDeformInference` 只实现 `PCGEditorProcess` 声明的 `IPlaneDeformInference` 接口，`LoadingPhase` 为 `None`，MLScatter 加载模型时才把它载入；`EditorShortcuts` 独立。
 
 | 模块 | 类型 · 加载阶段 | 平台 | 职责 |
 |------|----------------|------|------|
 | **ComputeShaderGenerator** | Runtime · PostConfigInit | Win64 | GPU Compute Shader 核心：CSMesh 常驻网格对象层、GPU 布料（`UCSClothSimComponent` / `ACSClothActor`）、浅水模拟（`ACSShallowWaterCapture`）、藤蔓生成（`AVineContainer`）、体素 / 三角网格生成（`AComputeShaderMeshGenerator`）、MeshBoolean、CliffGenerate、MeshFill、场景捕获、GPU 骨架树、PointBrush、Tiny Glade 房屋与地面等。 |
+| **CSRoadNet** | Runtime · PostConfigInit | Win64 | 道路与城市：Cities: Skylines II 道路系统的 GPU 移植（样条路、路口、车道与标线贴花、按 tile 局部更新与 Nanite 烘焙、桥墩、交通预览、常驻显存的路图），以及建在路网上的城市编辑（属性场、批量楼与立面套件、手放楼、沿街楼带、悬空体量、立面附属件、台地地面、地面附属物、楼块抓手）。自带全局 shader，所以同样用 `PostConfigInit`。 |
 | **GeometryScriptExtraEditor** | Editor · Default | 不限（依赖 Win64-only 的 `ComputeShaderGenerator`，实际同样只能 Win64） | 扩展 Geometry Script 的蓝图函数库：OpenVDB 体素化、网格属性工具、PolyPath、Landscape 采样、Foliage 互转等。纯函数库，不含 actor / 组件。 |
-| **PCGEditorProcess** | Editor · PostConfigInit | Win64 | 编辑器工具流程：四种笔刷 EdMode（实例 / 点 / 地面顶点色 / 窗）、浅水烘焙、Landscape Edit Layer 与道路、选中 Actor 的视口叠加面板、资产处理、GPU 骨架树的骨骼网格生成、拉尺寸失选监听、Nanite 截面 HLOD 构建器（`UCSNaniteCutHLODBuilder`）。 |
+| **PCGEditorProcess** | Editor · PostConfigInit | Win64 | 编辑器工具流程：五种笔刷 EdMode（实例 / 点 / 地面顶点色 / 窗 / 城市属性场）、MLScatter 学习式散石（`AMLScatter`）、浅水烘焙、Landscape Edit Layer 与道路、选中 Actor 的视口叠加面板、资产处理、GPU 骨架树的骨骼网格生成、拉尺寸失选监听、Nanite 截面 HLOD 构建器（`UCSNaniteCutHLODBuilder`）、楼块抓手蓝图的生成（`CSCityLotEditSetup`）。 |
+| **PlaneDeformInference** | Editor · None（按需加载） | Win64 | MLScatter 的推理后端：经 NNERuntimeORT 的 ONNX Runtime 在 DirectML 上跑策略网络，用自己的 compute 队列；输入输出是直接绑定的 GPU buffer（D3D12 资源），不经 CPU 拷贝。 |
 | **EditorShortcuts** | Editor · Default | Win64 | 编辑器全局快捷键：按键组合 → 调用任意 UFunction（函数库里的静态函数，或逐个选中 actor 上的函数），附 Actor Tag 增删 / 切换函数库。 |
 
 > 调试宏 `PCGPLUGINS_DEBUG` 只在 `ComputeShaderGenerator.Build.cs` 里定义（`PublicDefinitions`，依赖它的模块一并继承），非 Shipping 为 1。**编译期**可用环境变量 `PCGPLUGINS_DEBUG=0` 关掉：它由 UBT 读取，不是运行时开关；Shipping 下 `PCGPLUGINS_DEBUG_ENABLED` 恒为 0，设成 1 也没用。头文件 `PCGPluginDebug.h` 在 `Source/ComputeShaderGenerator/` 的 `Public/` 与 `Private/` 各有一份，内容逐字相同。
@@ -341,9 +344,10 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 | EdMode | 作用对象 | 行为 |
 |---|---|---|
 | `FCSInstanceBrushEdMode` | `AMeshGeneratorBrushCache` | 往 actor 自己的实例化网格组件上画实例 |
-| `FCSPointBrushEdMode` | `ACSPointBrushActor` | 采样 GPU 深度缓冲，把点直接追加进 actor 的 GPU 点 buffer（见下节） |
+| `FCSPointBrushEdMode` | `ACSPointBrushActor` | 采样 GPU 深度缓冲，把点直接追加进 actor 的 GPU 点 buffer（见下方 PointBrush 一节） |
 | `FCSGroundPaintEdMode` | `ACSGroundActor` | 画地面顶点色（道路权重）；拾取走地面自己的解析射线，不靠碰撞 |
 | `FCSWindowBrushEdMode` | `ACSHouseActor` | 在墙上点一下放一扇窗（`UCSHouseLibrary::PlaceMarkerAlongRay`），随即退出 |
+| `FCSCityFieldPaintEdMode` | `ACSCityFieldActor` | 画城市属性场的各层（这里立着什么、楼的风格、台地高度、地面附属物）；一笔台地的顶面高度取落笔处的地面。不靠碰撞，落在地图所在的平面上 |
 
 - **视口叠加面板** `FViewEditCategoryViewportOverlay`：把任意选中 actor 细节面板里的 `ViewEdit` 分类搬进视口（基类 `FSelectedActorViewportOverlayBase`，前身是藤蔓专用的 `FVineContainerViewportOverlay`）。
 - **浅水烘焙** `UCSShallowWaterProcess`：`SaveSWData` 在模块启动时绑到 `ACSShallowWaterCapture::OnBakeResultMeshDelegate`；另有 `StartSWSolver` / `StopSWSolver`、`DebugDumpSWPassResults`。
@@ -385,6 +389,57 @@ UCSClothSimComponent::TickComponent          # 游戏线程：dt、钉组变换�
 - **角色碎成布条**：`ACSClothSplitActor` 让骨骼网格角色播动画，按到起点的测地距离把身体切成一圈圈条带（`CSClothBandSplit`），每个布点用一条按曲线收放的绳挂在动画身体上，放开后带着动画速度甩出去、被旋流场带着转，再被收回来 —— Houdini 场景 AnimationFallSplit 的移植，逐节点对照与差异见 [`CSClothBandSplit.h`](Source/ComputeShaderGenerator/Public/CSClothBandSplit.h) 文件头。重网格（1 cm）+ 切分在编辑器里点 `BakeSplit` 烘成 StaticMesh，带 primuv 绑定（每个顶点挂在 LOD 0 的哪个三角、重心坐标多少），运行时只读它、不再现场切。
 - 📖 设计、实测数据与未做的阶段：[`CSClothSim.h`](Source/ComputeShaderGenerator/Public/CSClothSim.h) 文件头
 - 🧪 自动化测试 `CSClothSimTests`（`PCGPlugins.ComputeShaderGenerator.ClothSim` 12 条、`ClothSplit` 13 条，要真 RHI；`VisualCapture` 把真渲染的两张图存到 `Saved/ClothSimShots/`）
+
+### 9. 道路网络与城市 · CSRoadNet
+
+`CSRoadNet` 把 Cities: Skylines II 的道路系统（CS2 Road Lab）移植进 UE：路网的组合在 CPU 上算，几何、路口接缝、节点细分与网格形变都在 GPU 上，直接写进 `UCSMesh`；车道标线与人行横道是沿曲线排开的实例化网格贴花。城市编辑建在路网上：沿路排楼块、用立面套件在 GPU 上拼楼、按用户画的台地高度出地面；拖路、拖楼、画属性场都只重做受影响的 tile。
+
+> ⚠️ 建路要读 `Data/CS2Road` 下的 CS2 预制件，它不在仓库里（见 [环境要求](#环境要求)）。批量楼和城市地面都由路网生成，缺这份数据时一样出不来。
+
+| 类 | 角色 | 头文件 |
+|---|---|---|
+| `ACSRoadNetworkActor` | 路网：从挂在它下面的样条路（或一份 CS2 快照 `NetworkFile`）建路，按世界对齐的 tile 局部更新，路面 tile 可烘 Nanite；批量楼、悬空体量、桥墩、交通预览也由它生成 | [`CSRoadNetworkActor.h`](Source/CSRoadNet/Public/CSRoadNetworkActor.h) |
+| `ACSRoadSplineActor` | 一条样条路：样条组件记路的预制件，每个点记它的节点和到下一点那一段（`UCSRoadSplineMetadata`）；没设的值由路网量出或挑选 | [`CSRoadSplineActor.h`](Source/CSRoadNet/Public/CSRoadSplineActor.h) |
+| `ACSRoadNetworkContent` | 路网生成物的容器（路面网格或 tile 及其 Nanite 烘焙、标线、批量楼、桥墩）。与路网 actor 分开放：Palmsland 那么大的路网有上千个组件，挂在路网上时一选中路网，编辑器就要为它们全部建细节树、画选中描边 | [`CSRoadNetworkContent.h`](Source/CSRoadNet/Public/CSRoadNetworkContent.h) |
+| `UCSRoadNetTools` | 一次性转换（给脚本与编辑器工具蓝图）：快照的路转成样条路、快照地形转成 Landscape | [`CSRoadNetTools.h`](Source/CSRoadNet/Public/CSRoadNetTools.h) |
+| `ACSCityFieldActor` | 城市属性场：全世界每 4 m 一格，记这里立着什么、楼的风格和台地高度；按 64 m 的页稀疏存，画过才有页。另有三层地面附属物画笔层与手动楼 data 的表 | [`CSCityFieldActor.h`](Source/CSRoadNet/Public/CSCityFieldActor.h) |
+| `UCSCityFacadeKit` | 立面套件（照夜之城的模块化建筑做）：楼盒按开间切格，体量（矩形、L、U、T、环，可退台或裙楼加塔）每层留一部分格子；墙、窗、门、转角、女儿墙、屋面件在 GPU 上写成 GPU 实例数据 | [`CSCityFacadeKit.h`](Source/CSRoadNet/Public/CSCityFacadeKit.h) |
+| `ACSCityBuildingActor` | 手放的楼：占地外扩 `Setback` 就是它占的楼块，之后排的小巷与路网的批量楼都避开它；带车库的，路网用一条车道把车库接到最近的大路 | [`CSCityBuildingActor.h`](Source/CSRoadNet/Public/CSCityBuildingActor.h) |
+| `ACSCityStreetActor` | 沿街楼带：沿一条样条在一侧或两侧摆楼，单独摆，或挂在路网下接管一段路；可套用夜之城几种街区肌理的预设 | [`CSCityStreetActor.h`](Source/CSRoadNet/Public/CSCityStreetActor.h) |
+| `ACSCityAlleyRegion` | 预排小巷：把区域切成直巷街块，避开手放楼占的楼块，生成为普通的 Alley 级样条路 | [`CSCityAlleyRegion.h`](Source/CSRoadNet/Public/CSCityAlleyRegion.h) |
+| `ACSCityPathActor` | 小路（步道）：不切地面，地面沿它铺路面，跨台地边处往低的一侧放台阶 | [`CSCityPathActor.h`](Source/CSRoadNet/Public/CSCityPathActor.h) |
+| `UCSCityGroundKit` / `UCSCityGroundPropSet` | 城市地面：顶面取台地高度、被路面切开，高差处是竖直面，每块地面 data 一个 mesh；空地上按属性场的附属物层和每个 mesh 的 `UCSCityGroundPropProfile` 放地面附属物 | [`CSCityGroundKit.h`](Source/CSRoadNet/Public/CSCityGroundKit.h)、[`CSCityGroundProps.h`](Source/CSRoadNet/Public/CSCityGroundProps.h) |
+| `UCSCityPlacementProfile` / `UCSCityAttachmentProfile` | 立面附属件（空调、招牌等）：模块网格上的可放置区域，与附属件自带的接口锚点 | [`CSCityPlacementProfile.h`](Source/CSRoadNet/Public/CSCityPlacementProfile.h)、[`CSCityAttachmentProfile.h`](Source/CSRoadNet/Public/CSCityAttachmentProfile.h) |
+| `ACSCityLotEditActor` / `ACSCityLotHandleActor` | 楼块抓手：镜头附近的楼块在 GPU 上找出来、立抓手，用编辑器自带的 gizmo 拖。拖动批量楼块即把它转成手动楼 data，原处照底稿长回来；选中抓手时，视口左上角的浮窗能改 8 个外观参数 | [`CSCityLotEditActor.h`](Source/CSRoadNet/Public/CSCityLotEditActor.h)、[`CSCityLotHandleActor.h`](Source/CSRoadNet/Public/CSCityLotHandleActor.h) |
+
+- **局部更新**：城市的各套 tile 都从世界原点起、宽 32 m × 2^k，路面、楼与地面的 tile 因此对得上。一条路的组合与 GPU 几何只取决于两环以内的路：一次编辑只在子图里重建受影响的路，GPU 逐 tile 比指纹、变了才重画，结果与整网重建一致（[`CSRoadTiles.h`](Source/CSRoadNet/Private/CSRoadTiles.h)）。楼按楼 dirty tile（256 m）重排、按楼 data 写入，地面按地面 data（32 m）重出。
+- **路图**：路网画出的路常驻显存（轮廓曲线、路口、网格），任何 pass 都能查某处是不是路、离路缘多远、最近的路口；城市地面与台地的路切都读它（[`CSRoadMapGpu.h`](Source/CSRoadNet/Private/CSRoadMapGpu.h)、`Shaders/Private/CSRoad/CSRoadMap.ush`）。
+- **楼块在 GPU 上排**：批量楼的楼块底稿在 GPU 上排，编辑时只推导附近的楼块；属性场里另有密度、大小、层数、朝向四张楼图（`CSCityLotsGpu.h`、`CSCityFieldBuildingMaps.h`）。
+- **悬空体量**：街道上空、从楼线伸向路中的盒子，自成个体，不靠楼托着；路网与沿街楼带都能放（[`CSCityAirBlockSettings.h`](Source/CSRoadNet/Public/CSCityAirBlockSettings.h)）。
+- **操作**：把 `ACSRoadSplineActor` 挂在 `ACSRoadNetworkActor` 下面画路，拖样条点即局部重建，细节面板的 `Rebuild` 整网重建。画属性场：选中 `ACSCityFieldActor`，选好通道和要画的值，点 `StartPaint` 在视口里拖（松开鼠标楼跟着变，`Esc` 退出），或摆好盒子点 `PaintBox`。楼块抓手：关卡里放一个 `Content/CSRoadNet/Editor/BP_CityLotEdit`，选中后在视口左上角的 ViewEdit 浮窗点 `Toggle Handles`（一个关卡只认第一个）。
+- 📖 已实现部分的规则、坑与实测数字写在各主头文件开头（[`CSRoadNet.h`](Source/CSRoadNet/Public/CSRoadNet.h) 是移植约定、精度与和原版的差异），「看哪个头文件」对照表在 [`Docs/index.md`](Docs/index.md)。没做完的计划：插件根的 [`CityEditGpu_Plan.md`](CityEditGpu_Plan.md)、[`CityTiles_Plan.md`](CityTiles_Plan.md)、[`CityLotEdit_Plan.md`](CityLotEdit_Plan.md)，以及 [`Docs/NightCity_Buildings_Plan.md`](Docs/NightCity_Buildings_Plan.md)、[`Docs/CityZoneTriangles_Plan.md`](Docs/CityZoneTriangles_Plan.md)。
+- 🎬 演示关卡见 [道路与城市](#-道路与城市)；🧪 测试过滤串 `PCGPlugins.CSRoadNet`，见 [自动化测试](#自动化测试)。
+
+### 10. MLScatter · 学习式地形散石
+
+`AMLScatter`（`PCGEditorProcess`，派生自 Landscape Edit Layer 基类 `ACSLandscapeEditLayerBase`）在 Landscape 上按 256 m 的 tile 摆石头：训练好的策略网络在规则引导下一块块放石，edit layer 再按石头改地形高度，让地形贴合石头。模型来自插件外的 Python 项目 AutoregressiveSceneGen（由其 `tools/export_ue_model.py` 导出）；编辑器里的推理全是原生代码，不需要 Python：
+
+```text
+AMLScatter::Tick                     # 编辑器线程：排 tile（默认先做离视口相机最近的）、分批读 Landscape 高度、发布石头
+  ├─ 后台任务：一个 tile 一次 rollout（PDRollout.h）
+  │    ├─ RDG：拼输入 → 策略 U-Net（两段 ONNX，经 PlaneDeformInference 在 DirectML 上跑）
+  │    │        → 采样、位姿头、critic、规则门（Shaders/Private/PlaneDeformModel/）
+  │    └─ CPU：在两张图之间做每个候选的取舍（预算、行走顺序、克隆、修补备选）
+  └─ RenderLayer：Landscape edit layer 按石头改地形高度
+```
+
+- **用法**：`Configuration` 填一份 `UMLScatterSettings`（示例 `Content/MLScatter/PlaneDeform/DA_PlaneDeformSettings`：石头网格与地形、清理、调度参数），`FitGenerationBoundsToLandscape` 把生成范围贴到 Landscape 上，再点 `Generate`（只补范围里还没结果的 tile，`Cancel` 后可续）或 `Regenerate`（范围内全部重建）。`Generate Teacher Layout` 用几何「老师」算法手动重建一次，之后的自动编辑仍走模型；`Clean Overlaps` 清掉互相重叠的石头。
+- **跟着雕刻走**：在已生成的 tile 下雕刻 Landscape，`bAutoRegenerate`（默认开）会重建那个 tile。一次只跑一个 tile，已完成的邻居当作固定上下文。
+- **结果**：石头是 `AMLScatterRock`（StaticMeshActor），位姿另存在 `Placements` 里，与 GPU buffer 无关。模型认 10 种几何：石头库的 5 个网格及其半尺寸版本。
+- **资源**：`Resources/PlaneDeform/Model/` 下是 `policy_encoder.onnx` / `policy_decoder.onnx`（策略 U-Net 在跳连处拆成两段）、`PlaneDeformModel.bin`（头部权重、常量与资产表）和 `PlaneDeformModel.json`（清单）；`Resources/PlaneDeform/Library.*` 是石头库数据。
+- **显存**：调度按全局预留记账，上限 200 MB（[`CSPlaneDeformInternal.h`](Source/PCGEditorProcess/Private/CSPlaneDeformInternal.h)）。
+- 🎬 演示关卡见 [MLScatter 演示](#-mlscatter--学习式散石)。
+- 🧪 `PCGPlugins.MLScatter`：`CSPlaneDeformTests` 测调度（tile 迁移、增量、视口优先、显存准入、World Partition 等）；`CSPlaneDeformModelTests` 的 `MLScatter.Model.*` 逐级测原生模型（网络、地形、拼输入、采样、规则门、位姿头、critic、rollout），金标在 `Tests/MLScatter/`。
 
 ### 🖌️ PointBrush · 绘制点 → GPU 可直读 buffer
 
@@ -540,6 +595,28 @@ BVH 那一行标「下界」：基准里用的是节点 32 字节、叶子 4 三
 - **收谁不收谁**：`ExcludeTag`（带标签的不进，默认 `NaniteCutHLOD_Exclude`）与 `PickTag`（正向挑选：填了就只收带它的，留空 = 盒里全收，建议名 `NaniteCutHLOD_Pick`）。两个都填是先挑后排。标签比较忽略空格 / 下划线 / 连字符与大小写，手输写法不一致也认。收集盒最大角上有个图标标出盒子范围，改盒子尺寸或挪动 actor 时跟着走。
 - **结果**（2026-09-22）：全精度 378,362 三角 → 截面 49,516 → 剔除后 40,919；封闭后屋与隧道深处的物体全删成 0，洞口与透过门窗看得见的物体留着；100 m 外与源物体看不出差别。烘焙 2.6 s（47 个源，图集覆盖 84%），烘完不多占显存。出图脚本 `Scripts/NaniteCutHLODShots.py` + `NaniteCutHLODCompose.py`，数字与图的说明见 [`CSNaniteCut.h`](Source/ComputeShaderGenerator/Public/CSNaniteCut.h) 文件头。
 
+### 🚦 道路与城市
+
+> **📍 演示关卡**：[`Content/CSRoadNet/`](Content/CSRoadNet) 下，各由 `Scripts/CS2Road/`、`Scripts/NightCity/` 里的 `Make*.py` 生成（关卡已存在时脚本拒绝覆盖，删掉再跑）。有路网的关卡都要 `Data/CS2Road` 才建得出路，见 [环境要求](#环境要求)。
+
+| 关卡 | 演示内容 | 生成脚本 |
+|---|---|---|
+| `L_RoadTierMini` | 小路让大路的最小场景：2×2 个 80 m 街块、13 条样条路。把 `A Drag me` 拖进街块再拖回，`C Crossing` 切开三条小巷、各成路口，`H House with garage` 的车库由车道接到大路 | `MakeRoadTierMini.py`（验收 `RoadTierMiniCheck.py`） |
+| `L_SplineRoadDemo` | 平地上用样条画的路：主街十字、T 形接入、跨主街 12 m 的高架与两端匝道、环路 | `MakeSplineRoadDemo.py` |
+| `L_CityDemo` | 城市局部更新：两栋手放楼先占楼块，`ACSCityAlleyRegion` 排小巷，大路横穿切开小巷，路网沿路填满批量楼；拖路或拖楼只重写附近的 tile | `MakeCityDemo.py` |
+| `L_LaneSnapDemo` | 车道接口：单车道高速接到双车道高速端头的一个车道口 | `MakeLaneSnapDemo.py`（在编辑器 Python 控制台跑） |
+| `Streets/L_CityStreets` | 沿街楼带：四种夜之城街区肌理、弯的街墙、挂在路网下接管一段路 | `MakeCityStreetDemo.py` |
+| `Houses/NCSimple/**/L_NC*`、`Props/**/L_NC*` | 夜之城简模套件的专项关卡：台地、坡路、悬空体量、立面管道与附属件、转角、属性场、地面附属物等 | `Scripts/NightCity/MakeNC*.py` |
+| `L_RoadTierTest`、`L_PalmslandSplines` | 大小路分级（要 Hong Kong Street 素材包的房子）与 Palmsland 整城路网（要 `Content/CS2Roads`）；两者所需资产都不在仓库里 | `MakeRoadTierTest.py`、`Scripts/ImportCS2Roads.py` |
+
+- 怎么画路、画属性场、拖楼块见 [核心功能第 9 节](#9-道路网络与城市--csroadnet)的「操作」。
+
+### 🪨 MLScatter · 学习式散石
+
+> **📍 演示关卡**：[`Content/MLScatter/Maps/L_N0085_Central_2Tiles_PolicyOnly.umap`](Content/MLScatter/Maps)，已摆好 `AMLScatter` 和生成好的石头。
+
+- 选中 `AMLScatter`：点 `Regenerate` 重建整个范围，进度看细节面板的 `Status` / `CompletedTiles` / `TotalTiles`；在 Landscape 上雕刻，所在 tile 会自动重建。用法与参数见 [核心功能第 10 节](#10-mlscatter--学习式地形散石)。
+
 > 其它目录（如 `Content/ShallowWater/Material30`、`Content/TreeWindData`、`Content/GeneralTest` 等）为开发中/参考资产，不保证可直接运行。
 
 ---
@@ -556,7 +633,7 @@ BVH 那一行标「下界」：基准里用的是节点 32 字节、叶子 4 三
 & "<UE>\Engine\Binaries\Win64\UnrealEditor-Cmd.exe" "<Project>.uproject" -ExecutePythonScript="<Project>/Plugins/PCGPlugins/Scripts/TinyGladeDemoRegression.py" -unattended -nosplash -stdout -AbsLog="<log>"
 ```
 
-C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/` 与 `Source/PCGEditorProcess/Private/Tests/`；下表列出主要测试组，数量以当前源码和运行日志为准：
+C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/`、`Source/CSRoadNet/Private/Tests/` 与 `Source/PCGEditorProcess/Private/Tests/`；下表列出主要测试组，数量以当前源码和运行日志为准：
 
 | 过滤串（`PCGPlugins.` 之后） | 测试文件 | 覆盖 |
 |---|---|---|
@@ -570,18 +647,24 @@ C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/` 与 `So
 | `TinyGladeHouse.Vine` | `CSHouseVineTests` | 藤管路径（与同文件其它用例的前缀不同） |
 | `ComputeShaderGenerator.NaniteCut` | `CSNaniteCutTests` | Nanite 截面抽取：距离换算、精确截面、根、单调、确定性、追加、镜像；关卡内 HLOD 试验台 |
 | `ComputeShaderGenerator.MeshVisibility` | `CSMeshVisibilityCullTests` | 外部可见性剔除：被封闭外壳包住的删光、外面的全留、材质号跟着压实 |
-| `PCGEditorProcess` | `CSWindowBrushEdModeTests` / `CSHouseResizeWatcherTests` / `RoadMeshSaveTests` / `CSNaniteCutHLODBuilderTests` | 窗笔刷 EdMode、拉尺寸失选监听、道路存盘、Nanite 截面 HLOD 构建器 |
+| `ComputeShaderGenerator.TiledMesh` | `CSTiledMeshSetTests` / `CSTiledMeshCountsTests` | 分块网格（城市路面与地面在用） |
+| `CSRoadNet.{Assets, Bridge, Composition, Decals, Deform, Geometry, Junction, Lanes, Refine, Splines, Subgraph, TerrainLayer, Tiles}` | `Source/CSRoadNet/Private/Tests/` | 道路核心（多组对 `Data/CS2Road/Golden` 里的 RoadLab 导出对拍）：预制件、组合、几何、路口、车道、细分、形变、贴花、桥、地形层、子图与分 tile 局部更新 |
+| `CSRoadNet.City` | 同上 | 城市：楼块、立面套件、手放楼、沿街楼带、悬空体量、地面与台地、地面附属物、属性场、局部更新 |
+| `CSRoadNet.Traffic` | 同上 | 交通预览 |
+| `MLScatter` | `CSPlaneDeformTests` / `CSPlaneDeformModelTests` | MLScatter 的调度与原生模型（见核心功能第 10 节） |
+| `PCGEditorProcess` | `CSWindowBrushEdModeTests` / `CSHouseResizeWatcherTests` / `RoadMeshSaveTests` / `CSNaniteCutHLODBuilderTests` / `CSCityFieldPaintEdModeTests` / `CSCityLotEditSetupTests` | 窗笔刷 EdMode、拉尺寸失选监听、道路存盘、Nanite 截面 HLOD 构建器、属性场笔刷（`PCGEditorProcess.City`）、楼块抓手蓝图（`PCGEditorProcess.CityLotEditBlueprint`） |
 
 另有 `ComputeShaderGenerator.MeshBoolean.SourceSoupOrientation` 注册在 `ComputeShaderMeshGenerator.cpp` 里，不在 `Tests/` 目录下。
 
 - ⚠️ **基线不是全绿**：截至 2026-09-10，C++ 有 3 条、演示回归 249 条断言里有 25 条是既有失败，多为断言没跟上被测代码或关卡内容漂移。跑完先对照这份基线，别把既有失败读成「刚改坏了」。
+- CSRoadNet 各组都要 `Data/CS2Road`（预制件与金标）。道路与城市各组（CSRoadNet、`ComputeShaderGenerator.TiledMesh`、`PCGEditorProcess.City`）在提交 3eaeb38 的代码上全过（2026-12-03 跑测）。
 - ⚠️ 回归脚本的全部断言在**同一帧**里跑完。凡是「推迟到帧末 / 下一帧」兑现的更新，脚本改完紧接着读都会读到旧值；多数 C++ 用例不建世界，碰不到这类时序。改更新时序的改动，两套判据都要跑。
 
 ---
 
 ## 设计文档
 
-各功能节里已就近链接对应文档。全部文档（含插件根目录的计划稿）及其状态只在一处维护：[`Docs/index.md`](Docs/index.md)；Tiny Glade 专题另有 [`Docs/TinyGlade/index.md`](Docs/TinyGlade/index.md)。
+各功能节里已就近链接对应文档。已实现功能的规则、坑与实测数字写在各模块主头文件开头，md 只留没实现的计划、调研与带待办的审查。全部文档（含插件根目录的计划稿）及其状态、「已实现功能看哪个头文件」的对照表只在一处维护：[`Docs/index.md`](Docs/index.md)；Tiny Glade 专题另有 [`Docs/TinyGlade/index.md`](Docs/TinyGlade/index.md)。
 
 ---
 
@@ -589,32 +672,43 @@ C++ 自动化测试位于 `Source/ComputeShaderGenerator/Private/Tests/` 与 `So
 
 ```text
 PCGPlugins/
-├─ PCGPlugins.uplugin        # 插件描述文件（4 个模块）
+├─ PCGPlugins.uplugin        # 插件描述文件（6 个模块）
 ├─ README.md                 # 本文件
+├─ *_Plan.md                 # 插件根的计划稿（城市编辑三份、藤蔓两份），只留没做的
 ├─ VoxelTest.hip             # Houdini 参考文件
 ├─ Config/
 │  └─ DefaultPCGPlugins.ini  # CoreRedirects（历史命名 + AVineContainer 迁模块）
-├─ Docs/                     # 设计文档与算法/管线流程图（SVG + 预览 PNG），清单见 Docs/index.md
+├─ Data/
+│  ├─ CustomRoads.json       # 插件自定义路型（如 Alley 2m）
+│  └─ CS2Road/               # CS2 预制件、Palmsland 快照、测试金标（不在仓库里）
+├─ Docs/                     # 计划、调研与审查（只留没实现的），清单见 Docs/index.md
 │  └─ TinyGlade/             # Tiny Glade 复刻的摘要 index.md 与参考图、证据
-├─ Scripts/                  # Tiny Glade 演示搭建 / 材质建图 / 出图 / 无头回归；NaniteCutHLOD*.py（Python）
-├─ Shaders/Private/          # GPU 全局着色器（.usf/.ush）
+├─ Resources/PlaneDeform/    # MLScatter 的模型（ONNX + 权重包）与石头库
+├─ Scripts/                  # 演示搭建 / 材质建图 / 出图 / 无头回归（Python）；CS2Road/、NightCity/ 为道路与城市
+├─ Shaders/Private/          # GPU 全局着色器（.usf/.ush）；CSRoad/ 为道路与城市，PlaneDeformModel/ 为 MLScatter
 ├─ Source/
-│  ├─ ComputeShaderGenerator/    # Runtime GPU 计算 + CSMesh + 藤蔓 + Tiny Glade（Win64）
+│  ├─ ComputeShaderGenerator/    # Runtime GPU 计算 + CSMesh + 藤蔓 + Tiny Glade + 布料（Win64）
+│  ├─ CSRoadNet/                 # Runtime 道路网络与城市（Win64）
 │  ├─ GeometryScriptExtraEditor/ # Editor Geometry Script 函数库
-│  ├─ PCGEditorProcess/          # Editor 工具流程、EdMode、Landscape（Win64）
+│  ├─ PCGEditorProcess/          # Editor 工具流程、EdMode、Landscape、MLScatter（Win64）
+│  ├─ PlaneDeformInference/      # Editor MLScatter 的 DirectML 推理，按需加载（Win64）
 │  └─ EditorShortcuts/           # Editor 全局快捷键（Win64）
+├─ Tests/MLScatter/          # MLScatter 模型测试的金标
 └─ Content/
    ├─ ShallowWater/VelocityHeight/  # ✅ 浅水测试场景
    ├─ SpaceColonization/            # ✅ 藤蔓测试场景
    ├─ HouseTest/                    # ✅ Tiny Glade 演示关卡；TinyGladeAsset/ 为 TG 原版提取资产
    ├─ SplineBlock/                  # ✅ 样条块排布演示
    ├─ NaniteCutHLOD/                # ✅ Nanite 截面 HLOD 测试关卡（山洞 / 房子 / 石头堆测可见性剔除）
+   ├─ ClothSim/                     # ✅ 布料演示关卡
+   ├─ CSRoadNet/                    # 道路与城市的演示关卡、立面套件、夜之城简模与附属物
+   ├─ MLScatter/                    # MLScatter 演示关卡、设置资产与石头网格
    ├─ ShallowWater/Material30/      # 水面材质（参考）
    ├─ TreeWindData/                 # 树木风场数据（参考）
    └─ Landscape/ MeshFill/ MeshBoolean/ GPUTree/ ...  # 其它开发测试内容
 ```
 
-`.gitignore` 排除了 `Binaries/`、`Intermediate/`、`backup/`（Houdini 自动备份）、`Docs/TinyGlade/geo/`（约 105 MB 的 TG 原始几何，仅供本地对照）、`Content/MeshBoolean/AutoResult/` 与 23 个 ≥ 1 MB 的测试网格（2026-09-07 移出仓库）——这些只在本地存在，不随仓库分发。
+`.gitignore` 排除了 `Binaries/`、`Intermediate/`、`backup/`（Houdini 自动备份）、`Docs/TinyGlade/geo/`（约 105 MB 的 TG 原始几何，仅供本地对照）、`Data/CS2Road/`（约 400 MB）与 `Content/CS2Roads/`（约 640 MB，均从游戏提取）、`Content/CSRoadNet/Houses/SM_House_*`（复制自商城素材包 Hong Kong Street）、`Content/MeshBoolean/AutoResult/` 与 23 个 ≥ 1 MB 的测试网格（2026-09-07 移出仓库）——这些只在本地存在，不随仓库分发。
 
 ---
 
