@@ -1,0 +1,140 @@
+// The batch buildings' interior layer (CityEditGpu wave 9 L8; CSCityLotsInterior.h has the rules): its anchors, pieces of a direction field's
+// streamlines, made on the GPU for the layout (CSCityLotsLayout.usf), which then lays them out as it lays out roads' anchors.
+//
+// INTERIOR_PASS (set by the C++) picks the entry:
+//  0 InteriorWaveCS: the placeholder field's points (FWaveInteriorField), a thread a point: x and y relative to the origin.
+//  1 InteriorPieceCS: a thread group a piece: its points' ground and running length, its anchor's rows, its segments' rows, all as
+//    CSCityLotsLayoutGpu.cpp's PackLotsLayout packs a road's (the anchors' and segments' layouts there).
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef INTERIOR_PASS
+#define INTERIOR_PASS 0
+#endif
+
+// As CSCityLotsInterior.h (InteriorPieceSteps, InteriorPiecePoints, InteriorTableRows) and CSCityLotsLayout.usf.
+#define INTERIOR_PIECE_STEPS 64u
+#define INTERIOR_PIECE_POINTS 65u
+#define INTERIOR_TABLE_ROWS 2u
+#define INTERIOR_ANCHOR_STRIDE 4u
+#define INTERIOR_SEGMENT_STRIDE 3u
+#define INTERIOR_MAX_STEPS 64u
+#define INTERIOR_MAX_SLOTS 8192u
+// Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
+#define INTERIOR_WRAP 128u
+
+StructuredBuffer<uint4> InteriorTable;           // INTERIOR_TABLE_ROWS a piece: (its line, its index along it (ints), its first address, 0), (id, group)
+uint InteriorNumPieces;
+
+#if INTERIOR_PASS == 0
+
+// The waves: line k is s = (k + 1/2) Spacing - Wave sin(2 pi t / Wavelength + Phase), t along the main direction, s across it, both from
+// the origin; a piece's points INTERIOR_PIECE_STEPS steps of Step apart from t = its index x INTERIOR_PIECE_STEPS steps.
+float4 InteriorWaveFrame;                        // the main direction (x, y), the spacing between lines, the step between points
+float4 InteriorWaveShape;                        // the wave, 2 pi / its wavelength, its phase, 0
+RWStructuredBuffer<float4> InteriorPointsRW;     // INTERIOR_PIECE_POINTS a piece: x, y (the next pass writes z and w)
+
+[numthreads(64, 1, 1)]
+void InteriorWaveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Thread = (GroupId.x + (GroupId.z * INTERIOR_WRAP + GroupId.y) * INTERIOR_WRAP) * 64u + GroupIndex;
+	const uint Piece = Thread / INTERIOR_PIECE_POINTS;
+	if (Piece >= InteriorNumPieces) return;
+	const uint Point = Thread - Piece * INTERIOR_PIECE_POINTS;
+	const uint4 Row = InteriorTable[Piece * INTERIOR_TABLE_ROWS];
+	// Whole steps from the origin (a point two pieces share comes out the same in both), well within a float's exact integers.
+	const int Steps = asint(Row.y) * int(INTERIOR_PIECE_STEPS) + int(Point);
+	precise const float T = float(Steps) * InteriorWaveFrame.w;
+	precise const float S = (float(asint(Row.x)) + 0.5) * InteriorWaveFrame.z - InteriorWaveShape.x * sin(T * InteriorWaveShape.y + InteriorWaveShape.z);
+	const float2 Along = InteriorWaveFrame.xy;
+	const float2 Across = float2(-Along.y, Along.x);
+	InteriorPointsRW[Piece * INTERIOR_PIECE_POINTS + Point] = float4(Along * T + Across * S, 0.0, 0.0);
+}
+
+#endif
+
+#if INTERIOR_PASS == 1
+
+#include "CSCityLotsTerrain.ush"
+
+RWStructuredBuffer<float4> InteriorPointsRW;     // x, y from the field; z the ground's world z, w the running length, written here
+RWStructuredBuffer<uint4> InteriorAnchorsRW;     // INTERIOR_ANCHOR_STRIDE a piece
+RWStructuredBuffer<uint4> InteriorSegmentsRW;    // INTERIOR_PIECE_STEPS x INTERIOR_SEGMENT_STRIDE a piece
+uint InteriorGroupsX;
+uint InteriorRoom;                               // each side's room (candidate addresses), the same for every piece
+uint InteriorTerrainOn;                          // the snapshot's terrain under the points (else the network's plane)
+float4 InteriorAnchor;                           // the front's offset off the line (its half width and setback), the setback, the least slot width, the frontage
+float InteriorGap;
+
+groupshared float GsRun[INTERIOR_PIECE_STEPS];
+
+// The ground's world z under a point (relative to the origin).
+float InteriorGround(float2 P)
+{
+	if (InteriorTerrainOn != 0u) return LayoutGround(P);
+	return LayoutWorldZ.x + LayoutWorldZ.y * P.x + LayoutWorldZ.z * P.y;
+}
+
+// floor(X / Unit + 1/2), Most at most, its two bounds checked by multiplying (a division is no exact one on a GPU: the GPU rules' item 7).
+uint InteriorRoundHalfUp(float X, float Unit, uint Most)
+{
+	uint N = uint(clamp(floor(X / Unit + 0.5), 0.0, float(Most)));
+	if (N > 0u && (float(N) - 0.5) * Unit > X) N--;
+	else if (N < Most && (float(N) + 0.5) * Unit <= X) N++;
+	return N;
+}
+
+// ceil(X / Unit), at least 1 and Most at most, checked by multiplying.
+uint InteriorCeil(float X, float Unit, uint Most)
+{
+	uint N = uint(clamp(ceil(X / Unit), 1.0, float(Most)));
+	if (N > 1u && float(N - 1u) * Unit >= X) N--;
+	else if (N < Most && float(N) * Unit < X) N++;
+	return N;
+}
+
+[numthreads(64, 1, 1)]
+void InteriorPieceCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Piece = GroupId.y * InteriorGroupsX + GroupId.x;
+	if (Piece >= InteriorNumPieces) return;
+	const uint First = Piece * INTERIOR_PIECE_POINTS;
+	const uint4 Head = InteriorTable[Piece * INTERIOR_TABLE_ROWS];
+	const uint4 Ids = InteriorTable[Piece * INTERIOR_TABLE_ROWS + 1u];
+	// Segment Thread: from point Thread to the next; its length, the running length by a scan of the group.
+	const float2 A = InteriorPointsRW[First + Thread].xy;
+	const float2 B = InteriorPointsRW[First + Thread + 1u].xy;
+	const float Length = distance(A, B);
+	GsRun[Thread] = Length;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < INTERIOR_PIECE_STEPS; Step <<= 1u)
+	{
+		const float Add = Thread >= Step ? GsRun[Thread - Step] : 0.0;
+		GroupMemoryBarrierWithGroupSync();
+		GsRun[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	// The points: the ground under each, the length along the piece to there.
+	InteriorPointsRW[First + Thread + 1u] = float4(B, InteriorGround(B), GsRun[Thread]);
+	if (Thread == 0u) InteriorPointsRW[First] = float4(A, InteriorGround(A), 0.0);
+	// The segments, as a road's: a step a metre or less, a point more on the last (the piece's end).
+	const uint Steps = InteriorCeil(Length, 100.0, INTERIOR_MAX_STEPS);
+	const uint Segment = (Piece * INTERIOR_PIECE_STEPS + Thread) * INTERIOR_SEGMENT_STRIDE;
+	InteriorSegmentsRW[Segment] = asuint(float4(A, B));
+	InteriorSegmentsRW[Segment + 1u] = asuint(float4(0.0, InteriorAnchor.y, Length / float(Steps) * 0.501, 0.0));
+	InteriorSegmentsRW[Segment + 2u] = uint4(Ids.zw, Steps, 1u | (Thread + 1u == INTERIOR_PIECE_STEPS ? 2u : 0u));
+	if (Thread != 0u) return;
+	// The anchor: with bFill (LayoutLots' split), as many whole slots as come nearest its frontage, none when it is shorter than its least slot
+	// and a Gap; room for InteriorRoom a side.
+	const float Total = GsRun[INTERIOR_PIECE_STEPS - 1u];
+	const uint Room = min(InteriorRoom, INTERIOR_MAX_SLOTS);
+	const uint Slots = Total < InteriorAnchor.z + InteriorGap ? 0u : max(1u, InteriorRoundHalfUp(Total, InteriorAnchor.w, Room));
+	const float Pitch = Slots > 0u ? Total / float(Slots) : InteriorAnchor.w;
+	const uint Anchor = Piece * INTERIOR_ANCHOR_STRIDE;
+	InteriorAnchorsRW[Anchor] = Ids;
+	InteriorAnchorsRW[Anchor + 1u] = asuint(InteriorAnchor);
+	InteriorAnchorsRW[Anchor + 2u] = uint4(First, INTERIOR_PIECE_POINTS, 3u, Slots);
+	InteriorAnchorsRW[Anchor + 3u] = uint4(asuint(Pitch), asuint(Total), Head.z, Room);
+}
+
+#endif

@@ -270,7 +270,7 @@ void ACSPointBrushActor::RefreshDebugDraw()
 	PointInstanceComponent->SetBaseMesh(InstanceMesh);
 
 	// 驱动源是 PointBuffers 而不是 PaintedPoints：笔刷只往 GPU buffer 里追加，CPU 数组早已不是
-	// 全集。组件每帧从这对 buffer 现打实例行，所以这里只需交出引用，追加多少它自己就画多少。
+	// 全集。组件每帧从这对 buffer 现打 GPU 实例数据，所以这里只需交出引用，追加多少它自己就画多少。
 	FCSGpuInstancePointSourceGPU Source;
 	Source.Positions = PointBuffers.Positions;
 	Source.Normals = PointBuffers.Normals;

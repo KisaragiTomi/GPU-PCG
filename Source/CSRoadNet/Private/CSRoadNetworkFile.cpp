@@ -98,8 +98,8 @@ bool FSavedNetwork::Load(const FString& Path, const FAssets* Assets, bool bLoadT
 		const TSharedPtr<FJsonObject>* Options = nullptr;
 		if ((*Metadata)->TryGetObjectField(TEXT("options"), Options)) (*Options)->TryGetBoolField(TEXT("leftHandTraffic"), bLeftHandTraffic);
 	}
-	// The file's ids name nodes, edges and owners in one space; the network keeps node indices and owner
-	// values only.
+	// The file's ids name nodes, edges and owners in one space; the network keeps node indices only (owners
+	// are not read).
 	TMap<int32, int32> NodeIndices;
 	for (const TSharedPtr<FJsonValue>& Value : Root->GetArrayField(TEXT("nodes")))
 	{
@@ -169,15 +169,6 @@ bool FSavedNetwork::Load(const FString& Path, const FAssets* Assets, bool bLoadT
 				OutError = FString::Printf(TEXT("Unmapped prefab: %s"), *Node.Prefab);
 				return false;
 			}
-		}
-	}
-	const TArray<TSharedPtr<FJsonValue>>* ViewArray = nullptr;
-	if (Root->TryGetArrayField(TEXT("views"), ViewArray))
-	{
-		for (const TSharedPtr<FJsonValue>& Value : *ViewArray)
-		{
-			const TSharedPtr<FJsonObject> V = Value->AsObject();
-			Views.Add({ V->GetStringField(TEXT("name")), CSRoadNetworkFile_Vector(V->GetArrayField(TEXT("position"))), static_cast<float>(V->GetNumberField(TEXT("distance"))) });
 		}
 	}
 	if (bLoadTerrain)

@@ -4,6 +4,7 @@
 #include "CSCityFieldBuildingMaps.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityLotsInterior.h"
 #include "CSRoadGpuGeometry.h"
 #include "CSRoadNetworkFile.h"
 #include "DataDrivenShaderPlatformInfo.h"
@@ -165,6 +166,10 @@ public:
 		SHADER_PARAMETER(FIntVector4, LotsBuildingBox)
 		SHADER_PARAMETER(uint32, LotsBuildingOn)
 		SHADER_PARAMETER(FIntPoint, LotsBuildingOriginCell)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutRegionBits)
+		SHADER_PARAMETER(FIntVector4, LayoutRegionBox)
+		SHADER_PARAMETER(float, LayoutRegionInvCell)
+		SHADER_PARAMETER(uint32, LayoutRegionOn)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -201,7 +206,8 @@ public:
 		SHADER_PARAMETER(uint32, LayoutSeedRaw)
 		SHADER_PARAMETER(FUintVector2, LayoutVacancy)
 		SHADER_PARAMETER(FVector4f, LayoutTileFrame)
-		SHADER_PARAMETER(FVector4f, LayoutTileFrame2)
+		SHADER_PARAMETER(FIntVector4, LayoutTileOrigin)
+		SHADER_PARAMETER(uint32, LayoutRowBase)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -295,8 +301,6 @@ constexpr uint32 CSCityLotsLayout_Buckets = 512u * 512u;
 constexpr int32 CSCityLotsLayout_MaxPoints = 4096;
 // As the shader's LAYOUT_MAX_SLOTS: a side's room at most, so that the slots pass writes every address it has (the hang audit, 2026-11-24).
 constexpr int32 CSCityLotsLayout_MaxSlots = 8192;
-// The candidate addresses a layout packs at most (an anchor past them packs none).
-constexpr uint32 CSCityLotsLayout_MaxAddresses = 1u << 22;
 constexpr uint32 CSCityLotsLayout_Stats = uint32(ELotsLayoutStat::Num);
 
 uint32 CSCityLotsLayout_Bits(double Value)
@@ -331,6 +335,38 @@ uint64 CSCityLotsLayout_Mix(uint64 X)
 FUintVector2 CSCityLotsLayout_Words(uint64 X)
 {
 	return FUintVector2(uint32(X), uint32(X >> 32));
+}
+
+// Place: the terrain's space from a point relative to Origin, and back to the world's z (the network's GroundAt, CSRoadNetworkActor.cpp). With
+// no terrain, only when bPlane (the interior layer's points stand on the network's plane then: CSCityLotsInterior.usf).
+void CSCityLotsLayout_Place(FLotsLayoutInputs& In, const FLotsLayoutPlace& Place, const FVector2D& Origin, bool bPlane)
+{
+	In.bPlinth = Place.bPlinth;
+	const bool bTerrain = Place.Terrain && Place.Terrain->IsValid();
+	if (!bTerrain && !bPlane) return;
+	if (bTerrain)
+	{
+		const CSRoad::FSavedTerrain& Terrain = *Place.Terrain;
+		In.Terrain = Place.Terrain;
+		In.KeepTerrain = Place.KeepTerrain;
+		In.PlayableOffsetSize = FVector4f(Terrain.Playable.Offset.x, Terrain.Playable.Offset.y, Terrain.Playable.Size.x, Terrain.Playable.Size.y);
+		In.WorldOffsetSize = FVector4f(Terrain.World.Offset.x, Terrain.World.Offset.y, Terrain.World.Size.x, Terrain.World.Size.y);
+		In.TerrainDims = FIntVector4(Terrain.Playable.Width, Terrain.Playable.Height, Terrain.World.Width, Terrain.World.Height);
+		In.HeightScaleOffset = FVector2f(Terrain.HeightScaleOffset.x, Terrain.HeightScaleOffset.y);
+	}
+	const FTransform& T = Place.NetworkToWorld;
+	const FVector L0 = T.InverseTransformPosition(FVector(Origin, 0.0));
+	const FVector Lx = T.InverseTransformVector(FVector(1.0, 0.0, 0.0));
+	const FVector Ly = T.InverseTransformVector(FVector(0.0, 1.0, 0.0));
+	// Unity x = local x / 100, Unity z = -local y / 100.
+	In.ToUnity = FVector4f(float(L0.X / 100.0), float(Lx.X / 100.0), float(Ly.X / 100.0), float(-L0.Y / 100.0));
+	In.ToUnity2 = FVector4f(float(-Lx.Y / 100.0), float(-Ly.Y / 100.0), 0.0f, 0.0f);
+	// The world z over (local x, local y, a height of H metres): the transform's z row.
+	const double Tz = T.TransformPosition(FVector::ZeroVector).Z;
+	const double Mx = T.TransformVector(FVector(1.0, 0.0, 0.0)).Z;
+	const double My = T.TransformVector(FVector(0.0, 1.0, 0.0)).Z;
+	const double Mz = T.TransformVector(FVector(0.0, 0.0, 1.0)).Z;
+	In.WorldZ = FVector4f(float(Tz + Mx * L0.X + My * L0.Y), float(Mx * Lx.X + My * Lx.Y), float(Mx * Ly.X + My * Ly.Y), float(Mz * 100.0));
 }
 
 // The cells (32 m) a box of Side cm takes at most each way, squared.
@@ -410,37 +446,73 @@ FCSCityLotsLayout_Grid CSCityLotsLayout_AddGrid(FRDGBuilder& GraphBuilder, FRDGB
 }
 }
 
-TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved,
-	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap)
+namespace
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackLotsLayout);
-	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
-	FLotsLayoutInputs& In = *Out;
+// An anchor as the layout splits it (LayoutLots' split, in double): its frontage and least slot width, the lengths along it to its points (its
+// first 4096 are packed), its slots, its room a side, its pitch. False where it has no room (left out); Cut counts what of it is left out
+// (points past 4096, slots past 8192).
+struct FCSCityLotsLayout_Anchor
+{
+	double Frontage = 0.0;
+	double SlotMinWidth = 0.0;
+	TArray<double> Along;
+	int32 Count = 0;
+	int32 Slots = 0;
+	int32 Room = 0;
+	double Length = 0.0;
+	double Pitch = 0.0;
+};
+
+bool CSCityLotsLayout_Split(const FRoadLine& Anchor, const FLotSettings& Settings, double SlotRoom, FCSCityLotsLayout_Anchor& Out, uint32& InOutCut)
+{
+	if (Settings.Frontage <= Settings.Gap || Anchor.Points.Num() < 2) return false;
+	Out.Frontage = Anchor.Frontage > 0.0 ? FMath::Min(Anchor.Frontage, Settings.Frontage) : Settings.Frontage;
+	if (Out.Frontage <= Settings.Gap) return false;
+	Out.SlotMinWidth = FMath::Max(400.0, (Out.Frontage - Settings.Gap) * 0.4);
+	Out.Count = FMath::Min(Anchor.Points.Num(), CSCityLotsLayout_MaxPoints);
+	Out.Along = { 0.0 };
+	for (int32 I = 1; I < Anchor.Points.Num(); I++) Out.Along.Add(Out.Along.Last() + FVector2D::Distance(FVector2D(Anchor.Points[I - 1]), FVector2D(Anchor.Points[I])));
+	Out.Length = Out.Along.Last();
+	if (!FMath::IsFinite(Out.Length)) return false;
+	// LayoutLots' count (its own rounding, of a count kept to the room's most).
+	const double MaxSlots = double(CSCityLotsLayout_MaxSlots);
+	const double Units = FMath::Min(Out.Length / Out.Frontage, MaxSlots);
+	Out.Slots = !Settings.bFill ? FMath::FloorToInt32(Units) : Out.Length < Out.SlotMinWidth + Settings.Gap ? 0 : FMath::Max(1, FMath::RoundToInt32(Units));
+	// Room for the slots the building maps' sizes can make (none narrower than SlotRoom): the rows a network keeps, fixed with its base. 8192 a
+	// side at most (LAYOUT_MAX_SLOTS: the slots pass writes as many), the slots past them left out.
+	const double Wanted = SlotRoom > 0.0 ? FMath::Max(double(Out.Slots), FMath::CeilToDouble(Out.Length / SlotRoom)) : double(Out.Slots);
+	Out.Room = int32(FMath::Min(Wanted, MaxSlots));
+	if (Wanted > MaxSlots || Anchor.Points.Num() > Out.Count) InOutCut++;
+	Out.Pitch = Settings.bFill && Out.Slots > 0 ? Out.Length / Out.Slots : Out.Frontage;
+	return Out.Room > 0;
+}
+
+// What every packing of a layout starts with: the settings as the passes take them, the seed, the vacancy.
+void CSCityLotsLayout_Begin(FLotsLayoutInputs& In, const FLotSettings& Settings, double Vacancy, const FVector2D& Origin)
+{
 	In.Origin = Origin;
-	const bool bFill = Settings.bFill;
-	const double Gap = Settings.Gap;
-	const double Deepest = FMath::Max3(Settings.MinDepth, Settings.MaxDepth, bFill ? Settings.FillDepth : 0.0);
-	const double MinFill = FMath::Max(200.0, Settings.MinDepth * 0.5);
-	auto SetbackOf = [&Settings](const FRoadLine& Line) { return Line.Setback >= 0.0 ? Line.Setback : Settings.Setback; };
-	auto GroupOf = [](const FRoadLine& Line) { return Line.Group != 0 ? Line.Group : Line.Id; };
-	In.bFill = bFill;
-	In.KeptGrow = float(bFill ? Gap * 0.5 : 0.0);
-	In.RivalGrow = float(bFill ? Gap : 0.0);
+	In.bFill = Settings.bFill;
+	In.KeptGrow = float(Settings.bFill ? Settings.Gap * 0.5 : 0.0);
+	In.RivalGrow = float(Settings.bFill ? Settings.Gap : 0.0);
 	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
 	In.SeedRaw = uint32(Settings.Seed);
 	// LotVacant: a plot's draw (its 53 bits) under Vacancy of 2^53.
 	In.bVacancy = Vacancy > 0.0;
 	In.Vacancy = CSCityLotsLayout_Words(uint64(FMath::Min(FMath::CeilToDouble(FMath::Max(Vacancy, 0.0) * 9007199254740992.0), 9007199254740992.0)));
+}
 
-	// The roads: each segment with the steps LayoutLots makes it in (a metre or less apart), the last of a road one point more.
-	double MaxClearance = 0.0;
-	double MaxClaim = 0.0;
+// The roads: each segment with the steps LayoutLots makes it in (a metre or less apart), the last of a road one point more; the farthest a
+// road's point keeps a plot and claims.
+void CSCityLotsLayout_Roads(FLotsLayoutInputs& In, const TArray<FRoadLine>& Roads, const FLotSettings& Settings, const FVector2D& Origin, double& OutClearance, double& OutClaim)
+{
+	OutClearance = 0.0;
+	OutClaim = 0.0;
 	for (const FRoadLine& Road : Roads)
 	{
-		const double Setback = SetbackOf(Road);
-		MaxClearance = FMath::Max(MaxClearance, Road.HalfWidth + Setback * 0.5);
-		MaxClaim = FMath::Max(MaxClaim, Road.HalfWidth + Setback);
-		const uint64 Group = GroupOf(Road);
+		const double Setback = Road.Setback >= 0.0 ? Road.Setback : Settings.Setback;
+		OutClearance = FMath::Max(OutClearance, Road.HalfWidth + Setback * 0.5);
+		OutClaim = FMath::Max(OutClaim, Road.HalfWidth + Setback);
+		const uint64 Group = Road.Group != 0 ? Road.Group : Road.Id;
 		for (int32 I = 0; I + 1 < Road.Points.Num(); I++)
 		{
 			const FVector2D A(Road.Points[I]);
@@ -457,8 +529,11 @@ TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, c
 			In.SegmentCells += LotsGridCells(FVector2D::Min(RelA, RelB), FVector2D::Max(RelA, RelB));
 		}
 	}
+}
 
-	// The reserved plots (as LayoutLots keeps them: three corners or more).
+// The reserved plots (as LayoutLots keeps them: three corners or more).
+void CSCityLotsLayout_Reserved(FLotsLayoutInputs& In, const TArray<FPolygon>& Reserved, const FVector2D& Origin)
+{
 	for (const FPolygon& Plot : Reserved)
 	{
 		FVector2D RelMin;
@@ -467,106 +542,235 @@ TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, c
 		In.NumReserved++;
 		In.ReservedCells += LotsGridCells(RelMin - FVector2D(In.KeptGrow), RelMax + FVector2D(In.KeptGrow));
 	}
+}
 
-	// The anchors and their slots (LayoutLots' split, in double): a candidate address a slot a side. The widest a painted size makes a slot.
-	const double Widest = FMath::Max(SizeCap, SlotRoom);
-	double MostInner = 0.0;
-	if (Settings.Frontage > Settings.Gap)
+// An anchor's rows (its points, its box, its four rows at its first address First with Room a side; Serial into its A2.z, CityEditGpu wave 9
+// L8: a reslot's anchors) and its candidates' cells.
+void CSCityLotsLayout_PutAnchor(FLotsLayoutInputs& In, const FRoadLine& Anchor, const FCSCityLotsLayout_Anchor& Split, const FLotSettings& Settings, const FVector2D& Origin,
+	uint32 First, uint32 Room, uint32 Serial, double Widest, double Deepest, double& InOutMostInner)
+{
+	const double Setback = Anchor.Setback >= 0.0 ? Anchor.Setback : Settings.Setback;
+	const uint64 Group = Anchor.Group != 0 ? Anchor.Group : Anchor.Id;
+	const uint32 FirstPoint = uint32(In.AnchorPoints.Num());
+	FBox2D Box(ForceInit);
+	for (int32 I = 0; I < Split.Count; I++)
 	{
-		for (const FRoadLine& Anchor : Anchors)
-		{
-			if (Anchor.Points.Num() < 2) continue;
-			const double Frontage = Anchor.Frontage > 0.0 ? FMath::Min(Anchor.Frontage, Settings.Frontage) : Settings.Frontage;
-			if (Frontage <= Settings.Gap) continue;
-			const double SlotMinWidth = FMath::Max(400.0, (Frontage - Settings.Gap) * 0.4);
-			const int32 Count = FMath::Min(Anchor.Points.Num(), CSCityLotsLayout_MaxPoints);
-			TArray<double> Along = { 0.0 };
-			for (int32 I = 1; I < Anchor.Points.Num(); I++) Along.Add(Along.Last() + FVector2D::Distance(FVector2D(Anchor.Points[I - 1]), FVector2D(Anchor.Points[I])));
-			const double Length = Along.Last();
-			if (!FMath::IsFinite(Length)) continue;
-			// LayoutLots' count (its own rounding, of a count kept to the room's most).
-			const double MaxSlots = double(CSCityLotsLayout_MaxSlots);
-			const double Units = FMath::Min(Length / Frontage, MaxSlots);
-			const int32 Slots = !bFill ? FMath::FloorToInt32(Units) : Length < SlotMinWidth + Settings.Gap ? 0 : FMath::Max(1, FMath::RoundToInt32(Units));
-			// Room for the slots the building maps' sizes can make (none narrower than SlotRoom): the rows a network keeps, fixed with its base.
-			// 8192 a side at most (LAYOUT_MAX_SLOTS: the slots pass writes as many), the slots past them left out.
-			const double Wanted = SlotRoom > 0.0 ? FMath::Max(double(Slots), FMath::CeilToDouble(Length / SlotRoom)) : double(Slots);
-			const int32 Room = int32(FMath::Min(Wanted, MaxSlots));
-			if (Wanted > MaxSlots || Anchor.Points.Num() > Count) In.Cut++;
-			if (Room <= 0) continue;
-			// The addresses a layout packs at most: an anchor past them packs none.
-			if (In.NumAddresses + 2u * uint32(Room) > CSCityLotsLayout_MaxAddresses)
-			{
-				In.Cut++;
-				continue;
-			}
-			const double Pitch = bFill && Slots > 0 ? Length / Slots : Frontage;
-			const uint64 Group = GroupOf(Anchor);
-			const uint32 FirstPoint = uint32(In.AnchorPoints.Num());
-			FBox2D Box(ForceInit);
-			for (int32 I = 0; I < Count; I++)
-			{
-				const FVector& Point = Anchor.Points[I];
-				In.AnchorPoints.Add(FVector4f(float(Point.X - Origin.X), float(Point.Y - Origin.Y), float(Point.Z), float(Along[I])));
-				Box += FVector2D(Point) - Origin;
-			}
-			In.AnchorBoxes.Add(Box);
-			MostInner = FMath::Max(MostInner, Anchor.HalfWidth + SetbackOf(Anchor));
-			const uint32 Capacity = uint32(Room);
-			In.Anchors.Add(FUintVector4(uint32(Anchor.Id), uint32(Anchor.Id >> 32), uint32(Group), uint32(Group >> 32)));
-			In.Anchors.Add(CSCityLotsLayout_Row(Anchor.HalfWidth + SetbackOf(Anchor), SetbackOf(Anchor), SlotMinWidth, Frontage));
-			In.Anchors.Add(FUintVector4(FirstPoint, uint32(Count), uint32(Anchor.Sides), uint32(Slots)));
-			In.Anchors.Add(FUintVector4(CSCityLotsLayout_Bits(Pitch), CSCityLotsLayout_Bits(Length), In.NumAddresses, Capacity));
-			In.NumAnchors++;
-			In.NumAddresses += 2u * Capacity;
-			// A plot's box lies in its strip (its slot, at most one and a half frontages, by the deepest a plot can be, turned any way), grown by a
-			// Gap.
-			In.CandidateCells += 2 * int64(Capacity) * CSCityLotsLayout_BoxCells(FMath::Max3(Pitch, 1.5 * Frontage, Widest) - Settings.Gap + Deepest + 2.0 * In.RivalGrow);
-		}
+		const FVector& Point = Anchor.Points[I];
+		In.AnchorPoints.Add(FVector4f(float(Point.X - Origin.X), float(Point.Y - Origin.Y), float(Point.Z), float(Split.Along[I])));
+		Box += FVector2D(Point) - Origin;
 	}
+	In.AnchorBoxes.Add(Box);
+	InOutMostInner = FMath::Max(InOutMostInner, Anchor.HalfWidth + Setback);
+	In.Anchors.Add(FUintVector4(uint32(Anchor.Id), uint32(Anchor.Id >> 32), uint32(Group), uint32(Group >> 32)));
+	In.Anchors.Add(CSCityLotsLayout_Row(Anchor.HalfWidth + Setback, Setback, Split.SlotMinWidth, Split.Frontage));
+	In.Anchors.Add(FUintVector4(FirstPoint, uint32(Split.Count), uint32(Anchor.Sides) | (Serial << LotsAnchorSerialShift), uint32(Split.Slots)));
+	In.Anchors.Add(FUintVector4(CSCityLotsLayout_Bits(Split.Pitch), CSCityLotsLayout_Bits(Split.Length), First, Room));
+	In.NumAnchors++;
+	// A plot's box lies in its strip (its slot, at most one and a half frontages, by the deepest a plot can be, turned any way), grown by a Gap.
+	In.CandidateCells += 2 * int64(Room) * CSCityLotsLayout_BoxCells(FMath::Max3(Split.Pitch, 1.5 * Split.Frontage, Widest) - Settings.Gap + Deepest + 2.0 * In.RivalGrow);
+}
+
+// A row of no anchor (a reslot's: its line gone, or a row free): no point, no side, no slot; at First with Room a side, Serial into its A2.z
+// (laid out again then: its plots go).
+void CSCityLotsLayout_PutNoAnchor(FLotsLayoutInputs& In, uint32 First, uint32 Room, uint32 Serial)
+{
+	In.AnchorBoxes.Add(FBox2D(ForceInit));
+	In.Anchors.Add(FUintVector4(0u, 0u, 0u, 0u));
+	In.Anchors.Add(FUintVector4(0u, 0u, 0u, 0u));
+	In.Anchors.Add(FUintVector4(uint32(In.AnchorPoints.Num()), 0u, Serial << LotsAnchorSerialShift, 0u));
+	In.Anchors.Add(FUintVector4(0u, 0u, First, Room));
+	In.NumAnchors++;
+}
+
+// What every packing ends with: the sizes, how far a side's plots and what they read lie, Place.
+void CSCityLotsLayout_End(FLotsLayoutInputs& In, const FLotSettings& Settings, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, double MaxClearance,
+	double MaxClaim, double MostInner)
+{
+	const double Gap = Settings.Gap;
+	const double Deepest = FMath::Max3(Settings.MinDepth, Settings.MaxDepth, Settings.bFill ? Settings.FillDepth : 0.0);
+	const double MinFill = FMath::Max(200.0, Settings.MinDepth * 0.5);
+	const double Widest = FMath::Max(SizeCap, SlotRoom);
 	In.SizeLeast = float(SlotRoom);
 	In.SizeCap = float(Widest);
-
 	In.Sizes0 = FVector4f(float(Gap), float(MinFill), float(Deepest), float(Settings.FillDepth));
 	In.Sizes1 = FVector4f(float(Settings.MinDepth), float(Settings.MaxDepth), float(Settings.MinHeight), float(Settings.MaxHeight));
 	In.Sizes2 = FVector4f(float(Settings.MinSize), float(MaxClearance), float(MaxClaim), float(Settings.Frontage - Settings.Gap));
 	// What a side's plots read lies within: its plots (their slot, the widest a size makes it, by the deepest a plot can be), the roads they look
 	// at (as far again and a road's claim), where a claim's facing is read (a claim and 2 m past it), a cell more.
 	In.SideReach = float(MostInner + 2.0 * Deepest + 2.0 * MaxClaim + Gap + 0.5 * FMath::Max(Widest, 1.5 * Settings.Frontage) + 200.0 + 400.0);
+	CSCityLotsLayout_Place(In, Place, Origin, false);
+}
+}
 
-	// Place: the terrain's space from a point relative to Origin, and back to the world's z (the network's GroundAt, CSRoadNetworkActor.cpp).
-	In.bPlinth = Place.bPlinth;
-	if (Place.Terrain && Place.Terrain->IsValid())
+int32 LotsAnchorRoom(const FRoadLine& Anchor, const FLotSettings& Settings, double SlotRoom)
+{
+	FCSCityLotsLayout_Anchor Split;
+	uint32 Cut = 0;
+	return CSCityLotsLayout_Split(Anchor, Settings, SlotRoom, Split, Cut) ? Split.Room : 0;
+}
+
+TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved,
+	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, TArray<FLotsAnchorPlace>* OutPlaces)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackLotsLayout);
+	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
+	FLotsLayoutInputs& In = *Out;
+	CSCityLotsLayout_Begin(In, Settings, Vacancy, Origin);
+	double MaxClearance = 0.0;
+	double MaxClaim = 0.0;
+	CSCityLotsLayout_Roads(In, Roads, Settings, Origin, MaxClearance, MaxClaim);
+	CSCityLotsLayout_Reserved(In, Reserved, Origin);
+	// The anchors and their slots (LayoutLots' split, in double): a candidate address a slot a side, each anchor's after the last's. The widest a
+	// painted size makes a slot.
+	const double Widest = FMath::Max(SizeCap, SlotRoom);
+	const double Deepest = FMath::Max3(Settings.MinDepth, Settings.MaxDepth, Settings.bFill ? Settings.FillDepth : 0.0);
+	double MostInner = 0.0;
+	if (OutPlaces) OutPlaces->Init(FLotsAnchorPlace(), Anchors.Num());
+	for (int32 I = 0; I < Anchors.Num(); I++)
 	{
-		const CSRoad::FSavedTerrain& Terrain = *Place.Terrain;
-		In.Terrain = Place.Terrain;
-		In.KeepTerrain = Place.KeepTerrain;
-		In.PlayableOffsetSize = FVector4f(Terrain.Playable.Offset.x, Terrain.Playable.Offset.y, Terrain.Playable.Size.x, Terrain.Playable.Size.y);
-		In.WorldOffsetSize = FVector4f(Terrain.World.Offset.x, Terrain.World.Offset.y, Terrain.World.Size.x, Terrain.World.Size.y);
-		In.TerrainDims = FIntVector4(Terrain.Playable.Width, Terrain.Playable.Height, Terrain.World.Width, Terrain.World.Height);
-		In.HeightScaleOffset = FVector2f(Terrain.HeightScaleOffset.x, Terrain.HeightScaleOffset.y);
-		const FTransform& T = Place.NetworkToWorld;
-		const FVector L0 = T.InverseTransformPosition(FVector(Origin, 0.0));
-		const FVector Lx = T.InverseTransformVector(FVector(1.0, 0.0, 0.0));
-		const FVector Ly = T.InverseTransformVector(FVector(0.0, 1.0, 0.0));
-		// Unity x = local x / 100, Unity z = -local y / 100.
-		In.ToUnity = FVector4f(float(L0.X / 100.0), float(Lx.X / 100.0), float(Ly.X / 100.0), float(-L0.Y / 100.0));
-		In.ToUnity2 = FVector4f(float(-Lx.Y / 100.0), float(-Ly.Y / 100.0), 0.0f, 0.0f);
-		// The world z over (local x, local y, a height of H metres): the transform's z row.
-		const double Tz = T.TransformPosition(FVector::ZeroVector).Z;
-		const double Mx = T.TransformVector(FVector(1.0, 0.0, 0.0)).Z;
-		const double My = T.TransformVector(FVector(0.0, 1.0, 0.0)).Z;
-		const double Mz = T.TransformVector(FVector(0.0, 0.0, 1.0)).Z;
-		In.WorldZ = FVector4f(float(Tz + Mx * L0.X + My * L0.Y), float(Mx * Lx.X + My * Lx.Y), float(Mx * Ly.X + My * Ly.Y), float(Mz * 100.0));
+		FCSCityLotsLayout_Anchor Split;
+		if (!CSCityLotsLayout_Split(Anchors[I], Settings, SlotRoom, Split, In.Cut)) continue;
+		// The addresses a layout packs at most: an anchor past them packs none.
+		if (In.NumAddresses + 2u * uint32(Split.Room) > LotsMaxAddresses)
+		{
+			In.Cut++;
+			continue;
+		}
+		if (OutPlaces)
+		{
+			FLotsAnchorPlace& At = (*OutPlaces)[I];
+			At.Row = int32(In.NumAnchors);
+			At.First = In.NumAddresses;
+			At.Room = uint32(Split.Room);
+		}
+		CSCityLotsLayout_PutAnchor(In, Anchors[I], Split, Settings, Origin, In.NumAddresses, uint32(Split.Room), 0u, Widest, Deepest, MostInner);
+		In.NumAddresses += 2u * uint32(Split.Room);
 	}
+	CSCityLotsLayout_End(In, Settings, Place, Origin, SlotRoom, SizeCap, MaxClearance, MaxClaim, MostInner);
+	return Out;
+}
+
+TSharedRef<FLotsLayoutInputs> PackLotsLayoutAt(TConstArrayView<const FRoadLine*> Rows, TConstArrayView<FLotsAnchorPlace> Places, uint32 NumAddresses, uint32 Serial,
+	const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved, const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin,
+	double SlotRoom, double SizeCap)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackLotsLayoutAt);
+	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
+	FLotsLayoutInputs& In = *Out;
+	CSCityLotsLayout_Begin(In, Settings, Vacancy, Origin);
+	double MaxClearance = 0.0;
+	double MaxClaim = 0.0;
+	CSCityLotsLayout_Roads(In, Roads, Settings, Origin, MaxClearance, MaxClaim);
+	CSCityLotsLayout_Reserved(In, Reserved, Origin);
+	const double Widest = FMath::Max(SizeCap, SlotRoom);
+	const double Deepest = FMath::Max3(Settings.MinDepth, Settings.MaxDepth, Settings.bFill ? Settings.FillDepth : 0.0);
+	double MostInner = 0.0;
+	// Each row as its place has it: an anchor whose split still fits the room it was given there, else no anchor (its addresses' plots go).
+	for (int32 Row = 0; Row < FMath::Min(Rows.Num(), Places.Num()); Row++)
+	{
+		const FLotsAnchorPlace& At = Places[Row];
+		const uint32 RowSerial = At.bReslot ? Serial : 0u;
+		FCSCityLotsLayout_Anchor Split;
+		uint32 Cut = 0;
+		if (Rows[Row] && CSCityLotsLayout_Split(*Rows[Row], Settings, SlotRoom, Split, Cut) && uint32(Split.Room) <= At.Room)
+		{
+			CSCityLotsLayout_PutAnchor(In, *Rows[Row], Split, Settings, Origin, At.First, At.Room, RowSerial, Widest, Deepest, MostInner);
+			continue;
+		}
+		CSCityLotsLayout_PutNoAnchor(In, At.First, At.Room, RowSerial);
+	}
+	In.NumAddresses = NumAddresses;
+	CSCityLotsLayout_End(In, Settings, Place, Origin, SlotRoom, SizeCap, MaxClearance, MaxClaim, MostInner);
+	return Out;
+}
+
+TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityInteriorField>& Field, const FInteriorRegion& Region, const FLotSettings& Settings,
+	double InteriorDepth, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackInteriorLayout);
+	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
+	FLotsLayoutInputs& In = *Out;
+	In.Origin = Origin;
+	// Filled, every plot InteriorDepth deep: a streamline's two rows face it half a Gap off, and each plot's back runs to the claim halfway to the
+	// next streamline's plots (FillDepth a Gap past the depth, so that the claim always stops it first).
+	const double Gap = Settings.Gap;
+	const double Depth = FMath::Max(InteriorDepth, 200.0);
+	const double FillDepth = Depth + Gap;
+	const double MinFill = FMath::Max(200.0, Depth * 0.5);
+	const double Frontage = Settings.Frontage;
+	In.bFill = true;
+	In.KeptGrow = float(Gap * 0.5);
+	In.RivalGrow = float(Gap);
+	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
+	In.SeedRaw = uint32(Settings.Seed);
+	In.bVacancy = Vacancy > 0.0;
+	In.Vacancy = CSCityLotsLayout_Words(uint64(FMath::Min(FMath::CeilToDouble(FMath::Max(Vacancy, 0.0) * 9007199254740992.0), 9007199254740992.0)));
+	// A streamline is a road of no width whose setback is half a Gap: a plot's front half a Gap off it (the two rows' fronts a Gap apart), its
+	// clearance a quarter of a Gap, its claim half a Gap.
+	const double Setback = Gap * 0.5;
+	const double Clearance = Setback * 0.5;
+	const double SlotMinWidth = FMath::Max(400.0, (Frontage - Gap) * 0.4);
+	const double Widest = FMath::Max(SizeCap, SlotRoom);
+	const TSharedRef<FInteriorLayout> Interior = MakeShared<FInteriorLayout>();
+	Interior->Field = Field;
+	Interior->Region = Region;
+	Interior->Anchor = FVector4f(float(Setback), float(Setback), float(SlotMinWidth), float(Frontage));
+	Interior->Gap = float(Gap);
+	// Each side's room: as many slots as the least size and a Gap (or a frontage, unpainted) fit along a piece and a tenth more (its bends).
+	if (Frontage > Gap)
+	{
+		const double Along = InteriorPieceCm * 1.1;
+		const double Room = FMath::Max(SlotRoom > 0.0 ? FMath::CeilToDouble(Along / SlotRoom) : 1.0, FMath::CeilToDouble(Along / Frontage));
+		Interior->Room = uint32(FMath::Clamp(Room, 1.0, double(CSCityLotsLayout_MaxSlots)));
+	}
+	// The pieces whose plots can lie in the region (a plot reaches its front, its depth and a Gap off its piece); past the most addresses a
+	// layout packs, none (Cut).
+	TArray<FInteriorPiece> Pieces;
+	const double PlotReach = Setback + FillDepth + Gap;
+	if (Interior->Room > 0) Field->ListPieces(Region, PlotReach, Pieces);
+	const uint32 PerPiece = 2u * Interior->Room;
+	const double Deepest = FillDepth;
+	const int64 BoxCells = CSCityLotsLayout_BoxCells(FMath::Max(1.5 * Frontage, Widest) - Gap + Deepest + 2.0 * In.RivalGrow);
+	for (const FInteriorPiece& Piece : Pieces)
+	{
+		if (In.NumAddresses + PerPiece > LotsMaxAddresses)
+		{
+			In.Cut++;
+			continue;
+		}
+		Interior->Table.Add(FUintVector4(uint32(Piece.Line), uint32(Piece.Index), In.NumAddresses, 0u));
+		Interior->Table.Add(FUintVector4(uint32(Piece.Id), uint32(Piece.Id >> 32), uint32(Piece.Group), uint32(Piece.Group >> 32)));
+		// The box round its points (the piece's box less its plots' reach).
+		In.AnchorBoxes.Add(Piece.Box.ExpandBy(-PlotReach));
+		In.NumAnchors++;
+		In.NumAddresses += PerPiece;
+		In.CandidateCells += int64(PerPiece) * BoxCells;
+	}
+	Interior->NumPieces = int32(In.NumAnchors);
+	// Each piece's segments, a step each: a segment's box no wider either way than the field's longest step.
+	In.NumSegments = In.NumAnchors * uint32(InteriorPieceSteps);
+	const int64 StepCells = FMath::Clamp<int64>(FMath::FloorToInt64(FMath::Max(Field->MaxStep(), 0.0) / LotsGridCellCm) + 2, 2, 64);
+	In.SegmentCells = int64(In.NumSegments) * StepCells * StepCells;
+	In.SizeLeast = float(SlotRoom);
+	In.SizeCap = float(Widest);
+	In.Sizes0 = FVector4f(float(Gap), float(MinFill), float(Deepest), float(FillDepth));
+	In.Sizes1 = FVector4f(float(Depth), float(Depth), float(Settings.MinHeight), float(Settings.MaxHeight));
+	In.Sizes2 = FVector4f(float(Settings.MinSize), float(Clearance), float(Setback), float(Frontage - Gap));
+	// As PackLotsLayout's: the front's offset, twice the deepest and the claim, a Gap, half the widest slot, the facing's 2 m and a cell.
+	In.SideReach = float(Setback + 2.0 * Deepest + 2.0 * Setback + Gap + 0.5 * FMath::Max(Widest, 1.5 * Frontage) + 200.0 + 400.0);
+	CSCityLotsLayout_Place(In, Place, Origin, true);
+	Interior->bTerrain = In.Terrain != nullptr;
+	In.Interior = Interior;
 	return Out;
 }
 
 FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLayoutInputs& In, FRDGBufferRef Base, const FBuildingMapsGpu* Maps, FLotsLayoutResident* Resident,
-	const FLotsRelayoutPass* Relayout)
+	const FLotsRelayoutPass* Relayout, const FLotsLayoutExtra& Extra)
 {
 	FLotsLayoutBuffers Out;
 	const bool bRelayout = Relayout && Resident && Resident->Slots.IsValid();
+	// A part of a base laid out in parts: its base and registry are the caller's, never made, cleared or kept here.
+	const bool bPart = Extra.Registry != nullptr;
 	const uint32 Addresses = FMath::Max(In.NumAddresses, 1u);
 	const float InvCell = float(1.0 / LotsGridCellCm);
 	FRDGBufferDesc StatsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLotsLayout_Stats);
@@ -576,7 +780,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	if (Base) Out.Base = Base;
 	else
 	{
-		FRDGBufferDesc BaseDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses * CSCityLotsLayout_BaseStride);
+		FRDGBufferDesc BaseDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), (Extra.RowBase + Addresses) * CSCityLotsLayout_BaseStride);
 		BaseDesc.Usage |= EBufferUsageFlags::SourceCopy;
 		Out.Base = GraphBuilder.CreateBuffer(BaseDesc, TEXT("CSCityLotsLayout.Base"));
 	}
@@ -587,7 +791,8 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	Out.Changed = GraphBuilder.CreateBuffer(ChangedDesc, TEXT("CSCityLotsLayout.Changed"));
 	Out.ChangedRows = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), ChangedCapacity), TEXT("CSCityLotsLayout.ChangedRows"));
 	auto Registered = [&GraphBuilder](const TRefCountPtr<FRDGPooledBuffer>& Pooled, const TCHAR* Name) { return GraphBuilder.RegisterExternalBuffer(Pooled, Name); };
-	if (bRelayout) Out.Registry = Registered(Resident->Registry, TEXT("CSCityLotsLayout.Registry"));
+	if (bPart) Out.Registry = Extra.Registry;
+	else if (bRelayout) Out.Registry = Registered(Resident->Registry, TEXT("CSCityLotsLayout.Registry"));
 	else
 	{
 		FRDGBufferDesc RegistryDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses);
@@ -596,7 +801,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	}
 	if (In.NumAddresses == 0)
 	{
-		if (!bRelayout)
+		if (!bRelayout && !bPart)
 		{
 			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.Base), 0u);
 			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Out.Registry), 0u);
@@ -607,7 +812,9 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	}
 	const FRDGBufferUAVRef Stats = GraphBuilder.CreateUAV(Out.Stats);
 
-	// The inputs and their grids: uploaded and binned (and kept), or as they were kept.
+	// The inputs and their grids: uploaded and binned (and kept), or as they were kept (laying out again from the inputs kept). The slots and the
+	// candidates: made, or kept; each anchor side's flags made afresh (the slots pass writes every side's).
+	const bool bFresh = !bRelayout || Relayout->bFreshInputs;
 	FRDGBufferRef Anchors = nullptr;
 	FRDGBufferRef AnchorPoints = nullptr;
 	FRDGBufferRef Segments = nullptr;
@@ -619,9 +826,21 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	uint32 SegmentCapacity = 1;
 	uint32 ReservedCapacity = 1;
 	FRDGBufferRef Slots = nullptr;
-	FRDGBufferRef SideFlags = nullptr;
 	FRDGBufferRef Candidates = nullptr;
+	const FRDGBufferRef SideFlags = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), FMath::Max(In.NumAnchors * 2u, 1u)), TEXT("CSCityLotsLayout.SideFlags"));
 	if (bRelayout)
+	{
+		Slots = Registered(Resident->Slots, TEXT("CSCityLotsLayout.Slots"));
+		Candidates = Registered(Resident->Candidates, TEXT("CSCityLotsLayout.Candidates"));
+	}
+	else
+	{
+		Slots = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses * CSCityLotsLayout_SlotStride), TEXT("CSCityLotsLayout.Slots"));
+		// Every address unused until the slots pass writes it (it writes each side's room, PackLotsLayout keeping the room to what it writes).
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Slots), 0u);
+		Candidates = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses * CSCityLotsLayout_CandidateStride), TEXT("CSCityLotsLayout.Candidates"));
+	}
+	if (!bFresh)
 	{
 		Anchors = Registered(Resident->Anchors, TEXT("CSCityLotsLayout.Anchors"));
 		AnchorPoints = Registered(Resident->AnchorPoints, TEXT("CSCityLotsLayout.AnchorPoints"));
@@ -633,9 +852,6 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		ReservedItems = GraphBuilder.CreateSRV(Registered(Resident->ReservedItems, TEXT("CSCityLotsLayout.ReservedItems")));
 		SegmentCapacity = Resident->SegmentCapacity;
 		ReservedCapacity = Resident->ReservedCapacity;
-		Slots = Registered(Resident->Slots, TEXT("CSCityLotsLayout.Slots"));
-		SideFlags = Registered(Resident->SideFlags, TEXT("CSCityLotsLayout.SideFlags"));
-		Candidates = Registered(Resident->Candidates, TEXT("CSCityLotsLayout.Candidates"));
 	}
 	else
 	{
@@ -647,9 +863,33 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 			else AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Buffer), 0u);
 			return Buffer;
 		};
-		Anchors = Upload(In.Anchors, TEXT("CSCityLotsLayout.Anchors"));
-		AnchorPoints = Upload(In.AnchorPoints, TEXT("CSCityLotsLayout.AnchorPoints"));
-		Segments = Upload(In.Segments, TEXT("CSCityLotsLayout.Segments"));
+		if (In.Interior)
+		{
+			// The interior layer's anchors, their points and segments, made on the GPU from its pieces (CSCityLotsInterior.h).
+			Anchors = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), FMath::Max(In.NumAnchors * CSCityLotsLayout_AnchorStride, 1u)),
+				TEXT("CSCityLotsLayout.Anchors"));
+			AnchorPoints = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), FMath::Max(In.NumAnchors * uint32(InteriorPiecePoints), 1u)),
+				TEXT("CSCityLotsLayout.AnchorPoints"));
+			Segments = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), FMath::Max(In.NumSegments * CSCityLotsLayout_SegmentStride, 1u)),
+				TEXT("CSCityLotsLayout.Segments"));
+			FInteriorTerrainParams Terrain;
+			Terrain.Playable = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 0);
+			Terrain.World = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 1);
+			Terrain.PlayableOffsetSize = In.PlayableOffsetSize;
+			Terrain.WorldOffsetSize = In.WorldOffsetSize;
+			Terrain.Dims = In.TerrainDims;
+			Terrain.HeightScaleOffset = In.HeightScaleOffset;
+			Terrain.ToUnity = In.ToUnity;
+			Terrain.ToUnity2 = In.ToUnity2;
+			Terrain.WorldZ = In.WorldZ;
+			AddInteriorAnchorPasses(GraphBuilder, *In.Interior, Terrain, Anchors, AnchorPoints, Segments);
+		}
+		else
+		{
+			Anchors = Upload(In.Anchors, TEXT("CSCityLotsLayout.Anchors"));
+			AnchorPoints = Upload(In.AnchorPoints, TEXT("CSCityLotsLayout.AnchorPoints"));
+			Segments = Upload(In.Segments, TEXT("CSCityLotsLayout.Segments"));
+		}
 		Reserved = Upload(In.Reserved, TEXT("CSCityLotsLayout.Reserved"));
 		const FCSCityLotsLayout_Grid SegmentGrid = CSCityLotsLayout_AddGrid(GraphBuilder, GraphBuilder.CreateSRV(Segments), 0u, In.NumSegments, 0.0f, In.SegmentCells, Stats,
 			TEXT("CSCityLotsLayout.SegmentCounts"), TEXT("CSCityLotsLayout.SegmentOffsets"), TEXT("CSCityLotsLayout.SegmentItems"));
@@ -661,11 +901,6 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		ReservedItems = ReservedGrid.Items;
 		SegmentCapacity = SegmentGrid.Capacity;
 		ReservedCapacity = ReservedGrid.Capacity;
-		Slots = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses * CSCityLotsLayout_SlotStride), TEXT("CSCityLotsLayout.Slots"));
-		// Every address unused until the slots pass writes it (it writes each side's room, PackLotsLayout keeping the room to what it writes).
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Slots), 0u);
-		SideFlags = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), FMath::Max(In.NumAnchors * 2u, 1u)), TEXT("CSCityLotsLayout.SideFlags"));
-		Candidates = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Addresses * CSCityLotsLayout_CandidateStride), TEXT("CSCityLotsLayout.Candidates"));
 		if (Resident)
 		{
 			GraphBuilder.QueueBufferExtraction(Anchors, &Resident->Anchors);
@@ -683,7 +918,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	const FBuildingMapsBinding MapsBound = BindBuildingMaps(GraphBuilder, Maps);
 	const FIntPoint OriginCell(FMath::RoundToInt32(In.Origin.X / 400.0), FMath::RoundToInt32(In.Origin.Y / 400.0));
 
-	// The slots (laying out again, only the sides a box reaches).
+	// The slots (laying out again, only the sides a box reaches and, CityEditGpu wave 9 L8, those of the anchors the pass's serial names).
 	{
 		TArray<FVector4f> Boxes;
 		if (bRelayout) Boxes = Relayout->Boxes;
@@ -695,7 +930,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutSideFlagsRW = GraphBuilder.CreateUAV(SideFlags);
 		Params->LayoutNumAnchors = In.NumAnchors;
 		Params->LayoutSlotSizes = FVector4f(In.Sizes0.X, In.Sizes1.X, In.SizeLeast, In.SizeCap);
-		Params->LayoutSlotFlags = FUintVector4(In.bFill ? 1u : 0u, bRelayout ? 1u : 0u, uint32(FMath::Min(Boxes.Num(), 64)), 0u);
+		Params->LayoutSlotFlags = FUintVector4(In.bFill ? 1u : 0u, bRelayout ? 1u : 0u, uint32(FMath::Min(Boxes.Num(), 64)), bRelayout ? Relayout->Serial : 0u);
 		Params->LayoutSideReach = In.SideReach;
 		Params->LotsBuildingTable = MapsBound.Table;
 		Params->LotsBuildingCells = MapsBound.Cells;
@@ -749,6 +984,13 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LotsBuildingBox = MapsBound.Box;
 		Params->LotsBuildingOn = MapsBound.On;
 		Params->LotsBuildingOriginCell = OriginCell;
+		// The interior layer's region: a candidate whose middle is off it is none.
+		const FInteriorRegion* Region = In.Interior ? &In.Interior->Region : nullptr;
+		const bool bRegion = Region && !Region->IsEmpty() && Region->Bits.Num() > 0;
+		Params->LayoutRegionBits = CSCityLotsLayout_Upload(GraphBuilder, bRegion ? Region->Bits : TArray<uint32>(), TEXT("CSCityLotsLayout.RegionBits"));
+		Params->LayoutRegionBox = bRegion ? FIntVector4(Region->First.X, Region->First.Y, Region->Size.X, Region->Size.Y) : FIntVector4(0, 0, 0, 0);
+		Params->LayoutRegionInvCell = float(1.0 / InteriorRegionCellCm);
+		Params->LayoutRegionOn = In.Interior ? 1u : 0u;
 		TShaderMapRef<FCSCityLotsLayoutCandidateCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Candidates (%u)", In.NumAddresses), Shader, Params,
 			FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(In.NumAddresses, GroupsX)), 1));
@@ -774,12 +1016,13 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutNumAddresses = In.NumAddresses;
 		Params->LayoutCandidateCapacity = CandidateGrid.Capacity;
 		Params->LayoutSizes0 = In.Sizes0;
-		Params->LayoutFlags = FUintVector4(In.bFill ? 1u : 0u, In.bVacancy ? 1u : 0u, bRelayout ? 1u : 0u, 0u);
+		Params->LayoutFlags = FUintVector4(In.bFill ? 1u : 0u, In.bVacancy ? 1u : 0u, bRelayout ? 1u : 0u, In.Interior ? 1u : 0u);
 		Params->LayoutRivalGrow = In.RivalGrow;
 		Params->LayoutSeedRaw = In.SeedRaw;
 		Params->LayoutVacancy = In.Vacancy;
 		Params->LayoutTileFrame = In.TileFrame;
-		Params->LayoutTileFrame2 = In.TileFrame2;
+		Params->LayoutTileOrigin = In.TileOrigin;
+		Params->LayoutRowBase = Extra.RowBase;
 		TShaderMapRef<FCSCityLotsLayoutResolveCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Resolve (%u%s)", In.NumAddresses, bRelayout ? TEXT(", again") : TEXT("")), Shader, Params,
 			FComputeShaderUtils::GetGroupCountWrapped(int32(In.NumAddresses), 64));
@@ -788,9 +1031,8 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	if (Resident && !bRelayout)
 	{
 		GraphBuilder.QueueBufferExtraction(Slots, &Resident->Slots);
-		GraphBuilder.QueueBufferExtraction(SideFlags, &Resident->SideFlags);
 		GraphBuilder.QueueBufferExtraction(Candidates, &Resident->Candidates);
-		GraphBuilder.QueueBufferExtraction(Out.Registry, &Resident->Registry);
+		if (!bPart) GraphBuilder.QueueBufferExtraction(Out.Registry, &Resident->Registry);
 	}
 	return Out;
 }

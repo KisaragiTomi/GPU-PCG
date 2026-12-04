@@ -8,11 +8,14 @@
 //  1: the box of its curves' control points (xy lowest, xy highest), the valid curves only
 //  2: their lowest and highest z, its half width, its centre curve's length (cm)
 //  3 + 3 K: curve K's control points (a.xyz b.x, b.yz c.xy, c.z d.xyz)
+//  48 (ROADMAP_DECK_ROW): x its deck's bottom below its surface, in the build's own space (CS2's metres, not cm): its edge composition's
+//     min(-0.35, m_HeightRange.min), bit for bit what the bridge piers take (CSRoadBridgePiers::Deck); y, z, w reserved (0)
 // Its curves, as the build's geometry has them (EdgeGeometry, EdgeNodeGeometry): 0 the centre; 1, 2 its start half's left and right edges;
 // 3, 4 its end half's; 5 .. 9 its share of the junction at its start: its left half's outer and inner curves, its right half's inner and outer
 // curves, the middle curve; 10 .. 14 the same at its end.
-#define ROADMAP_ROAD_STRIDE 48u
+#define ROADMAP_ROAD_STRIDE 49u
 #define ROADMAP_CURVES 15u
+#define ROADMAP_DECK_ROW 48u
 // A node's record, ROADMAP_NODE_STRIDE float4s:
 //  0: where it is (xyz), its flags (asuint: ROADMAP_VALID, how many roads it lists << 8)
 //  1: how far its roads' shares of it reach from where it is (xy), their lowest and highest z, 0
@@ -30,6 +33,9 @@
 #define ROADMAP_NONE 0xFFFFFFFFu
 // The most cells a box may take each way: past it, it is binned nowhere (and counted, ROADMAP_STAT_HUGE).
 #define ROADMAP_MAX_CELLS 64
+// A cell is taken within this many of the origin each way before it becomes an integer (the GPU rules of 11-24, 5 and 6: a float past an
+// int's range, or a loop up to one, would wrap): 2^29, so that two of them apart and a few cells more still fit an int.
+#define ROADMAP_CELL_LIMIT 536870912.0
 // What the grid's passes count (the stats buffer): items past the grid's room, boxes too big.
 #define ROADMAP_STAT_DROPPED 0u
 #define ROADMAP_STAT_HUGE 1u
@@ -45,13 +51,55 @@
 #define ROADMAP_STRIPS 12u
 #define ROADMAP_BORDER_SHIFT 20u
 #define ROADMAP_BORDERS 8u
-// A curve is taken as chords within this of it (cm), at most ROADMAP_MAX_STEPS of them.
+// A curve is taken as chords within this of it (cm), at most ROADMAP_MAX_STEPS of them; ROADMAP_STEP_SCALE is (0.75 / ROADMAP_TOLERANCE)^2
+// (RoadMapSteps).
 #define ROADMAP_TOLERANCE 2.0
 #define ROADMAP_MAX_STEPS 32u
+#define ROADMAP_STEP_SCALE 0.140625
+
+// Bit for bit (CityEditGpu C3, 11-30): the CPU's twin of the queries (CSRoadMapCpu.cpp) decides as these do, whether a point is on a road
+// and on whose, from the same records (its mirror), and takes the same chords. So what decides is products, sums and comparisons alone, done
+// in the same order there, each rounded on its own: every product and sum that another takes is kept apart (RoadMapKeep), since precise in the
+// DXIL is not enough (NVIDIA's compiler still fuses a product into the sum or difference that takes it, an fma: P2, 12-02, chords 1 to 8 ulp
+// off the CPU's). D3D's divisions are within 2.5 ulp and its square roots approximate, where the CPU's are exact: what comes out of a
+// division or a square root (distances, feet, heights) is within a few ulp of the CPU's.
+
+// Whether a map is bound: 0 or 1 (FCSRoadMapParameters, CSRoad::SetRoadMapParameters; the rest of its parameters are in CSRoadMap.ush). Here
+// for RoadMapKeep's zero.
+uint RoadMapOn;
+
+// X as rounded, kept apart from the operation that takes it next: its bits or'ed with a zero no compiler can tell is one (the map's on-flag
+// shifted out). An integer step between two operations leaves nothing to fuse.
+float RoadMapKeep(float X)
+{
+	return asfloat(asuint(X) | (RoadMapOn >> 1u));
+}
+
+float3 RoadMapKeep3(float3 X)
+{
+	return asfloat(asuint(X) | (RoadMapOn >> 1u));
+}
 
 uint RoadMapBucket(int2 Cell)
 {
 	return uint(Cell.x & (ROADMAP_GRID_SIDE - 1)) + uint(Cell.y & (ROADMAP_GRID_SIDE - 1)) * uint(ROADMAP_GRID_SIDE);
+}
+
+// Whether a float is a number and finite: its exponent not all ones (read from its bits, which no assumption about NaNs folds away).
+bool RoadMapFinite(float X)
+{
+	return (asuint(X) & 0x7F800000u) != 0x7F800000u;
+}
+
+bool RoadMapFinite2(float2 X)
+{
+	return RoadMapFinite(X.x) && RoadMapFinite(X.y);
+}
+
+// The cell a position times the inverse cell falls in, taken within ROADMAP_CELL_LIMIT first (an infinite one too).
+int2 RoadMapCellOf(float2 At)
+{
+	return int2(floor(clamp(At, -ROADMAP_CELL_LIMIT, ROADMAP_CELL_LIMIT)));
 }
 
 struct FRoadMapCurve
@@ -62,19 +110,72 @@ struct FRoadMapCurve
 	float3 D;
 };
 
+// The curve's point at T: the weights, each control point by its weight, their sum left to right, every operation rounded on its own
+// (RoadMapKeep) in the CPU twin's order (RoadMapPointOnCpu).
 float3 RoadMapPointOn(FRoadMapCurve K, float T)
 {
-	const float U = 1.0 - T;
-	return K.A * (U * U * U) + K.B * (3.0 * U * U * T) + K.C * (3.0 * U * T * T) + K.D * (T * T * T);
+	precise const float U = RoadMapKeep(1.0 - T);
+	precise const float U3 = RoadMapKeep(3.0 * U);
+	precise const float WA = RoadMapKeep(RoadMapKeep(U * U) * U);
+	precise const float WB = RoadMapKeep(RoadMapKeep(U3 * U) * T);
+	precise const float WC = RoadMapKeep(RoadMapKeep(U3 * T) * T);
+	precise const float WD = RoadMapKeep(RoadMapKeep(T * T) * T);
+	precise const float3 A = RoadMapKeep3(K.A * WA);
+	precise const float3 B = RoadMapKeep3(K.B * WB);
+	precise const float3 C = RoadMapKeep3(K.C * WC);
+	precise const float3 D = RoadMapKeep3(K.D * WD);
+	precise const float3 P = RoadMapKeep3(RoadMapKeep3(RoadMapKeep3(A + B) + C) + D);
+	return P;
+}
+
+// 1 / N as the nearest float, for N of 1 .. ROADMAP_MAX_STEPS (the bits, so that nothing parses them; CSRoadMapCpu.cpp holds the same).
+static const uint RoadMapRcpBits[33] =
+{
+	0x00000000u, 0x3F800000u, 0x3F000000u, 0x3EAAAAABu, 0x3E800000u, 0x3E4CCCCDu, 0x3E2AAAABu, 0x3E124925u, 0x3E000000u,
+	0x3DE38E39u, 0x3DCCCCCDu, 0x3DBA2E8Cu, 0x3DAAAAABu, 0x3D9D89D9u, 0x3D924925u, 0x3D888889u, 0x3D800000u,
+	0x3D70F0F1u, 0x3D638E39u, 0x3D579436u, 0x3D4CCCCDu, 0x3D430C31u, 0x3D3A2E8Cu, 0x3D321643u, 0x3D2AAAABu,
+	0x3D23D70Au, 0x3D1D89D9u, 0x3D17B426u, 0x3D124925u, 0x3D0D3DCBu, 0x3D088889u, 0x3D042108u, 0x3D000000u
+};
+
+// The parameter at step S of Steps (S < Steps; the last point is the curve's end itself): S times the float nearest 1 / Steps, not
+// S / Steps (a division).
+float RoadMapStepT(uint S, uint Steps)
+{
+	precise const float T = RoadMapKeep(float(S) * asfloat(RoadMapRcpBits[min(Steps, ROADMAP_MAX_STEPS)]));
+	return T;
+}
+
+// The chords' S'th point of Steps (S of 0 .. Steps): the curve's start and end themselves, between them RoadMapPointOn at RoadMapStepT. Every
+// pass that takes a curve as chords takes its points so (and the CPU's twin, RoadMapChordPointCpu): the same chords bit for bit.
+float3 RoadMapChordPoint(FRoadMapCurve K, uint S, uint Steps)
+{
+	if (S == 0u) return K.A;
+	if (S >= Steps) return K.D;
+	return RoadMapPointOn(K, RoadMapStepT(S, Steps));
 }
 
 // How many equal steps of the parameter keep the chords within ROADMAP_TOLERANCE of a curve: a step of h is off the curve by at most h^2 / 8
-// of its second derivative, which is at most 6 times the larger second difference of its control points.
+// of its second derivative, which is at most 6 times the larger second difference M of its control points. So the fewest N with
+// N >= sqrt(0.75 M / ROADMAP_TOLERANCE), found as the fewest with N^4 >= ROADMAP_STEP_SCALE M^2: products and comparisons alone (above).
 uint RoadMapSteps(FRoadMapCurve K)
 {
-	const float M = max(length(K.A - 2.0 * K.B + K.C), length(K.B - 2.0 * K.C + K.D));
-	if (!(M < 1.0e9)) return 1u;
-	return clamp(uint(ceil(sqrt(0.75 * M / ROADMAP_TOLERANCE))), 1u, ROADMAP_MAX_STEPS);
+	precise const float3 D1 = RoadMapKeep3(RoadMapKeep3(K.A - RoadMapKeep3(2.0 * K.B)) + K.C);
+	precise const float3 D2 = RoadMapKeep3(RoadMapKeep3(K.B - RoadMapKeep3(2.0 * K.C)) + K.D);
+	precise const float M1 = RoadMapKeep(RoadMapKeep(RoadMapKeep(D1.x * D1.x) + RoadMapKeep(D1.y * D1.y)) + RoadMapKeep(D1.z * D1.z));
+	precise const float M2 = RoadMapKeep(RoadMapKeep(RoadMapKeep(D2.x * D2.x) + RoadMapKeep(D2.y * D2.y)) + RoadMapKeep(D2.z * D2.z));
+	const float M = max(M1, M2);
+	// A second difference of 1e9 cm or more, or not a number: one chord.
+	if (!(M < 1.0e18)) return 1u;
+	precise const float Need = RoadMapKeep(M * ROADMAP_STEP_SCALE);
+	uint Steps = 1u;
+	[loop] for (; Steps < ROADMAP_MAX_STEPS; Steps++)
+	{
+		precise const float N = float(Steps);
+		precise const float N2 = RoadMapKeep(N * N);
+		precise const float N4 = RoadMapKeep(N2 * N2);
+		if (N4 >= Need) break;
+	}
+	return Steps;
 }
 
 // The surface strips (two curves each, the surface between them) and the outer edges, as the ground takes a road's surface and its outer

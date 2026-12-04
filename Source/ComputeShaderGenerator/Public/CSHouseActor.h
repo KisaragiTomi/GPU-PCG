@@ -2112,7 +2112,7 @@ public:
 	 * ⚠️ **只有一种取值 = 整片同色**，而那正是"烘完就没有 PerInstanceRandom 了"这条缺陷的
 	 * 全部症状 —— 它不报错、不掉三角、不改包围盒，只有这个数看得见。
 	 *
-	 * `bOutRandomsMatchGpu` 把烘出来的那组取值与 **GPU 上 packed 行的 `Origin.w`** 逐个对，
+	 * `bOutRandomsMatchGpu` 把烘出来的那组取值与 **GPU 实例数据的 `Origin.w`** 逐个对，
 	 * 两边各算一次哈希再比"看着都挺随机"是没有意义的断言。
 	 */
 	bool DebugBakeFrameBricksSync(const FString& AssetPath, int32& OutTriangles, int32& OutVertexInstances,
@@ -2705,7 +2705,7 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UCSGpuInstancedMeshComponent> FrameComponent;
 
-	/** 实例行与计数的 pooled buffer（渲染线程分配、渲染线程释放）。 */
+	/** GPU 实例数据与计数的 pooled buffer（渲染线程分配、渲染线程释放）。 */
 	TArray<CSShaperSteps::FPaletteBuffers> FrameGpuBuffers;
 
 	/** 上次交给组件的容量/包围盒：只有它们真变了才需要再走一次阻塞的 SetInstanceSourceGPU。 */
@@ -2773,7 +2773,7 @@ private:
 	uint32 TerraceSiteHash = 0;
 	int32 CurrentTerraceEntranceCount = 0;
 
-	/** 实例行与计数的 pooled buffer。**恒 1 条**，用数组只是为了直接吃 `CSShaperSteps` 那几个
+	/** GPU 实例数据与计数的 pooled buffer。**恒 1 条**，用数组只是为了直接吃 `CSShaperSteps` 那几个
 	 *  批量接口（ReserveCapacity / ZeroCounters / ReleaseOnRenderThread）。 */
 	TArray<CSShaperSteps::FPaletteBuffers> RoofTileGpuBuffers;
 
@@ -2821,7 +2821,7 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> DecorComponents;
 
-	/** 实例行与计数的 pooled buffer，逐 palette。容量按**配置上限**一次预留，
+	/** GPU 实例数据与计数的 pooled buffer，逐 palette。容量按**配置上限**一次预留，
 	 *  规划结果再多也只截断不扩容 —— 交互期一次设备同步都不许有。 */
 	TArray<CSShaperSteps::FPaletteBuffers> DecorGpuBuffers;
 

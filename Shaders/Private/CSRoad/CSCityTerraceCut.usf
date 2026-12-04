@@ -2,8 +2,12 @@
 // CSCityTerrace.h. Cells are in the layout of the painted pages, a slot a page (row by row): a cell's index is its slot x 16384 + its row x 128 +
 // its column. A cell's class (TCLevel): its level as painted in the low 16 bits (an int16's bits), then whether it is painted, under a road, cut,
 // a root of its block's region, of its block's piece, (at a region's root) whether a piece of it is dropped, whether the road over it runs on
-// its top (touches it), a root of its block's stretch, and (at a stretch's root) whether the road touches the stretch anywhere.
+// its top (touches it), a root of its block's stretch, (at a stretch's root) whether the road touches the stretch anywhere, (at a region's root)
+// whether the region goes on past the layout (a bounded stage's, CityEditGpu wave 9 T8), and whether road squaring moved it and whether the cut
+// had moved it before (its level as cut not as painted). CityEditGpu C3: a cell's road (TCRoad) is the surface's height over its middle of the
+// road that cuts there, from each network's road map (TCMapRoadsCS).
 #include "/Engine/Public/Platform.ush"
+#include "CSRoadMap.ush"
 
 #define TC_THREADS 64
 #define TC_GROUP 256
@@ -17,7 +21,6 @@
 // As CSCity::TerraceCut's.
 #define TC_FIND_HOPS 4096u
 #define TC_UNION_TRIES 256u
-#define TC_QUAD_CELLS 65536u
 #define TC_BLOCK_ROUNDS 260u
 #define TC_VOTE_LEVELS 8u
 #define TC_SHARE_REACH 64
@@ -32,13 +35,24 @@
 #define TC_TOUCH 0x400000u
 #define TC_ROOT_S 0x800000u
 #define TC_TOUCHED 0x1000000u
+#define TC_EDGE 0x2000000u
+#define TC_SQUARED 0x4000000u
+#define TC_CUTMOVED 0x8000000u
 
 #define TC_F_WORK 1u
-#define TC_F_QUAD 2u
 #define TC_F_VOTE 4u
 #define TC_F_DROPS 8u
 #define TC_F_CELLS 16u
 #define TC_F_CROSS 32u
+#define TC_F_EDGE 64u
+#define TC_F_REACH 128u
+// CityEditGpu C3: a road map's query the CPU's twin cannot follow (its bucket past ROADMAP_QUERY_ITEMS items, a grid that dropped items).
+#define TC_F_MAP 256u
+
+// A cell read back (TCMovedIn): its level now in the low 16 bits, then whether the cut moved it (its level as cut, before road squaring, not as
+// painted) and whether it is moved (its level now not as painted).
+#define TC_OUT_CUTMOVED 0x10000u
+#define TC_OUT_MOVED 0x20000u
 
 // TCCounters.
 #define TC_C_FLAGS 0u
@@ -69,13 +83,11 @@ StructuredBuffer<uint> TCPaintTable;      // the painted copy (CSCityTerraceGpu.
 StructuredBuffer<uint> TCPaintPool;       // its cells, two to a word
 StructuredBuffer<int> TCSlotTable;        // the layout: a page's slot over TCSlotBox (-1: not a painted page)
 StructuredBuffer<int4> TCSlotPages;       // a slot's page (x, y)
-StructuredBuffer<float4> TCQuads;         // 3 a quad: corners 0, 1 (xy, relative to the layout's corner, cm), corners 2, 3, their heights (cm)
 StructuredBuffer<uint4> TCCandidates;     // a tile compared: its key x, y (ints), its slot, flags (1 fresh, 2 read back)
 StructuredBuffer<uint> TCTable;           // the field's sums: two words a slot
 int4 TCPaintPages;                        // the painted copy's first page x, y; pages x, y
 int4 TCSlotBox;                           // the layout's first page x, y; pages x, y
 uint TCNumSlots;
-uint TCNumQuads;
 uint TCNumCandidates;
 int TCTileCells;
 float TCStep;
@@ -90,9 +102,13 @@ float TCMaxSquareCut;
 float TCTolerance;
 float TCMinPiece;
 float TCObliqueCos;
+// CityEditGpu wave 9 T8, a bounded stage's (CSCityTerraceCut.h, "Bounded"): how far from its crossing's corner a cut's cells may lie (cells; 0:
+// no limit): one past it flags the stage (TC_F_REACH), so that what a crossing reads and writes stays within the margins the bound keeps.
+uint TCReachLimit;
 
 RWStructuredBuffer<uint> TCLevel;         // a cell's class
-RWStructuredBuffer<uint> TCRoad;          // the least quad whose triangles take a cell's middle (TC_INVALID: none)
+RWStructuredBuffer<uint> TCRoad;          // the surface's height over a cell's middle (asuint, cm) of the road that cuts there (TC_INVALID:
+                                          // none)
 RWStructuredBuffer<uint> TCRegion;        // union-find over the regions (a set's root: its least cell)
 RWStructuredBuffer<uint> TCPiece;         // and over the pieces
 RWStructuredBuffer<uint> TCArea;          // a piece's cells, at its root
@@ -110,6 +126,10 @@ RWStructuredBuffer<uint4> TCCross;        // road squaring's crossings: the corn
 RWStructuredBuffer<float4> TCSquare;      // 3 a crossing: C, U; N, sin, cos; D, W, deep, the levels (acute | other << 16, as bits)
 RWStructuredBuffer<int4> TCSquareBox;     // a crossing's cut: its cells' box (world x0, y0, x1, y1; x1 < x0: no cut)
 RWStructuredBuffer<uint> TCWin;           // a cell's cut (its crossing's key + 1, the greatest; 0: none)
+
+// CityEditGpu C3: a network's road map's pass (TCMapRoadsCS) binds its map (CSRoadMap.ush's FCSRoadMapParameters) and its grid's counts
+// (ROADMAP_STAT_DROPPED: the items the grid had no room for; one zero word for a map with none).
+StructuredBuffer<uint> TCMapStats;
 
 // The commit (CommitTerraceCut): its own parameters.
 StructuredBuffer<uint> TCCommitPrints;    // the landed stage's sums
@@ -162,41 +182,11 @@ int2 TCCellOf(uint I)
 	return int2(Page.x * 128 + int(I & 127u), Page.y * 128 + int((I >> 7u) & 127u));
 }
 
-// A cell's middle relative to the layout's corner (cm), exact in floats.
+// A world cell's middle (world cm), exact in floats within some 160 km of the origin. CityEditGpu wave 9 T8: in the world, not from the layout's
+// corner, so that a cell is under the same roads whatever pages the layout holds (a bounded stage's and the whole pool's alike).
 float2 TCMiddle(int2 C)
 {
-	return float2(float(C.x - TCSlotBox.x * 128) + 0.5f, float(C.y - TCSlotBox.y * 128) + 0.5f) * TC_CELL;
-}
-
-void TCQuadOf(uint Q, out float3 C0, out float3 C1, out float3 C2, out float3 C3)
-{
-	const float4 A = TCQuads[Q * 3u];
-	const float4 B = TCQuads[Q * 3u + 1u];
-	const float4 Z = TCQuads[Q * 3u + 2u];
-	C0 = float3(A.x, A.y, Z.x);
-	C1 = float3(A.z, A.w, Z.y);
-	C2 = float3(B.x, B.y, Z.z);
-	C3 = float3(B.z, B.w, Z.w);
-}
-
-// CSCityGroundQuery.ush's GroundInTriangle, its arithmetic (the CPU's twin does the same, in floats).
-bool TCInTriangle(float2 P, float3 A, float3 B, float3 C, out float Z)
-{
-	Z = 0.0f;
-	precise const float V0x = B.x - A.x;
-	precise const float V0y = B.y - A.y;
-	precise const float V1x = C.x - A.x;
-	precise const float V1y = C.y - A.y;
-	precise const float V2x = P.x - A.x;
-	precise const float V2y = P.y - A.y;
-	precise const float Den = V0x * V1y - V1x * V0y;
-	if (abs(Den) < 1e-2f) return false;
-	precise const float U = (V2x * V1y - V1x * V2y) / Den;
-	precise const float V = (V0x * V2y - V2x * V0y) / Den;
-	if (U < -1e-5f || V < -1e-5f || U + V > 1.0f + 1e-5f) return false;
-	precise const float Height = A.z + U * (B.z - A.z) + V * (C.z - A.z);
-	Z = Height;
-	return true;
+	return float2(float(C.x) + 0.5f, float(C.y) + 0.5f) * TC_CELL;
 }
 
 void TCFlag(uint Flag)
@@ -257,99 +247,33 @@ void TCUnpackCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	TCFinal[I] = Bits;
 }
 
-// How far either side of a row a quad's edges are taken in (cm): past TCInTriangle's tolerance, which takes middles a hair outside a triangle.
-#define TC_BAND 25.0f
-
-// The least and most x (layout cm) of the segment P..Q within TC_BAND of y = Y, widening Lo..Hi.
-void TCEdgeInBand(float2 P, float2 Q, float Y, inout float Lo, inout float Hi)
+// A surface's height as TCRoad holds it: its bits, but for the one pattern that means no road (a NaN either way: still a road).
+uint TCHeightBits(float Z)
 {
-	const float Bottom = Y - TC_BAND;
-	const float Top = Y + TC_BAND;
-	if (max(P.y, Q.y) < Bottom || min(P.y, Q.y) > Top) return;
-	const float Dy = Q.y - P.y;
-	float T0 = 0.0f;
-	float T1 = 1.0f;
-	if (abs(Dy) > 1e-3f)
-	{
-		T0 = saturate((Bottom - P.y) / Dy);
-		T1 = saturate((Top - P.y) / Dy);
-	}
-	const float X0 = P.x + T0 * (Q.x - P.x);
-	const float X1 = P.x + T1 * (Q.x - P.x);
-	Lo = min(Lo, min(X0, X1));
-	Hi = max(Hi, max(X0, X1));
+	return asuint(Z) == TC_INVALID ? 0x7FC00000u : asuint(Z);
 }
 
-// The cells of a row of the layout (its middles at y = (Row + 0.5) x TC_CELL) that a quad's triangles may take: those within a cell of where
-// its five edges (both triangles') lie within TC_BAND of the row, kept within FirstX..LastX (its box's); none: To < From. Every middle the
-// triangles take lies among them, so that a row's cells past them need no test.
-void TCRowSpan(float3 C0, float3 C1, float3 C2, float3 C3, int Row, int FirstX, int LastX, out int From, out int To)
-{
-	const float Y = (float(Row) + 0.5f) * TC_CELL;
-	float Lo = 3.0e38f;
-	float Hi = -3.0e38f;
-	TCEdgeInBand(C0.xy, C1.xy, Y, Lo, Hi);
-	TCEdgeInBand(C1.xy, C2.xy, Y, Lo, Hi);
-	TCEdgeInBand(C2.xy, C3.xy, Y, Lo, Hi);
-	TCEdgeInBand(C3.xy, C0.xy, Y, Lo, Hi);
-	TCEdgeInBand(C0.xy, C2.xy, Y, Lo, Hi);
-	From = FirstX;
-	To = FirstX - 1;
-	if (Hi < Lo) return;
-	From = max(FirstX, int(clamp(ceil((Lo - TC_BAND) / TC_CELL - 0.5f), -1.0e7f, 1.0e7f)) - 1);
-	To = min(LastX, int(clamp(floor((Hi + TC_BAND) / TC_CELL - 0.5f), -1.0e7f, 1.0e7f)) + 1);
-}
-
-groupshared uint GsQuadCells;
-
-// 2. A group a quad: the cells whose middles its triangles take, each the least quad's. The cells of its box over the layout, row by row, a
-// thread a row, each row's cells only where the quad's edges lie (TCRowSpan): a long road at a slant takes a few cells of each row of a box it
-// fills little of. Past TC_QUAD_CELLS cells in all, FlagQuad.
+// 2. (CityEditGpu C3) A network's road map, a pass a network in the networks' order, a thread a cell: a cell no earlier network's road is
+// over takes this one's where its map has the cell's middle on a road that cuts (RoadMapIsRoad: the lowest slot whose surface takes it,
+// bridges and tunnels left out), the surface's height there. Where the CPU's twin cannot follow the query (its bucket past
+// ROADMAP_QUERY_ITEMS items, or a grid that dropped items), TC_F_MAP.
 [numthreads(TC_THREADS, 1, 1)]
-void TCRoadsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+void TCMapRoadsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
-	const uint Q = Gid.y * 1024u + Gid.x;
-	if (Q >= TCNumQuads) return;
-	float3 C0, C1, C2, C3;
-	TCQuadOf(Q, C0, C1, C2, C3);
-	const float2 Lo = min(min(C0.xy, C1.xy), min(C2.xy, C3.xy));
-	const float2 Hi = max(max(C0.xy, C1.xy), max(C2.xy, C3.xy));
-	// The cells whose middles lie in the box round it, of the layout's (counted from its corner; the CPU's twin takes the same).
-	const float2 Cells = float2(TCSlotBox.zw * 128);
-	const int2 First = int2(clamp(ceil(Lo / TC_CELL - 0.5f), 0.0f, Cells));
-	const int2 Last = int2(clamp(floor(Hi / TC_CELL - 0.5f), -1.0f, Cells - 1.0f));
-	if (Last.x < First.x || Last.y < First.y) return;
-	if (GTid.x == 0u) GsQuadCells = 0u;
-	GroupMemoryBarrierWithGroupSync();
-	uint Mine = 0u;
-	for (int Row = First.y + int(GTid.x); Row <= Last.y; Row += TC_THREADS)
-	{
-		int From, To;
-		TCRowSpan(C0, C1, C2, C3, Row, First.x, Last.x, From, To);
-		if (To >= From) Mine += uint(To - From + 1);
-	}
-	InterlockedAdd(GsQuadCells, Mine);
-	GroupMemoryBarrierWithGroupSync();
-	if (GsQuadCells > TC_QUAD_CELLS)
-	{
-		if (GTid.x == 0u) TCFlag(TC_F_QUAD);
-		return;
-	}
-	const int2 Base = TCSlotBox.xy * 128;
-	for (int Row = First.y + int(GTid.x); Row <= Last.y; Row += TC_THREADS)
-	{
-		int From, To;
-		TCRowSpan(C0, C1, C2, C3, Row, First.x, Last.x, From, To);
-		for (int X = From; X <= To; X++)
-		{
-			const int2 Cell = Base + int2(X, Row);
-			const uint I = TCIndexOf(Cell);
-			if (I == TC_INVALID) continue;
-			const float2 P = TCMiddle(Cell);
-			float Z = 0.0f;
-			if (TCInTriangle(P, C0, C1, C2, Z) || TCInTriangle(P, C0, C2, C3, Z)) InterlockedMin(TCRoad[I], Q);
-		}
-	}
+	if (Gid.y >= TCNumSlots) return;
+	const uint I = TC_CELL_INDEX(Gid, GTid);
+	if (TCRoad[I] != TC_INVALID || RoadMapOn == 0u) return;
+	const float2 P = TCMiddle(TCCellOf(I));
+	// The bucket RoadMapIsRoad looks in, as it takes it.
+	precise const float2 Q = P + RoadMapShift;
+	precise const float2 CellAt = Q * RoadMapInvCell;
+	const uint Bucket = RoadMapBucket(RoadMapCellOf(CellAt));
+	const uint Begin = RoadMapGridOffsets[Bucket];
+	const uint End = min(RoadMapGridOffsets[Bucket + 1u], RoadMapItems);
+	if ((End > Begin && End - Begin > ROADMAP_QUERY_ITEMS) || TCMapStats[ROADMAP_STAT_DROPPED] != 0u) TCFlag(TC_F_MAP);
+	uint Road;
+	float Z;
+	if (RoadMapIsRoad(P, ROADMAP_ELEVATED | ROADMAP_TUNNEL, Road, Z)) TCRoad[I] = TCHeightBits(Z);
 }
 
 // 3. A painted cell under a road: touched where the surface over its middle is within TCRise of its top (the road runs on its top there).
@@ -359,13 +283,9 @@ void TCClassifyCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (Gid.y >= TCNumSlots) return;
 	const uint I = TC_CELL_INDEX(Gid, GTid);
 	const uint Class = TCLevel[I];
-	const uint Q = TCRoad[I];
-	if ((Class & TC_PAINTED) == 0u || Q == TC_INVALID) return;
-	float3 C0, C1, C2, C3;
-	TCQuadOf(Q, C0, C1, C2, C3);
-	const float2 P = TCMiddle(TCCellOf(I));
-	float Z = 0.0f;
-	if (!TCInTriangle(P, C0, C1, C2, Z)) TCInTriangle(P, C0, C2, C3, Z);
+	const uint Bits = TCRoad[I];
+	if ((Class & TC_PAINTED) == 0u || Bits == TC_INVALID) return;
+	const float Z = asfloat(Bits);
 	precise const float Top = float(TCLevelOf(Class & 0xFFFFu)) * TCStep;
 	precise const float Off = abs(Z - Top);
 	TCLevel[I] = Class | TC_UNDER | (Off < TCRise ? TC_TOUCH : 0u);
@@ -562,13 +482,28 @@ bool TCIsPieceCell(uint Class)
 	return (Class & TC_PAINTED) != 0u && (Class & TC_CUT) == 0u;
 }
 
-// 7. A piece's area at its root; a region's most, the least root with it, every other piece dropped.
+// CityEditGpu wave 9 T8: whether a painted cell's region goes on past the layout: a cell beside it off the layout painted its level (the painted
+// copy holds every page). Over every painted page there is none; a bounded stage's region so cut off cannot tell its largest piece.
+bool TCRunsOffLayout(int2 C, uint Bits)
+{
+	[unroll] for (uint D = 0u; D < 4u; D++)
+	{
+		const int2 N = C + (D == 0u ? int2(1, 0) : (D == 1u ? int2(-1, 0) : (D == 2u ? int2(0, 1) : int2(0, -1))));
+		if (TCIndexOf(N) == TC_INVALID && TCPaintedBits(N) == Bits) return true;
+	}
+	return false;
+}
+
+// 7. A piece's area at its root; a region's most, the least root with it, every other piece dropped. A region that goes on past the layout marked
+// at its root (TC_EDGE): a piece of it dropped flags the stage (TC_F_EDGE).
 [numthreads(TC_THREADS, 1, 1)]
 void TCAreaCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
 	if (Gid.y >= TCNumSlots) return;
 	const uint I = TC_CELL_INDEX(Gid, GTid);
-	if (TCIsPieceCell(TCLevel[I])) InterlockedAdd(TCArea[TCPiece[I]], 1u);
+	const uint Class = TCLevel[I];
+	if (TCIsPieceCell(Class)) InterlockedAdd(TCArea[TCPiece[I]], 1u);
+	if ((Class & TC_PAINTED) != 0u && TCRunsOffLayout(TCCellOf(I), Class & 0xFFFFu)) InterlockedOr(TCLevel[TCRegion[I]], TC_EDGE);
 }
 
 [numthreads(TC_THREADS, 1, 1)]
@@ -603,6 +538,7 @@ void TCDropCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 	if (Id < TCCapDrops) TCDrop[I] = Id + 1u;
 	else TCFlag(TC_F_DROPS);
 	InterlockedOr(TCLevel[R], TC_HAS_DROP);
+	if ((TCLevel[R] & TC_EDGE) != 0u) TCFlag(TC_F_EDGE);
 }
 
 // 8. A dropped piece's sides facing another region or no terrace, by the level beyond.
@@ -922,6 +858,15 @@ int4 TCSquareBoxOf(int2 T, float2 C, float2 U, float2 N, float Least, float D, f
 	return int4(T.x + int(floor(Lo.x)) - 1, T.y + int(floor(Lo.y)) - 1, T.x + int(ceil(Hi.x)) + 1, T.y + int(ceil(Hi.y)) + 1);
 }
 
+// CityEditGpu wave 9 T8: whether a box goes past TCReachLimit cells from its crossing's corner (a bounded stage's; 0: no limit). A box's corners
+// are within TC_RS_BOX_REACH and a cell of it, so no difference overflows.
+bool TCPastReach(int2 T, int4 Box)
+{
+	if (TCReachLimit == 0u) return false;
+	const int R = int(min(TCReachLimit, 65536u));
+	return T.x - Box.x > R || Box.z - T.x > R || T.y - Box.y > R || Box.w - T.y > R;
+}
+
 // A box's cells (its width in OutWidth), 0 where it is empty or holds more than TC_RS_BOX_MOST (each side tested first, so that the product
 // never overflows): what a loop over it goes round at the most.
 int TCSquareBoxCells(int4 Box, out int OutWidth)
@@ -1073,11 +1018,7 @@ void TCSquareCutCS(uint3 DTid : SV_DispatchThreadID)
 	if (PI == TC_INVALID || TCRoad[PI] == TC_INVALID) return;
 	if (La != TC_NONE_BITS)
 	{
-		float3 C0, C1, C2, C3;
-		TCQuadOf(TCRoad[PI], C0, C1, C2, C3);
-		const float2 M = TCMiddle(Probe);
-		float Z = 0.0f;
-		if (!TCInTriangle(M, C0, C1, C2, Z)) TCInTriangle(M, C0, C2, C3, Z);
+		const float Z = asfloat(TCRoad[PI]);
 		precise const float Top = float(TCLevelOf(La)) * TCStep;
 		precise const float Off = abs(Z - Top);
 		if (Off < TCRise) return;
@@ -1133,6 +1074,12 @@ void TCSquareCutCS(uint3 DTid : SV_DispatchThreadID)
 	for (int H = 0; H <= TC_RS_HALVINGS && !bClear; H++)
 	{
 		if (W < TCMinPiece) return;
+		// CityEditGpu wave 9 T8: what the first test reads (its box: those after it are within it) past a bounded stage's reach: flagged.
+		if (H == 0 && TCReachLimit != 0u)
+		{
+			precise const float Least0 = (-Cos * Deep) / Sin;
+			if (TCPastReach(T, TCSquareBoxOf(T, C, U, N, Least0, D, W, Deep))) TCFlag(TC_F_REACH);
+		}
 		bClear = TCSquareClear(T, C, U, N, Sin, Cos, D, W, Deep, La, Lo);
 		if (bClear) break;
 		W *= 0.5f;
@@ -1143,6 +1090,7 @@ void TCSquareCutCS(uint3 DTid : SV_DispatchThreadID)
 	const int4 Box = TCSquareBoxOf(T, C, U, N, Least, D, W, Deep);
 	int Width = 0;
 	if (TCSquareBoxCells(Box, Width) == 0) return;
+	if (TCPastReach(T, Box)) TCFlag(TC_F_REACH);
 	TCSquare[Id * 3u] = float4(C, U);
 	TCSquare[Id * 3u + 1u] = float4(N, Sin, Cos);
 	TCSquare[Id * 3u + 2u] = float4(D, W, Deep, asfloat(La | (Lo << 16u)));
@@ -1174,7 +1122,11 @@ void TCSquareCells(uint Id, bool bMove)
 		if (I == TC_INVALID) continue;
 		if (bMove)
 		{
-			if (TCWin[I] == Win) TCFinal[I] = Lo;
+			if (TCWin[I] != Win) continue;
+			// CityEditGpu wave 9 T8: squared, and whether the cut had moved it (its level as cut not as painted), which TCMovedIn tells with
+			// it. One crossing's key wins a cell, so one thread writes each.
+			InterlockedOr(TCLevel[I], TC_SQUARED | ((TCFinal[I] & 0xFFFFu) != (TCLevel[I] & 0xFFFFu) ? TC_CUTMOVED : 0u));
+			TCFinal[I] = Lo;
 			continue;
 		}
 		if ((TCFinal[I] & 0xFFFFu) != La) continue;
@@ -1213,15 +1165,21 @@ uint TCTileSide()
 	return uint(clamp(TCTileCells, 16, 4096));
 }
 
-// Whether a tile's cell K (row by row) is moved, and its level now.
+// Whether a tile's cell K (row by row) is told: moved (its level now not as painted), or moved by the cut (CityEditGpu wave 9 T8: its level as
+// cut, before road squaring, not as painted, which a bounded stage's field keeps; squaring may have moved it back). Now: its level now, and
+// TC_OUT_MOVED and TC_OUT_CUTMOVED as they are.
 bool TCMovedIn(int2 Tile, uint S, uint K, out uint Now, out int2 Cell)
 {
 	Now = 0u;
 	Cell = Tile * int(S) + int2(int(K % S), int(K / S));
 	const uint I = TCIndexOf(Cell);
 	if (I == TC_INVALID) return false;
-	Now = TCFinal[I] & 0xFFFFu;
-	return Now != (TCLevel[I] & 0xFFFFu);
+	const uint Class = TCLevel[I];
+	const uint Level = TCFinal[I] & 0xFFFFu;
+	const bool bMoved = Level != (Class & 0xFFFFu);
+	const bool bCutMoved = (Class & TC_SQUARED) != 0u ? (Class & TC_CUTMOVED) != 0u : bMoved;
+	Now = Level | (bMoved ? TC_OUT_MOVED : 0u) | (bCutMoved ? TC_OUT_CUTMOVED : 0u);
+	return bMoved || bCutMoved;
 }
 
 // A group a tile compared: its sums against the table's.
@@ -1311,7 +1269,7 @@ void TCOutScanCS(uint3 GTid : SV_GroupThreadID)
 
 groupshared uint GsAt;
 
-// A group a tile read back: its moved cells (each its place in the tile, row by row, and its level's bits), in any order.
+// A group a tile read back: its moved cells (each its place in the tile, row by row, and its level's bits with TC_OUT_*), in any order.
 [numthreads(TC_GROUP, 1, 1)]
 void TCOutCellsCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {

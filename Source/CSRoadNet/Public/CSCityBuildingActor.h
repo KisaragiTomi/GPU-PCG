@@ -14,6 +14,7 @@
 
 class UCSCityFacadeKit;
 class UCSGpuInstancedMeshComponent;
+struct FCSCityManualLot;
 namespace CSCity
 {
 class FFacadePage;
@@ -104,7 +105,7 @@ public:
 	TArray<TObjectPtr<UCSGpuInstancedMeshComponent>> Facade;
 
 	/** Why it is not built, when it is not: over a path or across a terrace's side, which no building on the ground stands on
-	 *  (CSCityGround.h). Empty when it is. */
+	 *  (CSCitySiteGpu.h). Empty when it is. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "City Building")
 	FString Status;
 
@@ -116,19 +117,26 @@ public:
 	// without a garage or a footprint.
 	bool GarageDoor(FVector& OutDoor, FVector& OutFacing) const;
 
-	// Writes its modules again (drawn a few frames later, no wait for the render thread or the GPU), and tells the road network
-	// its plot may have moved.
+	// Writes its modules again once a GPU scan of where it stands is back (CSCityBuildingPrint.h: whether it can be built there; drawn a few
+	// frames later, no wait for the render thread or the GPU), and tells the road network its plot may have moved.
 	void Rebuild();
-	// Only writes them (or, over a path or across a terrace's side, lets them go): what the field, the paths or the terraces ask of
-	// it may have changed. bScanned: asked by a GPU scan of the field (CSCityBuildingPrint.h), which has stored what it reads; else the
-	// write has a scan store it.
-	void WriteModules(bool bScanned = false);
-	// The field, a path or a terrace changed over a world box (ACSCityFieldActor::GroundChanged): where the box reaches it, written again
-	// there and then if where it stands changed (a path or a terrace's side under it), else once the GPU finds the field's cells it reads
+	// The field, a path or a terrace changed over a world box (ACSCityFieldActor::GroundChanged): where the box reaches it, a GPU scan of what
+	// its write reads (the field's cells over it, the paths and the terraces under it), and written again (or let go) once the scan finds that
 	// changed (CSCityBuildingPrint.h).
 	void FieldChanged(const FBox2D& Box);
 	// Tests: how many times its modules were written since it was made.
 	int32 WritesForTest() const { return Writes; }
+
+	/** Into the GPU's manual building table (CityLotEdit; the user's 11-27: 「从面板拖进关卡的建筑，通过一个按钮加入gpu体系。同样在左上角UI中显示
+	 *  按钮」): through the level's plots' handles actor (ACSCityLotEditActor, its first: one a level), which takes it in as a manual building of the
+	 *  field and removes this actor. One step of undo. Nothing turns it back into an actor (the user: 「暂时不考虑加入gpu buffer后怎么变回来」). */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "ViewEdit")
+	void JoinGpuTable();
+
+	// What it comes to as a manual building (CSCityManualLot.h): its footprint and reserve, its building's box and door as its write makes them,
+	// its seed (its actor name's, so it looks as it did), its kit, massing and garage (the driveway keeps its id and its network). False: no
+	// footprint.
+	bool MakeManualLot(FCSCityManualLot& Out) const;
 
 	UFUNCTION()
 	TArray<FString> GetRoadPrefabOptions() const;
@@ -144,13 +152,20 @@ public:
 private:
 	// Its facade output (CSCityFacade.h, CityEditGpu C7): one key, whose components it keeps in Facade.
 	TSharedPtr<CSCity::FFacadePage> FacadePage;
-	// The fingerprint of the field's cells its last write read, on the GPU (CSCityBuildingPrint.h); where it stood then among the paths and
-	// the terraces (CSCity::ELotSite; 0xFF: never written); its writes.
+	// What its writes read, on the GPU (CSCityBuildingPrint.h): the field's cells, whether it can be built where it stands.
 	TSharedPtr<CSCity::FGpuDirtyTable> PrintTable;
-	uint8 WrittenSite = 0xFF;
+	// Its edits so far (Rebuild): a scan that lands after a later edit is let go, the later edit's scan writes.
+	uint32 Edits = 0;
+	// Its scans so far, and where it stands as the latest of them to say so found it (CSCity::ELotSite; the ground before the first). A scan
+	// says only when it finds a change (CSCityBuildingPrint.h): one that finds none read what the one before it read, so the site stands.
+	uint32 Scans = 0;
+	uint32 SiteScan = 0;
+	uint8 Site = 0;
 	int32 Writes = 0;
 
 	void NotifyNetwork() const;
-	// A GPU scan of the field's cells it reads: bRecord, only to store their fingerprint (after a write); else written again if they changed.
-	void StartPrintScan(bool bRecord);
+	// A GPU scan of what its write reads: bEdit for an edit of its own (written once back, whatever it found), else written if that changed.
+	void StartPrintScan(bool bEdit);
+	// Writes its modules where it stands (or, not built there, lets them go).
+	void WriteModules();
 };

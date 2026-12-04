@@ -1,0 +1,1029 @@
+// The traffic's lanes on the GPU (CSRoadLanesGpu.h has the rules, the layouts and the numbers): every road's edge lanes and every node's
+// connectors, made from a build's geometry kept on the GPU into the slots the CPU hands out (CSRoad::FLanesGpu::Update). FRoadLanes::Build
+// (CSRoadLanes.cpp) is followed step by step.
+//
+// LANES_PASS (set by the C++) picks the entry, each with its own parameters:
+//  0 LanesPrepareCS: the old slots of the groups an update writes or removes tagged (the update, the group) and their content keys kept; the
+//    slots let go emptied; the node slots let go cleared.
+//  1 LanesEdgeCS: the edge lanes of the roads written, a lane a thread (FRoadLanes::Build's first loop).
+//  2 LanesNodeCS: the connectors of each touched node worked out, a node a thread (its second loop): their descriptions.
+//  3 LanesConnectorCS: each connector slot of the touched nodes, a slot a thread: its curve, arc lengths and record.
+//  4 LanesSuccessorCS: the successors of every edge lane ending at a touched node, a node a thread (CSRoadNetworkPreview.cpp's rule).
+//  5 LanesCountCS: the whole table counted and checked.
+// Every loop has a constant bound, whatever the data.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef LANES_PASS
+#define LANES_PASS 0
+#endif
+
+// CSRoadMath.ush through CSRoadNetUtils.ush, as CSRoadGeometryCommon.ush has them.
+#include "CSRoadNetUtils.ush"
+#include "CSRoadTypes.ush"
+
+#define LANES_GROUP 64
+#define LANES_NONE 0xFFFFFFFFu
+// As CSRoadLanesGpu.h: steps a curve, curves, arc lengths and successors a slot, lanes a road, roads and connectors a node, uint4 a description.
+#define LANES_STEPS 64u
+#define LANES_CURVES 2u
+#define LANES_DISTANCES 129u
+#define LANES_SUCCESSORS 16u
+#define LANES_ROAD_LANES 32u
+#define LANES_NODE_ROADS 16u
+#define LANES_NODE_CONNECTORS 1024u
+#define LANES_DESCRIPTION 6u
+// A record's flags (CSRoad::LaneFlag); its curves << 8.
+#define LANE_VALID 1u
+#define LANE_CONNECTOR 2u
+#define LANE_LIVE 4u
+#define LANE_JOIN 8u
+// LanesCountsRW: made again by every update.
+#define LANES_COUNT_LIVE 0
+#define LANES_COUNT_VALID 1
+#define LANES_COUNT_CONNECTORS 2
+#define LANES_COUNT_JOINS 3
+#define LANES_COUNT_DEAD_ENDS 4
+#define LANES_COUNT_DANGLING 5
+#define LANES_COUNT_SIGNAL_NODES 6
+#define LANES_COUNT_EDGE_LANES 7
+// LanesErrorsRW: counted since the table was made.
+#define LANES_ERROR_SUCCESSORS 0
+#define LANES_ERROR_CONNECTORS 1
+#define LANES_ERROR_LANES 2
+#define LANES_ERROR_NONFINITE 3
+
+// CSRoad::FGpuLane (CSRoadTraffic.usf FTrafficLane).
+struct FLaneRecord
+{
+	float Length;           // m
+	float SpeedLimit;       // m/s
+	uint Flags;             // LANE_*, curves << 8
+	uint Junction;          // connectors: their node's slot + 1; 0: none
+	uint Signal;            // the approach's group | the junction's groups << 16; group 0xFFFF: no signal
+	uint NextFirst;         // its successors in Next
+	uint NextCount;
+	uint CurveFirst;        // its first curve (three float4 each)
+	uint DistanceFirst;     // its arc-length table's first entry
+	uint StartNode;         // node slots where it starts and ends (a connector: its junction twice)
+	uint EndNode;
+	uint Source;            // connectors: the edge lane they leave; edge lanes: LANES_NONE
+};
+
+FLaneRecord LanesEmpty()
+{
+	FLaneRecord R;
+	R.Length = 0.0f;
+	R.SpeedLimit = 0.0f;
+	R.Flags = 0u;
+	R.Junction = 0u;
+	R.Signal = 0xFFFFu;
+	R.NextFirst = 0u;
+	R.NextCount = 0u;
+	R.CurveFirst = 0u;
+	R.DistanceFirst = 0u;
+	R.StartNode = LANES_NONE;
+	R.EndNode = LANES_NONE;
+	R.Source = LANES_NONE;
+	return R;
+}
+
+bool LanesFinite(float X) { return (asuint(X) & 0x7F800000u) != 0x7F800000u; }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The CPU's arithmetic where the GPU's rounds otherwise (CSRoadNet.Build.cs compiles FRoadLanes /fp:precise): square roots and quotients
+// correctly rounded (the GPU's are a few ulp off), dot products left to right (dot() may fuse them). A connector takes its direction from two
+// points ~2 km out (FitCurve cuts its tangent's line), so one ulp of a unit tangent turns it by an ulp of the coordinates there, which its
+// control point carries along: 16 ulp, 1.95 mm, 16 m on (Lanes.GpuParityPalmsland, 11-30). With these the lanes are the CPU's bit for bit
+// but where FitCurve's acos and tan (Cephes' here, the double ones rounded there) differ, which only moves a control point along its exact
+// direction, by an ulp of its coordinates at most.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A positive normal float as M 2^E, M a 24-bit integer.
+void LanesSplit(float X, out uint M, out int E)
+{
+	const uint Bits = asuint(X);
+	M = (Bits & 0x7FFFFFu) | 0x800000u;
+	E = int((Bits >> 23u) & 0xFFu) - 150;
+}
+
+// A B, both below 2^26, as a 64-bit integer (low word, high word).
+uint2 LanesMul(uint A, uint B)
+{
+	const uint A0 = A & 0xFFFFu;
+	const uint A1 = A >> 16u;
+	const uint B0 = B & 0xFFFFu;
+	const uint B1 = B >> 16u;
+	const uint P0 = A0 * B0;
+	const uint P1 = A1 * B0 + A0 * B1;
+	const uint Low = P0 + (P1 << 16u);
+	return uint2(Low, A1 * B1 + (P1 >> 16u) + (Low < P0 ? 1u : 0u));
+}
+
+// Whether M 2^S (M below 2^24) is below P (bBelow) or above it, exactly; P is at least 2^46 and below 2^52 wherever this is called.
+bool LanesCompare(uint M, int S, uint2 P, bool bBelow)
+{
+	if (S < 0) return bBelow;
+	if (S > 40) return !bBelow;
+	uint2 V = uint2(M, 0u);
+	if (S >= 32) V = uint2(0u, M << uint(S - 32));
+	else if (S > 0) V = uint2(M << uint(S), M >> uint(32 - S));
+	const bool bLess = V.y < P.y || (V.y == P.y && V.x < P.x);
+	const bool bMore = V.y > P.y || (V.y == P.y && V.x > P.x);
+	return bBelow ? bLess : bMore;
+}
+
+// Which way S is from the correctly rounded square root of X (positive normals): 1 below it, -1 above, 0 it. X against the squares of the
+// midpoints beside S, (2 Ms + 1) 2^(Es - 1) and (2 Ms - 1) 2^(Es - 1) ((4 Ms - 1) 2^(Es - 2) below a power of two): Mx 2^(Ex - 2 Es + 2)
+// against (2 Ms +- 1)^2. A square root is never a midpoint.
+int LanesSqrtSide(float X, float S)
+{
+	uint Mx;
+	uint Ms;
+	int Ex;
+	int Es;
+	LanesSplit(X, Mx, Ex);
+	LanesSplit(S, Ms, Es);
+	const int Shift = Ex - 2 * Es + 2;
+	if (!LanesCompare(Mx, Shift, LanesMul(2u * Ms + 1u, 2u * Ms + 1u), true)) return 1;
+	const bool bPower = Ms == 0x800000u;
+	const uint Below = bPower ? 4u * Ms - 1u : 2u * Ms - 1u;
+	if (!LanesCompare(Mx, bPower ? Shift + 2 : Shift, LanesMul(Below, Below), false)) return -1;
+	return 0;
+}
+
+// Which way Q is from the correctly rounded quotient A / B (positive normals): 1 below it, -1 above, 0 it. A against B times the midpoints
+// beside Q: Ma 2^(Ea - Eb - Eq + 1) against Mb (2 Mq +- 1) (Mb (4 Mq - 1), shifted once more, below a power of two). A quotient of two
+// floats is never a midpoint.
+int LanesDivSide(float A, float B, float Q)
+{
+	uint Ma;
+	uint Mb;
+	uint Mq;
+	int Ea;
+	int Eb;
+	int Eq;
+	LanesSplit(A, Ma, Ea);
+	LanesSplit(B, Mb, Eb);
+	LanesSplit(Q, Mq, Eq);
+	const int Shift = Ea - Eb - Eq + 1;
+	if (!LanesCompare(Ma, Shift, LanesMul(Mb, 2u * Mq + 1u), true)) return 1;
+	const bool bPower = Mq == 0x800000u;
+	if (!LanesCompare(Ma, bPower ? Shift + 1 : Shift, LanesMul(Mb, bPower ? 4u * Mq - 1u : 2u * Mq - 1u), false)) return -1;
+	return 0;
+}
+
+bool LanesNormal(float X) { return X >= 1.17549435e-38f && X <= 3.40282347e38f; }
+
+// sqrt as the CPU has it (IEEE, correctly rounded): the GPU's moved ulp by ulp until it is; what is not a positive normal as the GPU has it.
+float LanesSqrt(float X)
+{
+	float S = sqrt(X);
+	if (!LanesNormal(X) || !LanesNormal(S)) return S;
+	[loop] for (uint Guard = 0u; Guard < 8u; Guard++)
+	{
+		const int Side = LanesSqrtSide(X, S);
+		if (Side == 0) break;
+		S = asfloat(asuint(S) + uint(Side));
+	}
+	return S;
+}
+
+// A / B as the CPU has it (IEEE, correctly rounded): the GPU's moved ulp by ulp until it is; zeros, infinities and what is not normal as
+// the GPU has them.
+float LanesDiv(float A, float B)
+{
+	const float Q = A / B;
+	const float AbsA = abs(A);
+	const float AbsB = abs(B);
+	float AbsQ = abs(Q);
+	if (!LanesNormal(AbsA) || !LanesNormal(AbsB) || !LanesNormal(AbsQ)) return Q;
+	[loop] for (uint Guard = 0u; Guard < 8u; Guard++)
+	{
+		const int Side = LanesDivSide(AbsA, AbsB, AbsQ);
+		if (Side == 0) break;
+		AbsQ = asfloat(asuint(AbsQ) + uint(Side));
+	}
+	return (A < 0.0f) != (B < 0.0f) ? -AbsQ : AbsQ;
+}
+
+// math::dot, left to right.
+float LanesDot(float2 A, float2 B)
+{
+	precise float D = A.x * B.x + A.y * B.y;
+	return D;
+}
+
+float LanesDot(float3 A, float3 B)
+{
+	precise float D = A.x * B.x + A.y * B.y + A.z * B.z;
+	return D;
+}
+
+float LanesLength(float2 V) { return LanesSqrt(LanesDot(V, V)); }
+float LanesLength(float3 V) { return LanesSqrt(LanesDot(V, V)); }
+
+// math::distance: the length of B - A.
+float LanesDistance(float2 A, float2 B)
+{
+	precise float2 D = B - A;
+	return LanesLength(D);
+}
+
+float LanesDistance(float3 A, float3 B)
+{
+	precise float3 D = B - A;
+	return LanesLength(D);
+}
+
+// math::normalizesafe: V times 1 / sqrt(V.V); Default where V.V is not above FLT_MIN.
+float2 LanesNormalizeSafe(float2 V, float2 Default)
+{
+	const float L = LanesDot(V, V);
+	if (!(L > 1.17549435e-38f)) return Default;
+	const float R = LanesDiv(1.0f, LanesSqrt(L));
+	precise float2 N = V * R;
+	return N;
+}
+
+float3 LanesNormalizeSafe(float3 V, float3 Default)
+{
+	const float L = LanesDot(V, V);
+	if (!(L > 1.17549435e-38f)) return Default;
+	const float R = LanesDiv(1.0f, LanesSqrt(L));
+	precise float3 N = V * R;
+	return N;
+}
+
+// math::lerp: A + T (B - A).
+float3 LanesLerp(float3 A, float3 B, float T)
+{
+	precise float3 P = A + T * (B - A);
+	return P;
+}
+
+// MathUtils::Intersect of two lines through A1, B1 and A2, B2 (CSRoadCurves.h:65-75).
+bool LanesIntersect(float2 A1, float2 B1, float2 A2, float2 B2, out float2 T)
+{
+	precise float2 F = B1 - A1;
+	precise float2 XY = B2 - A2;
+	precise float2 F2 = A1 - A2;
+	precise float2 F3 = F * float2(XY.y, XY.x);
+	precise float4 F4 = float4(F2.y, F2.x, F2.y, F2.x) * float4(XY.x, XY.y, F.x, F.y);
+	precise float Num = F3.x - F3.y;
+	precise float2 Over = float2(F4.x, F4.z) - float2(F4.y, F4.w);
+	T = float2(LanesDiv(Over.x, Num), LanesDiv(Over.y, Num));
+	return Num != 0.0f;
+}
+
+// NetUtils::FitCurve of two segments, from StartA to StartB and from EndA to EndB (CSRoadCurves.h:85-116).
+Bezier4x3 LanesFitSegments(float3 StartA, float3 StartB, float3 EndA, float3 EndB)
+{
+	precise float3 F = StartB - StartA;
+	precise float3 F2 = EndB - EndA;
+	float Num = LanesLength(F.xz);
+	float Num2 = LanesLength(F2.xz);
+	if (Num != 0.0f) F = float3(LanesDiv(F.x, Num), LanesDiv(F.y, Num), LanesDiv(F.z, Num));
+	else
+	{
+		precise float2 XZ = EndB.xz - StartA.xz;
+		F.x = XZ.x;
+		F.z = XZ.y;
+		Num = LanesLength(F.xz);
+		if (Num != 0.0f) F = float3(LanesDiv(F.x, Num), LanesDiv(F.y, Num), LanesDiv(F.z, Num));
+	}
+	if (Num2 != 0.0f) F2 = float3(LanesDiv(F2.x, Num2), LanesDiv(F2.y, Num2), LanesDiv(F2.z, Num2));
+	else
+	{
+		precise float2 XZ2 = StartB.xz - EndA.xz;
+		F2.x = XZ2.x;
+		F2.z = XZ2.y;
+		Num2 = LanesLength(F2.xz);
+		if (Num2 != 0.0f) F2 = float3(LanesDiv(F2.x, Num2), LanesDiv(F2.y, Num2), LanesDiv(F2.z, Num2));
+	}
+	F.y = U_clamp(F.y, -1.0f, 1.0f);
+	F2.y = U_clamp(F2.y, -1.0f, 1.0f);
+	precise float Turn = 0.0f - LanesDot(F.xz, F2.xz);
+	const float Num3 = U_acos(U_saturate(Turn));
+	const float Num4 = U_tan(Num3 / 2.0f);
+	precise float Num5 = (Num + Num2) * (1.0f / 6.0f);
+	precise float Quarter = 4.0f * U_tan(Num3 / 4.0f);
+	Num5 = !(Num4 >= 0.0001f) ? Num5 * 2.0f : Num5 * LanesDiv(Quarter, Num4);
+	precise float3 B = StartA + F * U_min(Num, Num5);
+	precise float3 C = EndA + F2 * U_min(Num2, Num5);
+	return Bezier4x3_Make(StartA, B, C, EndA);
+}
+
+// NetUtils::FitCurve (CSRoadCurves.h:118-129): the lines along the two tangents, cut where they meet (or a share of the way), fitted.
+Bezier4x3 LanesFitCurve(float3 StartPos, float3 StartTangent, float3 EndTangent, float3 EndPos)
+{
+	const float Num = LanesDistance(StartPos.xz, EndPos.xz);
+	precise float3 LineB = StartPos + StartTangent;
+	precise float3 Line2B = EndPos - EndTangent;
+	float2 Start;
+	const bool bHit = LanesIntersect(StartPos.xz, LineB.xz, EndPos.xz, Line2B.xz, Start);
+	precise float Near = Num * 0.01f;
+	precise float Away = Num * 0.75f;
+	Start = !bHit ? float2(Away, Away) : U_clamp(Start, float2(Near, Near), float2(Num, Num));
+	const float Num2 = LanesDot(StartTangent.xz, EndTangent.xz);
+	precise float Weight = U_min(1.0f, Num2 * Num2);
+	if (Num2 > 0.0f)
+	{
+		precise float Sum = 2.0f * Num2 + 2.0f;
+		const float Target = LanesDiv(Num, LanesSqrt(Sum));
+		precise float2 Toward = Start + Weight * (float2(Target, Target) - Start);
+		Start = Toward;
+	}
+	else if (Num2 < 0.0f)
+	{
+		precise float Target = Num * 1.2071068f;
+		precise float2 Toward = Start + Weight * (float2(Target, Target) - Start);
+		Start = Toward;
+	}
+	return LanesFitSegments(LanesLerp(StartPos, LineB, 0.0f), LanesLerp(StartPos, LineB, Start.x), LanesLerp(EndPos, Line2B, 0.0f), LanesLerp(EndPos, Line2B, Start.y));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Content keys: what tells a lane apart from one update to the next (its curves' points, its length, whether it is driveable, a connector).
+// Never 0 for a lane; an empty slot's is 0.
+// ---------------------------------------------------------------------------------------------------------------------
+
+uint LanesFmix(uint H)
+{
+	H ^= H >> 16;
+	H *= 0x85EBCA6Bu;
+	H ^= H >> 13;
+	H *= 0xC2B2AE35u;
+	H ^= H >> 16;
+	return H;
+}
+
+uint2 LanesMix(uint2 H, uint Word)
+{
+	H.x = (H.x ^ Word) * 0x9E3779B1u;
+	H.x = (H.x << 13) | (H.x >> 19);
+	H.y = H.y + Word * 0xCC9E2D51u;
+	H.y = ((H.y << 15) | (H.y >> 17)) * 0x1B873593u;
+	return H;
+}
+
+uint2 LanesMixPoint(uint2 H, float3 P)
+{
+	H = LanesMix(H, asuint(P.x));
+	H = LanesMix(H, asuint(P.y));
+	return LanesMix(H, asuint(P.z));
+}
+
+uint2 LanesMixCurve(uint2 H, Bezier4x3 C)
+{
+	H = LanesMixPoint(H, C.a);
+	H = LanesMixPoint(H, C.b);
+	H = LanesMixPoint(H, C.c);
+	return LanesMixPoint(H, C.d);
+}
+
+uint2 LanesKey(Bezier4x3 C0, Bezier4x3 C1, uint Curves, float Length, uint Flags)
+{
+	uint2 H = uint2(0x243F6A88u, 0x85A308D3u);
+	H = LanesMixCurve(H, C0);
+	if (Curves > 1u) H = LanesMixCurve(H, C1);
+	H = LanesMix(H, asuint(Length));
+	H = LanesMix(H, (Flags & (LANE_VALID | LANE_CONNECTOR)) | (Curves << 8));
+	return uint2(LanesFmix(H.x) | 1u, LanesFmix(H.y ^ H.x));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The roads and lanes of an update (CSRoadLanesGpu.cpp builds them from the compositions on the CPU).
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 1 || LANES_PASS == 2 || LANES_PASS == 4
+
+StructuredBuffer<uint4> LanesRoadInfo;   // 4 a road: (entity, first lane, lanes, speed limit), (node slot at its edge's start, at its end, 0, 0),
+                                         // its start composition, its end composition (m_General, m_Left, m_Right, m_SurfaceHeight.min)
+StructuredBuffer<uint4> LanesLaneInfo;   // 2 a lane: (slot, its definition's m_Flags, twin, the factor across the road), (m_Position.x, .y, 0, 0)
+
+// Whether the lane runs along its edge: an inverted definition runs against it, its twin the other way (CSRoadLanes.cpp:107-127).
+bool LanesForward(uint4 L0) { return ((L0.y & LaneFlags_Invert) != 0u) == (L0.z != 0u); }
+
+// The node slot where the lane ends (bEnd) or starts.
+uint LanesNodeOf(uint4 R1, uint4 L0, bool bEnd) { return bEnd == LanesForward(L0) ? R1.y : R1.x; }
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A lane's curves from its road's edge geometry (FRoadLanes::Build: LaneEdgeCurve, the twin's inversion).
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 1 || LANES_PASS == 2
+
+StructuredBuffer<EdgeGeometry> LanesEdgeGeometry;
+
+// A point of the lane: the edge's left and right borders taken at T across (math::lerp: x + t (y - x)), lifted by the lane's height.
+float3 LanesPoint(float3 Left, float3 Right, float T, float Y)
+{
+	precise float3 P = Left + T * (Right - Left);
+	P.y = P.y + Y;
+	return P;
+}
+
+Bezier4x3 LanesAcross(Segment S, float T, float Y)
+{
+	return Bezier4x3_Make(LanesPoint(S.m_Left.a, S.m_Right.a, T, Y), LanesPoint(S.m_Left.b, S.m_Right.b, T, Y), LanesPoint(S.m_Left.c, S.m_Right.c, T, Y),
+		LanesPoint(S.m_Left.d, S.m_Right.d, T, Y));
+}
+
+// The lane's two curves in travel order: along its edge the start segment's then the end segment's; against it both inverted, in reverse
+// (CSRoadLanes.cpp:49-57, :118, :128).
+void LanesCurves(uint4 R0, uint Lane, out Bezier4x3 C0, out Bezier4x3 C1)
+{
+	const EdgeGeometry G = LanesEdgeGeometry[R0.x];
+	const uint4 L0 = LanesLaneInfo[Lane * 2u];
+	const float T = asfloat(L0.w);
+	const float Y = asfloat(LanesLaneInfo[Lane * 2u + 1u].y);
+	const Bezier4x3 S = LanesAcross(G.m_Start, T, Y);
+	const Bezier4x3 E = LanesAcross(G.m_End, T, Y);
+	if (LanesForward(L0))
+	{
+		C0 = S;
+		C1 = E;
+	}
+	else
+	{
+		C0 = MU_Invert(E);
+		C1 = MU_Invert(S);
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Writing a lane: its curves and its arc-length table (FRoadLane::Measure).
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 1 || LANES_PASS == 3
+
+RWStructuredBuffer<FLaneRecord> LanesRW;
+RWStructuredBuffer<float4> LanesCurvesRW;
+RWStructuredBuffer<float> LanesDistancesRW;
+RWStructuredBuffer<uint2> LanesKeysRW;
+RWStructuredBuffer<uint> LanesErrorsRW;
+uint LanesNumLanes;
+
+void LanesPutCurve(uint Curve, Bezier4x3 C)
+{
+	LanesCurvesRW[Curve * 3u] = float4(C.a, C.b.x);
+	LanesCurvesRW[Curve * 3u + 1u] = float4(C.b.yz, C.c.xy);
+	LanesCurvesRW[Curve * 3u + 2u] = float4(C.c.z, C.d);
+}
+
+// The running length after each of the curve's 64 steps (CSRoadLanes.cpp:59-72), from Previous on, written at First + Part * 64 + 1..64.
+float LanesMeasureCurve(uint First, uint Part, Bezier4x3 C, inout float3 Previous, float Sum)
+{
+	precise float Running = Sum;
+	[loop] for (uint Step = 1u; Step <= LANES_STEPS; Step++)
+	{
+		precise float3 P = MU_Position(C, float(Step) * (1.0f / 64.0f));
+		precise float Length = LanesDistance(Previous, P);
+		Running = Running + Length;
+		LanesDistancesRW[First + Part * LANES_STEPS + Step] = Running;
+		Previous = P;
+	}
+	return Running;
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 0: the old slots tagged, those let go emptied.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 0
+
+StructuredBuffer<uint4> LanesPrepare;    // (slot, group, flags: 1 the slot is let go, 2 a node slot let go, 0)
+uint LanesNumPrepare;
+uint LanesSerial;
+uint LanesNumLanes;
+uint LanesNumNodes;
+RWStructuredBuffer<FLaneRecord> LanesRW;
+RWStructuredBuffer<uint2> LanesKeysRW;
+RWStructuredBuffer<uint2> LanesTagsRW;
+RWStructuredBuffer<uint2> LanesOldKeysRW;
+RWStructuredBuffer<uint> LanesNodeFlagsRW;
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesPrepareCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= LanesNumPrepare) return;
+	const uint4 Entry = LanesPrepare[I];
+	if ((Entry.z & 2u) != 0u)
+	{
+		if (Entry.x < LanesNumNodes) LanesNodeFlagsRW[Entry.x] = 0u;
+		return;
+	}
+	if (Entry.x >= LanesNumLanes) return;
+	LanesTagsRW[Entry.x] = uint2(LanesSerial, Entry.y);
+	LanesOldKeysRW[Entry.x] = LanesKeysRW[Entry.x];
+	if ((Entry.z & 1u) == 0u) return;
+	LanesRW[Entry.x] = LanesEmpty();
+	LanesKeysRW[Entry.x] = uint2(0u, 0u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1: the edge lanes of the roads written.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 1
+
+StructuredBuffer<uint2> LanesEdgeJobs;   // (its road's LanesRoadInfo index, the lane's ordinal there)
+uint LanesNumEdgeJobs;
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesEdgeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= LanesNumEdgeJobs) return;
+	const uint2 Job = LanesEdgeJobs[I];
+	const uint4 R0 = LanesRoadInfo[Job.x * 4u];
+	const uint4 R1 = LanesRoadInfo[Job.x * 4u + 1u];
+	if (Job.y >= min(R0.z, LANES_ROAD_LANES))
+	{
+		InterlockedAdd(LanesErrorsRW[LANES_ERROR_LANES], 1u);
+		return;
+	}
+	const uint Lane = R0.y + Job.y;
+	const uint4 L0 = LanesLaneInfo[Lane * 2u];
+	const uint Slot = L0.x;
+	if (Slot >= LanesNumLanes) return;
+	Bezier4x3 C0;
+	Bezier4x3 C1;
+	LanesCurves(R0, Lane, C0, C1);
+	const uint First = Slot * LANES_DISTANCES;
+	LanesDistancesRW[First] = 0.0f;
+	float3 Previous = C0.a;
+	float Length = LanesMeasureCurve(First, 0u, C0, Previous, 0.0f);
+	Length = LanesMeasureCurve(First, 1u, C1, Previous, Length);
+	const bool bFinite = LanesFinite(Length);
+	if (!bFinite) InterlockedAdd(LanesErrorsRW[LANES_ERROR_NONFINITE], 1u);
+	// Driveable as CSRoadNetworkPreview.cpp:265 has it, valid as FLaneTable::Add (CSRoadTrafficGpu.cpp).
+	const bool bDriveable = Length > 0.01f && (L0.y & (LaneFlags_PublicOnly | LaneFlags_Twoway)) == 0u;
+	FLaneRecord R = LanesEmpty();
+	R.Length = Length;
+	R.SpeedLimit = asfloat(R0.w);
+	R.Flags = (bDriveable && bFinite ? LANE_VALID : 0u) | LANE_LIVE | (2u << 8);
+	R.NextFirst = Slot * LANES_SUCCESSORS;
+	R.CurveFirst = Slot * LANES_CURVES;
+	R.DistanceFirst = First;
+	R.StartNode = LanesNodeOf(R1, L0, false);
+	R.EndNode = LanesNodeOf(R1, L0, true);
+	LanesRW[Slot] = R;
+	LanesPutCurve(Slot * LANES_CURVES, C0);
+	LanesPutCurve(Slot * LANES_CURVES + 1u, C1);
+	LanesKeysRW[Slot] = LanesKey(C0, C1, 2u, Length, R.Flags);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2: each touched node's connectors worked out (CSRoadLanes.cpp:150-219, one node).
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 2
+
+StructuredBuffer<uint4> LanesNodeJobs;   // 2 a node: (node slot, roads, first of LanesNodeRoads, first connector job), (bound, 1: none to make, 0, 0)
+StructuredBuffer<uint> LanesNodeRoads;   // its roads' LanesRoadInfo indices, in the sub-graph's road order
+uint LanesNumNodeJobs;
+RWStructuredBuffer<uint4> LanesDescriptionsRW;   // LANES_DESCRIPTION a connector job, in the node's connector order
+RWStructuredBuffer<uint> LanesNodeCountsRW;      // a node job's connectors
+RWStructuredBuffer<uint> LanesNodeFlagsRW;       // a node slot's approaches with traffic lights
+RWStructuredBuffer<uint> LanesErrorsRW;
+
+// The lanes of a road ending (bIncoming) or starting at the node, in lane order, then stably sorted by m_Position.x * (reverse ? -1 : 1)
+// (CSRoadLanes.cpp:149, :170-171): their LanesLaneInfo indices; how many.
+uint LanesSide(uint Road, uint NodeSlot, bool bIncoming, out uint Out[32])
+{
+	float Keys[32];
+	[unroll] for (uint Z = 0u; Z < LANES_ROAD_LANES; Z++)
+	{
+		Out[Z] = 0u;
+		Keys[Z] = 0.0f;
+	}
+	const uint4 R0 = LanesRoadInfo[Road * 4u];
+	const uint4 R1 = LanesRoadInfo[Road * 4u + 1u];
+	const uint Lanes = min(R0.z, LANES_ROAD_LANES);
+	uint Count = 0u;
+	[loop] for (uint O = 0u; O < Lanes; O++)
+	{
+		const uint Lane = R0.y + O;
+		const uint4 L0 = LanesLaneInfo[Lane * 2u];
+		if (LanesNodeOf(R1, L0, bIncoming) != NodeSlot) continue;
+		const float Key = asfloat(LanesLaneInfo[Lane * 2u + 1u].x) * (LanesForward(L0) ? 1.0f : -1.0f);
+		uint Put = Count;
+		[loop] for (uint Guard = 0u; Guard < LANES_ROAD_LANES && Put > 0u; Guard++)
+		{
+			if (!(Key < Keys[Put - 1u])) break;
+			Keys[Put] = Keys[Put - 1u];
+			Out[Put] = Out[Put - 1u];
+			Put--;
+		}
+		Keys[Put] = Key;
+		Out[Put] = Lane;
+		Count++;
+	}
+	return Count;
+}
+
+// FRoadLane::Sample at the lane's end (bEnd: its last curve at t = 1) or start (its first at t = 0), where the CPU's binary search lands
+// (CSRoadLanes.cpp:74-85), and the unit tangent there (0, 0, 1 when there is none).
+void LanesSample(uint4 R0, uint Lane, bool bEnd, out float3 Position, out float3 Tangent)
+{
+	Bezier4x3 C0;
+	Bezier4x3 C1;
+	LanesCurves(R0, Lane, C0, C1);
+	if (bEnd)
+	{
+		precise float3 P = MU_Position(C1, 1.0f);
+		precise float3 T = MU_Tangent(C1, 1.0f);
+		Position = P;
+		Tangent = LanesNormalizeSafe(T, float3(0.0f, 0.0f, 1.0f));
+	}
+	else
+	{
+		precise float3 P = MU_Position(C0, 0.0f);
+		precise float3 T = MU_Tangent(C0, 0.0f);
+		Position = P;
+		Tangent = LanesNormalizeSafe(T, float3(0.0f, 0.0f, 1.0f));
+	}
+}
+
+// The composition at a lane's end (bEnd) or start: its road's end composition where the lane runs along its edge (CSRoadLanes.cpp:116-117).
+uint4 LanesCompositionAt(uint Road, uint4 L0, bool bEnd) { return LanesRoadInfo[Road * 4u + (bEnd == LanesForward(L0) ? 3u : 2u)]; }
+
+// RoadLanes.TurnRestrictions (CSRoadLanes.cpp:27-32): which side's restrictions apply.
+uint LanesTurnRestrictions(uint4 Composition, uint DefinitionFlags)
+{
+	return ((Composition.x & CompositionFlags_General_Invert) != 0u) != ((DefinitionFlags & LaneFlags_Invert) != 0u) ? Composition.y : Composition.z;
+}
+
+// NetUtils.IsTurn (CSRoadCurves.h:131-156), the dot products as written there.
+bool LanesIsTurn(float2 StartPosition, float2 StartDirection, float2 EndPosition, float2 EndDirection, out bool bRight, out bool bGentle, out bool bUTurn)
+{
+	const float2 X = float2(StartDirection.y, -StartDirection.x);
+	precise float4 S = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	S.y = StartDirection.x * EndDirection.x + StartDirection.y * EndDirection.y;
+	S.w = X.x * EndDirection.x + X.y * EndDirection.y;
+	precise float Distance = LanesDistance(StartPosition, EndPosition);
+	if (Distance > 0.1f)
+	{
+		precise float2 Away = StartPosition - EndPosition;
+		const float2 Y = float2(LanesDiv(Away.x, Distance), LanesDiv(Away.y, Distance));
+		S.x = StartDirection.x * Y.x + StartDirection.y * Y.y;
+		S.z = X.x * Y.x + X.y * Y.y;
+	}
+	else
+	{
+		S.x = -1.0f;
+		S.z = 0.0f;
+	}
+	precise float Across = S.z * S.w;
+	precise float2 Product = Across * float2(-2.0f, -4.0f);
+	S = U_lerp(S, float4(-1.0f, -1.0f, S.w, S.z), U_saturate(float4(Product.x, Product.y, S.x, S.y)));
+	if (S.y > S.x) S = float4(S.y, S.x, S.w, S.z);
+	bRight = S.z < 0.0f;
+	bGentle = S.x > -0.9335804f && S.x <= -0.4848096f;
+	bUTurn = S.x > 0.7547096f;
+	return S.x > -0.9335804f;
+}
+
+// A connector of the node from lane Source (of road SourceRoad, the node's road Index) to lane Target, described for LanesConnectorCS:
+// (source slot, target slot, Index | its end's traffic lights << 8, signal: set below), (P, P.y less its definition's height),
+// (P's tangent, Q.y less its definition's height), (Q, speed limit), (Q's tangent, the start composition's lowest surface),
+// (node slot, 1 driveable definition | 2 start shaped | 4 end shaped, the end composition's lowest surface, 0).
+void LanesDescribe(uint At, uint SourceRoad, uint Source, uint TargetRoad, uint Target, uint Index, uint NodeSlot)
+{
+	const uint4 SL0 = LanesLaneInfo[Source * 2u];
+	const uint4 TL0 = LanesLaneInfo[Target * 2u];
+	float3 P;
+	float3 PTangent;
+	float3 Q;
+	float3 QTangent;
+	LanesSample(LanesRoadInfo[SourceRoad * 4u], Source, true, P, PTangent);
+	LanesSample(LanesRoadInfo[TargetRoad * 4u], Target, false, Q, QTangent);
+	// The connector starts at its source lane's end and ends at its target lane's start (CSRoadLanes.cpp:203-204).
+	const uint4 StartComposition = LanesCompositionAt(SourceRoad, SL0, true);
+	const uint4 EndComposition = LanesCompositionAt(TargetRoad, TL0, false);
+	precise float StartBase = P.y - asfloat(LanesLaneInfo[Source * 2u + 1u].y);
+	precise float EndBase = Q.y - asfloat(LanesLaneInfo[Target * 2u + 1u].y);
+	const uint Shaped = CompositionFlags_General_Roundabout | CompositionFlags_General_LevelCrossing;
+	const uint Bits = ((SL0.y & (LaneFlags_PublicOnly | LaneFlags_Twoway)) == 0u ? 1u : 0u) | ((StartComposition.x & Shaped) != 0u ? 2u : 0u)
+		| ((EndComposition.x & Shaped) != 0u ? 4u : 0u);
+	const uint Lights = (StartComposition.x & CompositionFlags_General_TrafficLights) != 0u ? 1u : 0u;
+	// The source road's limit, a connector's at most 8 m/s (CSRoadNetworkPreview.cpp:266-269).
+	const float SpeedLimit = U_min(asfloat(LanesRoadInfo[SourceRoad * 4u].w), 8.0f);
+	const uint D = At * LANES_DESCRIPTION;
+	LanesDescriptionsRW[D] = uint4(SL0.x, TL0.x, Index | (Lights << 8), 0xFFFFu);
+	LanesDescriptionsRW[D + 1u] = uint4(asuint(P), asuint(StartBase));
+	LanesDescriptionsRW[D + 2u] = uint4(asuint(PTangent), asuint(EndBase));
+	LanesDescriptionsRW[D + 3u] = uint4(asuint(Q), asuint(SpeedLimit));
+	LanesDescriptionsRW[D + 4u] = uint4(asuint(QTangent), StartComposition.w);
+	LanesDescriptionsRW[D + 5u] = uint4(NodeSlot, Bits, EndComposition.w, 0u);
+}
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesNodeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint J = DispatchThreadId.x;
+	if (J >= LanesNumNodeJobs) return;
+	const uint4 N0 = LanesNodeJobs[J * 2u];
+	const uint4 N1 = LanesNodeJobs[J * 2u + 1u];
+	const uint NodeSlot = N0.x;
+	const uint Roads = min(N0.y, LANES_NODE_ROADS);
+	const uint Bound = min(N1.x, LANES_NODE_CONNECTORS);
+	uint Count = 0u;
+	// A roundabout, or a node whose key two nodes share, makes none (the CPU gave it no room either).
+	if ((N1.y & 1u) == 0u && Bound > 0u)
+	{
+		uint From[32];
+		uint To[32];
+		// Source roads, then target roads, in road order: the groups by road in order of first appearance (CSRoadLanes.cpp:161-167).
+		[loop] for (uint S = 0u; S < Roads; S++)
+		{
+			const uint SourceRoad = LanesNodeRoads[N0.z + S];
+			const uint FromCount = LanesSide(SourceRoad, NodeSlot, true, From);
+			if (FromCount == 0u) continue;
+			const uint4 F0 = LanesLaneInfo[From[0] * 2u];
+			float3 A;
+			float3 ATangent;
+			LanesSample(LanesRoadInfo[SourceRoad * 4u], From[0], true, A, ATangent);
+			const uint Side = LanesTurnRestrictions(LanesCompositionAt(SourceRoad, F0, true), F0.y);
+			[loop] for (uint TI = 0u; TI < Roads; TI++)
+			{
+				if (TI == S) continue;
+				const uint TargetRoad = LanesNodeRoads[N0.z + TI];
+				const uint ToCount = LanesSide(TargetRoad, NodeSlot, false, To);
+				if (ToCount == 0u) continue;
+				float3 B;
+				float3 BTangent;
+				LanesSample(LanesRoadInfo[TargetRoad * 4u], To[0], false, B, BTangent);
+				bool bRight;
+				bool bGentle;
+				bool bUTurn;
+				const bool bTurn = LanesIsTurn(A.xz, LanesNormalizeSafe(ATangent.xz, float2(0.0f, 0.0f)), B.xz, -LanesNormalizeSafe(BTangent.xz, float2(0.0f, 0.0f)), bRight,
+					bGentle, bUTurn);
+				if (bUTurn) continue;
+				if ((!bTurn && (Side & CompositionFlags_Side_ForbidStraight) != 0u) || (bTurn && bRight && (Side & CompositionFlags_Side_ForbidRightTurn) != 0u)
+					|| (bTurn && !bRight && (Side & CompositionFlags_Side_ForbidLeftTurn) != 0u))
+				{
+					continue;
+				}
+				// A sharp turn joins the outermost lanes; otherwise a monotone mapping of the lanes' ranks, each pair once (:187-193).
+				const bool bSharp = bTurn && !bGentle;
+				const uint Pairs = bSharp ? 1u : max(FromCount, ToCount);
+				uint2 Previous = uint2(LANES_NONE, LANES_NONE);
+				[loop] for (uint I = 0u; I < Pairs; I++)
+				{
+					uint2 Pair = uint2(min(FromCount - 1u, I * FromCount / Pairs), min(ToCount - 1u, I * ToCount / Pairs));
+					if (bSharp) Pair = bRight ? uint2(FromCount - 1u, ToCount - 1u) : uint2(0u, 0u);
+					if (Pair.x == Previous.x && Pair.y == Previous.y) continue;
+					Previous = Pair;
+					const uint Source = From[Pair.x];
+					const uint Target = To[Pair.y];
+					if ((LanesLaneInfo[Source * 2u].y & LaneFlags_DisconnectedEnd) != 0u || (LanesLaneInfo[Target * 2u].y & LaneFlags_DisconnectedStart) != 0u) continue;
+					if (Count >= Bound)
+					{
+						InterlockedAdd(LanesErrorsRW[LANES_ERROR_CONNECTORS], 1u);
+						continue;
+					}
+					LanesDescribe(N0.w + Count, SourceRoad, Source, TargetRoad, Target, S, NodeSlot);
+					Count++;
+				}
+			}
+		}
+	}
+	// The approaches with traffic lights: the source roads, in road order, of the connectors whose source lane ends in a composition with
+	// lights; a connector's group is its road's place among them (CSRoadNetworkPreview.cpp:227-233, :270-274).
+	uint Lit = 0u;
+	[loop] for (uint K = 0u; K < Count; K++)
+	{
+		const uint Info = LanesDescriptionsRW[(N0.w + K) * LANES_DESCRIPTION].z;
+		if ((Info >> 8) != 0u) Lit |= 1u << (Info & 0xFFu);
+	}
+	const uint Approaches = countbits(Lit);
+	[loop] for (uint K2 = 0u; K2 < Count; K2++)
+	{
+		const uint D = (N0.w + K2) * LANES_DESCRIPTION;
+		uint4 D0 = LanesDescriptionsRW[D];
+		const uint Road = D0.z & 0xFFu;
+		const uint Group = ((Lit >> Road) & 1u) != 0u ? countbits(Lit & ((1u << Road) - 1u)) : 0xFFFFu;
+		D0.w = Group | (Approaches << 16);
+		LanesDescriptionsRW[D] = D0;
+	}
+	LanesNodeCountsRW[J] = Count;
+	LanesNodeFlagsRW[NodeSlot] = Approaches;
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3: each connector slot of the touched nodes.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 3
+
+StructuredBuffer<uint4> LanesConnectorJobs;  // (node job, ordinal, slot, 0)
+StructuredBuffer<uint> LanesNodeCounts;
+StructuredBuffer<uint4> LanesDescriptions;
+uint LanesNumConnectorJobs;
+RWStructuredBuffer<uint> LanesNextRW;
+
+// LaneSystem.ModifyCurveHeight (CSRoadCurves.h:161-172).
+void LanesModifyCurveHeight(inout Bezier4x3 Curve, float StartBase, float EndBase, float StartSurface, float EndSurface, bool bStartShaped, bool bEndShaped)
+{
+	precise float Start = StartBase + StartSurface;
+	precise float End = EndBase + EndSurface;
+	precise float High = U_max(Curve.a.y, Curve.d.y);
+	precise float Low = U_min(Curve.a.y, Curve.d.y);
+	precise float By = Curve.b.y;
+	precise float Cy = Curve.c.y;
+	if (bStartShaped) By = By + (U_max(0.0f, Low - By) - U_max(0.0f, By - High)) * (2.0f / 3.0f);
+	if (bEndShaped) Cy = Cy + (U_max(0.0f, Low - Cy) - U_max(0.0f, Cy - High)) * (2.0f / 3.0f);
+	By = By + U_max(0.0f, Start - U_max(Curve.a.y, By)) * 1.3333334f;
+	Cy = Cy + U_max(0.0f, End - U_max(Curve.d.y, Cy)) * 1.3333334f;
+	Curve.b.y = By;
+	Curve.c.y = Cy;
+}
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesConnectorCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= LanesNumConnectorJobs) return;
+	const uint4 Job = LanesConnectorJobs[I];
+	const uint Slot = Job.z;
+	if (Slot >= LanesNumLanes) return;
+	// A slot the node holds but has no connector for now.
+	if (Job.y >= LanesNodeCounts[Job.x])
+	{
+		LanesRW[Slot] = LanesEmpty();
+		LanesKeysRW[Slot] = uint2(0u, 0u);
+		return;
+	}
+	const uint D = I * LANES_DESCRIPTION;
+	const uint4 D0 = LanesDescriptions[D];
+	const uint4 D1 = LanesDescriptions[D + 1u];
+	const uint4 D2 = LanesDescriptions[D + 2u];
+	const uint4 D3 = LanesDescriptions[D + 3u];
+	const uint4 D4 = LanesDescriptions[D + 4u];
+	const uint4 D5 = LanesDescriptions[D + 5u];
+	const float3 P = asfloat(D1.xyz);
+	const float3 PTangent = asfloat(D2.xyz);
+	const float3 Q = asfloat(D3.xyz);
+	const float3 QTangent = asfloat(D4.xyz);
+	const uint NodeSlot = D5.x;
+	// CSRoadLanes.cpp:202-204.
+	Bezier4x3 Curve;
+	if (LanesDistance(P, Q) >= 0.1f) Curve = LanesFitCurve(P, PTangent, QTangent, Q);
+	else Curve = NetUtils_StraightCurve(P, Q);
+	LanesModifyCurveHeight(Curve, asfloat(D1.w), asfloat(D2.w), asfloat(D4.w), asfloat(D5.z), (D5.y & 2u) != 0u, (D5.y & 4u) != 0u);
+	const uint First = Slot * LANES_DISTANCES;
+	LanesDistancesRW[First] = 0.0f;
+	float3 Previous = Curve.a;
+	const float Length = LanesMeasureCurve(First, 0u, Curve, Previous, 0.0f);
+	const bool bFinite = LanesFinite(Length);
+	if (!bFinite) InterlockedAdd(LanesErrorsRW[LANES_ERROR_NONFINITE], 1u);
+	// Shorter than 1 cm: where a road is split into segments; not driveable, its source leads straight to its target (CSRoadNetworkPreview.cpp:244-248).
+	const bool bJoin = Length <= 0.01f;
+	const bool bDriveable = Length > 0.01f && (D5.y & 1u) != 0u;
+	FLaneRecord R = LanesEmpty();
+	R.Length = Length;
+	R.SpeedLimit = asfloat(D3.w);
+	R.Flags = (bDriveable && bFinite ? LANE_VALID : 0u) | LANE_CONNECTOR | LANE_LIVE | (bJoin ? LANE_JOIN : 0u) | (1u << 8);
+	R.Junction = NodeSlot + 1u;
+	R.Signal = D0.w;
+	R.NextFirst = Slot * LANES_SUCCESSORS;
+	R.NextCount = bJoin ? 0u : 1u;
+	R.CurveFirst = Slot * LANES_CURVES;
+	R.DistanceFirst = First;
+	R.StartNode = NodeSlot;
+	R.EndNode = NodeSlot;
+	R.Source = D0.x;
+	LanesRW[Slot] = R;
+	LanesPutCurve(Slot * LANES_CURVES, Curve);
+	// Its exit, written for a join too (its count says none): the tests read it.
+	LanesNextRW[Slot * LANES_SUCCESSORS] = D0.y;
+	LanesKeysRW[Slot] = LanesKey(Curve, Curve, 1u, Length, R.Flags);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4: the successors of the edge lanes ending at each touched node.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 4
+
+StructuredBuffer<uint4> LanesNodeJobs;
+StructuredBuffer<uint> LanesNodeRoads;
+StructuredBuffer<uint4> LanesConnectorJobs;
+StructuredBuffer<uint> LanesNodeCounts;
+StructuredBuffer<uint4> LanesDescriptions;
+uint LanesNumNodeJobs;
+uint LanesNumLanes;
+RWStructuredBuffer<FLaneRecord> LanesRW;
+RWStructuredBuffer<uint> LanesNextRW;
+RWStructuredBuffer<uint> LanesErrorsRW;
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesSuccessorCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint J = DispatchThreadId.x;
+	if (J >= LanesNumNodeJobs) return;
+	const uint4 N0 = LanesNodeJobs[J * 2u];
+	const uint4 N1 = LanesNodeJobs[J * 2u + 1u];
+	const uint NodeSlot = N0.x;
+	const uint Roads = min(N0.y, LANES_NODE_ROADS);
+	// Every edge lane ending here starts again with none: only this node writes them.
+	[loop] for (uint S = 0u; S < Roads; S++)
+	{
+		const uint Road = LanesNodeRoads[N0.z + S];
+		const uint4 R0 = LanesRoadInfo[Road * 4u];
+		const uint4 R1 = LanesRoadInfo[Road * 4u + 1u];
+		const uint Lanes = min(R0.z, LANES_ROAD_LANES);
+		[loop] for (uint O = 0u; O < Lanes; O++)
+		{
+			const uint4 L0 = LanesLaneInfo[(R0.y + O) * 2u];
+			if (L0.x < LanesNumLanes && LanesNodeOf(R1, L0, true) == NodeSlot) LanesRW[L0.x].NextCount = 0u;
+		}
+	}
+	// Then the connectors, in their order: a lane leads to each connector leaving it, or through one shorter than 1 cm straight to its exit
+	// (CSRoadNetworkPreview.cpp:240-251).
+	const uint Count = min(min(LanesNodeCounts[J], N1.x), LANES_NODE_CONNECTORS);
+	[loop] for (uint K = 0u; K < Count; K++)
+	{
+		const uint Connector = LanesConnectorJobs[N0.w + K].z;
+		const uint4 D0 = LanesDescriptions[(N0.w + K) * LANES_DESCRIPTION];
+		const uint Source = D0.x;
+		if (Source >= LanesNumLanes || Connector >= LanesNumLanes) continue;
+		const uint Entry = (LanesRW[Connector].Flags & LANE_JOIN) != 0u ? D0.y : Connector;
+		const uint N = LanesRW[Source].NextCount;
+		if (N >= LANES_SUCCESSORS)
+		{
+			InterlockedAdd(LanesErrorsRW[LANES_ERROR_SUCCESSORS], 1u);
+			continue;
+		}
+		LanesNextRW[LanesRW[Source].NextFirst + N] = Entry;
+		LanesRW[Source].NextCount = N + 1u;
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5: the table counted and checked: every successor a live lane at the same node.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LANES_PASS == 5
+
+StructuredBuffer<FLaneRecord> LanesIn;
+StructuredBuffer<uint> LanesNextIn;
+StructuredBuffer<uint> LanesNodeFlagsIn;
+uint LanesNumLanes;
+uint LanesNumNodes;
+RWStructuredBuffer<uint> LanesCountsRW;
+
+[numthreads(LANES_GROUP, 1, 1)]
+void LanesCountCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I < LanesNumNodes && LanesNodeFlagsIn[I] != 0u) InterlockedAdd(LanesCountsRW[LANES_COUNT_SIGNAL_NODES], 1u);
+	if (I >= LanesNumLanes) return;
+	const FLaneRecord R = LanesIn[I];
+	if ((R.Flags & LANE_LIVE) == 0u) return;
+	const bool bConnector = (R.Flags & LANE_CONNECTOR) != 0u;
+	const bool bValid = (R.Flags & LANE_VALID) != 0u;
+	InterlockedAdd(LanesCountsRW[LANES_COUNT_LIVE], 1u);
+	if (bValid) InterlockedAdd(LanesCountsRW[LANES_COUNT_VALID], 1u);
+	InterlockedAdd(LanesCountsRW[bConnector ? LANES_COUNT_CONNECTORS : LANES_COUNT_EDGE_LANES], 1u);
+	if ((R.Flags & LANE_JOIN) != 0u) InterlockedAdd(LanesCountsRW[LANES_COUNT_JOINS], 1u);
+	// An edge lane leads to a connector of its end node or, through a join, to a lane starting there; a connector to a lane starting at its junction.
+	const uint Node = bConnector ? R.StartNode : R.EndNode;
+	bool bLeads = false;
+	uint Dangling = 0u;
+	const uint Count = min(R.NextCount, LANES_SUCCESSORS);
+	[loop] for (uint K = 0u; K < Count; K++)
+	{
+		const uint Next = LanesNextIn[R.NextFirst + K];
+		if (Next >= LanesNumLanes)
+		{
+			Dangling++;
+			continue;
+		}
+		const FLaneRecord T = LanesIn[Next];
+		if ((T.Flags & LANE_LIVE) == 0u)
+		{
+			Dangling++;
+			continue;
+		}
+		bLeads = bLeads || (T.Flags & LANE_VALID) != 0u;
+		const bool bThere = (T.Flags & LANE_CONNECTOR) != 0u ? !bConnector && T.Junction == Node + 1u : T.StartNode == Node;
+		if (!bThere) Dangling++;
+	}
+	// Where the cars leave the network: a driveable lane that is no connector and leads to no driveable lane (CSRoadNetworkPreview.cpp:283-289).
+	if (bValid && !bConnector && !bLeads) InterlockedAdd(LanesCountsRW[LANES_COUNT_DEAD_ENDS], 1u);
+	if (Dangling != 0u) InterlockedAdd(LanesCountsRW[LANES_COUNT_DANGLING], Dangling);
+}
+
+#endif

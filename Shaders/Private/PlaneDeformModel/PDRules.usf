@@ -1,0 +1,888 @@
+// Rule gates of candidate rock poses on RDG (port of AutoregressiveSceneGen ds_layout_refine_kernels.cu, float32).
+// Candidates are PDRows in the tile frame; the rules work in the Godot frame of the rule assets: x = tile x + E/2,
+// y = height, z = E/2 - tile y; basis B = C^T R C. Gate order (ds_rule_guidance.Guidance.check): footprint and angle,
+// mean terrain deformation, mean horizontal distance (centroid and validation samplings), then against the placed
+// rocks: redundancy (collision overlap and terrain repeat) and new steep coverage.
+#include "PDCommon.ush"
+
+#define STATUS_PASS 0
+#define STATUS_FOOTPRINT 1
+#define STATUS_ANGLE 2
+#define STATUS_DEFORMATION 3
+#define STATUS_HORIZONTAL 4
+#define STATUS_LIFT 5              // refine: contact higher above the terrain than allowed (row flag bit 1)
+#define STATUS_EMPTY 9              // no candidate in this slot
+#define RAY_EPSILON .0002f
+#define EMPTY_KEY 0xffffffffu
+
+struct PDGate
+{
+	int Status;
+	float Deformation;      // mean |change| of the changed lattice vertices (m), -1 unless reached
+	float HorizontalSum;    // centroid sampling: sum and hits of the horizontal ray distances
+	int HorizontalHits;
+	float ValidationSum;    // validation sampling
+	int ValidationHits;
+	float NewArea;          // placement context (-1 unless evaluated): new steep area in the window (m2)
+	float Hit;              // validation area under the rock and its part no placed rock covers
+	float Unique;
+	int Inside;             // volume samples inside placed rocks, more than 3 m above the terrain, total
+	int Exposed;
+	int Samples;
+};
+
+uint Count;                 // candidates [First, Count) of Poses are processed
+uint First;                 // first candidate of this pass (deformation: of this chunk; SceneAdd: the candidate placed)
+uint ChunkSize;
+int RasterCapacity;         // lattice vertices per candidate slot
+float Extent;               // tile window side (m); the Godot field covers [0, Extent]^2
+int Resolution;             // field vertices per side (Extent + 1)
+float NormalLimit;          // degrees, tolerance included
+float TwistLimit;
+float DeformationLimit;     // metres, tolerance included; < 0 skips the gate
+float HorizontalLimit;      // metres, tolerance included; < 0 skips the gate
+float ProbeSpacing;         // horizontal lattice spacing (metres) of covered terrain samples
+RWStructuredBuffer<uint2> ProbeStats; // per candidate: attempted horizontal rays, hits
+int CheckOrientation;       // 0 skips footprint and angle (initial rows)
+float4 Window;              // placement-context window x0, z0, size (Godot)
+int CheckRedundancy;
+uint PlacedLimit;           // placed rocks considered
+int RoofAdd;                // 1: the roof pass rasterizes candidate First into slot 0 (SceneAdd)
+
+StructuredBuffer<PDRow> Poses;
+RWStructuredBuffer<PDGate> Gates;
+RWStructuredBuffer<int4> Rects;
+RWStructuredBuffer<uint> HeightKeys;
+RWStructuredBuffer<uint> TriangleKeys;
+StructuredBuffer<float> Field;
+StructuredBuffer<float> BvhBox;
+StructuredBuffer<int4> BvhLink;
+StructuredBuffer<float> BvhTri;
+StructuredBuffer<int> NodePtr;
+StructuredBuffer<int> TriPtr;
+StructuredBuffer<float4> ColLo;
+StructuredBuffer<float4> ColHi;
+StructuredBuffer<float4> Contacts;
+StructuredBuffer<float> Frames;
+StructuredBuffer<float4> PlanePoints;     // xyz, weight
+StructuredBuffer<int4> PlaneTris;
+StructuredBuffer<int> PlanePointPtr;
+StructuredBuffer<int> PlaneTriPtr;
+StructuredBuffer<float4> PlaneLo;
+StructuredBuffer<float4> PlaneHi;
+StructuredBuffer<float4> Samples;
+StructuredBuffer<int> SamplePtr;
+StructuredBuffer<int> Steep;              // [(z * E + x) * 2 + half] -> target or -1
+StructuredBuffer<float4> Targets;         // centroid, area
+StructuredBuffer<float4> Directions;      // horizontal outward normal
+StructuredBuffer<float4> Validation;      // 4 per target
+RWStructuredBuffer<uint> TargetCount;     // placed rocks covering each centroid / validation point
+RWStructuredBuffer<uint> ValidationCount;
+RWStructuredBuffer<float4> Placed;        // per placed rock: basis rows 0-2 (w: origin), box lo, box hi (w: geo) = 5 float4
+RWStructuredBuffer<uint> PlacedCount;
+RWStructuredBuffer<uint> Roof;            // per slot: Ordered max roof height over the 0.25 m lattice, 0 = empty
+StructuredBuffer<uint> RoofOffsets;       // [slots + 1] first lattice cell of each slot (sized on the CPU from the pose)
+uint CoverCapacity;                       // roof cover: entries of CoverPool
+StructuredBuffer<uint> CoverSlots;        // [Count] record slot of each candidate
+RWStructuredBuffer<int> CoverStatus;      // [slots] gate status of the candidate
+RWStructuredBuffer<uint> CoverOffsets;    // [slots] first pool entry of its cover list
+RWStructuredBuffer<uint> CoverCounts;     // [slots] entries of the list (0 unless the candidate passes)
+RWStructuredBuffer<uint> CoverPool;       // steep target ids
+RWStructuredBuffer<uint> CoverCursor;     // [1] next free pool entry; keeps counting past the capacity
+
+// ------------------------------------------------------------------ poses
+
+struct FPose
+{
+	float3x3 B;             // Godot basis (rows)
+	float3 O;               // Godot origin
+	int Geo;
+	bool Valid;
+};
+
+FPose LoadPose(uint C)
+{
+	const PDRow Row = Poses[C];
+	// B = C^T R C with C = [[1,0,0],[0,0,-1],[0,1,0]]: B[i][j] = R[c(i)][c(j)] * sign, c = (0, 2, 1), signs from C.
+	const float3x3 R = float3x3(Row.R0.xyz, Row.R1.xyz, Row.R2.xyz);
+	const float3x3 Cm = float3x3(1, 0, 0, 0, 0, -1, 0, 1, 0);
+	FPose P;
+	P.B = mul(transpose(Cm), mul(R, Cm));
+	P.O = float3(Row.R0.w+Extent*.5f, Row.R2.w, Extent*.5f-Row.R1.w);
+	P.Geo = Row.Info.x;
+	P.Valid = all(isfinite(Row.R0)) && all(isfinite(Row.R1)) && all(isfinite(Row.R2));
+	return P;
+}
+
+float3 ToLocal(float3x3 B, float3 V) { return mul(V, B); }             // B^T V
+
+void WorldBox(FPose P, out float3 Center, out float3 Half)
+{
+	const float3 Lo = ColLo[P.Geo].xyz, Hi = ColHi[P.Geo].xyz;
+	Center = mul(P.B, (Lo+Hi)*.5f)+P.O;
+	Half = mul(abs(P.B), (Hi-Lo)*.5f);
+}
+
+float FieldAt(int X, int Z) { return Field[clamp(Z, 0, Resolution-1)*Resolution+clamp(X, 0, Resolution-1)]; }
+
+// ------------------------------------------------------------------ BVH queries (stack based, links local to the geo)
+
+float Cast(int Geo, float3 O, float3 D)
+{
+	const int NodeBase = NodePtr[Geo], TriBase = TriPtr[Geo];
+	const float3 Inv = float3(abs(D.x) > 1e-20f ? 1.f/D.x : (D.x < 0 ? -1e30f : 1e30f),
+		abs(D.y) > 1e-20f ? 1.f/D.y : (D.y < 0 ? -1e30f : 1e30f), abs(D.z) > 1e-20f ? 1.f/D.z : (D.z < 0 ? -1e30f : 1e30f));
+	int Stack[64];
+	int Sp = 0;
+	Stack[Sp++] = 0;
+	float Best = 1e30f;
+	while (Sp > 0)
+	{
+		const int N = Stack[--Sp];
+		const int Box = 6*(NodeBase+N);
+		const float3 Lo = float3(BvhBox[Box], BvhBox[Box+1], BvhBox[Box+2]), Hi = float3(BvhBox[Box+3], BvhBox[Box+4], BvhBox[Box+5]);
+		const float3 A = (Lo-O)*Inv, Cb = (Hi-O)*Inv;
+		const float T0 = max(0.f, max(max(min(A.x, Cb.x), min(A.y, Cb.y)), min(A.z, Cb.z)));
+		const float T1 = min(Best, min(min(max(A.x, Cb.x), max(A.y, Cb.y)), max(A.z, Cb.z)));
+		if (T0 > T1) continue;
+		const int4 L = BvhLink[NodeBase+N];
+		if (L.w > 0)
+		{
+			for (int I = L.z; I < L.z+L.w; ++I)
+			{
+				const int T = 9*(TriBase+I);
+				const float3 V0 = float3(BvhTri[T], BvhTri[T+1], BvhTri[T+2]);
+				const float3 E1 = float3(BvhTri[T+3], BvhTri[T+4], BvhTri[T+5]), E2 = float3(BvhTri[T+6], BvhTri[T+7], BvhTri[T+8]);
+				const float3 Pv = cross(D, E2);
+				const float Det = dot(E1, Pv);
+				if (abs(Det) < 1e-12f) continue;
+				const float Id = 1.f/Det;
+				const float3 S = O-V0;
+				const float U = dot(S, Pv)*Id;
+				if (U < -1e-6f || U > 1.f+1e-6f) continue;
+				const float3 Qv = cross(S, E1);
+				const float V = dot(D, Qv)*Id;
+				if (V < -1e-6f || U+V > 1.f+1e-6f) continue;
+				const float Tt = dot(E2, Qv)*Id;
+				if (Tt >= 0.f && Tt < Best) Best = Tt;
+			}
+		}
+		else if (Sp < 62)
+		{
+			Stack[Sp++] = L.x;
+			Stack[Sp++] = L.y;
+		}
+	}
+	return Best;
+}
+
+int Crossings(int Geo, float3 O, float3 D)
+{
+	const int NodeBase = NodePtr[Geo], TriBase = TriPtr[Geo];
+	const float3 Inv = float3(abs(D.x) > 1e-20f ? 1.f/D.x : (D.x < 0 ? -1e30f : 1e30f),
+		abs(D.y) > 1e-20f ? 1.f/D.y : (D.y < 0 ? -1e30f : 1e30f), abs(D.z) > 1e-20f ? 1.f/D.z : (D.z < 0 ? -1e30f : 1e30f));
+	int Stack[64];
+	int Sp = 0, Hits = 0;
+	Stack[Sp++] = 0;
+	while (Sp > 0)
+	{
+		const int N = Stack[--Sp];
+		const int Box = 6*(NodeBase+N);
+		const float3 Lo = float3(BvhBox[Box], BvhBox[Box+1], BvhBox[Box+2]), Hi = float3(BvhBox[Box+3], BvhBox[Box+4], BvhBox[Box+5]);
+		const float3 A = (Lo-O)*Inv, Cb = (Hi-O)*Inv;
+		const float T0 = max(0.f, max(max(min(A.x, Cb.x), min(A.y, Cb.y)), min(A.z, Cb.z)));
+		const float T1 = min(min(max(A.x, Cb.x), max(A.y, Cb.y)), max(A.z, Cb.z));
+		if (T0 > T1) continue;
+		const int4 L = BvhLink[NodeBase+N];
+		if (L.w > 0)
+		{
+			for (int I = L.z; I < L.z+L.w; ++I)
+			{
+				const int T = 9*(TriBase+I);
+				const float3 V0 = float3(BvhTri[T], BvhTri[T+1], BvhTri[T+2]);
+				const float3 E1 = float3(BvhTri[T+3], BvhTri[T+4], BvhTri[T+5]), E2 = float3(BvhTri[T+6], BvhTri[T+7], BvhTri[T+8]);
+				const float3 Pv = cross(D, E2);
+				const float Det = dot(E1, Pv);
+				if (abs(Det) < 1e-12f) continue;
+				const float Id = 1.f/Det;
+				const float3 S = O-V0;
+				const float U = dot(S, Pv)*Id;
+				if (U < 0.f || U > 1.f) continue;
+				const float3 Qv = cross(S, E1);
+				const float V = dot(D, Qv)*Id;
+				if (V < 0.f || U+V > 1.f) continue;
+				if (dot(E2, Qv)*Id >= 0.f) ++Hits;
+			}
+		}
+		else if (Sp < 62)
+		{
+			Stack[Sp++] = L.x;
+			Stack[Sp++] = L.y;
+		}
+	}
+	return Hits;
+}
+
+// Whether a Godot point lies under the rock's top surface (vertical ray from above the rock; Scorer.roof_cover).
+bool UnderRock(FPose P, float Top, float3 Point)
+{
+	const float3 O = ToLocal(P.B, float3(Point.x, Top, Point.z)-P.O), D = ToLocal(P.B, float3(0, -1, 0));
+	const float Hit = Cast(P.Geo, O, D);
+	return Hit < 1e29f && Point.y <= Top-Hit+RAY_EPSILON;
+}
+
+// ------------------------------------------------------------------ footprint and angle (one thread per candidate)
+
+[numthreads(64, 1, 1)]
+void PoseGateCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint C = First+Id.x;
+	if (C >= Count) return;
+	PDGate G = (PDGate)0;
+	G.Deformation = -1;
+	G.NewArea = -1;
+	const FPose P = LoadPose(C);
+	G.Status = (Poses[C].Info.z & 2) != 0 ? STATUS_LIFT : STATUS_PASS;  // flag bit 1: refine candidate above its lift limit
+	if (G.Status == STATUS_PASS && CheckOrientation != 0 && (Poses[C].Info.z & 1) == 0)       // flag bit 0: initial rows skip footprint and angle
+	{
+		float3 Center, Half;
+		WorldBox(P, Center, Half);
+		if (!P.Valid || Center.x-Half.x < 0 || Center.z-Half.z < 0 || Center.x+Half.x > Extent || Center.z+Half.z > Extent) G.Status = STATUS_FOOTPRINT;
+		else
+		{
+			const float3 Contact = mul(P.B, Contacts[P.Geo].xyz)+P.O;
+			const int X = clamp(int(floor(Contact.x)), 0, Resolution-2), Z = clamp(int(floor(Contact.z)), 0, Resolution-2);
+			const float F00 = FieldAt(X, Z), F10 = FieldAt(X+1, Z), F01 = FieldAt(X, Z+1), F11 = FieldAt(X+1, Z+1);
+			const bool FirstHalf = (Contact.x-X)+(Contact.z-Z) <= 1;
+			const float Dx = FirstHalf ? F10-F00 : F11-F01, Dz = FirstHalf ? F01-F00 : F11-F10;
+			const float3 Ground = normalize(float3(-Dx, 1, -Dz));
+			const int Fr = 9*P.Geo;
+			const float3 Face = mul(P.B, float3(Frames[Fr+2], Frames[Fr+5], Frames[Fr+8]));
+			const float3 Up = mul(P.B, float3(Frames[Fr+1], Frames[Fr+4], Frames[Fr+7]));
+			const float NormalAngle = degrees(acos(clamp(dot(normalize(Face), Ground), -1.f, 1.f)));
+			float3 Expected = float3(0, 1, 0)-Ground*Ground.y;
+			Expected = length(Expected) > 0 ? normalize(Expected) : float3(0, 0, 1);
+			const float3 Actual = normalize(Up-Ground*dot(Up, Ground));
+			const float Twist = degrees(acos(clamp(dot(Actual, Expected), -1.f, 1.f)));
+			const bool Inside = Contact.x >= 0 && Contact.x <= Extent && Contact.z >= 0 && Contact.z <= Extent;
+			if (!(NormalAngle <= NormalLimit && Twist <= TwistLimit && Inside)) G.Status = STATUS_ANGLE;
+		}
+	}
+	// Lattice rect of the attached plane's world box (deformation raster bounds).
+	const float3 PLo = PlaneLo[P.Geo].xyz, PHi = PlaneHi[P.Geo].xyz;
+	const float3 Pc = mul(P.B, (PLo+PHi)*.5f)+P.O, Pe = mul(abs(P.B), (PHi-PLo)*.5f);
+	const int X0 = int(clamp(ceil(Pc.x-Pe.x), 0, Resolution-1)), X1 = int(clamp(floor(Pc.x+Pe.x), 0, Resolution-1));
+	const int Z0 = int(clamp(ceil(Pc.z-Pe.z), 0, Resolution-1)), Z1 = int(clamp(floor(Pc.z+Pe.z), 0, Resolution-1));
+	int W = max(X1-X0+1, 0), H = max(Z1-Z0+1, 0);
+	if (W*H > RasterCapacity) H = RasterCapacity/max(W, 1);                    // cannot happen for the exported planes
+	Rects[C] = int4(X0, Z0, W, H);
+	Gates[C] = G;
+}
+
+// ------------------------------------------------------------------ deformation (chunks of ChunkSize candidates)
+
+bool Bary(float3 T0, float3 T1, float3 T2, float Px, float Pz, out float U, out float V, out float W)
+{
+	const float Den = (T1.z-T2.z)*(T0.x-T2.x)+(T2.x-T1.x)*(T0.z-T2.z);
+	U = 0; V = 0; W = 0;
+	if (abs(Den) < 1e-6f) return false;
+	U = ((T1.z-T2.z)*(Px-T2.x)+(T2.x-T1.x)*(Pz-T2.z))/Den;
+	V = ((T2.z-T0.z)*(Px-T2.x)+(T0.x-T2.x)*(Pz-T2.z))/Den;
+	W = 1.f-U-V;
+	return min(min(U, V), W) >= -.00001f;
+}
+
+uint Ordered(float F)
+{
+	const uint U = asuint(F);
+	return (U & 0x80000000u) != 0 ? ~U : (U | 0x80000000u);
+}
+
+bool InChunk(uint C) { return C >= First && C < min(First+ChunkSize, Count) && Gates[C].Status == STATUS_PASS && DeformationLimit >= 0; }
+
+[numthreads(256, 1, 1)]
+void DeformClearCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.y;
+	if (!InChunk(C)) return;
+	const int4 R = Rects[C];
+	const uint Slot = (C-First)*uint(RasterCapacity);
+	for (int I = int(Group.x*256+Thread.x); I < R.z*R.w; I += 256*65535) { HeightKeys[Slot+I] = EMPTY_KEY; TriangleKeys[Slot+I] = EMPTY_KEY; }
+}
+
+void PlaneTriangle(FPose P, int J, out float3 T0, out float3 T1, out float3 T2, out int3 Corner)
+{
+	const int3 Q = PlaneTris[PlaneTriPtr[P.Geo]+J].xyz;
+	const int Base = PlanePointPtr[P.Geo];
+	Corner = Q+Base;
+	T0 = mul(P.B, PlanePoints[Corner.x].xyz);
+	T1 = mul(P.B, PlanePoints[Corner.y].xyz);
+	T2 = mul(P.B, PlanePoints[Corner.z].xyz);
+}
+
+// Pass 0: lowest plane height at or above the terrain (-0.1 mm) per lattice vertex; pass 1: lowest triangle reaching it.
+void Raster(uint3 Group, uint3 Thread, bool bTriangle)
+{
+	const uint C = First+Group.y;
+	if (!InChunk(C)) return;
+	const FPose P = LoadPose(C);
+	const int J = int(Group.x*256+Thread.x);
+	if (J >= PlaneTriPtr[P.Geo+1]-PlaneTriPtr[P.Geo]) return;
+	const int4 R = Rects[C];
+	float3 T0, T1, T2;
+	int3 Corner;
+	PlaneTriangle(P, J, T0, T1, T2, Corner);
+	const int XA = max(int(ceil(P.O.x+min(min(T0.x, T1.x), T2.x))), R.x), XB = min(int(floor(P.O.x+max(max(T0.x, T1.x), T2.x))), R.x+R.z-1);
+	const int ZA = max(int(ceil(P.O.z+min(min(T0.z, T1.z), T2.z))), R.y), ZB = min(int(floor(P.O.z+max(max(T0.z, T1.z), T2.z))), R.y+R.w-1);
+	const uint Slot = (C-First)*uint(RasterCapacity);
+	for (int Z = ZA; Z <= ZB; ++Z)
+		for (int X = XA; X <= XB; ++X)
+		{
+			float U, V, W;
+			if (!Bary(T0, T1, T2, X-P.O.x, Z-P.O.z, U, V, W)) continue;
+			const float H = T0.y*U+T1.y*V+T2.y*W;
+			if (H < FieldAt(X, Z)-P.O.y-.0001f) continue;
+			const uint Node = Slot+uint((Z-R.y)*R.z+(X-R.x));
+			if (!bTriangle) InterlockedMin(HeightKeys[Node], Ordered(H));
+			else if (HeightKeys[Node] == Ordered(H)) InterlockedMin(TriangleKeys[Node], uint(J));
+		}
+}
+
+[numthreads(256, 1, 1)]
+void DeformHeightCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID) { Raster(Group, Thread, false); }
+
+[numthreads(256, 1, 1)]
+void DeformTriangleCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID) { Raster(Group, Thread, true); }
+
+groupshared float SharedSum[256];
+groupshared int SharedCount[256];
+
+// Mean |change| over vertices changed by more than 0.1 mm (Rules.deform), one group per candidate.
+[numthreads(256, 1, 1)]
+void DeformMeanCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.x;
+	const bool Active = InChunk(C);
+	float Sum = 0;
+	int Changed = 0;
+	if (Active)
+	{
+		const FPose P = LoadPose(C);
+		const int4 R = Rects[C];
+		const uint Slot = (C-First)*uint(RasterCapacity);
+		for (int I = int(Thread.x); I < R.z*R.w; I += 256)
+		{
+			const uint J = TriangleKeys[Slot+I];
+			if (J == EMPTY_KEY) continue;
+			const int X = R.x+I%R.z, Z = R.y+I/R.z;
+			float3 T0, T1, T2;
+			int3 Corner;
+			PlaneTriangle(P, int(J), T0, T1, T2, Corner);
+			float U, V, W;
+			Bary(T0, T1, T2, X-P.O.x, Z-P.O.z, U, V, W);
+			const float Weight = saturate(PlanePoints[Corner.x].w*U+PlanePoints[Corner.y].w*V+PlanePoints[Corner.z].w*W);
+			const float H = T0.y*U+T1.y*V+T2.y*W;
+			const float Delta = abs((H-(FieldAt(X, Z)-P.O.y))*Weight);
+			if (Delta > .0001f) { Sum += Delta; ++Changed; }
+		}
+	}
+	SharedSum[Thread.x] = Sum;
+	SharedCount[Thread.x] = Changed;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1)
+	{
+		if (Thread.x < S) { SharedSum[Thread.x] += SharedSum[Thread.x+S]; SharedCount[Thread.x] += SharedCount[Thread.x+S]; }
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Thread.x != 0 || !Active) return;
+	const float Mean = SharedCount[0] > 0 ? SharedSum[0]/SharedCount[0] : 0;
+	Gates[C].Deformation = Mean;
+	if (!(Mean <= DeformationLimit)) Gates[C].Status = STATUS_DEFORMATION;
+}
+
+// ------------------------------------------------------------------ horizontal distance (one group per candidate)
+
+groupshared float SharedValidation[256];
+groupshared int SharedValidationCount[256];
+
+[numthreads(256, 1, 1)]
+void ProbeCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.x;
+	const bool Active = C < Count && Gates[C].Status == STATUS_PASS && HorizontalLimit >= 0;
+	float Hs = 0, Vs = 0;
+	int Hc = 0, Vc = 0;
+	if (Active)
+	{
+		const FPose P = LoadPose(C);
+		float3 Center, Half;
+		WorldBox(P, Center, Half);
+		const float2 Low = Center.xz-Half.xz, High = Center.xz+Half.xz;
+		const int Cells = Resolution-1;
+		const int X0 = max(int(floor(Low.x))-1, 0), X1 = min(int(ceil(High.x))+1, Cells-1);
+		const int Z0 = max(int(floor(Low.y))-1, 0), Z1 = min(int(ceil(High.y))+1, Cells-1);
+		const int W = max(X1-X0+1, 0), H = max(Z1-Z0+1, 0);
+		for (int K = int(Thread.x); K < W*H*2; K += 256)
+		{
+			const int Cell = K >> 1, X = X0+Cell%W, Z = Z0+Cell/W;
+			const int T = Steep[(Z*Cells+X)*2+(K & 1)];
+			if (T < 0) continue;
+			const float3 D = ToLocal(P.B, Directions[T].xyz);
+			const float3 Pt = Targets[T].xyz;
+			if (Pt.x >= Low.x && Pt.x <= High.x && Pt.z >= Low.y && Pt.z <= High.y)
+			{
+				const float Hit = Cast(P.Geo, ToLocal(P.B, Pt-P.O)-D*RAY_EPSILON, D);
+				if (Hit < 1e29f) { Hs += max(0.f, Hit-RAY_EPSILON); ++Hc; }
+			}
+			for (int J = 0; J < 4; ++J)
+			{
+				const float3 Q = Validation[4*T+J].xyz;
+				if (Q.x < Low.x || Q.x > High.x || Q.z < Low.y || Q.z > High.y) continue;
+				const float Hit = Cast(P.Geo, ToLocal(P.B, Q-P.O)-D*RAY_EPSILON, D);
+				if (Hit < 1e29f) { Vs += max(0.f, Hit-RAY_EPSILON); ++Vc; }
+			}
+		}
+	}
+	SharedSum[Thread.x] = Hs;
+	SharedCount[Thread.x] = Hc;
+	SharedValidation[Thread.x] = Vs;
+	SharedValidationCount[Thread.x] = Vc;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1)
+	{
+		if (Thread.x < S)
+		{
+			SharedSum[Thread.x] += SharedSum[Thread.x+S];
+			SharedCount[Thread.x] += SharedCount[Thread.x+S];
+			SharedValidation[Thread.x] += SharedValidation[Thread.x+S];
+			SharedValidationCount[Thread.x] += SharedValidationCount[Thread.x+S];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Thread.x != 0 || !Active) return;
+	PDGate G = Gates[C];
+	G.HorizontalSum = SharedSum[0];
+	G.HorizontalHits = SharedCount[0];
+	G.ValidationSum = SharedValidation[0];
+	G.ValidationHits = SharedValidationCount[0];
+	if (!(G.HorizontalHits > 0 && G.HorizontalSum/G.HorizontalHits <= HorizontalLimit && G.ValidationHits > 0 && G.ValidationSum/G.ValidationHits <= HorizontalLimit))
+		G.Status = STATUS_HORIZONTAL;
+	Gates[C] = G;
+}
+
+// ------------------------------------------------------------------ placement context (one group per candidate)
+
+static const float3 InsideDirections[3] = {float3(0.936f, 0.213f, 0.281f), float3(-0.173f, 0.951f, 0.257f), float3(0.219f, -0.307f, 0.926f)};
+
+bool BoxesMeet(float3 ALo, float3 AHi, float3 BLo, float3 BHi) { return all(ALo <= BHi) && all(BLo <= AHi); }
+
+
+// Placement context, spread over many groups: group (x, y) handles slice x of candidate First + y's cells (cover) or volume
+// samples (overlap) and adds into SceneSums [5 per candidate] in fixed point (areas in AreaScale units). Clear, cover,
+// overlap, then finalize writes the gate fields (PlacementContext.evaluate).
+#define AREA_SCALE 10000.f
+
+RWStructuredBuffer<int> SceneSums;
+
+void CellRange(FPose P, out int X0, out int Z0, out int W, out int H, out float Top)
+{
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	Top = Center.y+Half.y+1;
+	const int Cells = Resolution-1;
+	X0 = max(int(floor(Center.x-Half.x)), 0);
+	Z0 = max(int(floor(Center.z-Half.z)), 0);
+	W = max(min(int(floor(Center.x+Half.x)), Cells-1)-X0+1, 0);
+	H = max(min(int(floor(Center.z+Half.z)), Cells-1)-Z0+1, 0);
+}
+
+bool SceneActive(uint C) { return C >= First && C < Count && Gates[C].Status == STATUS_PASS; }
+
+// ------------------------------------------------------------------ collision roof (Scorer._roof / _roof_test)
+// The pose's collision triangles rasterized onto a 0.25 m lattice (maximum height above the origin), then a target
+// point is covered when every lattice corner with weight is filled and the point is at most the bilinear roof height.
+
+#define ROOF_GRID .25f
+
+void RoofFrame(FPose P, out float2 Grid0, out int2 Size)
+{
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	const float3 Pad = .001f+1e-5f*(abs(Center)+Half);
+	Grid0 = floor((Center-Half-Pad).xz/ROOF_GRID)*ROOF_GRID;
+	Size = int2(ceil(((Center+Half+Pad).xz-Grid0)/ROOF_GRID))+1;
+}
+
+float RoofHeight(uint Key) { return asfloat((Key & 0x80000000u) != 0 ? Key ^ 0x80000000u : ~Key); }
+
+bool RoofCovered(uint Slot, FPose P, float3 Point)
+{
+	float2 Grid0;
+	int2 Size;
+	RoofFrame(P, Grid0, Size);
+	const uint Base = RoofOffsets[Slot];
+	if (Size.x*Size.y > int(RoofOffsets[Slot+1]-Base)) return false;
+	const float2 Uv = (Point.xz-Grid0)/ROOF_GRID;
+	if (any(Uv < 0) || any(Uv > float2(Size-1))) return false;
+	const int2 G = clamp(int2(floor(Uv)), 0, Size-1), G2 = min(G+1, Size-1);
+	const float2 F = Uv-float2(G);
+	const float Weights[4] = {(1-F.x)*(1-F.y), F.x*(1-F.y), (1-F.x)*F.y, F.x*F.y};
+	const int Cells[4] = {G.y*Size.x+G.x, G.y*Size.x+G2.x, G2.y*Size.x+G.x, G2.y*Size.x+G2.x};
+	float Height = 0;
+	for (int K = 0; K < 4; ++K)
+	{
+		if (Weights[K] == 0) continue;
+		const uint Key = Roof[Base+Cells[K]];
+		if (Key == 0) return false;
+		Height += RoofHeight(Key)*Weights[K];
+	}
+	return Point.y-P.O.y <= Height+RAY_EPSILON;
+}
+
+uint ProbeHash(uint V)
+{
+	V ^= V >> 16; V *= 0x7feb352du;
+	V ^= V >> 15; V *= 0x846ca68bu;
+	return V^(V >> 16);
+}
+
+// Stratified projected-area sampling: one deterministic jittered point per global X/Z cell, independent of candidate
+// ordering and mesh tessellation. Jitter prevents integer spacings from always sampling the same half of terrain cells.
+// RoofCovered uses the existing rasterized collision roof, so only covered points launch a BVH ray.
+[numthreads(256, 1, 1)]
+void CoveredPointProbeCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.x;
+	if (C >= Count) return;
+	if (Gates[C].Status != STATUS_PASS)
+	{
+		if (Thread.x == 0) ProbeStats[C] = uint2(0, 0);
+		return;
+	}
+	const FPose P = LoadPose(C);
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	const float2 Low = max(Center.xz-Half.xz, 0), High = min(Center.xz+Half.xz, Extent);
+	const int2 Start = int2(floor(Low/ProbeSpacing)), End = int2(ceil(High/ProbeSpacing))-1;
+	const int2 Size = max(End-Start+1, 0);
+	float Sum = 0;
+	uint Hits = 0, Rays = 0;
+	for (int K = int(Thread.x); K < Size.x*Size.y; K += 256)
+	{
+		const int2 Grid = Start+int2(K%Size.x, K/Size.x);
+		const uint Seed = ProbeHash(uint(Grid.x)*0x9e3779b9u ^ uint(Grid.y)*0x85ebca6bu);
+		const float2 Jitter = (float2(ProbeHash(Seed) & 0xffffffu, ProbeHash(Seed ^ 0x68bc21ebu) & 0xffffffu)+.5f)/16777216.f;
+		const float2 Xz = (float2(Grid)+Jitter)*ProbeSpacing;
+		if (any(Xz < Low) || any(Xz > High) || any(Xz >= Extent)) continue;
+		const int2 Cell = int2(floor(Xz));
+		const float2 F = Xz-float2(Cell);
+		const bool FirstHalf = F.x+F.y <= 1;
+		const int T = Steep[(Cell.y*(Resolution-1)+Cell.x)*2+(FirstHalf ? 0 : 1)];
+		if (T < 0) continue;
+		const float H00 = FieldAt(Cell.x, Cell.y), H10 = FieldAt(Cell.x+1, Cell.y);
+		const float H01 = FieldAt(Cell.x, Cell.y+1), H11 = FieldAt(Cell.x+1, Cell.y+1);
+		const float Height = FirstHalf ? H00+F.x*(H10-H00)+F.y*(H01-H00)
+			: H11+(1-F.x)*(H01-H11)+(1-F.y)*(H10-H11);
+		const float3 Point = float3(Xz.x, Height, Xz.y);
+		if (!RoofCovered(Group.x, P, Point)) continue;
+		const float3 D = ToLocal(P.B, Directions[T].xyz);
+		const float Hit = Cast(P.Geo, ToLocal(P.B, Point-P.O)-D*RAY_EPSILON, D);
+		++Rays;
+		if (Hit < 1e29f) { Sum += max(0.f, Hit-RAY_EPSILON); ++Hits; }
+	}
+	SharedSum[Thread.x] = Sum;
+	SharedCount[Thread.x] = int(Hits);
+	SharedValidationCount[Thread.x] = int(Rays);
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1)
+	{
+		if (Thread.x < S)
+		{
+			SharedSum[Thread.x] += SharedSum[Thread.x+S];
+			SharedCount[Thread.x] += SharedCount[Thread.x+S];
+			SharedValidationCount[Thread.x] += SharedValidationCount[Thread.x+S];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Thread.x != 0) return;
+	PDGate G = Gates[C];
+	// Both legacy fields report this single covered-point estimate; no second set of rays is launched.
+	G.HorizontalSum = G.ValidationSum = SharedSum[0];
+	G.HorizontalHits = G.ValidationHits = SharedCount[0];
+	if (!(G.HorizontalHits > 0 && G.HorizontalSum/G.HorizontalHits <= HorizontalLimit)) G.Status = STATUS_HORIZONTAL;
+	Gates[C] = G;
+	ProbeStats[C] = uint2(SharedValidationCount[0], SharedCount[0]);
+}
+
+// One thread per collision triangle of the candidate in slot Group.y (SceneEvaluate) or of candidate First (SceneAdd).
+[numthreads(64, 1, 1)]
+void RoofRasterCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint Slot = Group.y, C = RoofAdd != 0 ? First : First+Slot;
+	if (RoofAdd != 0 ? First >= Count : !SceneActive(C)) return;
+	const FPose P = LoadPose(C);
+	const int TriBase = TriPtr[P.Geo], I = int(Group.x*64+Thread.x);
+	if (I >= TriPtr[P.Geo+1]-TriBase) return;
+	float2 Grid0;
+	int2 Size;
+	RoofFrame(P, Grid0, Size);
+	const uint Base = RoofOffsets[Slot];
+	if (Size.x*Size.y > int(RoofOffsets[Slot+1]-Base)) return;
+	const int T = 9*(TriBase+I);
+	const float3 V0 = float3(BvhTri[T], BvhTri[T+1], BvhTri[T+2]);
+	const float3 Shift = float3(P.O.x, 0, P.O.z);
+	const float3 A = mul(P.B, V0)+Shift;
+	const float3 B = mul(P.B, V0+float3(BvhTri[T+3], BvhTri[T+4], BvhTri[T+5]))+Shift;
+	const float3 Cv = mul(P.B, V0+float3(BvhTri[T+6], BvhTri[T+7], BvhTri[T+8]))+Shift;
+	const float Den = (B.z-Cv.z)*(A.x-Cv.x)+(Cv.x-B.x)*(A.z-Cv.z);
+	if (abs(Den) < 1e-6f) return;
+	const int2 Lo = max(int2(ceil((min(min(A.xz, B.xz), Cv.xz)-Grid0)/ROOF_GRID)), 0);
+	const int2 Hi = min(int2(floor((max(max(A.xz, B.xz), Cv.xz)-Grid0)/ROOF_GRID)), Size-1);
+	for (int Gz = Lo.y; Gz <= Hi.y; ++Gz)
+		for (int Gx = Lo.x; Gx <= Hi.x; ++Gx)
+		{
+			const float Px = Grid0.x+Gx*ROOF_GRID, Pz = Grid0.y+Gz*ROOF_GRID;
+			const float U = ((B.z-Cv.z)*(Px-Cv.x)+(Cv.x-B.x)*(Pz-Cv.z))/Den;
+			const float V = ((Cv.z-A.z)*(Px-Cv.x)+(A.x-Cv.x)*(Pz-Cv.z))/Den;
+			const float W = 1-U-V;
+			if (min(min(U, V), W) >= -.00001f) InterlockedMax(Roof[Base+Gz*Size.x+Gx], Ordered(A.y*U+B.y*V+Cv.y*W));
+		}
+}
+
+[numthreads(64, 1, 1)]
+void SceneClearCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint C = First+Id.x;
+	if (C >= Count) return;
+	for (int K = 0; K < 5; ++K) SceneSums[5*C+K] = 0;
+}
+
+[numthreads(256, 1, 1)]
+void SceneCoverCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.y;
+	if (!SceneActive(C)) return;
+	const FPose P = LoadPose(C);
+	int X0, Z0, W, H;
+	float Top;
+	CellRange(P, X0, Z0, W, H, Top);
+	const int K = int(Group.x*256+Thread.x);
+	if (K >= W*H*2) return;
+	const int Cell = K >> 1;
+	const int T = Steep[((Z0+Cell/W)*(Resolution-1)+X0+Cell%W)*2+(K & 1)];
+	if (T < 0) return;
+	const float4 Target = Targets[T];
+	if (Target.x < Window.x || Target.x >= Window.x+Window.z || Target.z < Window.y || Target.z >= Window.y+Window.z) return;
+	if (TargetCount[T] == 0 && RoofCovered(Group.y, P, Target.xyz)) InterlockedAdd(SceneSums[5*C], int(round(Target.w*AREA_SCALE)));
+	int Hit = 0, Unique = 0;
+	for (int J = 0; J < 4; ++J)
+	{
+		if (!RoofCovered(Group.y, P, Validation[4*T+J].xyz)) continue;
+		++Hit;
+		if (ValidationCount[4*T+J] == 0) ++Unique;
+	}
+	const int Quarter = int(round(Target.w*.25f*AREA_SCALE));
+	if (Hit) InterlockedAdd(SceneSums[5*C+1], Hit*Quarter);
+	if (Unique) InterlockedAdd(SceneSums[5*C+2], Unique*Quarter);
+}
+
+[numthreads(64, 1, 1)]
+void SceneOverlapCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.y;
+	if (!SceneActive(C)) return;
+	const FPose P = LoadPose(C);
+	const int SampleBase = SamplePtr[P.Geo], S = int(Group.x*64+Thread.x);
+	if (S >= SamplePtr[P.Geo+1]-SampleBase) return;
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	const float3 BoxLo = Center-Half, BoxHi = Center+Half;
+	const float3 Pt = mul(P.B, Samples[SampleBase+S].xyz)+P.O;
+	// Exposure (Scorer.exposure): more than 3 m above the bilinear terrain along its vertex normal.
+	const int X = clamp(int(floor(Pt.x)), 0, Resolution-2), Z = clamp(int(floor(Pt.z)), 0, Resolution-2);
+	const float Fx = saturate(Pt.x-X), Fz = saturate(Pt.z-Z);
+	float Th = 0, Tn = 0;
+	for (int Dz = 0; Dz < 2; ++Dz)
+		for (int Dx = 0; Dx < 2; ++Dx)
+		{
+			const int Xv = X+Dx, Zv = Z+Dz;
+			const int Xl = max(Xv-1, 0), Xr = min(Xv+1, Resolution-1), Zb = max(Zv-1, 0), Zf = min(Zv+1, Resolution-1);
+			const float Dxy = (FieldAt(Xr, Zv)-FieldAt(Xl, Zv))/max(float(Xr-Xl), 1e-4f), Dzy = (FieldAt(Xv, Zf)-FieldAt(Xv, Zb))/max(float(Zf-Zb), 1e-4f);
+			const float Wt = (Dx ? Fx : 1-Fx)*(Dz ? Fz : 1-Fz);
+			Th += FieldAt(Xv, Zv)*Wt;
+			Tn += Wt/sqrt(1+Dxy*Dxy+Dzy*Dzy);
+		}
+	if ((Pt.y-Th)*Tn > 3.f) InterlockedAdd(SceneSums[5*C+4], 1);
+	if (CheckRedundancy == 0) return;
+	// Inside a nearby placed rock (Collision.contains: odd crossings along +-3 fixed directions).
+	const uint Placed0 = min(PlacedCount[0], PlacedLimit);
+	for (uint R = 0; R < Placed0; ++R)
+	{
+		const float4 RLo = Placed[5*R+3], RHi = Placed[5*R+4];
+		if (!BoxesMeet(BoxLo, BoxHi, RLo.xyz, RHi.xyz) || RHi.x < Window.x || RHi.z < Window.y || RLo.x > Window.x+Window.z || RLo.z > Window.y+Window.z) continue;
+		const float3x3 RB = float3x3(Placed[5*R].xyz, Placed[5*R+1].xyz, Placed[5*R+2].xyz);
+		const float3 RO = float3(Placed[5*R].w, Placed[5*R+1].w, Placed[5*R+2].w);
+		const int RGeo = int(RHi.w);
+		const float3 L = ToLocal(RB, Pt-RO);
+		if (any(L < ColLo[RGeo].xyz-RAY_EPSILON) || any(L > ColHi[RGeo].xyz+RAY_EPSILON)) continue;
+		bool Odd = true;
+		for (int Ray = 0; Ray < 6 && Odd; ++Ray)
+		{
+			const float3 D = normalize(InsideDirections[Ray >> 1])*((Ray & 1) != 0 ? -1.f : 1.f);
+			Odd = (Crossings(RGeo, L, D) & 1) != 0;
+		}
+		if (Odd)
+		{
+			InterlockedAdd(SceneSums[5*C+3], 1);
+			break;
+		}
+	}
+}
+
+[numthreads(64, 1, 1)]
+void SceneFinalizeCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint C = First+Id.x;
+	if (!SceneActive(C)) return;
+	PDGate G = Gates[C];
+	G.NewArea = SceneSums[5*C]/AREA_SCALE;
+	G.Hit = SceneSums[5*C+1]/AREA_SCALE;
+	G.Unique = SceneSums[5*C+2]/AREA_SCALE;
+	G.Inside = SceneSums[5*C+3];
+	G.Exposed = SceneSums[5*C+4];
+	G.Samples = SamplePtr[LoadPose(C).Geo+1]-SamplePtr[LoadPose(C).Geo];
+	Gates[C] = G;
+}
+
+// Place candidate First: its covered steep centroids / validation points count once more (groups over its cells),
+// and group 0 appends it to the placed list.
+[numthreads(256, 1, 1)]
+void SceneAddCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	if (First >= Count) return;
+	const FPose P = LoadPose(First);
+	int X0, Z0, W, H;
+	float Top;
+	CellRange(P, X0, Z0, W, H, Top);
+	const int K = int(Group.x*256+Thread.x);
+	if (K < W*H*2)
+	{
+		const int Cell = K >> 1;
+		const int T = Steep[((Z0+Cell/W)*(Resolution-1)+X0+Cell%W)*2+(K & 1)];
+		if (T >= 0)
+		{
+			if (RoofCovered(0, P, Targets[T].xyz)) InterlockedAdd(TargetCount[T], 1);
+			for (int J = 0; J < 4; ++J) if (RoofCovered(0, P, Validation[4*T+J].xyz)) InterlockedAdd(ValidationCount[4*T+J], 1);
+		}
+	}
+	if (Group.x != 0 || Thread.x != 0) return;
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	uint Slot;
+	InterlockedAdd(PlacedCount[0], 1, Slot);
+	if (Slot >= PlacedLimit) return;
+	Placed[5*Slot] = float4(P.B[0], P.O.x);
+	Placed[5*Slot+1] = float4(P.B[1], P.O.y);
+	Placed[5*Slot+2] = float4(P.B[2], P.O.z);
+	Placed[5*Slot+3] = float4(Center-Half, 0);
+	Placed[5*Slot+4] = float4(Center+Half, float(P.Geo));
+}
+
+// ------------------------------------------------------------------ refine cover (ds_layout_refine_kernels.cu probe, roof part)
+// The steep targets of a passing candidate whose centroid is at or below its collision roof: the 0.25 m roof lattice of
+// RoofFrame, each corner height found by a vertical ray from above the rock, interpolated bilinearly. One group per
+// candidate First + Group.x. Every thread tests its share of the targets once and remembers the hits as bits; the group
+// then reserves its list in the pool (atomic cursor) and writes it, and stores the candidate's record (status, list)
+// at its slot. A list that does not fit the pool is dropped (count 0) while the cursor keeps the size needed.
+
+groupshared uint CoverThread[256];
+groupshared uint CoverBase;
+groupshared uint CoverTotal;
+
+[numthreads(256, 1, 1)]
+void RoofCoverCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = First+Group.x;
+	if (C >= Count) return;
+	const uint Slot = CoverSlots[C];
+	const int Status = Gates[C].Status;
+	if (Status != STATUS_PASS)
+	{
+		if (Thread.x == 0)
+		{
+			CoverStatus[Slot] = Status;
+			CoverOffsets[Slot] = 0;
+			CoverCounts[Slot] = 0;
+		}
+		return;
+	}
+	const FPose P = LoadPose(C);
+	float3 Center, Half;
+	WorldBox(P, Center, Half);
+	float2 Grid0;
+	int2 Size;
+	RoofFrame(P, Grid0, Size);
+	const float2 GridMax = Grid0+float2(Size-1)*ROOF_GRID;
+	const float Top = Half.y+(Center.y-P.O.y)+1;                    // above the rock, relative to the origin
+	const int Cells = Resolution-1;
+	const int X0 = max(int(floor(min(Center.x-Half.x, Grid0.x)))-1, 0), X1 = min(int(ceil(max(Center.x+Half.x, GridMax.x)))+1, Cells-1);
+	const int Z0 = max(int(floor(min(Center.z-Half.z, Grid0.y)))-1, 0), Z1 = min(int(ceil(max(Center.z+Half.z, GridMax.y)))+1, Cells-1);
+	const int W = max(X1-X0+1, 0), H = max(Z1-Z0+1, 0);
+	const float3 Down = ToLocal(P.B, float3(0, -1, 0));
+	// A thread's share is at most 128 targets (the largest collision box spans under 100 cells a side).
+	uint Hits[4] = {0u, 0u, 0u, 0u};
+	uint Found = 0;
+	int Turn = 0;
+	for (int K = int(Thread.x); K < W*H*2 && Turn < 128; K += 256, ++Turn)
+	{
+		const int Cell = K >> 1;
+		const int T = Steep[((Z0+Cell/W)*Cells+X0+Cell%W)*2+(K & 1)];
+		if (T < 0) continue;
+		const float3 Pt = Targets[T].xyz;
+		if (Pt.x < Grid0.x || Pt.x > GridMax.x || Pt.z < Grid0.y || Pt.z > GridMax.y) continue;
+		const float2 Uv = (Pt.xz-Grid0)/ROOF_GRID;
+		const int2 G = clamp(int2(floor(Uv)), 0, Size-1), G2 = min(G+1, Size-1);
+		const float2 F = Uv-float2(G);
+		const float Weights[4] = {(1-F.x)*(1-F.y), F.x*(1-F.y), (1-F.x)*F.y, F.x*F.y};
+		const int2 Corners[4] = {int2(G.x, G.y), int2(G2.x, G.y), int2(G.x, G2.y), int2(G2.x, G2.y)};
+		float Roof = 0;
+		bool bEmpty = false;
+		for (int I = 0; I < 4 && !bEmpty; ++I)
+		{
+			if (Weights[I] == 0) continue;
+			const float2 Node = Grid0+float2(Corners[I])*ROOF_GRID;
+			const float Hit = Cast(P.Geo, ToLocal(P.B, float3(Node.x-P.O.x, Top, Node.y-P.O.z)), Down);
+			if (Hit >= 1e29f) bEmpty = true;
+			else Roof += Weights[I]*(Top-Hit);
+		}
+		if (bEmpty || Pt.y-P.O.y > Roof+RAY_EPSILON) continue;
+		Hits[Turn >> 5] |= 1u << (Turn & 31);
+		++Found;
+	}
+	CoverThread[Thread.x] = Found;
+	GroupMemoryBarrierWithGroupSync();
+	uint Before = 0;
+	for (uint J = 0; J < Thread.x; ++J) Before += CoverThread[J];
+	if (Thread.x == 255)
+	{
+		const uint Total = Before+Found;
+		uint Base;
+		InterlockedAdd(CoverCursor[0], Total, Base);
+		const bool bFits = Base+Total <= CoverCapacity;
+		CoverBase = Base;
+		CoverTotal = bFits ? Total : 0;
+		CoverStatus[Slot] = Status;
+		CoverOffsets[Slot] = bFits ? Base : 0;
+		CoverCounts[Slot] = bFits ? Total : 0;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (CoverTotal == 0 || Found == 0) return;
+	uint At = CoverBase+Before;
+	Turn = 0;
+	for (int K2 = int(Thread.x); K2 < W*H*2 && Turn < 128; K2 += 256, ++Turn)
+	{
+		if ((Hits[Turn >> 5] & (1u << (Turn & 31))) == 0) continue;
+		const int Cell = K2 >> 1;
+		CoverPool[At++] = uint(Steep[((Z0+Cell/W)*Cells+X0+Cell%W)*2+(K2 & 1)]);
+	}
+}

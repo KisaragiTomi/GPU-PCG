@@ -17,7 +17,8 @@
 #include "Tests/AutomationEditorCommon.h"
 
 // CityEditGpu B4, the GPU version wired in (wave 5 X; CSCityFieldActor.h, CSCityTerraceTilesGpu.h). The field: a box, a triangle whose point
-// squaring cuts, a wedge whose straight sides cross two tiles' borders, then two strokes, on tiles of 72 cells (a network's 36 m ground). Its
+// squaring cuts, a wedge whose straight sides cross two tiles' borders, then two strokes, on tiles of 72 cells (36 m, given in place of the
+// networks' ground tile: TerraceTileCellsForTest). Its
 // cells are painted so that the GPU's rules and the CPU's agree on every one (corners on cells' corners, sides' slopes powers of two, discs
 // centred on cells' corners with radii of whole cells), and the offline check (Saved/CityEditGpu_Wave5/X/OfflineCheck, TT_OUTLINES=1) found
 // no exact tie in them, squared or not, before and after each stroke.
@@ -110,17 +111,13 @@ bool FCSCityTerraceOutlinesGpuTest::RunTest(const FString& Parameters)
 
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
-	// A network that writes ground, for the tiles' size only (never built here).
-	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
-	if (!TestNotNull(TEXT("network"), Network)) return false;
-	Network->bBatchBuildings = true;
-	Network->bBuildGround = true;
-	Network->GroundTileSize = 36.0f;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
 	Field->BrushChannel = ECSCityFieldChannel::Terrace;
-	TestEqual(TEXT("the tiles' size: the network's ground tiles' (36 m)"), Field->TerraceTileCells(), 72);
+	// The tiles the offline check picked these cells for (no exact tie in them): 72 cells, not a network's ground tile (32 m times a power of two).
+	Field->TerraceTileCellsForTest = 72;
+	TestEqual(TEXT("the tiles' size: the offline check's (72 cells)"), Field->TerraceTileCells(), 72);
 
 	// A box two levels up, a triangle four up whose 28 degree point squaring cuts, a wedge one up whose sides cross the borders x = 108 m and
 	// y = 36 m. A new cache: the GPU's, none on the CPU.
@@ -308,14 +305,11 @@ bool FCSCityTerraceCrossingsPairedTest::RunTest(const FString& Parameters)
 
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
-	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
-	if (!TestNotNull(TEXT("network"), Network)) return false;
-	Network->bBatchBuildings = true;
-	Network->bBuildGround = true;
-	Network->GroundTileSize = 36.0f;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
+	// The offline check's tiles, in place of a network's ground tile (32 m times a power of two).
+	Field->TerraceTileCellsForTest = 72;
 	if (!TestEqual(TEXT("the tiles' size: 72 cells, the offline check's"), Field->TerraceTileCells(), 72)) return false;
 
 	// The offline check's search: each of these left two crossings unpaired with the shader before wave 5 X, none with it, and came out as the

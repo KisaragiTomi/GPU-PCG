@@ -777,7 +777,7 @@ bool FCSGpuInstancedMeshBakeAutomationTest::RunTest(const FString& Parameters)
 	// 而三角数、角点数、UV 组数、实例数上面四条**全都会照绿**。
 	TestTrue(FString::Printf(TEXT("逐实例随机不止一种取值（%d 种 / %d 个实例）"), DistinctRandoms, Bricks),
 		DistinctRandoms > 1);
-	// 逐个对 GPU 上 packed 行的 Origin.w，不是"看着都挺随机"。
+	// 逐个对 GPU 实例数据的 Origin.w，不是"看着都挺随机"。
 	TestTrue(TEXT("烘焙件里的逐实例随机与 GPU 上那一份逐个对得上"), bRandomsMatchGpu);
 
 	UEditorAssetLibrary::DeleteAsset(BakePath);
@@ -794,7 +794,7 @@ namespace
 		float Random = -1.0f;
 	};
 
-	/** 句柄指的实例此刻在 packed 行（Morton 序）里的原点与随机数。实例不在 / 行表里找不到它 = false。 */
+	/** 句柄指的实例此刻在 GPU 实例数据（Morton 序）里的原点与随机数。实例不在 / 行表里找不到它 = false。 */
 	bool CSIdentityTest_ReadRow(const UCSGpuInstancedMeshComponent* Component, const FCSGpuInstanceHandle& Handle, FVector3f& OutOrigin, float& OutRandom)
 	{
 		if (!Component->IsInstanceHandleValid(Handle)) return false;
@@ -836,7 +836,7 @@ bool FCSGpuInstancedMeshStableIdentityAutomationTest::RunTest(const FString& Par
 
 	TArray<FCSIdentityTest_Tracked> Alive;
 
-	// 活着的每一个：句柄有效、句柄查到的下标上就是它（位置对）、packed 行里找得到它、行里的原点与随机数都是它自己的。
+	// 活着的每一个：句柄有效、句柄查到的下标上就是它（位置对）、GPU 实例数据里找得到它、行里的原点与随机数都是它自己的。
 	auto ExpectAlive = [this, Component, &Alive](const TCHAR* Stage)
 	{
 		for (const FCSIdentityTest_Tracked& Tracked : Alive)
@@ -851,7 +851,7 @@ bool FCSGpuInstancedMeshStableIdentityAutomationTest::RunTest(const FString& Par
 
 			FVector3f RowOrigin;
 			float RowRandom = -1.0f;
-			if (!TestTrue(FString::Printf(TEXT("[%s] 槽 %d 在 packed 行表里"), Stage, Tracked.Handle.Slot), CSIdentityTest_ReadRow(Component, Tracked.Handle, RowOrigin, RowRandom))) continue;
+			if (!TestTrue(FString::Printf(TEXT("[%s] 槽 %d 在 GPU 实例数据表里"), Stage, Tracked.Handle.Slot), CSIdentityTest_ReadRow(Component, Tracked.Handle, RowOrigin, RowRandom))) continue;
 			TestTrue(FString::Printf(TEXT("[%s] 槽 %d 的行里是它自己的原点（行 ↔ 槽没有错位）"), Stage, Tracked.Handle.Slot), RowOrigin.Equals(FVector3f(Tracked.Location), 0.01f));
 			TestEqual(FString::Printf(TEXT("[%s] 槽 %d 的逐实例随机数没变"), Stage, Tracked.Handle.Slot), RowRandom, Tracked.Random);
 		}
@@ -877,7 +877,7 @@ bool FCSGpuInstancedMeshStableIdentityAutomationTest::RunTest(const FString& Par
 		Tracked.Handle = Component->GetInstanceHandle(Index);
 		Tracked.Location = Location;
 		FVector3f RowOrigin;
-		TestTrue(FString::Printf(TEXT("下标 %d 的新实例在 packed 行表里"), Index), CSIdentityTest_ReadRow(Component, Tracked.Handle, RowOrigin, Tracked.Random));
+		TestTrue(FString::Printf(TEXT("下标 %d 的新实例在 GPU 实例数据表里"), Index), CSIdentityTest_ReadRow(Component, Tracked.Handle, RowOrigin, Tracked.Random));
 		Alive.Add(Tracked);
 		return Tracked.Handle;
 	};
@@ -908,7 +908,7 @@ bool FCSGpuInstancedMeshStableIdentityAutomationTest::RunTest(const FString& Par
 	ExpectAlive(TEXT("起点"));
 
 	// ---------------------------------------------------------------------------
-	// 追加一个很远的实例：包围盒在 Y 上拉长几百倍，Morton 编码的归一化范围跟着变 ⇒ packed 行整体重排。
+	// 追加一个很远的实例：包围盒在 Y 上拉长几百倍，Morton 编码的归一化范围跟着变 ⇒ GPU 实例数据整体重排。
 	// ---------------------------------------------------------------------------
 	const TArray<int32> RowsBeforeAppend = Component->GetPackedInstanceSlots();
 	const FVector FarLocation(100.0, 200000.0, 0.0);
@@ -1067,7 +1067,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 // 只动 CPU 侧的实例数组与身份表，最外层 End 时统一重排、打包、上传一次。
 //
 // 守两件事：
-//   ① 结果与逐个调用**逐位相同** —— packed 行、簇球、行表、句柄、随机数。合批只许省功夫，不许改答案；
+//   ① 结果与逐个调用**逐位相同** —— GPU 实例数据、簇球、行表、句柄、随机数。合批只许省功夫，不许改答案；
 //      发槽的次序（最小空闲槽）不依赖打包发生在什么时候，这里把它钉住。
 //   ② 真的只做了一次 —— 打包次数（GetInstancePackSerial）与阻塞刷新次数（UCSMesh::GetBlockingFlushCount）。
 //      "攒着传"以前只攒了上传那一半，排序照样每个改动一次（基线：10 万个实例连改 8 个 82 ms），而画面、
@@ -1128,7 +1128,7 @@ bool FCSGpuInstancedMeshBatchUpdateAutomationTest::RunTest(const FString& Parame
 	// ① 结果逐位相同。
 	TestTrue(TEXT("句柄相同（发槽次序不依赖打包时机）"), OneByOneHandle == BatchedHandle);
 	TestEqual(TEXT("实例数相同"), Batched->GetInstanceCount(), OneByOne->GetInstanceCount());
-	TestTrue(TEXT("packed 行逐位相同"), Batched->GetPackedInstances() == OneByOne->GetPackedInstances());
+	TestTrue(TEXT("GPU 实例数据逐位相同"), Batched->GetPackedInstances() == OneByOne->GetPackedInstances());
 	TestTrue(TEXT("簇球逐位相同"), Batched->GetClusterBounds() == OneByOne->GetClusterBounds());
 	TestTrue(TEXT("行 → 稳定槽的表相同"), Batched->GetPackedInstanceSlots() == OneByOne->GetPackedInstanceSlots());
 	for (int32 Index = 0; Index < OneByOne->GetInstanceCount(); ++Index)
@@ -1140,7 +1140,7 @@ bool FCSGpuInstancedMeshBatchUpdateAutomationTest::RunTest(const FString& Parame
 		}
 	}
 
-	// 区间里读 packed 行：当场补一次打包，读到的是此刻的实例数组；之后没有新改动的话 End 不再重打。
+	// 区间里读 GPU 实例数据：当场补一次打包，读到的是此刻的实例数组；之后没有新改动的话 End 不再重打。
 	{
 		const int32 PacksBefore = Batched->GetInstancePackSerial();
 		Batched->BeginInstanceUpdate();
@@ -1162,7 +1162,7 @@ bool FCSGpuInstancedMeshBatchUpdateAutomationTest::RunTest(const FString& Parame
 		TestEqual(TEXT("[攒着改] 8 个 UpdateInstanceTransform 只打包一次"), Batched->GetInstancePackSerial() - PacksBefore, 1);
 		FVector3f Origin;
 		float Random = 0.0f;
-		TestTrue(TEXT("[攒着改] 第一个改动（没让更新的那些）也进了 packed 行"),
+		TestTrue(TEXT("[攒着改] 第一个改动（没让更新的那些）也进了 GPU 实例数据"),
 			CSIdentityTest_ReadRow(Batched, Batched->GetInstanceHandle(0), Origin, Random) && Origin.Equals(FVector3f(0.0f, -2000.0f, 0.0f), 0.01f));
 	}
 

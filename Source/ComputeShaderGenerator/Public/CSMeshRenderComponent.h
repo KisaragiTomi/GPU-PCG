@@ -41,6 +41,10 @@ enum class ECSMeshFreeze : uint8
 	Failed,
 };
 
+class UCSMeshRenderComponent;
+// Something happened that may change what a component's CanFreeze, IsFrozen or GetGpuBytes answer (UCSMeshRenderComponent::OnFormChanged).
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnCSMeshFormChanged, UCSMeshRenderComponent*);
+
 /**
  * Renders a UCSMesh. The GPU counterpart of UDynamicMeshComponent: it draws a mesh object
  * someone else owns and edits, and generates nothing itself.
@@ -208,6 +212,13 @@ public:
 	/** The same for a mesh of the standard streams with that many vertices and indices, before it is written. */
 	static int64 EstimateGpuBytes(uint32 Vertices, uint32 Indices);
 
+	/** Broadcast after anything that may change what CanFreeze, IsFrozen or GetGpuBytes answer: a write issued or landed, a mesh bound
+	 *  or unbound, an edit landed in the bound mesh, a freeze step that froze or failed, its content released, the component destroyed.
+	 *  Its tiled set (UCSTiledMeshSet) keeps its counts by it, so that a host never walks its tiles to know them. What a host edits in the
+	 *  bound mesh in place (not through WriteAsync) is seen when the edit lands, a latest mesh it sets itself (GetLatestMesh) when it binds
+	 *  it. Not at exit. */
+	FOnCSMeshFormChanged OnFormChanged;
+
 	/** One step of the lighting poll, exactly as the core ticker runs it; returns whether the
 	 *  poll wants another. For tests: a synchronous test never reaches the next frame. */
 	bool TickMeshLightingRefreshForTest() { return TickMeshLightingRefresh(0.0f); }
@@ -247,6 +258,8 @@ private:
 	void ContentArrived();
 	// The bake's component and whatever is being baked, gone.
 	void DestroyFrozen();
+	// OnFormChanged broadcast.
+	void NotifyForm();
 
 	UPROPERTY(Transient)
 	TObjectPtr<UCSMesh> LatestMesh;

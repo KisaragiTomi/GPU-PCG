@@ -35,7 +35,6 @@ StructuredBuffer<int> NodeList;
 StructuredBuffer<int> EdgeList;
 
 StructuredBuffer<NetGeometryData> PrefabGeometryData;
-StructuredBuffer<PlaceableNetData> PrefabPlaceableData;
 StructuredBuffer<NetCompositionData> PrefabCompositionData;
 StructuredBuffer<uint2> CompositionPieceRange;
 StructuredBuffer<NetCompositionPiece> CompositionPieceList;
@@ -86,22 +85,6 @@ bool TryGetNode(int e, out Node v)
 	v = (Node)0;
 	if (!HasComponent(e, COMPONENT_NODE)) return false;
 	v = NodeData[e];
-	return true;
-}
-
-bool TryGetEdge(int e, out Edge v)
-{
-	v = (Edge)0;
-	if (!HasComponent(e, COMPONENT_EDGE)) return false;
-	v = EdgeData[e];
-	return true;
-}
-
-bool TryGetCompositionComponent(int e, out Composition v)
-{
-	v = (Composition)0;
-	if (!HasComponent(e, COMPONENT_COMPOSITION)) return false;
-	v = CompositionData[e];
 	return true;
 }
 

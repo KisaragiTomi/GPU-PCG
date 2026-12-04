@@ -1,11 +1,10 @@
-// The ground's inputs and the queries on them (CSCityGround.h): the tile, the roads' surfaces and outer edges, the plots, the field, the
-// map's levels (their edges and cells), and the paths with the stairs listed along them, as FCSCityGroundCommon binds them
-// (CSCityGroundGpuInputs.h); and GroundAt, the map's height at a point and how far it is from the roads, the plots and the levels' edges,
-// with GroundPathDist and what they are made of. Included by CSCityGround.usf; its passes, slots and gap styles stay there.
+// The ground's inputs and the queries on them (CSCityGround.h): the tile, the roads' surfaces and outer edges, the plots, the field's page
+// table (for the props' building styles; the ground's own passes read nothing of the field but its terraces), the map's levels (their edges
+// and cells), and the paths with the stairs listed along them, as FCSCityGroundCommon binds them (CSCityGroundGpuInputs.h); and GroundAt, the
+// map's height at a point and how far it is from the roads, the plots and the levels' edges, with GroundPathDist and what they are made of.
+// Included by CSCityGround.usf, whose passes and slots stay there, and by CSCityGroundProps.usf.
 #pragma once
 
-// As ACSCityFieldActor's cells.
-#define FIELD_CELL 400.0
 // As CSCity::TerraceCellCm.
 #define TERRACE_CELL 50.0
 #define TERRACE_NONE -1e9
@@ -20,12 +19,10 @@
 
 StructuredBuffer<float4> GroundSurfaces;       // 4 per quad of the roads' surfaces as their meshes lie: its corners round it (xyz, relative to the origin)
 StructuredBuffer<float4> GroundBorders;        // 2 per piece of their outer edges: its ends (xyz)
-uint GroundNumSurfaces;
-uint GroundNumBorders;
-StructuredBuffer<float4> GroundLots;           // 2 per plot: (middle xy, front xy), (half width, half depth, 0, 0): what stands there, which planters
-                                               // and carts keep clear of
-StructuredBuffer<uint> GroundFieldTable;       // as FacadeFieldTable
-StructuredBuffer<uint> GroundFieldPages;       // as FacadeFieldPages
+StructuredBuffer<uint> GroundRoadInfo;         // CityEditGpu C3 (P2): how many quads and pieces there are (0, 1; CSCityGroundRoads.ush's info)
+StructuredBuffer<float4> GroundLots;           // 2 per plot: (middle xy, front xy), (half width, half depth, 0, 0): what stands there, which no
+                                               // stair is cut into and the ground props keep clear of
+StructuredBuffer<uint> GroundFieldTable;       // as FacadeFieldTable: where the props' passes find a cell's building style (GroundFieldIndex)
 StructuredBuffer<float4> GroundTerraceEdges;   // 3 per edge: (a xy, b xy), (the edge before's direction, the edge after's; 0 where none), (top on the left, on the right, 0, 0)
 StructuredBuffer<uint> GroundTerraceTable;     // the field's terrace pages (GroundTerraceLevel): an entry a page of GroundTerracePages' box
 StructuredBuffer<uint> GroundTerracePool;      // their cells, a slot a page: levels, two to a word, row by row
@@ -67,11 +64,25 @@ bool GroundInTile(float2 P)
 	return all(P >= GroundTile.xy) && all(P < GroundTile.xy + GroundTile.z);
 }
 
+// How many quads of the roads' surfaces and pieces of their outer edges the tile has (CityEditGpu C3, P2: made on the GPU from the road map, the
+// counts with them; or uploaded with them): never more than any rows hold.
+#define GROUND_ROAD_ROWS_MOST 65536u
+
+uint GroundNumSurfaces()
+{
+	return min(GroundRoadInfo[0], GROUND_ROAD_ROWS_MOST);
+}
+
+uint GroundNumBorders()
+{
+	return min(GroundRoadInfo[1], GROUND_ROAD_ROWS_MOST);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The field.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// The cell at a place in the table, or -1 outside any page.
+// The cell at a place in the table, or -1 outside any page: its byte's place in a layer laid out as the field's pages (the building styles).
 int GroundFieldIndex(int CellX, int CellY)
 {
 	if (GroundFieldOn == 0u) return -1;
@@ -81,11 +92,6 @@ int GroundFieldIndex(int CellX, int CellY)
 	const uint Entry = GroundFieldTable[uint(PageY * GroundFieldBox.z + PageX)];
 	if (Entry == 0u) return -1;
 	return int((Entry - 1u) * 256u + uint((CellY & 15) * 16 + (CellX & 15)));
-}
-
-uint GroundFieldByte(int Index)
-{
-	return (GroundFieldPages[uint(Index) >> 2] >> ((uint(Index) & 3u) * 8u)) & 255u;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -207,7 +213,8 @@ FGroundRoadHit GroundRoadAt(float2 P)
 	Out.Toward = float2(0.0, 1.0);
 	Out.bUnder = false;
 	Out.SurfaceZ = 0.0;
-	for (uint E = 0u; E < GroundNumBorders; E++)
+	const uint NumBorders = GroundNumBorders();
+	for (uint E = 0u; E < NumBorders; E++)
 	{
 		const float3 A = GroundBorders[E * 2u].xyz;
 		const float3 B = GroundBorders[E * 2u + 1u].xyz;
@@ -222,7 +229,8 @@ FGroundRoadHit GroundRoadAt(float2 P)
 			Out.Toward = Dist > 1e-3 ? (Foot - P) / Dist : float2(-AB.y, AB.x) / max(length(AB), 1e-3);
 		}
 	}
-	for (uint S = 0u; S < GroundNumSurfaces; S++)
+	const uint NumSurfaces = GroundNumSurfaces();
+	for (uint S = 0u; S < NumSurfaces; S++)
 	{
 		const float3 C0 = GroundSurfaces[S * 4u].xyz;
 		const float3 C1 = GroundSurfaces[S * 4u + 1u].xyz;

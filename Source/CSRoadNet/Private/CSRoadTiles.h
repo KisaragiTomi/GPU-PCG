@@ -1,4 +1,6 @@
-// Local updates of a road network built in square tiles of its ground plane (Unity metres, x/z).
+// Local updates of a road network built in square tiles of the world (FTileFrame; CSCityGrid.h, CityTiles_Plan.md: since 2026-11-27 every
+// city tile runs from the world's origin along its x and y, 32 m times a power of two wide, so the road tiles line up with the ground's, the
+// buildings' and the field's pages however the network lies; before, they were squares of the network's own ground plane, Unity x and z).
 // A road belongs to the tile its curve's middle lies in and draws there: its edge and both node
 // meshes, and its decals (a junction connector goes with its source road).
 //
@@ -19,6 +21,7 @@
 // Rules (CityEditGpu wave 5 S, 2026-11-20; what is implemented):
 //  - A road's cell is the one its middle lies in with the cells' edges taken half a metre below where they lie (CSRoadTiles_EdgeMargin): a
 //    road drawn along an edge belongs to the cell on its positive side however an edit's conversion wobbles its curve, up to half a metre.
+//    The sides are the world's since the tiles went to the world (2026-11-27): +x and +y (they were Unity +x and +z, the network's +x and -y).
 //    Before, floor() of the middle decided it, and any wobble below the edge flipped it. L_RoadTierMini's Alley y0 lies on the edge z = 0 of
 //    its 64 m cells, and ClipAlleys ends both of its parts round C Crossing on one point of C's centre line: the foot on C of the alley's
 //    sample nearest the crossing (64 samples a run). C upright, that point is on the alley's line; C dragged, it is off it by up to half a
@@ -88,6 +91,20 @@ struct FTileRoad
 	int32 SavedEnd = INDEX_NONE;
 };
 
+// Where a network's road tiles are (CityTiles_Plan.md, CSCityGrid.h): squares of the world from its origin along its x and y, TileCm wide,
+// however the network lies; a road's from its curve's middle (Unity metres of the network's space) taken into the world.
+struct FTileFrame
+{
+	FTransform NetworkToWorld = FTransform::Identity;
+	double TileCm = 25600.0;
+
+	FTileFrame() = default;
+	FTileFrame(const FTransform& InNetworkToWorld, double InTileCm) : NetworkToWorld(InNetworkToWorld), TileCm(InTileCm) {}
+	// The tile a point of the network's space (Unity metres: x, y up, z) is in, the tiles' edges taken EdgeCm below where they lie.
+	FIntPoint TileOf(const FVector& UnityMetres, double EdgeCm) const;
+	bool operator==(const FTileFrame& Other) const { return TileCm == Other.TileCm && NetworkToWorld.Equals(Other.NetworkToWorld, 0.0); }
+};
+
 // A network's roads in spec order, and which of them meet: a node in common.
 class FTileNetwork
 {
@@ -99,8 +116,8 @@ public:
 	TArray<int32> ChangedRoads;
 	TArray<FTileRoad> PreviousRoads;
 
-	void Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize);
-	bool Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize, const FSplineNetworkDiff& Diff);
+	void Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, const FTileFrame& Frame);
+	bool Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, const FTileFrame& Frame, const FSplineNetworkDiff& Diff);
 	bool ContainsKey(uint64 Key) const { return ByKey.Contains(Key); }
 	TArray<int32> InTiles(const TSet<FIntPoint>& Tiles) const;
 	const TArray<int32>* InTile(const FIntPoint& Tile) const { return AtTile.Find(Tile); }
@@ -115,7 +132,7 @@ private:
 	TMap<int32, TArray<int32>> AtSavedNode;
 	TMap<FIntPoint, TArray<int32>> AtTile;
 	TMap<uint64, int32> ByKey;
-	double Cell = 0.0;
+	FTileFrame Frame;
 	bool bRepeatedKeys = false;
 	void Index(int32 Road);
 	void Unindex(int32 Road);
@@ -139,9 +156,12 @@ public:
 	// CityEditGpu wave 5 S: the tiles an edit's build left without roads whose components the network keeps, drawing nothing, until edits settle
 	// (ACSRoadNetworkActor::ReleaseOldTiles); one that gets roads again draws in the component it had.
 	TSet<FIntPoint> Parked;
+	// CityEditGpu wave 9 F8: the tiles whose writes left decals to fit, for the next round (ACSRoadNetworkActor::TickAllDecalFits): it looks at
+	// those, not every tile. A tile listed whose decals went since has none to fit.
+	TSet<FIntPoint> DecalFits;
 
 	// The index moves into a job, then back after commit; no full-array copy on a drag.
-	void Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const FSplineNetworkDiff* Diff, double TileSize, FTileNetwork& Out);
+	void Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const FSplineNetworkDiff* Diff, const FTileFrame& Frame, FTileNetwork& Out);
 	void KeepNetwork(FTileNetwork&& Network, const TSharedPtr<const FSavedNetwork>& Snapshot);
 
 	// Signature: whatever else the meshes are made from (tile size, transform, materials, settings);

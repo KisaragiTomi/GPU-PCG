@@ -22,13 +22,36 @@
 // bridge since is traced at the next preview a road or a setting asks for. The terrain settings mark it stale themselves
 // (PostEditChangeProperty), the traffic settings are TickPreview's, a build that drops a preview on its way asks for it again, and
 // a whole build makes it every time. Test: Tiles.PreviewOnlyForRoads (PreviewBuildsForTest counts BuildPreview).
+//
+// The bridge piers with CSRoad.BridgeIslands 1 (CityEditGpu C3 P6, CSRoadBridgePiers.h) follow the road map instead, island by island: a build
+// in tiles notes the roads it put into the map or took out of it (AdvanceTiles, once the map is updated and the build committed), a build of
+// everything and a whole build mark them whole, and once edits settle (as the preview waits) and the map's mirror has caught up they are laid
+// out again (TickBridgePiers: Apply, or Rebuild when whole). BuildPreview leaves them out, ClearPreview leaves them standing, PreviewSignature
+// leaves out the pier settings (TickBridgePiers follows those, the material at once), and a setting of theirs builds nothing. With
+// bTraceBridgeGround on, the ground the terrain layer changed is traced again (TakeTerrainGroundChanges, taken while they stand on any);
+// RegroundBridgePiers traces every pier's again. Test: Bridge.IslandsNetwork.
+//
+// The traffic's lanes with CSRoad.LanesGpu 1 (CityEditGpu C3 P5, CSRoadLanesGpu.h) follow the network as the road map does instead: a build in
+// tiles writes the lanes of the roads its edit affected, from the detection's sub-graph, and takes out those of the roads gone, as soon as the
+// detection lands, whatever tiles stay pending (AdvanceTiles: UpdateTrafficLanes); a build of everything and a whole build write the table
+// whole. The cars on it are carried over in the update's own graph (TrafficRepairCS). BuildPreview leaves the traffic out and ClearPreview
+// leaves it driving; the counts come from the table (TickPreview). An update the table refuses (out of step with the network) leaves it to be
+// written whole from the preview's graph once edits settle (TickPreviewJob). Switched off, the table is let go and the preview's CPU lanes
+// drive the traffic again; switched on, a table not written since is written whole the same way. Test: Lanes.GpuNetwork.
 #pragma once
 
+#include "CSRoadBridgePiers.h"
 #include "CSRoadLanes.h"
 #include "CSRoadTrafficGpu.h"
 
 struct FCSRoadNetworkPreview
 {
+	// CityEditGpu C3: the lane table on the GPU (CSRoadLanesGpu.h) the traffic drives on while CSRoad.LanesGpu is 1, written road by road as
+	// edits land (Traffic.UpdateLanes) and whole by a whole build. Declared before the traffic, which reads it.
+	CSRoad::FLanesGpu Lanes;
+	// CSRoad.LanesGpu as TickPreview last saw it (a switch lets the table go, or has it written whole), and the update whose counts it logged.
+	bool bLanesGpu = false;
+	uint32 LoggedLaneSerial = 0;
 	// CityEditGpu C4: the traffic on the GPU (CSRoadTrafficGpu.h), and the settings its last reset took (Count INDEX_NONE: never started). The
 	// preview lives as long as the network: ClearPreview retires the lanes, the next BuildPreview carries the cars over.
 	CSRoadTraffic::FSimulation Traffic;
@@ -42,4 +65,8 @@ struct FCSRoadNetworkPreview
 	double WindowMs = 0.0;
 	int32 WindowFrames = 0;
 	uint64 WindowSteps = 0;
+	// CityEditGpu C3 P6: the bridge piers that follow the road map (CSRoad.BridgeIslands 1, above), and whether the map was replaced since they
+	// were laid out (a build of everything, a whole build): laid out whole (Rebuild), not island by island.
+	CSRoadBridgePiers::FPiers Piers;
+	bool bPiersWhole = false;
 };

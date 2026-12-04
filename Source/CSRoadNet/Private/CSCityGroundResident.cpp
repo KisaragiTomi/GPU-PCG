@@ -1193,6 +1193,14 @@ FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile)
 	FGroundPackedInputs Out;
 	FGroundGpuInputs Job;
 	CSCityGround_Inputs(FGroundKitShape(), Tile, Job);
+	// CityEditGpu C3 (P2): with a road map the roads' rows the passes read are the map's, made for the tile on the GPU (read back here).
+	auto MapRoads = [&Tile](FGroundPackedInputs& Into)
+	{
+		if (!Tile.RoadMap) return;
+		FGroundRoadRowsRead Roads = ReadGroundRoadRowsForTest(Tile.RoadMap, Tile.Min + FVector2D(Tile.Size * 0.5), Tile.Size);
+		Into.Rows[int32(EGroundInput::Surfaces)] = MoveTemp(Roads.Surfaces);
+		Into.Rows[int32(EGroundInput::Borders)] = MoveTemp(Roads.Borders);
+	};
 	if (!Job.Resident)
 	{
 		Out.Rows[int32(EGroundInput::Surfaces)] = Job.RoadSurfaces;
@@ -1200,6 +1208,7 @@ FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile)
 		Out.Rows[int32(EGroundInput::Lots)] = Job.Lots;
 		Out.Rows[int32(EGroundInput::TerraceEdges)] = Job.TerraceEdges;
 		Out.Rows[int32(EGroundInput::Paths)] = Job.Paths;
+		MapRoads(Out);
 		return Out;
 	}
 	ENQUEUE_RENDER_COMMAND(CSCityGroundResidentReadForTest)([Inputs = Job.Resident, Key = Job.ResidentKey, &Out](FRHICommandListImmediate& RHICmdList)
@@ -1232,6 +1241,7 @@ FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile)
 		}
 	});
 	FlushRenderingCommands();
+	MapRoads(Out);
 	return Out;
 }
 }

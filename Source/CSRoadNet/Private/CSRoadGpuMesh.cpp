@@ -756,10 +756,10 @@ bool FGpuRoadMeshInput::Build(const FGraph& Graph, FAssets& Assets, FString& Out
 	return BuildInstances(Graph, Assets, All, {}, nullptr, OutError, bRefine);
 }
 
-bool FGpuRoadMeshInput::BuildSubset(const FGraph& Graph, FAssets& Assets, const TArray<FGpuInstanceRef>& Drawn, const TArray<FGpuInstanceRef>& Context, FCompositionMeshCache* Cache,
+bool FGpuRoadMeshInput::BuildSubset(const FGraph& Graph, FAssets& Assets, const TArray<FGpuInstanceRef>& Drawn, const TArray<FGpuInstanceRef>& Context,
 	FString& OutError, bool bRefine)
 {
-	return BuildInstances(Graph, Assets, Drawn, Context, Cache, OutError, bRefine);
+	return BuildInstances(Graph, Assets, Drawn, Context, nullptr, OutError, bRefine);
 }
 
 bool FGpuRoadMeshInput::BuildResident(const FGraph& Graph, FAssets& Assets, const TArray<FGpuInstanceRef>& Drawn, const TArray<FGpuInstanceRef>& Context, FCompositionMeshCache& Cache,

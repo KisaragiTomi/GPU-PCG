@@ -1,0 +1,51 @@
+// The snapshot's terrain as the batch buildings' layout reads it (CSCityLotsLayout.usf's candidates; CityEditGpu wave 9 L8: the interior
+// layer's anchors too, CSCityLotsInterior.usf): FSavedTerrain::Sample over its two maps, as CSRoadGeometryCommon.ush's SampleTerrainMap, and
+// the network's GroundAt over it. The parameters are the layout's (CSCityLotsLayoutGpu.cpp fills them from FLotsLayoutInputs).
+// The roads' terrain layer includes it too (CSRoadTerrain.usf, its departure rule; CSRoadTerrainLayer.cpp fills them alike): a parameter
+// renamed here is renamed there as well.
+#pragma once
+
+StructuredBuffer<uint> LayoutTerrainPlayable;  // the snapshot's two height maps, two R16 a uint (CSRoad::GpuTerrainMap)
+StructuredBuffer<uint> LayoutTerrainWorld;
+float4 LayoutTerrainPlayableOffsetSize;        // the maps' offsets and sizes (Unity metres), their sizes in samples, the heights' scale and offset
+float4 LayoutTerrainWorldOffsetSize;
+int4 LayoutTerrainDims;
+float2 LayoutTerrainHeightScaleOffset;
+float4 LayoutToUnity;                          // a point relative to the origin to the terrain's x (c, per x, per y) and z (c, then...
+float4 LayoutToUnity2;                         // ...per x, per y)
+float4 LayoutWorldZ;                           // the world z over a point at a terrain height: c, per x, per y, per metre of height
+
+float LayoutTexel(bool bWorld, int Width, int2 Texel)
+{
+	const uint Index = uint(Texel.y * Width + Texel.x);
+	const uint Word = bWorld ? LayoutTerrainWorld[Index >> 1u] : LayoutTerrainPlayable[Index >> 1u];
+	return float((Word >> ((Index & 1u) * 16u)) & 0xFFFFu);
+}
+
+float LayoutTerrainMap(bool bWorld, float2 Offset, float2 Size, int Width, int Height, float2 PointXZ)
+{
+	const float2 P = (PointXZ - Offset) / Size * float2(float(Width), float(Height)) - 0.5;
+	const int2 F = int2(clamp(floor(P), -1.0, float2(float(Width), float(Height))));
+	const int2 Edge = max(int2(Width, Height) - 1, int2(0, 0));
+	const int2 A = clamp(F, int2(0, 0), Edge);
+	const int2 B = clamp(F + 1, int2(0, 0), Edge);
+	const float2 T = saturate(P - float2(A));
+	const float Row0 = lerp(LayoutTexel(bWorld, Width, A), LayoutTexel(bWorld, Width, int2(B.x, A.y)), T.x);
+	const float Row1 = lerp(LayoutTexel(bWorld, Width, int2(A.x, B.y)), LayoutTexel(bWorld, Width, B), T.x);
+	return lerp(Row0, Row1, T.y) * LayoutTerrainHeightScaleOffset.x / 65535.0 + LayoutTerrainHeightScaleOffset.y;
+}
+
+float LayoutTerrain(float2 PointXZ)
+{
+	const float2 P = (PointXZ - LayoutTerrainPlayableOffsetSize.xy) / LayoutTerrainPlayableOffsetSize.zw * float2(LayoutTerrainDims.xy) - 0.5;
+	const bool bOutside = any(P < 0.0) || any(P >= float2(LayoutTerrainDims.xy - 1));
+	if (bOutside) return LayoutTerrainMap(true, LayoutTerrainWorldOffsetSize.xy, LayoutTerrainWorldOffsetSize.zw, LayoutTerrainDims.z, LayoutTerrainDims.w, PointXZ);
+	return LayoutTerrainMap(false, LayoutTerrainPlayableOffsetSize.xy, LayoutTerrainPlayableOffsetSize.zw, LayoutTerrainDims.x, LayoutTerrainDims.y, PointXZ);
+}
+
+// The ground's world z under a point (relative to the origin): the network's GroundAt.
+float LayoutGround(float2 P)
+{
+	const float2 PointXZ = float2(LayoutToUnity.x + LayoutToUnity.y * P.x + LayoutToUnity.z * P.y, LayoutToUnity.w + LayoutToUnity2.x * P.x + LayoutToUnity2.y * P.y);
+	return LayoutWorldZ.x + LayoutWorldZ.y * P.x + LayoutWorldZ.z * P.y + LayoutWorldZ.w * LayoutTerrain(PointXZ);
+}

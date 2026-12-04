@@ -19,7 +19,7 @@ struct FCSWallOpening;
 /**
  * 墙面藤蔓（TinyGladeHouse D13）。
  *
- * 分工与门框砖同型：**CPU 只解"藤爬到哪里"**，实例行的组装在渲染线程的一张 RDG 图里跑完，
+ * 分工与门框砖同型：**CPU 只解"藤爬到哪里"**，GPU 实例数据的组装在渲染线程的一张 RDG 图里跑完，
  * CPU 不算一个变换、不回读一个字节。区别只有一条 —— 门框走曲线求值，藤蔓的段是**直线段**，
  * 所以不需要样条，一趟 dispatch 打完。
  *
@@ -476,7 +476,7 @@ COMPUTESHADERGENERATOR_API void PackTubePath(const TArray<FWallStrip>& Strips, c
 COMPUTESHADERGENERATOR_API bool BuildBaseMesh(UStaticMesh* Source, int32 LengthAxis, FCSGpuMeshCPUData& Out);
 
 /**
- * 录一趟打包 pass：三个调色板各上传一次记录 → 各一个 dispatch 写满 packed 行 + counter。
+ * 录一趟打包 pass：三个调色板各上传一次记录 → 各一个 dispatch 写满 GPU 实例数据 + counter。
  *
  * **录完直接返回，不阻塞**（Palettes 按值捕获，`TRefCountPtr` 拷贝即加引用）。前置条件是
  * `CSShaperSteps::ReserveCapacity` 已经把容量备好 —— 这里只用现有容量，一个字节都不分配，

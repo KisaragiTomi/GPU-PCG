@@ -1,10 +1,195 @@
 // The road network's edit layer of the landscape (CSRoadTerrainLayer.cpp): during the heightmap merge, the ground
 // under the ground roads goes to their surface (plus an offset), and a shoulder blends it into the terrain around.
-// A texel under a road (within a piece's flat half width) takes the lowest surface of the pieces over it, so that
-// where roads overlap (a junction's pieces, a median's nose) the ground stays below all of them; one in a shoulder
-// takes the piece covering it most (the nearer at a tie), falling off to nothing a shoulder past its flat part.
+//
+// RoadMapCS (CSROAD_TERRAIN_ROADMAP 1; CSRoad.TerrainRoadMap 1) asks the road map (CSRoadMap.ush) texel by texel: a texel on a road's
+// surface, or within Margin of a road's outer edge, is flat at the lowest of those surfaces and edge points; past that it takes the nearest
+// outer edge's height (the lower at a tie), falling off to nothing over Shoulder. Each choice is a minimum over the roads in reach, never a
+// slot's order or the grid's. A road point (the texel on a surface, the edge point in the margin and shoulder) farther than MaxDeparture
+// from the snapshot's terrain there (CSCityLotsTerrain.ush) does not press that texel.
+//
+// MainCS (the default until CSRoad.TerrainRoadMap is 1) reads the whole network's footprint: a texel under a road (within a piece's flat half
+// width) takes the lowest surface of the pieces over it, so that where roads overlap (a junction's pieces, a median's nose) the ground stays
+// below all of them; one in a shoulder takes the piece covering it most (the nearer at a tie), falling off to nothing a shoulder past its flat
+// part.
 
 #include "/Engine/Public/Platform.ush"
+
+#ifndef CSROAD_TERRAIN_ROADMAP
+#define CSROAD_TERRAIN_ROADMAP 0
+#endif
+
+#if CSROAD_TERRAIN_ROADMAP
+
+#include "CSRoadMap.ush"
+#include "CSCityLotsTerrain.ush"
+
+// The merge so far: the height a uint16 in RG (R the high byte, G the low), BA left as they are.
+Texture2D<float4> Input;
+RWTexture2D<float4> Output;
+// What the pass counts (UCSRoadTerrainRenderer::ReadStatsForTest): texels past a budget, texels left alone for a place or a height not finite.
+RWStructuredBuffer<uint> TerrainStats;
+
+// The render area's texels, and the landscape vertex its first texel is (RenderAreaSectionRect.Min).
+int2 Size;
+int2 VertexMin;
+// A vertex step along x and along y (world cm, the landscape's transform): a texel is these from the landscape's origin, whatever the batch.
+float2 QuadX;
+float2 QuadY;
+// uint16 = (WorldZ - LandscapeZOffset) / LandscapeZScale * 128 + 32768
+float LandscapeZScale;
+float LandscapeZOffset;
+float Influence;
+float HeightOffset;
+// Flat this far past a road's outer edge, blending back over Shoulder after that (cm; together at most the map's reach, 128 m).
+float Margin;
+float Shoulder;
+// 1: a snapshot's terrain to keep to; a road point farther than MaxDeparture (world cm) above or below it does not press.
+uint bDeparture;
+float MaxDeparture;
+
+// A texel's budgets: the grid's items looked at, the roads asked about. Past either it is left alone (and counted).
+#define TERRAIN_MAX_ITEMS 16384u
+#define TERRAIN_MAX_ROADS 256u
+#define TERRAIN_STAT_BUDGET 0u
+#define TERRAIN_STAT_NOT_FINITE 1u
+// The most a road reaches past its outer edge (Margin + Shoulder, cm): the map's queries reach 4 cells.
+#define TERRAIN_MAX_REACH 12801.0
+
+// Whether a road point (P in this pass's frame, Z the world's) may press: within MaxDeparture of the snapshot's ground under it.
+bool TerrainHolds(float2 P, float Z)
+{
+	if (bDeparture == 0u) return true;
+	precise const float Off = Z - LayoutGround(P);
+	return abs(Off) <= MaxDeparture;
+}
+
+[numthreads(8, 8, 1)]
+void RoadMapCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (any(int2(Id.xy) >= Size)) return;
+	const float4 Combined = Input.Load(int3(Id.xy, 0));
+	const int2 Vertex = VertexMin + int2(Id.xy);
+	precise const float2 P = QuadX * float(Vertex.x) + QuadY * float(Vertex.y);
+	precise const float2 Q = P + RoadMapShift;
+	precise const float Reach = Margin + Shoulder;
+	float Coverage = 0.0;
+	float Height = 0.0;
+	if (!(all(abs(Q) < 1.0e9) && Reach >= 0.0 && Reach <= TERRAIN_MAX_REACH))
+	{
+		InterlockedAdd(TerrainStats[TERRAIN_STAT_NOT_FINITE], 1u);
+	}
+	else if (RoadMapOn != 0u)
+	{
+		// The grid's cells within reach, each road once (in the cell its box first meets the query's), as RoadMapAt walks them.
+		precise const float2 QLo = Q - Reach;
+		precise const float2 QHi = Q + Reach;
+		precise const float2 FirstAt = QLo * RoadMapInvCell;
+		precise const float2 LastAt = QHi * RoadMapInvCell;
+		const int2 First = int2(floor(FirstAt));
+		const int2 Last = min(int2(floor(LastAt)), First + (ROADMAP_QUERY_CELLS - 1));
+		// The lowest surface or edge point holding the texel flat; the nearest edge point (the lower at a tie) and how far it is.
+		float FlatZ = 0.0;
+		bool bFlat = false;
+		float NearD = Reach;
+		float NearZ = 0.0;
+		bool bNear = false;
+		uint Items = 0u;
+		uint Roads = 0u;
+		bool bOver = false;
+		[loop] for (int Y = First.y; Y <= Last.y && !bOver; Y++)
+		{
+			[loop] for (int X = First.x; X <= Last.x && !bOver; X++)
+			{
+				const uint Bucket = RoadMapBucket(int2(X, Y));
+				const uint Begin = RoadMapGridOffsets[Bucket];
+				const uint End = min(min(RoadMapGridOffsets[Bucket + 1u], RoadMapItems), Begin + ROADMAP_QUERY_ITEMS);
+				[loop] for (uint I = Begin; I < End; I++)
+				{
+					Items++;
+					if (Items > TERRAIN_MAX_ITEMS)
+					{
+						bOver = true;
+						break;
+					}
+					const uint Road = RoadMapGridItems[I];
+					if ((Road & ROADMAP_ITEM_NODE) != 0u) continue;
+					const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
+					if (any(Box.xy > QHi) || any(Box.zw < QLo)) continue;
+					precise const float2 OwnAt = max(Box.xy, QLo) * RoadMapInvCell;
+					const int2 Own = int2(floor(OwnAt));
+					if (Own.x != X || Own.y != Y) continue;
+					const uint Flags = RoadMapFlagsOf(Road);
+					// Bridges, viaducts and tunnels leave the ground alone.
+					if (RoadMapSkips(Flags, ROADMAP_ELEVATED | ROADMAP_TUNNEL)) continue;
+					Roads++;
+					if (Roads > TERRAIN_MAX_ROADS)
+					{
+						bOver = true;
+						break;
+					}
+					// On its surface: flat at the lowest such surface.
+					float Z = 0.0;
+					uint Part = 0u;
+					if (all(Q >= Box.xy) && all(Q <= Box.zw) && RoadMapOnRoad(Road, Flags, Q, Z, Part) && TerrainHolds(P, Z))
+					{
+						FlatZ = bFlat ? min(FlatZ, Z) : Z;
+						bFlat = true;
+					}
+					// Its nearest outer edge point within the bound: flat within the margin, else a candidate for the nearest of all. The bound
+					// changes with the order the roads come in, but what it leaves out is neither within the margin nor the nearest.
+					float Best = max(NearD, Margin);
+					float3 Foot;
+					float2 Along;
+					uint EdgePart;
+					bool bFound;
+					RoadMapNearestEdgeOf(Road, Flags, Q, Best, Foot, Along, EdgePart, bFound);
+					if (!bFound) continue;
+					precise const float2 FootP = Foot.xy - RoadMapShift;
+					if (!TerrainHolds(FootP, Foot.z)) continue;
+					if (Best <= Margin)
+					{
+						FlatZ = bFlat ? min(FlatZ, Foot.z) : Foot.z;
+						bFlat = true;
+					}
+					if (!bNear || Best < NearD || (Best == NearD && Foot.z < NearZ))
+					{
+						NearD = Best;
+						NearZ = Foot.z;
+						bNear = true;
+					}
+				}
+			}
+		}
+		if (bOver)
+		{
+			InterlockedAdd(TerrainStats[TERRAIN_STAT_BUDGET], 1u);
+		}
+		else if (bFlat)
+		{
+			Coverage = 1.0;
+			Height = FlatZ;
+		}
+		else if (bNear)
+		{
+			Coverage = 1.0 - smoothstep(Margin, Margin + max(Shoulder, 1e-3), NearD);
+			Height = NearZ;
+		}
+	}
+	const float Current = float(((int)round(Combined.r * 255.0) << 8) | (int)round(Combined.g * 255.0));
+	const float Target = (Height + HeightOffset - LandscapeZOffset) / max(LandscapeZScale, 1e-4) * 128.0 + 32768.0;
+	float Blend = Coverage * Influence;
+	if (Blend > 0.0 && !(abs(Target) < 1.0e7))
+	{
+		Blend = 0.0;
+		InterlockedAdd(TerrainStats[TERRAIN_STAT_NOT_FINITE], 1u);
+	}
+	// Untouched, a texel's height is its input's to the bit.
+	const float Blended = Blend > 0.0 ? lerp(Current, Target, Blend) : Current;
+	const int Final = clamp((int)round(Blended), 0, 65535);
+	Output[Id.xy] = float4(float((Final >> 8) & 0xFF) / 255.0, float(Final & 0xFF) / 255.0, Combined.b, Combined.a);
+}
+
+#else
 
 // The merge so far: the height a uint16 in RG (R the high byte, G the low), BA left as they are.
 Texture2D<float4> Input;
@@ -70,3 +255,5 @@ void MainCS(uint3 Id : SV_DispatchThreadID)
 	const int Final = clamp((int)round(lerp(Current, Target, Coverage * Influence)), 0, 65535);
 	Output[Id.xy] = float4(float((Final >> 8) & 0xFF) / 255.0, float(Final & 0xFF) / 255.0, Combined.b, Combined.a);
 }
+
+#endif

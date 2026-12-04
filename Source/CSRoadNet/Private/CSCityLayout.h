@@ -137,25 +137,16 @@ double LotRoadHeight(const FLot& Lot, const FVector2D& Point);
 // platform (CSCityFacade.h).
 void SeatLot(FLot& Lot, double Base, TFunctionRef<double(const FVector2D&)> Ground);
 
-// Plots on both sides of each anchor line, one every Frontage along it, standing the anchor's setback from its edge.
-// A plot stays clear of every road (Roads: as built, alleys already cut back under main roads; by half the road's
-// setback from its edge; one whose front is not is left out) and of every reserved plot; with bFill it runs back to
-// whatever stops it (FLotSettings::bFill), and gives way to a reserved plot or to a plot that comes first (a priority
-// drawn from its id) by coming forward a Gap short of it; without, it gives way by being left out. A plot's id and
-// place depend only on its anchor line, side and slot, so an edit elsewhere leaves it as it was.
-// Place decides whether a plot can stand where it lies (and may set its base): one that cannot is no
-// candidate at all.
-TArray<FLot> LayoutLots(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved, const FLotSettings& Settings,
-	TFunctionRef<bool(FLot&)> Place = [](FLot&) { return true; });
-// The id LayoutLots gives the plot in slot Slot (from 0 at the anchor's start) on its right (bRight) or left.
+// The id of the plot in slot Slot (from 0 at the anchor's start) on its right (bRight) or left: what the layout gives it
+// (CSCityLotsLayoutGpu.h, on the GPU), so it depends only on its anchor line, side and slot.
 uint64 LotId(uint64 AnchorId, int32 Slot, bool bRight);
 
 // How far past an input's bounds the centres of the plots it can change lie (cm). Every plot lies in its strip,
 // Frontage - Gap wide, from its front back by the deepest a plot can be; LotStrip is the strip's diagonal. A plot
 // depends on its anchor line, on the roads whose half width, setback and that depth reach its strip, on the reserved
 // plots near it, and on the plots it gives way to (their strips within a few Gaps of its own) with what those depend
-// on; nothing farther. So LayoutLots run on the inputs whose bounds lie within reach of a window gives every plot
-// centred in the window exactly as a run on all of them does. Setback: the line's own, negative for the settings'.
+// on; nothing farther. So the layout (CSCityLotsLayoutGpu.h) run on the inputs whose bounds lie within reach of a window
+// gives every plot centred in the window as a run on all of them does. Setback: the line's own, negative for the settings'.
 double LotStrip(const FLotSettings& Settings);
 double AnchorReach(const FLotSettings& Settings, double HalfWidth, double Setback = -1.0);
 double RoadReach(const FLotSettings& Settings, double HalfWidth, double Setback = -1.0);

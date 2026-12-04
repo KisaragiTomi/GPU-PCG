@@ -617,15 +617,6 @@ void RD_ProjectOver(uint node, float3 pt, FItemArea area, inout FProjection stat
 	}
 }
 
-bool RD_TryProject(uint node, float3 pt, FItemArea area, out float y, out uint best)
-{
-	FProjection state = RD_StartProjection(pt);
-	RD_ProjectOver(node, pt, area, state);
-	y = state.Y;
-	best = state.Best;
-	return state.bFound != 0u;
-}
-
 // ---------------------------------------------------------------------------------------------
 // Fitted grids (the network actor's instanced decals, CSRoadDecalInstances.h)
 // ---------------------------------------------------------------------------------------------

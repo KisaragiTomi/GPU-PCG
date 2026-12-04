@@ -47,6 +47,8 @@ ACSRoadNetworkActor* CSCityLotsHandPlacedTests_Network(UWorld* World, UStaticMes
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
+	// The street's plots alone: what follows is asserted of them (the interior layer's plots would stand round them too, CSCityLotsInterior.h).
+	Network->Lots.bInterior = false;
 	Network->Lots.Setback = float(CSCityLotsHandPlacedTests_Setback * 0.01);
 	if (House) Network->BuildingMeshes = { House };
 	return Network;

@@ -380,6 +380,8 @@ bool FCSCityFacadePageRetireTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("network actor"), Network)) return false;
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
+	// The buildings' tiles of their own size (their default is 256 m whatever the roads').
+	Network->BuildingTileSize = 64.0f;
 	Network->bBatchBuildings = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;

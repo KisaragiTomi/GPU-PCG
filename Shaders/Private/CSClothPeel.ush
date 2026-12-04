@@ -1,0 +1,43 @@
+// Copyright (c) PCGPlugins.
+// 剥落的时间表（UCSClothSimComponent::StartPeel），CSClothSim.usf 与 CSClothGDF.usf 共用；包含它之前先声明 AnchorParams。
+//   [0, PeelPuffTime)：谁都不松开 —— 贴在身上的布钉在锚点上，沿身体的法线往外鼓（噪声决定每处鼓多少，PredictCS）；
+//   之后每一块在 [0, PeelDuration) 里按块的随机数挑一个时刻开始松开，从块的一端沿长轴（PeelCoords，setup 时算好，0 = 先松开的那端）
+//   在 PeelSpreadTime 里扩到另一端：没轮到的那头还贴在身上，像撕胶带（用户 2026-11-30「随机间隔布料再进入模拟并且脱落……从一端
+//   0.4s 内扩散到整个布料，这样能在角色身上有一些粘连」）。
+// 松开了的粒子按不带锚点的布算：不跟锚点、不进场、不解绳，只受重力与风，碰全局距离场。PeelElapsed < 0 = 没在剥。
+
+StructuredBuffer<float> PeelCoords;     // 每粒子：在所在那一块里沿长轴离先松开那端多远 [0, 1]（FCSClothSetupData::PeelCoords）
+float PeelElapsed;
+float PeelPuffTime;
+float PeelDuration;
+float PeelSpreadTime;
+
+// 块随机数（AnchorParams.w = 1 + 它）再哈希一次（PCG）得到的 [0, 1)：不同的 Salt 给不同的用处，彼此、和收回的快慢、晚到的块都不相关。
+float CSCloth_PieceHash(float4 Params, uint Salt)
+{
+	const uint State = (asuint(saturate(Params.w - 1.0f)) ^ Salt) * 747796405u + 2891336453u;
+	uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+	Word = (Word >> 22u) ^ Word;
+	return float(Word >> 8u) * (1.0f / 16777216.0f);
+}
+
+// 这一块开始松开的先后 [0, 1)。
+float CSCloth_PeelPieceOrder(float4 Params)
+{
+	return CSCloth_PieceHash(Params, 0x2C1B3C6Du);
+}
+
+// 这个粒子松开的时刻（开始剥以后的秒数）。
+float CSCloth_PeelReleaseTime(uint P, float4 Params)
+{
+	return PeelPuffTime + CSCloth_PeelPieceOrder(Params) * PeelDuration + saturate(PeelCoords[P]) * PeelSpreadTime;
+}
+
+// 这个粒子剥落了多久（秒）；还贴着、不带锚点或没在剥时 < 0。
+float CSCloth_PeelAge(uint P)
+{
+	if (!(PeelElapsed >= 0.0f)) return -1.0f;
+	const float4 Params = AnchorParams[P];
+	if (Params.w < 0.5f) return -1.0f;
+	return PeelElapsed - CSCloth_PeelReleaseTime(P, Params);
+}

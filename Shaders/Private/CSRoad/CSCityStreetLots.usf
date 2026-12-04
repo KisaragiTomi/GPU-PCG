@@ -1,0 +1,232 @@
+// A street's plots on the GPU (CityEditGpu wave 9 F8; CSCityStreetLotsGpu.h): what a scan of a street runs after L8's layout of its plots
+// (CSCityLotsLayout.usf), as a GPU dirty scan's pass (CSCityGpuDirty.h) takes it.
+//  0 StreetSiteCS: a thread an address of the layout, then a thread a band. An address's base row (as LayoutBaseRows writes it) is copied with
+//    its site (CSCitySite.ush, of its Width x Depth rectangle: 0 not built, 1 the ground, 2 a terrace; 3 no plot there) into what is read
+//    back, and its terms written: the plot's (its row and its site) and the field's facade cells under it. A band's (with air blocks: the
+//    street between its building lines) is the field's facade cells over it. Thread 0 puts the layout's counts after the rows.
+//  1 StreetPrintCS: one group. The terms summed into the street's three lanes (plots, cells, and the inputs, each of Inputs' rows a term),
+//    sums only, so that the order never shows; its payload: the plots built on, the plots the site left out.
+
+#include "/Engine/Public/Platform.ush"
+
+// The field's copy, as the plots' tile print reads it.
+#define LOTS_FIELD_READS 1
+#include "CSCityLotsCommon.ush"
+
+// CSCityLotsLayout.usf's LAYOUT_BASE_STRIDE; an address read back (its row and its site); its terms (the plots lane's two words, the cells
+// lane's two).
+#define STREET_BASE_STRIDE 8u
+#define STREET_OUT_STRIDE 9u
+#define STREET_TERM_WORDS 4u
+// CSCity::StreetMaxAddresses, StreetMaxBands, StreetMaxInputs; the layout's counts copied at most (four to a row).
+#define STREET_MAX_ADDRESSES 16384u
+#define STREET_MAX_BANDS 4096u
+#define STREET_MAX_INPUTS 65536u
+#define STREET_MAX_STATS 16u
+#define STREET_NO_PLOT 3u
+#define STREET_SALT_PLOT 0x5301u
+#define STREET_SALT_INPUT 0x5303u
+
+// ---------------------------------------------------------------------------------------------------------------------
+#if STREET_PASS == 0
+
+// A plot's Width x Depth rectangle, as the site rule reads it: each thread its own.
+static float2 StreetQuad[4];
+#define SITE_CORNER(I) StreetQuad[I]
+#include "CSCitySite.ush"
+
+StructuredBuffer<uint4> StreetBase;            // the layout's base rows (CSCityLotsLayoutGpu.h): STREET_BASE_STRIDE an address
+StructuredBuffer<uint> StreetLayoutStats;      // the layout's counts, ELotsLayoutStat's order
+StructuredBuffer<float4> StreetBands;          // a band's box (frame cm): min xy, max xy
+uint StreetNumAddresses;
+uint StreetNumBands;
+uint StreetNumStats;
+uint StreetGroupsX;
+float StreetMaxReach;                          // the most a box reaches from the frame's origin, and a side (cm)
+RWStructuredBuffer<uint4> StreetOut;           // STREET_OUT_STRIDE an address, then the layout's counts (STREET_MAX_STATS / 4 rows)
+RWStructuredBuffer<uint> StreetTerms;          // STREET_TERM_WORDS an address, then a band
+
+// The field's facade cells a box (frame cm) reads, as BuildingPrintCS reads a building's: the box held within StreetMaxReach, so that the
+// loops over its cells are bounded whatever was asked; the window a term of its own, so that another window is another fingerprint.
+uint2 StreetCellTerms(float2 BoxMin, float2 BoxMax)
+{
+	const bool bSound = SiteFinite(BoxMin.x) && SiteFinite(BoxMin.y) && SiteFinite(BoxMax.x) && SiteFinite(BoxMax.y);
+	const float2 Min = bSound ? clamp(BoxMin, -StreetMaxReach, StreetMaxReach) : float2(0.0, 0.0);
+	const float2 Max = bSound ? clamp(BoxMax, Min, Min + StreetMaxReach) : float2(0.0, 0.0);
+	const int2 First = LotsOriginFieldCell + int2(floor((Min - LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	const int2 Last = LotsOriginFieldCell + int2(floor((Max + LOTS_FIELD_CELL) / LOTS_FIELD_CELL));
+	return LotsFieldTerms(Min, Max) + LotsMix4(LotsStart(LOTS_SALT_SEED + 2u), asuint(int4(First, Last)));
+}
+
+void StreetAddress(uint A)
+{
+	uint4 Rows[STREET_BASE_STRIDE];
+	[unroll] for (uint R = 0u; R < STREET_BASE_STRIDE; R++)
+	{
+		Rows[R] = StreetBase[A * STREET_BASE_STRIDE + R];
+		StreetOut[A * STREET_OUT_STRIDE + R] = Rows[R];
+	}
+	uint Site = STREET_NO_PLOT;
+	float Top = 0.0;
+	uint2 Plot = uint2(0u, 0u);
+	uint2 Cells = uint2(0u, 0u);
+	if ((Rows[4].w & 1u) != 0u)
+	{
+		// The base row: its front (words 2, 3), its corners (4 at most, 20..27), the middle of its Width x Depth rectangle, its width and depth
+		// (28..31); not finite anywhere: not built.
+		const float2 Front = asfloat(Rows[0].zw);
+		const float4 C01 = asfloat(Rows[5]);
+		const float4 C23 = asfloat(Rows[6]);
+		const float4 Rect = asfloat(Rows[7]);
+		const uint Corners = min(Rows[4].z, 4u);
+		bool bSound = SiteFinite(Front.x) && SiteFinite(Front.y);
+		[unroll] for (uint K = 0u; K < 4u; K++) bSound = bSound && SiteFinite(C01[K]) && SiteFinite(C23[K]) && SiteFinite(Rect[K]);
+		if (!bSound) Site = 0u;
+		else if (Rect.z <= 0.0 || Rect.w <= 0.0) Site = 1u;
+		else
+		{
+			// What stands there stands in the Width x Depth rectangle on its front (CSCity::LotSite's): that is what is sited.
+			const float Length = length(Front);
+			const float2 N = Length > 1.0e-6 ? Front / Length : float2(0.0, 0.0);
+			const float2 HX = float2(N.y, -N.x) * (Rect.z * 0.5);
+			const float2 HY = N * (Rect.w * 0.5);
+			StreetQuad[0] = Rect.xy - HX - HY;
+			StreetQuad[1] = Rect.xy + HX - HY;
+			StreetQuad[2] = Rect.xy + HX + HY;
+			StreetQuad[3] = Rect.xy - HX + HY;
+			const float2 QuadMin = min(min(StreetQuad[0], StreetQuad[1]), min(StreetQuad[2], StreetQuad[3]));
+			const float2 QuadMax = max(max(StreetQuad[0], StreetQuad[1]), max(StreetQuad[2], StreetQuad[3]));
+			Site = CitySite(4u, QuadMin, QuadMax, Top);
+		}
+		uint2 Print = LotsStart(STREET_SALT_PLOT);
+		[unroll] for (uint R2 = 0u; R2 < STREET_BASE_STRIDE; R2++) Print = LotsMix4(Print, Rows[R2]);
+		Plot = LotsMix4(Print, uint4(Site, asuint(Top), 0u, 0u));
+		// Built on: the cells its building reads, the box of the plot's corners (and a cell round it, as LotsFieldTerms reads).
+		if (Site == 1u || Site == 2u)
+		{
+			float2 PlotMin = C01.xy;
+			float2 PlotMax = C01.xy;
+			if (Corners > 1u)
+			{
+				PlotMin = min(PlotMin, C01.zw);
+				PlotMax = max(PlotMax, C01.zw);
+			}
+			if (Corners > 2u)
+			{
+				PlotMin = min(PlotMin, C23.xy);
+				PlotMax = max(PlotMax, C23.xy);
+			}
+			if (Corners > 3u)
+			{
+				PlotMin = min(PlotMin, C23.zw);
+				PlotMax = max(PlotMax, C23.zw);
+			}
+			Cells = StreetCellTerms(PlotMin, PlotMax);
+		}
+	}
+	StreetOut[A * STREET_OUT_STRIDE + 8u] = uint4(Site, asuint(Top), 0u, 0u);
+	StreetTerms[A * STREET_TERM_WORDS] = Plot.x;
+	StreetTerms[A * STREET_TERM_WORDS + 1u] = Plot.y;
+	StreetTerms[A * STREET_TERM_WORDS + 2u] = Cells.x;
+	StreetTerms[A * STREET_TERM_WORDS + 3u] = Cells.y;
+}
+
+void StreetBand(uint Item, uint B)
+{
+	const float4 Box = StreetBands[B];
+	const uint2 Cells = StreetCellTerms(Box.xy, Box.zw);
+	StreetTerms[Item * STREET_TERM_WORDS] = 0u;
+	StreetTerms[Item * STREET_TERM_WORDS + 1u] = 0u;
+	StreetTerms[Item * STREET_TERM_WORDS + 2u] = Cells.x;
+	StreetTerms[Item * STREET_TERM_WORDS + 3u] = Cells.y;
+}
+
+[numthreads(64, 1, 1)]
+void StreetSiteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint T = (GroupId.y * StreetGroupsX + GroupId.x) * 64u + GroupIndex;
+	const uint NumAddresses = min(StreetNumAddresses, STREET_MAX_ADDRESSES);
+	const uint NumBands = min(StreetNumBands, STREET_MAX_BANDS);
+	// The layout's counts after the rows, every row of them written (none past StreetNumStats).
+	if (T == 0u)
+	{
+		const uint NumStats = min(StreetNumStats, STREET_MAX_STATS);
+		[unroll] for (uint S = 0u; S < STREET_MAX_STATS; S += 4u)
+		{
+			uint4 Row = uint4(0u, 0u, 0u, 0u);
+			if (S < NumStats) Row.x = StreetLayoutStats[S];
+			if (S + 1u < NumStats) Row.y = StreetLayoutStats[S + 1u];
+			if (S + 2u < NumStats) Row.z = StreetLayoutStats[S + 2u];
+			if (S + 3u < NumStats) Row.w = StreetLayoutStats[S + 3u];
+			StreetOut[NumAddresses * STREET_OUT_STRIDE + S / 4u] = Row;
+		}
+	}
+	if (T < NumAddresses) StreetAddress(T);
+	else if (T < NumAddresses + NumBands) StreetBand(T, T - NumAddresses);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+#elif STREET_PASS == 1
+
+StructuredBuffer<uint> StreetTermsIn;          // StreetSiteCS's terms
+StructuredBuffer<uint4> StreetOutIn;           // StreetSiteCS's rows (an address's site in its last)
+StructuredBuffer<uint4> StreetInputs;          // the inputs lane's rows, each a term
+uint StreetNumAddresses;
+uint StreetNumBands;
+uint StreetNumInputs;
+RWStructuredBuffer<uint> PrintFingerprints;    // G3's fingerprints: the candidate's three lanes, two words each
+RWStructuredBuffer<uint4> PrintPayloads;       // G3's payload: (plots built on, plots the site left out, 0, 0)
+
+groupshared uint4 GsPlotsCells[64];
+groupshared uint4 GsInputsCounts[64];
+
+[numthreads(64, 1, 1)]
+void StreetPrintCS(uint GroupIndex : SV_GroupIndex)
+{
+	const uint T = GroupIndex;
+	const uint NumAddresses = min(StreetNumAddresses, STREET_MAX_ADDRESSES);
+	const uint NumItems = NumAddresses + min(StreetNumBands, STREET_MAX_BANDS);
+	const uint NumInputs = min(StreetNumInputs, STREET_MAX_INPUTS);
+	uint4 PlotsCells = uint4(0u, 0u, 0u, 0u);
+	uint4 InputsCounts = uint4(0u, 0u, 0u, 0u);
+	[loop] for (uint I = T; I < NumItems; I += 64u)
+	{
+		PlotsCells += uint4(StreetTermsIn[I * STREET_TERM_WORDS], StreetTermsIn[I * STREET_TERM_WORDS + 1u], StreetTermsIn[I * STREET_TERM_WORDS + 2u], StreetTermsIn[I * STREET_TERM_WORDS + 3u]);
+		if (I < NumAddresses)
+		{
+			const uint Site = StreetOutIn[I * STREET_OUT_STRIDE + 8u].x;
+			InputsCounts.z += Site == 1u || Site == 2u ? 1u : 0u;
+			InputsCounts.w += Site == 0u ? 1u : 0u;
+		}
+	}
+	[loop] for (uint J = T; J < NumInputs; J += 64u) InputsCounts.xy += LotsMix4(LotsStart(STREET_SALT_INPUT), StreetInputs[J]);
+	GsPlotsCells[T] = PlotsCells;
+	GsInputsCounts[T] = InputsCounts;
+	GroupMemoryBarrierWithGroupSync();
+	// Halved six times, every thread at every barrier.
+	[unroll] for (uint Step = 32u; Step > 0u; Step >>= 1u)
+	{
+		if (T < Step)
+		{
+			GsPlotsCells[T] += GsPlotsCells[T + Step];
+			GsInputsCounts[T] += GsInputsCounts[T + Step];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (T != 0u) return;
+	uint4 Lanes01 = GsPlotsCells[0];
+	uint4 Lane2Counts = GsInputsCounts[0];
+	// Never 0: a fingerprint of 0 reads as none written.
+	if (all(Lanes01.xy == 0u)) Lanes01.x = 1u;
+	if (all(Lanes01.zw == 0u)) Lanes01.z = 1u;
+	if (all(Lane2Counts.xy == 0u)) Lane2Counts.x = 1u;
+	PrintFingerprints[0] = Lanes01.x;
+	PrintFingerprints[1] = Lanes01.y;
+	PrintFingerprints[2] = Lanes01.z;
+	PrintFingerprints[3] = Lanes01.w;
+	PrintFingerprints[4] = Lane2Counts.x;
+	PrintFingerprints[5] = Lane2Counts.y;
+	PrintPayloads[0] = uint4(Lane2Counts.z, Lane2Counts.w, 0u, 0u);
+}
+
+#endif

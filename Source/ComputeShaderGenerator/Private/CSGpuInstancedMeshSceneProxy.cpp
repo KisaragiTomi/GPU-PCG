@@ -491,7 +491,7 @@ void CSGpuInstancedBuildAuxStreamDescs(
 	AddAux(TEXT("CSGpuInstanced.ClusterVisible"), ECSGpuInstancedAuxSlot::ClusterVisible, sizeof(uint32), PF_R32_UINT, ClusterCapacity);
 	if (Layout.bVisibleSourceIndex)
 	{
-		// 每个可见槽 4 字节的源行号（旧布局是 88 字节的完整属性）；绘制经它直接读源实例行。
+		// 每个可见槽 4 字节的源行号（旧布局是 88 字节的完整属性）；绘制经它直接读源里的 GPU 实例数据。
 		AddAux(TEXT("CSGpuInstanced.VisibleSourceIndices"), ECSGpuInstancedAuxSlot::VisibleSourceIndices, sizeof(uint32), PF_R32_UINT, VisibleSlots);
 		// 一行零：生产者没给 custom data 时材质读它（见 ECSGpuInstancedAuxSlot::CustomDataFallback）。大小与实例数无关。
 		AddAux(TEXT("CSGpuInstanced.CustomDataFallback"), ECSGpuInstancedAuxSlot::CustomDataFallback, sizeof(float), PF_R32_FLOAT,

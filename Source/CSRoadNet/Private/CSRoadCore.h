@@ -1,5 +1,5 @@
-// C++ side of the CS2 road port: Colossal.Mathematics value types, the generated shared
-// layout (Shaders/Private/CSRoad/CSRoadTypes.ush) and the operators the decompiled code uses.
+// C++ side of the CS2 road port: Colossal.Mathematics value types, the layout shared with HLSL
+// (Shaders/Private/CSRoad/CSRoadTypes.ush, hand-edited) and the operators the decompiled code uses.
 #pragma once
 
 #include "CSRoadMath.h"
@@ -62,7 +62,7 @@ inline Bounds3 operator+(Bounds3 l, float3 r) { return Bounds3(l.min + r, l.max 
 inline Bounds3& operator|=(Bounds3& l, Bounds3 r) { return l = l | r; }
 inline Bounds3& operator|=(Bounds3& l, float3 r) { return l = l | r; }
 
-// Leaf overloads for the generated CSRoadFlatten (golden-data comparison order).
+// Leaf overloads for CSRoadTypes.ush's CSRoadFlatten (golden-data comparison order).
 inline void CSRoadFlatten(float V, TArray<double>& Out) { Out.Add(V); }
 inline void CSRoadFlatten(uint V, TArray<double>& Out) { Out.Add(V); }
 inline void CSRoadFlatten(int32 V, TArray<double>& Out) { Out.Add(V); }
@@ -92,21 +92,6 @@ inline CompositionFlags& operator|=(CompositionFlags& l, CompositionFlags r) { r
 inline CompositionFlags& operator&=(CompositionFlags& l, CompositionFlags r) { return l = l & r; }
 inline bool IsDefault(CompositionFlags f) { return f.m_General == 0 && f.m_Left == 0 && f.m_Right == 0; }
 inline uint32 GetTypeHash(const CompositionFlags& f) { return HashCombine(HashCombine(::GetTypeHash(f.m_General), ::GetTypeHash(f.m_Left)), ::GetTypeHash(f.m_Right)); }
-
-// CompositionFlags.nodeMask / optionMask (CompositionFlags.cs).
-inline CompositionFlags CompositionFlagsNodeMask()
-{
-	const uint General = CompositionFlags_General_Node | CompositionFlags_General_DeadEnd | CompositionFlags_General_Intersection | CompositionFlags_General_Roundabout | CompositionFlags_General_LevelCrossing | CompositionFlags_General_MedianBreak | CompositionFlags_General_TrafficLights | CompositionFlags_General_RemoveTrafficLights | CompositionFlags_General_AllWayStop | CompositionFlags_General_FixedNodeSize | CompositionFlags_General_StraightNodeEnd;
-	const uint Side = CompositionFlags_Side_LowTransition | CompositionFlags_Side_HighTransition;
-	return MakeFlags(General, Side, Side);
-}
-
-inline CompositionFlags CompositionFlagsOptionMask()
-{
-	const uint General = CompositionFlags_General_WideMedian | CompositionFlags_General_PrimaryMiddleBeautification | CompositionFlags_General_SecondaryMiddleBeautification;
-	const uint Side = CompositionFlags_Side_PrimaryBeautification | CompositionFlags_Side_SecondaryBeautification | CompositionFlags_Side_WideSidewalk;
-	return MakeFlags(General, Side, Side);
-}
 
 namespace MathUtils
 {
@@ -145,7 +130,6 @@ inline float Length(const Bezier4x3& curve)
 inline Bezier4x3 Invert(const Bezier4x3& curve) { return Bezier4x3(curve.d, curve.c, curve.b, curve.a); }
 inline Bezier4x3 Lerp(const Bezier4x3& c1, const Bezier4x3& c2, float t) { return Bezier4x3(math::lerp(c1.a, c2.a, t), math::lerp(c1.b, c2.b, t), math::lerp(c1.c, c2.c, t), math::lerp(c1.d, c2.d, t)); }
 inline float3 StartTangent(const Bezier4x3& curve) { return curve.b - curve.a; }
-inline float2 Left(float2 forward) { return float2(-forward.y, forward.x); }
 inline float2 Right(float2 forward) { return float2(forward.y, -forward.x); }
 
 inline float2 EncodeOctahedral(float3 n)

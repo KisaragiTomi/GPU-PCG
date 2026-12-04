@@ -130,6 +130,7 @@ void UCSMeshRenderComponent::SetGpuMesh(UCSMesh* InMesh)
 		HandleMeshChanged(InMesh);
 		// Unbinding what is unbound already (frozen) still clears its bake.
 		if (!InMesh) NoteBound();
+		NotifyForm();
 		return;
 	}
 
@@ -146,6 +147,7 @@ void UCSMeshRenderComponent::SetGpuMesh(UCSMesh* InMesh)
 	if (IsRegistered()) RecreateRenderState_Concurrent();
 	UpdateBounds();
 	NoteBound();
+	NotifyForm();
 }
 
 bool UCSMeshRenderComponent::HasGeneratedGeometry() const
@@ -283,6 +285,7 @@ void UCSMeshRenderComponent::OnComponentDestroyed(bool bDestroyingHierarchy)
 	// A newer mesh written for it goes too, now if it has landed (else when it does), and the bake with its component.
 	if (!GExitPurge && LatestMesh && LatestMesh != GpuMesh && LatestMesh->GetOuter() == this) LatestMesh->ReleaseDeferred();
 	DestroyFrozen();
+	NotifyForm();
 	Super::OnComponentDestroyed(bDestroyingHierarchy);
 }
 
@@ -431,6 +434,7 @@ void UCSMeshRenderComponent::HandleMeshChanged(UCSMesh* ChangedMesh)
 	LocalBounds = Resident ? Resident->WorldBounds : FBox(ForceInit);
 	// An edit that landed in the bound mesh is drawn from here, in place of a bake of what it was.
 	NoteChanged();
+	NotifyForm();
 
 	// The GPU-side advantage of this mode: an ordinary content edit leaves the buffers and the
 	// vertex-factory binding untouched — the counts live on the GPU — so all the render side

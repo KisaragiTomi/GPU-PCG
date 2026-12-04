@@ -130,7 +130,7 @@ public:
 		SHADER_PARAMETER(FIntVector4, AirCounts2)
 		SHADER_PARAMETER(uint32, AirSeed)
 		SHADER_PARAMETER(FVector4f, AirTileFrame)
-		SHADER_PARAMETER(FVector4f, AirTileFrame2)
+		SHADER_PARAMETER(FIntVector4, AirTileOrigin)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, AirBlocksRW)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, AirCounters)
 		SHADER_PARAMETER(uint32, AirCapacity)
@@ -382,8 +382,8 @@ void FAirLotsPlan::SetPolygonRows(const TArray<FUintVector4>& Rows)
 void FAirLotsPlan::SetTileFrame(const FLotsTileFrame& Frame)
 {
 	Origin = Frame.Origin;
-	TileFrame = FVector4f(float(Frame.L0.X), float(Frame.L0.Y), float(Frame.Lx.X), float(Frame.Lx.Y));
-	TileFrame2 = FVector4f(float(Frame.Ly.X), float(Frame.Ly.Y), float(1.0 / FMath::Max(Frame.TileCm, 1.0)), 0.0f);
+	TileFrame = Frame.GpuFrame();
+	TileOrigin = Frame.GpuOrigin();
 }
 
 FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Plan, const FAirLotsGraphInputs& In, TConstArrayView<FGpuDirtyCandidate> Tiles,
@@ -439,7 +439,12 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 	const FRDGBufferRef Counters = CSCityAir_Zeroed(GraphBuilder, sizeof(uint32), 4, TEXT("CSCityAir.Counters"));
 	const FRDGBufferRef GridStats = CSCityAir_Zeroed(GraphBuilder, sizeof(uint32), 4, TEXT("CSCityAir.GridStats"));
 	const FRDGBufferRef Blocks = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Plan.Capacity * CSCityAir_BlockStride), TEXT("CSCityAir.Blocks"));
-	const FRDGBufferSRVRef Polygons = CSCityAir_Upload(GraphBuilder, Plan.Polygons, TEXT("CSCityAir.Polygons"));
+	// CityLotEdit: the field's manual buildings after the plan's polygons (CSCityManualLots.h), each given room for the cells of a box 4 cells across
+	// (LotsGridCells' bound of a building to 128 m; a larger one's items past the room are dropped, as an overflow is).
+	uint32 NumPolygons = uint32(Plan.NumPolygons);
+	const FRDGBufferSRVRef Polygons = GraphBuilder.CreateSRV(ManualReservedBuffer(GraphBuilder, Plan.Polygons, NumPolygons, In.Manual, Plan.Origin, In.ManualGrowBy,
+		TEXT("CSCityAir.Polygons")));
+	const int64 ManualCells = int64(NumPolygons - uint32(Plan.NumPolygons)) * 36;
 	const FRDGBufferSRVRef Pieces = In.Pieces ? In.Pieces : None4;
 	const uint32 NumPieceItems = In.Pieces ? In.NumPieceItems : 0u;
 
@@ -510,7 +515,7 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 	// What is in the way: the plots' pieces, then the polygons.
 	FRDGBufferSRVRef ObstacleOffsets = nullptr;
 	FRDGBufferSRVRef ObstacleItems = nullptr;
-	Bin(CSCityAir_Obstacles, NumPieceItems + uint32(Plan.NumPolygons), int64(NumPieceItems) * Plan.PieceCells + Plan.PolygonCells, 0u, nullptr, nullptr, nullptr, ObstacleOffsets, ObstacleItems);
+	Bin(CSCityAir_Obstacles, NumPieceItems + NumPolygons, int64(NumPieceItems) * Plan.PieceCells + Plan.PolygonCells + ManualCells, 0u, nullptr, nullptr, nullptr, ObstacleOffsets, ObstacleItems);
 
 	// Each anchor's slots.
 	{
@@ -540,7 +545,7 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 		Params->AirCounts2 = FIntVector4(S.MinStoreys, S.MaxStoreys, S.MinFirstStorey, S.MaxFirstStorey);
 		Params->AirSeed = 0xA1B10C5u ^ uint32(S.Seed) * 0x9E3779B9u;
 		Params->AirTileFrame = Plan.TileFrame;
-		Params->AirTileFrame2 = Plan.TileFrame2;
+		Params->AirTileOrigin = Plan.TileOrigin;
 		Params->AirBlocksRW = GraphBuilder.CreateUAV(Blocks);
 		Params->AirCounters = GraphBuilder.CreateUAV(Counters);
 		Params->AirCapacity = Plan.Capacity;

@@ -1,0 +1,62 @@
+// Copyright (c) PCGPlugins.
+// 剥落的布碰全局距离场（UCSClothSimComponent::bPeelGlobalDistanceField）：每个 substep 的解析碰撞之后，剥落了的粒子离最近的表面
+// 不到 GDFThickness 就沿距离场的梯度推出去，再按 GDFFriction 抵消本 substep 位移的切向部分（位置级摩擦，同 CSCloth_Collide）。
+//
+// 布的模拟不在场景渲染里跑，绑不上 View：全局距离场的纹理与参数按 FGlobalDistanceFieldParameters2 直接绑（CSClothGDF.cpp 在 FX 系统的
+// PostRenderOpaque 里缓存上一帧的那份）。全局采样器：D3D12 的平台头文件用根签名里的静态采样器（不用绑）；没有静态采样器的平台上
+// Common.ush 默认从 View 取，这里先定义成自己的几个（Common.ush 的 GetGlobalSampler 留了这个口子：定义过就不再从 View 取）。
+#include "/Engine/Public/Platform.ush"
+#if !defined(GetGlobalSampler)
+#define GetGlobalSampler(Filter, WrapMode) CSClothGDF_##Filter##WrapMode##Sampler
+SamplerState CSClothGDF_PointWrappedSampler;
+SamplerState CSClothGDF_PointClampedSampler;
+SamplerState CSClothGDF_BilinearWrappedSampler;
+SamplerState CSClothGDF_BilinearClampedSampler;
+SamplerState CSClothGDF_TrilinearWrappedSampler;
+SamplerState CSClothGDF_TrilinearClampedSampler;
+#endif
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+#include "/Engine/Private/DistanceField/GlobalDistanceFieldShared.ush"
+
+#ifndef THREADGROUPSIZE_X
+#define THREADGROUPSIZE_X 64
+#endif
+
+RWStructuredBuffer<float4> RW_Positions;       // xyz 位置（sim 空间），w = InvMass
+RWStructuredBuffer<float4> RW_PrevPositions;   // 只读：上一 substep 末的位置（摩擦按本 substep 的位移算）
+StructuredBuffer<float4>   AnchorParams;       // (High, RandomU, ReleaseSign, 带锚点 ? 1 + 块随机数 : 0)
+
+// 剥落的时间表（CSCloth_PeelAge），与 CSClothSim.usf 同一份。
+#include "/Plugin/PCGPlugins/Shaders/Private/CSClothPeel.ush"
+
+uint NumParticles;
+float GDFThickness;
+float GDFFriction;
+float GDFMaxPush;              // 一次最多推出去多少（cm）：埋得很深（穿进墙里）的粒子不一下子弹飞
+float3 GDFTranslatedOffset;    // sim 空间 → 距离场的 translated world：+ SimOrigin + 缓存那一帧的 PreViewTranslation
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void CollideGlobalDFCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (P >= NumParticles) return;
+
+	// 只管剥落了的：还贴在身上的布脚底就是地面，推它会把身上的布顶起来。
+	if (!(CSCloth_PeelAge(P) >= 0.0f)) return;
+
+	float4 X = RW_Positions[P];
+	if (!(X.w > 0.0f)) return;
+	const float3 Translated = X.xyz + GDFTranslatedOffset;
+	const float Distance = GetDistanceToNearestSurfaceGlobal(Translated);
+	if (!(Distance < GDFThickness)) return;
+	const float3 Gradient = GetDistanceFieldGradientGlobal(Translated);
+	const float GradientLength = length(Gradient);
+	if (!(GradientLength > 1e-6f)) return;
+	const float3 Normal = Gradient / GradientLength;
+	X.xyz += Normal * min(GDFThickness - Distance, GDFMaxPush);
+	const float3 Move = X.xyz - RW_PrevPositions[P].xyz;
+	X.xyz -= (Move - Normal * dot(Move, Normal)) * GDFFriction;
+	RW_Positions[P] = X;
+}

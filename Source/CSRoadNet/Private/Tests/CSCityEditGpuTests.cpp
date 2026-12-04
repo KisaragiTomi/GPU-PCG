@@ -142,7 +142,8 @@ bool FCSCityTerraceResidentTest::RunTest(const FString& Parameters)
 // wiring, those the terrace tiles that came out different reach when the outlines were worked out again) comes to what one that looks at every
 // tile again comes to, tile by tile: after each edit the network is built, then built again having forgotten what it found, and that writes
 // nothing and keeps every tile's hash. Edits: a terrace stroke (which rewrites only the ground tiles it touched and the ring round them: the
-// outlines are worked out a terrace tile at a time; on L_NCCornerTest one stroke wrote 39 of 58 before), the gap style, a path, a terrace far
+// outlines are worked out a terrace tile at a time; on L_NCCornerTest one stroke wrote 39 of 58 before), a corner style (a layer the ground does
+// not read: the tiles it reaches looked at, none written), a path, a terrace far
 // off, Erase Box, a triangle whose point squaring cuts off, the squaring switched off and on (which only the outlines' revision tells of,
 // TerraceOutlineRevision; every tile looked at), another terrace step.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundIncrementalTest, "PCGPlugins.CSRoadNet.City.GroundIncremental",
@@ -259,9 +260,9 @@ bool FCSCityGroundIncrementalTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("stroke: something written (%d tiles)"), StrokeTiles.Num()), StrokeTiles.Num() > 0);
 	}
 
-	// The gap style over a small box.
-	Field->SetGapStyleInBox(FVector2D(1000.0, 1500.0), FVector2D(1800.0, 2300.0), ECSCityGapStyle::NightMarket);
-	TestTrue(TEXT("gap style: not every tile looked at"), Compare(TEXT("gap style")) < Tiles);
+	// A corner style over a small box.
+	Field->SetCornerStyleInBox(FVector2D(1000.0, 1500.0), FVector2D(1800.0, 2300.0), ECSCityCornerStyle::Chamfer);
+	TestTrue(TEXT("corner style: not every tile looked at"), Compare(TEXT("corner style")) < Tiles);
 
 	// A path onto the stroke's terrace.
 	ACSCityPathActor* Path = World->SpawnActor<ACSCityPathActor>();
@@ -354,7 +355,7 @@ bool FCSCityFieldEraseOnceTest::RunTest(const FString& Parameters)
 	const FVector2D Min(1000.0, 1000.0);
 	const FVector2D Max(5000.0, 5000.0);
 	const FVector2D At(3000.0, 3000.0);
-	Field->SetGapStyleInBox(Min, Max, ECSCityGapStyle::NightMarket);
+	Field->SetCornerStyleInBox(Min, Max, ECSCityCornerStyle::Chamfer);
 	Field->SetElevationInBox(Min, Max, 2.0f);
 	Field->SetBuildingStyleInBox(Min, Max, 2);
 	Field->SetTerraceInBox(Min, Max, 150.0f);
@@ -368,7 +369,7 @@ bool FCSCityFieldEraseOnceTest::RunTest(const FString& Parameters)
 	const uint32 Changes = Field->ChangesForTest();
 	Field->EraseBox();
 	TestEqual(TEXT("erased: told once"), int32(Field->ChangesForTest() - Changes), 1);
-	TestEqual(TEXT("erased: the gap style"), Field->GapStyleAt(At), ECSCityGapStyle::Auto);
+	TestEqual(TEXT("erased: the corner style"), Field->CornerStyleAt(At), ECSCityCornerStyle::Auto);
 	TestEqual(TEXT("erased: the height"), Field->ElevationAt(At), 0.0f);
 	TestEqual(TEXT("erased: the building style"), Field->BuildingStyleAt(At), 0);
 	TestFalse(TEXT("erased: the terrace"), Field->TerraceAt(At, Top));
@@ -377,7 +378,7 @@ bool FCSCityFieldEraseOnceTest::RunTest(const FString& Parameters)
 
 	// One layer's edit is told once, as before.
 	const uint32 Again = Field->ChangesForTest();
-	Field->SetGapStyleInBox(Min, Max, ECSCityGapStyle::Planter);
+	Field->SetCornerStyleInBox(Min, Max, ECSCityCornerStyle::Round);
 	TestEqual(TEXT("one layer: told once"), int32(Field->ChangesForTest() - Again), 1);
 	return true;
 }

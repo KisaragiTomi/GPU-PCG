@@ -3,6 +3,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "CSMeshRenderComponent.h"
+#include "CSCityGrid.h"
 #include "CSRoadGpuGeometry.h"
 #include "CSRoadGpuMesh.h"
 #include "CSRoadNetworkActor.h"
@@ -217,7 +218,8 @@ bool FCSRoadTilesResidentSubsetsTest::RunTest(const FString& Parameters)
 		TestEqual(Case + TEXT(": build error"), Network->LastError, FString());
 		const CSRoad::FSavedNetwork* Built = Network->RoadsForTest();
 		if (!TestNotNull(Case + TEXT(": the network as built"), Built)) return;
-		const double TileSize = double(Network->TileSize);
+		// The network's road tiles: squares of the world (CSRoadTiles.h), as it takes them.
+		const CSRoad::FTileFrame TileFrame(Network->GetActorTransform(), CSCity::GridTileCm(double(Network->TileSize) * 100.0));
 		CSRoad::FGraph Graph;
 		Graph.bLeftHandTraffic = Built->bLeftHandTraffic;
 		CSRoad::FGpuGeometryInput Geometry;
@@ -228,7 +230,7 @@ bool FCSRoadTilesResidentSubsetsTest::RunTest(const FString& Parameters)
 			return;
 		}
 		CSRoad::FTileNetwork Tiles;
-		Tiles.Build(Built->Roads, Built->Nodes, TileSize);
+		Tiles.Build(Built->Roads, Built->Nodes, TileFrame);
 		TArray<int32> RoadOfEntity;
 		RoadOfEntity.Init(INDEX_NONE, Graph.NumEntities());
 		TArray<int32> RoadOfSpec;
@@ -288,7 +290,7 @@ bool FCSRoadTilesResidentSubsetsTest::RunTest(const FString& Parameters)
 			const FString Label = FString::Printf(TEXT("%s, tile (%d, %d)"), *Case, Tile.Key.X, Tile.Key.Y);
 			CSRoad::FGpuRoadMeshInput Old;
 			CSRoad::FGpuRoadMeshInput New;
-			if (!Old.BuildSubset(Graph, Lib.Assets, Tile.Drawn, Tile.Context, nullptr, Error) || !CSRoad::RunRefineCountsBlocking(Geometry, Old, Error))
+			if (!Old.BuildSubset(Graph, Lib.Assets, Tile.Drawn, Tile.Context, Error) || !CSRoad::RunRefineCountsBlocking(Geometry, Old, Error))
 			{
 				AddError(FString::Printf(TEXT("%s: BuildSubset counted on its own: %s"), *Label, *Error));
 				continue;
@@ -348,7 +350,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesBorderDragTest, "PCGPlugins.CSRoadN
 
 bool FCSRoadTilesBorderDragTest::RunTest(const FString& Parameters)
 {
-	// The rule, on roads 20 m long whose middles lie at or by the edges z = 0, z = 64 m and x = 0 of 64 m cells.
+	// The rule, on roads 20 m long whose middles lie at or by the world edges y = 0, y = 64 m and x = 0 of 64 m cells (a network at the world's
+	// origin: the tiles are the world's, and the network's z is the world's -y).
 	{
 		using namespace CSRoad;
 		struct FCase
@@ -358,9 +361,9 @@ bool FCSRoadTilesBorderDragTest::RunTest(const FString& Parameters)
 			FIntPoint Tile;
 		};
 		const FCase Cases[] = {
-			{ 30.0f, 0.0f, FIntPoint(0, 0) }, { 30.0f, -1e-6f, FIntPoint(0, 0) }, { 30.0f, 1e-6f, FIntPoint(0, 0) }, { 30.0f, -0.4f, FIntPoint(0, 0) },
-			{ 30.0f, -0.6f, FIntPoint(0, -1) }, { 30.0f, 63.6f, FIntPoint(0, 1) }, { 30.0f, 63.4f, FIntPoint(0, 0) }, { -0.4f, 30.0f, FIntPoint(0, 0) },
-			{ -0.6f, 30.0f, FIntPoint(-1, 0) },
+			{ 30.0f, 0.0f, FIntPoint(0, 0) }, { 30.0f, 1e-6f, FIntPoint(0, 0) }, { 30.0f, -1e-6f, FIntPoint(0, 0) }, { 30.0f, 0.4f, FIntPoint(0, 0) },
+			{ 30.0f, 0.6f, FIntPoint(0, -1) }, { 30.0f, -63.6f, FIntPoint(0, 1) }, { 30.0f, -63.4f, FIntPoint(0, 0) }, { -0.4f, -30.0f, FIntPoint(0, 0) },
+			{ -0.6f, -30.0f, FIntPoint(-1, 0) },
 		};
 		TArray<FRoadSpec> Specs;
 		for (const FCase& Case : Cases)
@@ -372,7 +375,7 @@ bool FCSRoadTilesBorderDragTest::RunTest(const FString& Parameters)
 			Spec.Curve = Bezier4x3(A, math::lerp(A, D, 1.0f / 3.0f), math::lerp(A, D, 2.0f / 3.0f), D);
 		}
 		FTileNetwork Rule;
-		Rule.Build(Specs, TArray<FSavedNode>(), 64.0);
+		Rule.Build(Specs, TArray<FSavedNode>(), FTileFrame(FTransform::Identity, 6400.0));
 		for (int32 I = 0; I < int32(UE_ARRAY_COUNT(Cases)); I++)
 		{
 			const FIntPoint Tile = Rule.Roads.IsValidIndex(I) ? Rule.Roads[I].Tile : FIntPoint(MAX_int32, MAX_int32);
@@ -412,7 +415,7 @@ bool FCSRoadTilesBorderDragTest::RunTest(const FString& Parameters)
 		const CSRoad::FSavedNetwork* Built = Network->RoadsForTest();
 		if (!Built) return false;
 		CSRoad::FTileNetwork Index;
-		Index.Build(Built->Roads, Built->Nodes, double(Network->TileSize));
+		Index.Build(Built->Roads, Built->Nodes, CSRoad::FTileFrame(Network->GetActorTransform(), CSCity::GridTileCm(double(Network->TileSize) * 100.0)));
 		return Index.InTile(Key) != nullptr;
 	};
 	const FIntPoint EdgeTiles[2] = { FIntPoint(0, 0), FIntPoint(2, 0) };

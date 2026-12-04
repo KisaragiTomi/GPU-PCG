@@ -1,10 +1,11 @@
 // A street front: buildings along a spline, put together from a facade kit on the GPU as the batch buildings are
-// (CSCityFacade.h). Its plots are laid out as the road network's batch plots are (CSCity::LayoutLots): on one side of
-// the spline or both, one every Frontage, Setback from the street's edge; their heights are drawn from a storey
-// distribution, and a fabric preset fills in the plots and heights of one of Night City's fabrics (measured by
-// Scripts/NightCity/nc_fabric.py). Edits stay local: a plot can be emptied or given its storeys and massing
-// (Overrides), a special building (ACSCityBuildingActor) dropped on the street takes its place, and the spline's
-// points' scale (Z) scales the storeys near them.
+// (CSCityFacade.h). Its plots are laid out on the GPU as the road network's batch plots are (CSCityStreetLotsGpu.h, the
+// layout CSCity::LayoutLots has): on one side of the spline or both, one every Frontage, Setback from the street's edge,
+// none over a path or across a terrace's side (CSCitySiteGpu.h); their heights are drawn from a storey distribution, and a
+// fabric preset fills in the plots and heights of one of Night City's fabrics (measured by Scripts/NightCity/nc_fabric.py).
+// Edits stay local: a plot can be emptied or given its storeys and massing (Overrides, which come before any draw), a
+// special building (ACSCityBuildingActor) dropped on the street takes its place, and the spline's points' scale (Z)
+// scales the storeys near them.
 //
 // It stands on its own: a level with no road network is enough to try a kit or a fabric. Hung under a road (an
 // ACSRoadSplineActor) with bFollowRoad it lines a stretch of that road instead of its own spline. Belonging to a road
@@ -14,6 +15,19 @@
 // What the GPU draws of its buildings is not read back with every write (CityEditGpu A7, 2026-11-18: 64 B a building, only for Plots'
 // text): DescribeMassing reads it when asked. What changed in a level asks the layout after it to follow in one place (LayoutAfter: the
 // network builds again, else the streets after it).
+//
+// Laid out on the GPU (CityEditGpu wave 9 F8; the user's rulings of 2026-11-06 and 11-18): every layout is a scan of its own
+// (CSCityStreetLotsGpu.h) whose plots, and the GPU's verdict on what changed since the scan before, come back a frame or two later:
+//  - An edit of the street (Rebuild: its construction script, a move, its spline, an undo, a load, a kit's meshes in) is written once its
+//    layout is back, whatever the verdict, and has what comes after it follow (LayoutAfter).
+//  - A change about it (the field, a path or a terrace, FieldChanged; the network's roads, UpdateFromNetwork; a street before it or a
+//    building placed by hand, RelayoutStreets) is written only when the verdict says a lane changed, and has what comes after it follow
+//    only when its plots changed.
+//  - Layouts land in the order they were started; one that lands after a later one only adds what it found to what is to be written.
+//  - The plots as they stand on the ground: on a terrace at its top (the GPU's site); else with bOnGround on what the physics traces
+//    find under them (the CPU's, only when the plots changed: the GPU has no world's collision), else at the street's height.
+//  - With air blocks, they are laid out afresh (CSCityAirLotsGpu.h's run) before a write when what they read may have changed (its plots,
+//    its inputs), and written with the buildings once back.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -31,8 +45,11 @@ namespace CSCity
 class FFacadePage;
 struct FAirLot;
 struct FRoadLine;
+struct FStreetLotsResult;
+struct FStreetPlot;
 }
 struct FCSCityStreetActor_Layout;
+struct FCSCityStreetActor_Request;
 
 /** Which sides of the street have buildings, looking along the spline. */
 UENUM(BlueprintType)
@@ -266,15 +283,18 @@ public:
 	// The plots as last laid out (world space, counter-clockwise), built on or not.
 	TArray<TArray<FVector2D>> PlotCorners() const;
 
-	// Lays the plots out again and, when they or what stands on them changed, writes the modules (drawn a frame or two
-	// later, no wait for the render thread); then has the network (or, with none, the streets after it) follow.
+	// Lays the plots out again (on the GPU) and writes the modules once they are back (drawn a frame or two later, no wait for the
+	// render thread); then has the network (or, with none, the streets after it) follow.
 	void Rebuild();
 	// What the field, the paths or the terraces ask of its plots and buildings may have changed over a world box: laid out again and,
-	// if anything changed, written again; nothing when the box is clear of it (a street of no network: ACSCityFieldActor::GroundChanged).
+	// if the GPU finds anything changed, written again; nothing when the box is clear of it (a street of no network:
+	// ACSCityFieldActor::GroundChanged).
 	void FieldChanged(const FBox2D& Box);
 	// The network's part (NetworkOf): its roads as built (world space) near the street, and the width of the road it
-	// follows (0: none). Lays the plots out with them; false when nothing changed. The network's batch plots come after.
-	bool UpdateFromNetwork(const TArray<CSCity::FRoadLine>& Roads, double FollowedWidth);
+	// follows (0: none). Lays the plots out with them; the network's batch plots come after. With bWait (a build that waits: they
+	// read its ground next), the layout and its air blocks are back before it returns: true when it wrote. Else: true when a layout
+	// was started.
+	bool UpdateFromNetwork(const TArray<CSCity::FRoadLine>& Roads, double FollowedWidth, bool bWait = false);
 	// The street's centre line as laid out from (world space, points about 2 m apart), along the followed road's
 	// stretch or the own spline.
 	TArray<FVector> CentreLine() const;
@@ -305,12 +325,17 @@ private:
 	TUniquePtr<FCSCityStreetActor_Layout> Layout;
 	int32 Writes = 0;
 
-	// Lays out and writes; false when nothing changed. With air blocks, they are laid out on the GPU (CSCityAirLotsGpu.h) and the modules
-	// written once they are back (LandAirBlocks): true, a write may be on its way.
-	bool Relayout();
-	// The air blocks of the latest layout back: over the street with the buildings, then written.
+	// Starts a layout on the GPU (bEdit: an edit of the street's, written whatever it finds); false when there is nothing to lay out
+	// along (written as it is there and then, nothing standing).
+	bool Relayout(bool bEdit);
+	// A layout back (Request: what it was started with).
+	void LandLots(const TSharedRef<const FCSCityStreetActor_Request>& Request, CSCity::FStreetLotsResult&& Result);
+	// The plots a layout brought back put where they stand, and what stands on each (Overrides first): the buildings, Plots' lines.
+	void PutPlots(const FCSCityStreetActor_Request& Request, TArray<CSCity::FStreetPlot>&& Landed);
+	// Writes what changed since the last write, the air blocks laid out again first when what they read may have changed.
+	void WritePending();
+	// The air blocks of the latest run back: over the street with the buildings, then written.
 	void LandAirBlocks(TArray<CSCity::FAirLot>&& Air);
-	// Writes what the last layout put on the plots and over the street, if that or what it is written with changed (the kits' tables, the
-	// field's cells, where it stands); false when nothing changed, or a mesh the kits need is still loading (it looks again once in).
+	// Writes the plots' buildings and the air blocks; false while a mesh the kits need is still loading (laid out again once it is in).
 	bool WriteModules();
 };

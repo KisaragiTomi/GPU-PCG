@@ -357,8 +357,8 @@ bool FCSRoadRefineLevelByLevelTest::RunTest(const FString& Parameters)
 		FGpuRoadMeshInput ShareDepthFirst;
 		FGpuRoadMeshInput Share;
 		ShareDepthFirst.bLegacyRefine = true;
-		if (!ShareDepthFirst.BuildSubset(Graph, Lib.Assets, Drawn, Context, nullptr, Error) || !RunRefineCountsBlocking(Geometry, ShareDepthFirst, Error)
-			|| !Share.BuildSubset(Graph, Lib.Assets, Drawn, Context, nullptr, Error) || !Share.ApplyRefinementFrom(Levels, Error))
+		if (!ShareDepthFirst.BuildSubset(Graph, Lib.Assets, Drawn, Context, Error) || !RunRefineCountsBlocking(Geometry, ShareDepthFirst, Error)
+			|| !Share.BuildSubset(Graph, Lib.Assets, Drawn, Context, Error) || !Share.ApplyRefinementFrom(Levels, Error))
 		{
 			AddError(FString::Printf(TEXT("%s share: %s"), Id, *Error));
 			continue;

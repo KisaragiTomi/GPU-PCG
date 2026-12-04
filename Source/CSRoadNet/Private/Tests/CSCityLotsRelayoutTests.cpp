@@ -101,6 +101,10 @@ bool FCSCityLotsRebuildRelayoutTest::RunTest(const FString& Parameters)
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
+	// The street's plots alone: what follows is asserted of them (the interior layer's plots would stand round them too, CSCityLotsInterior.h).
+	Network->Lots.bInterior = false;
+	// The base as it was laid out: no reslot lays a road drawn or moved since out again (what follows is asserted of the base's plots).
+	Network->Lots.bReslot = false;
 	Network->Lots.Setback = 3.0f;
 	if (UStaticMesh* House = CSCityLotsRelayoutTests_Cube(TEXT("SM_CSCityLotsRebuildRelayout"))) Network->BuildingMeshes = { House };
 	CSCityLotsRelayoutTests_Road(World, Network, FVector(0.0, 0.0, 0.0), FVector(16000.0, 0.0, 0.0));

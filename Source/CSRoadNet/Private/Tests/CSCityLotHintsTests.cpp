@@ -59,6 +59,8 @@ ACSRoadNetworkActor* CSCityLotHintsTests_Network(UWorld* World, UStaticMesh* Hou
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
+	// The base as it was laid out: no reslot lays a road drawn or moved since out again (what follows is asserted of the base's plots).
+	Network->Lots.bReslot = false;
 	Network->Lots.Setback = 3.0f;
 	if (House) Network->BuildingMeshes = { House };
 	return Network;

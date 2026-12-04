@@ -27,18 +27,10 @@ struct FSavedTerrain
 	float Sample(float3 Point) const;
 };
 
-struct FNetworkView
-{
-	FString Name;
-	float3 Position;
-	float Distance = 0.0f;
-};
-
 struct FSavedNetwork
 {
 	TArray<FSavedNode> Nodes;
 	TArray<FRoadSpec> Roads;
-	TArray<FNetworkView> Views;
 	FSavedTerrain Terrain;
 	bool bLeftHandTraffic = false;
 

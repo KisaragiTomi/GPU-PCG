@@ -1,5 +1,7 @@
-// CityEditGpu wave 8 L8: the base laid out on the GPU (CSCityLotsLayoutGpu.h) against CSCity::LayoutLots on the same inputs, with the
-// network's Place (CSRoadNetworkActor.cpp's) and LotVacant on both sides.
+// CityEditGpu wave 8 L8: the base laid out on the GPU (CSCityLotsLayoutGpu.h) against the CPU's layout (CSCity::LayoutLots) on the same
+// inputs, with the network's Place (CSRoadNetworkActor.cpp's) and the vacant plots left out on both sides. CityEditGpu wave 9 L8: the CPU's
+// layout is gone; its plots on these cases, as its last version gave them (2026-11-26, in full double precision), are in
+// Tests/Data/LotsLayoutCpuGolden.json, which the GPU is compared against.
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
@@ -8,7 +10,13 @@
 #include "CSCityLotsLayoutGpu.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkFile.h"
+#include "Dom/JsonObject.h"
+#include "Interfaces/IPluginManager.h"
 #include "Math/RandomStream.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 
 namespace
 {
@@ -66,48 +74,73 @@ void CSCityLotsLayoutTests_Add(FCSCityLotsLayoutTests_Case& Case, const CSCity::
 	Case.Roads.Add(Line);
 }
 
-// LayoutLots with the network's Place (ACSRoadNetworkActor::BuildBatchBuildings' lambda, word for word), less LotVacant's; by id.
-TArray<CSCity::FLot> CSCityLotsLayoutTests_Cpu(const FCSCityLotsLayoutTests_Case& Case)
+// The CPU's plots on each case (by its name), as CSCity::LayoutLots gave them with the network's Place, less the vacant ones, by id: read from
+// Tests/Data/LotsLayoutCpuGolden.json (written 2026-11-26 by the CPU's last version). What could not be read into OutError.
+TMap<FString, TArray<CSCity::FLot>> CSCityLotsLayoutTests_Frozen(FString& OutError)
 {
-	const CSRoad::FSavedTerrain* Terrain = Case.Terrain.IsValid() && Case.Terrain->IsValid() ? Case.Terrain.Get() : nullptr;
-	const FTransform& NetworkToWorld = Case.NetworkToWorld;
-	const bool bPlinth = Case.bPlinth;
-	auto GroundAt = [&NetworkToWorld, Terrain](const FVector2D& World)
+	TMap<FString, TArray<CSCity::FLot>> Out;
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("PCGPlugins"));
+	if (!Plugin)
 	{
-		const FVector Local = NetworkToWorld.InverseTransformPosition(FVector(World, 0.0));
-		const FVector3d Unity = FVector3d(Local.X, Local.Z, -Local.Y) / 100.0;
-		const double Height = Terrain->Sample(CSRoad::float3(static_cast<float>(Unity.X), 0.0f, static_cast<float>(Unity.Z)));
-		return NetworkToWorld.TransformPosition(FVector(Unity.X, -Unity.Z, Height) * 100.0).Z;
+		OutError = TEXT("the PCGPlugins plugin not found");
+		return Out;
+	}
+	const FString Path = FPaths::Combine(Plugin->GetBaseDir(), TEXT("Source"), TEXT("CSRoadNet"), TEXT("Private"), TEXT("Tests"), TEXT("Data"), TEXT("LotsLayoutCpuGolden.json"));
+	FString Text;
+	TSharedPtr<FJsonObject> Root;
+	if (!FFileHelper::LoadFileToString(Text, *Path) || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root.IsValid())
+	{
+		OutError = FString::Printf(TEXT("%s not read"), *Path);
+		return Out;
+	}
+	auto Numbers = [](const TSharedPtr<FJsonObject>& Object, const TCHAR* Field)
+	{
+		TArray<double> Values;
+		const TArray<TSharedPtr<FJsonValue>>* Array = nullptr;
+		if (Object->TryGetArrayField(Field, Array)) for (const TSharedPtr<FJsonValue>& Value : *Array) Values.Add(Value->AsNumber());
+		return Values;
 	};
-	auto Place = [Terrain, &GroundAt, bPlinth](CSCity::FLot& Lot)
+	const TArray<TSharedPtr<FJsonValue>>* Cases = nullptr;
+	if (!Root->TryGetArrayField(TEXT("cases"), Cases)) return Out;
+	for (const TSharedPtr<FJsonValue>& CaseValue : *Cases)
 	{
-		double Lowest = TNumericLimits<double>::Max();
-		if (Terrain)
+		const TSharedPtr<FJsonObject> Case = CaseValue->AsObject();
+		const TArray<TSharedPtr<FJsonValue>>* Lots = nullptr;
+		if (!Case.IsValid() || !Case->TryGetArrayField(TEXT("lots"), Lots)) continue;
+		TArray<CSCity::FLot>& Into = Out.Add(Case->GetStringField(TEXT("name")));
+		for (const TSharedPtr<FJsonValue>& LotValue : *Lots)
 		{
-			double Highest = TNumericLimits<double>::Lowest();
-			for (const FVector2D& Corner : Lot.Corners)
+			const TSharedPtr<FJsonObject> Object = LotValue->AsObject();
+			if (!Object.IsValid()) continue;
+			const TArray<double> Corners = Numbers(Object, TEXT("corners"));
+			const TArray<double> Centre = Numbers(Object, TEXT("centre"));
+			const TArray<double> Front = Numbers(Object, TEXT("front"));
+			const TArray<double> Sizes = Numbers(Object, TEXT("sizes"));
+			const TArray<double> Heights = Numbers(Object, TEXT("heights"));
+			const TArray<double> Drops = Numbers(Object, TEXT("drops"));
+			if (Centre.Num() != 2 || Front.Num() != 2 || Sizes.Num() != 2 || Heights.Num() != 4 || Drops.Num() != 3 || Corners.Num() % 2 != 0)
 			{
-				const double Ground = GroundAt(Corner);
-				Lowest = FMath::Min(Lowest, Ground);
-				Highest = FMath::Max(Highest, Ground);
+				OutError = FString::Printf(TEXT("%s: a plot of case %s not whole"), *Path, *Case->GetStringField(TEXT("name")));
+				continue;
 			}
-			if (Lot.Base - Highest > 300.0 || Lowest - Lot.Base > 300.0) return false;
+			CSCity::FLot& Lot = Into.AddDefaulted_GetRef();
+			Lot.Id = FParse::HexNumber64(*Object->GetStringField(TEXT("id")));
+			for (int32 K = 0; K + 1 < Corners.Num(); K += 2) Lot.Corners.Add(FVector2D(Corners[K], Corners[K + 1]));
+			Lot.Centre = FVector2D(Centre[0], Centre[1]);
+			Lot.Front = FVector2D(Front[0], Front[1]);
+			Lot.Width = Sizes[0];
+			Lot.Depth = Sizes[1];
+			Lot.Base = Heights[0];
+			Lot.Height = Heights[1];
+			Lot.FrontHeightStart = Heights[2];
+			Lot.FrontHeightEnd = Heights[3];
+			Lot.FrontRoom = Object->GetNumberField(TEXT("room"));
+			Lot.Drop = Drops[0];
+			Lot.DropX = Drops[1];
+			Lot.DropY = Drops[2];
 		}
-		if (bPlinth)
-		{
-			const double Top = FMath::Max(Lot.FrontHeightStart, Lot.FrontHeightEnd);
-			const CSCity::FLot& Seated = Lot;
-			if (Terrain) CSCity::SeatLot(Lot, Top, GroundAt);
-			else CSCity::SeatLot(Lot, Top, [&Seated](const FVector2D& Point) { return CSCity::LotRoadHeight(Seated, Point); });
-			return true;
-		}
-		Lot.Base = Terrain ? Lowest - 50.0 : Lot.Base - 50.0;
-		return true;
-	};
-	TArray<CSCity::FLot> Laid = CSCity::LayoutLots(Case.Anchors, Case.Roads, Case.Reserved, Case.Settings, Place);
-	Laid.RemoveAll([&Case](const CSCity::FLot& Lot) { return CSCity::LotVacant(Lot, Case.Settings.Seed, Case.Vacancy); });
-	Laid.Sort([](const CSCity::FLot& A, const CSCity::FLot& B) { return A.Id < B.Id; });
-	return Laid;
+	}
+	return Out;
 }
 
 // The same on the GPU (a run of its own), waited for.
@@ -241,10 +274,9 @@ struct FCSCityLotsLayoutTests_Result
 	TArray<FString> Notes;
 };
 
-FCSCityLotsLayoutTests_Result CSCityLotsLayoutTests_Compare(const FCSCityLotsLayoutTests_Case& Case)
+FCSCityLotsLayoutTests_Result CSCityLotsLayoutTests_Compare(const FCSCityLotsLayoutTests_Case& Case, const TArray<CSCity::FLot>& Cpu)
 {
 	FCSCityLotsLayoutTests_Result Result;
-	const TArray<CSCity::FLot> Cpu = CSCityLotsLayoutTests_Cpu(Case);
 	const TArray<CSCity::FLot> Gpu = CSCityLotsLayoutTests_Gpu(Case, Result.Stats);
 	Result.Cpu = Cpu.Num();
 	Result.Gpu = Gpu.Num();
@@ -452,19 +484,24 @@ FCSCityLotsLayoutTests_Case CSCityLotsLayoutTests_Random()
 }
 }
 
-// Each small case: the same plots by id on both sides, each within half a centimetre but at most one that went either way on a threshold
-// (CSCityLotsLayoutTests_Flip, logged); none left out at a limit. The random network: at most 0.5% of the plots on one side only and 1% that
-// went either way on a threshold, the rest within 2 cm (every difference logged). 11-24: the random network's two plots that differed (one
-// deeper on each side) were both a reserved plot's corner exactly half a Gap from the plot's side (Fit's stretch taken ends there): LayoutLots'
-// doubles 100 +2.8e-13 and 100 -2.7e-13 cm, the GPU's floats the other way.
+// Each small case: the same plots by id on both sides (the CPU's frozen), each within half a centimetre but at most one that went either way
+// on a threshold (CSCityLotsLayoutTests_Flip, logged); none left out at a limit. The random network: at most 0.5% of the plots on one side
+// only and 1% that went either way on a threshold, the rest within 2 cm (every difference logged). 11-24: the random network's two plots that
+// differed (one deeper on each side) were both a reserved plot's corner exactly half a Gap from the plot's side (Fit's stretch taken ends
+// there): LayoutLots' doubles 100 +2.8e-13 and 100 -2.7e-13 cm, the GPU's floats the other way.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsLayoutGpuParityTest, "PCGPlugins.CSRoadNet.City.LotsLayoutGpuParity",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotsLayoutGpuParityTest::RunTest(const FString& Parameters)
 {
+	FString Error;
+	const TMap<FString, TArray<CSCity::FLot>> Frozen = CSCityLotsLayoutTests_Frozen(Error);
+	if (!TestTrue(FString::Printf(TEXT("the CPU's plots read (%s)"), *Error), Error.IsEmpty() && Frozen.Num() > 0)) return false;
 	for (const FCSCityLotsLayoutTests_Case& Case : CSCityLotsLayoutTests_Cases())
 	{
-		const FCSCityLotsLayoutTests_Result Result = CSCityLotsLayoutTests_Compare(Case);
+		const TArray<CSCity::FLot>* Cpu = Frozen.Find(Case.Name);
+		if (!TestNotNull(FString::Printf(TEXT("%s: the CPU's plots"), *Case.Name), Cpu)) continue;
+		const FCSCityLotsLayoutTests_Result Result = CSCityLotsLayoutTests_Compare(Case, *Cpu);
 		for (const FString& Note : Result.Notes) AddInfo(Note);
 		TestTrue(FString::Printf(TEXT("%s: plots (%d)"), *Case.Name, Result.Cpu), Result.Cpu > 0);
 		TestEqual(FString::Printf(TEXT("%s: as many plots"), *Case.Name), Result.Gpu, Result.Cpu);
@@ -476,7 +513,9 @@ bool FCSCityLotsLayoutGpuParityTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: the GPU's count"), *Case.Name), int32(Result.Stats.Get(CSCity::ELotsLayoutStat::Plots)), Result.Gpu);
 	}
 	const FCSCityLotsLayoutTests_Case Random = CSCityLotsLayoutTests_Random();
-	const FCSCityLotsLayoutTests_Result Result = CSCityLotsLayoutTests_Compare(Random);
+	const TArray<CSCity::FLot>* RandomCpu = Frozen.Find(Random.Name);
+	if (!TestNotNull(TEXT("random: the CPU's plots"), RandomCpu)) return false;
+	const FCSCityLotsLayoutTests_Result Result = CSCityLotsLayoutTests_Compare(Random, *RandomCpu);
 	for (const FString& Note : Result.Notes) AddInfo(Note);
 	AddInfo(FString::Printf(TEXT("random: %d plots on the CPU, %d on the GPU, %d only on the CPU, %d only on the GPU, %d either way on a threshold (within %.2f cm), the rest at most %.4f cm apart"),
 		Result.Cpu, Result.Gpu, Result.OnlyCpu, Result.OnlyGpu, Result.Flips, CSCityLotsLayoutTests_FlipBound, Result.Most));

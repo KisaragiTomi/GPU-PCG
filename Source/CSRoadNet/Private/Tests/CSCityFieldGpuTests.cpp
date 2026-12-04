@@ -187,8 +187,8 @@ bool FCSCityFieldResidentTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	TestFalse(TEXT("nothing painted: no copy"), Field->GpuField().IsValid());
 
-	// Four pages of gap style round the origin, heights on one, styles on another, corners and an overhang far off.
-	Field->SetGapStyleInBox(FVector2D(-3000.0, -3000.0), FVector2D(3000.0, 3000.0), ECSCityGapStyle::NightMarket);
+	// Four pages of overhang round the origin, heights on one, styles on another, corners and an overhang far off.
+	Field->SetOverhangInBox(FVector2D(-3000.0, -3000.0), FVector2D(3000.0, 3000.0), ECSCityOverhangField::Never);
 	Field->SetElevationInBox(FVector2D(500.0, 500.0), FVector2D(1700.0, 1300.0), -3.5f);
 	Field->SetBuildingStyleInBox(FVector2D(-2500.0, 300.0), FVector2D(-900.0, 2100.0), 7);
 	Field->SetCornerStyleInBox(FVector2D(32500.0, 13000.0), FVector2D(33500.0, 14000.0), ECSCityCornerStyle::Chamfer);
@@ -269,7 +269,7 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	Field->TerraceStep = 75.0f;
 
 	// --- The 4 m channels: what the CPU's loop made of the same dabs.
-	Field->SetGapStyleInBox(FVector2D(5000.0, 2000.0), FVector2D(7000.0, 3000.0), ECSCityGapStyle::Planter);
+	Field->SetOverhangInBox(FVector2D(5000.0, 2000.0), FVector2D(7000.0, 3000.0), ECSCityOverhangField::Always);
 	// CityEditGpu G4: a box is written on the GPU, the CPU's copy following when it is back (FieldByteForTest does not wait for it).
 	Field->EnsureCpuCopy();
 	FCSCityFieldGpuTests_Cells Want;
@@ -289,7 +289,7 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	};
 	const FDab Dabs[] = {
 		// A cell's middle, 20 m: the cells 20 m off its middle count.
-		{ ECSCityFieldChannel::GapStyle, FVector2D(3400.0, 3400.0), 20.0f, 0, 3 << 5, uint8(uint8(ECSCityGapStyle::NightMarket) << 5) },
+		{ ECSCityFieldChannel::CornerStyle, FVector2D(3400.0, 3400.0), 20.0f, 0, 7 << 2, uint8(uint8(ECSCityCornerStyle::Chamfer) << 2) },
 		// Off the cells' middles, across two pages, onto one with no heights yet.
 		{ ECSCityFieldChannel::Elevation, FVector2D(6100.0, 2911.0), 11.25f, 2, 0xFF, uint8(int8(-5)) },
 		// Across four pages, one painted and three fresh.
@@ -299,14 +299,13 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 		// Another layer's bits over the first: those stay.
 		{ ECSCityFieldChannel::Overhang, FVector2D(3400.0, 3400.0), 8.0f, 0, 3, uint8(ECSCityOverhangField::Never) },
 		// 0 written over painted cells, and where nothing is painted (no page made).
-		{ ECSCityFieldChannel::GapStyle, FVector2D(3400.0, 3400.0), 4.0f, 0, 3 << 5, 0 },
+		{ ECSCityFieldChannel::CornerStyle, FVector2D(3400.0, 3400.0), 4.0f, 0, 7 << 2, 0 },
 		{ ECSCityFieldChannel::BuildingStyle, FVector2D(20000.0, 20000.0), 5.0f, 1, 0xFF, 0 },
 	};
 	for (const FDab& Dab : Dabs)
 	{
 		Field->BrushChannel = Dab.Channel;
 		Field->BrushRadius = Dab.Radius;
-		Field->BrushGap = ECSCityGapStyle((Dab.Value & (3 << 5)) >> 5);
 		Field->BrushCorner = ECSCityCornerStyle((Dab.Value & (7 << 2)) >> 2);
 		Field->BrushOverhang = ECSCityOverhangField(Dab.Value & 3);
 		Field->BrushElevation = float(int8(Dab.Value)) * 0.5f;
@@ -420,8 +419,8 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	// --- The same of a 4 m stroke.
 	const FVector2D Here(-5000.0, 9000.0);
 	const FIntPoint HereCell(FMath::FloorToInt32(Here.X / CSCityFieldGpuTests_Cell), FMath::FloorToInt32(Here.Y / CSCityFieldGpuTests_Cell));
-	Field->BrushChannel = ECSCityFieldChannel::GapStyle;
-	Field->BrushGap = ECSCityGapStyle::Empty;
+	Field->BrushChannel = ECSCityFieldChannel::Overhang;
+	Field->BrushOverhang = ECSCityOverhangField::Always;
 	Field->BrushRadius = 6.0f;
 	{
 		FScopedTransaction Transaction(NSLOCTEXT("CSCityFieldGpuTests", "FieldStroke", "Paint City Field"));
@@ -432,10 +431,10 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("4 m undo: still on its way when undone"), Field->IsReadbackPending());
 	TestEqual(TEXT("4 m undo: not on the CPU yet"), int32(Field->FieldByteForTest(HereCell.X, HereCell.Y, 0)), 0);
 	TestTrue(TEXT("4 m undo: undone"), GEditor->UndoTransaction());
-	TestEqual(TEXT("4 m undo: the cell as before"), Field->GapStyleAt(Here), ECSCityGapStyle::Auto);
+	TestEqual(TEXT("4 m undo: the cell as before"), Field->OverhangAt(Here), ECSCityOverhangField::Unset);
 	TestEqual(TEXT("4 m undo: the copy is the CPU's"), CSCityFieldGpuTests_FieldWrong(*this, *Field, Field->GpuField(), TEXT("4 m undo")), 0);
 	TestTrue(TEXT("4 m redo: redone"), GEditor->RedoTransaction());
-	TestEqual(TEXT("4 m redo: the stroke's cell"), Field->GapStyleAt(Here), ECSCityGapStyle::Empty);
+	TestEqual(TEXT("4 m redo: the stroke's cell"), Field->OverhangAt(Here), ECSCityOverhangField::Always);
 	TestEqual(TEXT("4 m redo: the copy is the CPU's"), CSCityFieldGpuTests_FieldWrong(*this, *Field, Field->GpuField(), TEXT("4 m redo")), 0);
 
 	// --- A save while a stroke's cells are on their way: they are what is saved.
@@ -454,8 +453,8 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	// --- A stroke right after another, before anything of the first has come back: it builds on the first on the GPU.
 	const FVector2D Next(-12000.0, 15000.0);
 	const FIntPoint NextCell(FMath::FloorToInt32(Next.X / CSCityFieldGpuTests_Cell), FMath::FloorToInt32(Next.Y / CSCityFieldGpuTests_Cell));
-	Field->BrushChannel = ECSCityFieldChannel::GapStyle;
-	Field->BrushGap = ECSCityGapStyle::Planter;
+	Field->BrushChannel = ECSCityFieldChannel::Overhang;
+	Field->BrushOverhang = ECSCityOverhangField::Never;
 	Field->PaintDab(Next);
 	Field->EndPaintStroke();
 	Field->BrushChannel = ECSCityFieldChannel::CornerStyle;
@@ -463,27 +462,27 @@ bool FCSCityFieldBrushGpuTest::RunTest(const FString& Parameters)
 	Field->PaintDab(Next);
 	TestEqual(TEXT("chained: the first not waited for"), int32(Field->FieldByteForTest(NextCell.X, NextCell.Y, 0)), 0);
 	Field->EndPaintStroke();
-	TestEqual(TEXT("chained: the first stroke's"), Field->GapStyleAt(Next), ECSCityGapStyle::Planter);
+	TestEqual(TEXT("chained: the first stroke's"), Field->OverhangAt(Next), ECSCityOverhangField::Never);
 	TestEqual(TEXT("chained: the second stroke's"), Field->CornerStyleAt(Next), ECSCityCornerStyle::Chamfer);
 	TestEqual(TEXT("chained: the copy is the CPU's"), CSCityFieldGpuTests_FieldWrong(*this, *Field, Field->GpuField(), TEXT("chained")), 0);
 
 	// --- CityEditGpu G4: a reader in the middle of a stroke reads what it has written so far; its end reads only what came after.
 	const FVector2D Mid(-20000.0, 15000.0);
-	Field->BrushChannel = ECSCityFieldChannel::GapStyle;
-	Field->BrushGap = ECSCityGapStyle::NightMarket;
+	Field->BrushChannel = ECSCityFieldChannel::CornerStyle;
+	Field->BrushCorner = ECSCityCornerStyle::RoundLarge;
 	Field->PaintDab(Mid);
-	TestEqual(TEXT("middle: what it has written so far"), Field->GapStyleAt(Mid), ECSCityGapStyle::NightMarket);
+	TestEqual(TEXT("middle: what it has written so far"), Field->CornerStyleAt(Mid), ECSCityCornerStyle::RoundLarge);
 	TestEqual(TEXT("middle: back and landed"), Field->ReadbacksForTest(), 0);
 	TestTrue(TEXT("middle: the stroke still on"), Field->IsReadbackPending());
 	Field->EndPaintStroke();
 	TestEqual(TEXT("middle: nothing more to read at its end"), Field->ReadbacksForTest(), 0);
 	TestFalse(TEXT("middle: done at once"), Field->IsReadbackPending());
 	Field->PaintDab(Mid + FVector2D(1600.0, 0.0));
-	TestEqual(TEXT("middle, again: a dab after it"), Field->GapStyleAt(Mid), ECSCityGapStyle::NightMarket);
+	TestEqual(TEXT("middle, again: a dab after it"), Field->CornerStyleAt(Mid), ECSCityCornerStyle::RoundLarge);
 	Field->PaintDab(Mid + FVector2D(3200.0, 0.0));
 	Field->EndPaintStroke();
 	TestEqual(TEXT("middle, again: what came after read at its end"), Field->ReadbacksForTest(), 1);
-	TestEqual(TEXT("middle, again: its last dab"), Field->GapStyleAt(Mid + FVector2D(3200.0, 0.0)), ECSCityGapStyle::NightMarket);
+	TestEqual(TEXT("middle, again: its last dab"), Field->CornerStyleAt(Mid + FVector2D(3200.0, 0.0)), ECSCityCornerStyle::RoundLarge);
 	TestEqual(TEXT("middle, again: the copy is the CPU's"), CSCityFieldGpuTests_FieldWrong(*this, *Field, Field->GpuField(), TEXT("middle")), 0);
 
 	// --- A prop stroke undone and redone while it is on its way.

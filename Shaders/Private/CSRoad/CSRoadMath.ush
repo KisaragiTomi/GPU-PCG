@@ -188,9 +188,6 @@ float U_smoothstep(float xMin, float xMax, float x)
 	return t * t * (3.0f - (2.0f * t));
 }
 
-void CS_Swap(inout float a, inout float b) { float t = a; a = b; b = t; }
-void CS_Swap(inout float2 a, inout float2 b) { float2 t = a; a = b; b = t; }
-
 // ---------------------------------------------------------------------------------------------
 // Colossal.Mathematics types
 // ---------------------------------------------------------------------------------------------
@@ -224,13 +221,11 @@ Bezier4x1 Bezier_x(Bezier4x3 c) { return Bezier4x1_Make(c.a.x, c.b.x, c.c.x, c.d
 Bezier4x1 Bezier_y(Bezier4x3 c) { return Bezier4x1_Make(c.a.y, c.b.y, c.c.y, c.d.y); }
 Bezier4x1 Bezier_z(Bezier4x3 c) { return Bezier4x1_Make(c.a.z, c.b.z, c.c.z, c.d.z); }
 Bezier4x2 Bezier_xz(Bezier4x3 c) { return Bezier4x2_Make(c.a.xz, c.b.xz, c.c.xz, c.d.xz); }
-Bezier4x2 Bezier_xy(Bezier4x3 c) { return Bezier4x2_Make(c.a.xy, c.b.xy, c.c.xy, c.d.xy); }
 Bezier4x1 Bezier_x(Bezier4x2 c) { return Bezier4x1_Make(c.a.x, c.b.x, c.c.x, c.d.x); }
 Bezier4x1 Bezier_y(Bezier4x2 c) { return Bezier4x1_Make(c.a.y, c.b.y, c.c.y, c.d.y); }
 float4 Bezier_abcd(Bezier4x1 c) { return float4(c.a, c.b, c.c, c.d); }
 float4 Bezier_ab(Bezier4x2 c) { return float4(c.a, c.b); }
 float4 Bezier_cd(Bezier4x2 c) { return float4(c.c, c.d); }
-void Bezier_set_xz(inout Bezier4x3 c, Bezier4x2 v) { c.a.xz = v.a; c.b.xz = v.b; c.c.xz = v.c; c.d.xz = v.d; }
 
 // Bounds operators.
 Bounds1 Bounds_Or(Bounds1 l, Bounds1 r) { return Bounds1_Make(U_min(l.min, r.min), U_max(l.max, r.max)); }
@@ -238,8 +233,6 @@ Bounds1 Bounds_Or(Bounds1 l, float r) { return Bounds1_Make(U_min(l.min, r), U_m
 Bounds2 Bounds_Or(Bounds2 l, Bounds2 r) { return Bounds2_Make(U_min(l.min, r.min), U_max(l.max, r.max)); }
 Bounds3 Bounds_Or(Bounds3 l, Bounds3 r) { return Bounds3_Make(U_min(l.min, r.min), U_max(l.max, r.max)); }
 Bounds3 Bounds_Or(Bounds3 l, float3 r) { return Bounds3_Make(U_min(l.min, r), U_max(l.max, r)); }
-Bounds1 Bounds_Add(Bounds1 l, float r) { return Bounds1_Make(l.min + r, l.max + r); }
-Bounds3 Bounds_Add(Bounds3 l, float3 r) { return Bounds3_Make(l.min + r, l.max + r); }
 
 // ---------------------------------------------------------------------------------------------
 // MathUtils
@@ -367,9 +360,6 @@ float MU_Clamp(float position, Bounds1 bounds) { return U_clamp(position, bounds
 float MU_Center(Bounds1 b) { return U_lerp(b.min, b.max, 0.5f); }
 float2 MU_Center(Bounds2 b) { return U_lerp(b.min, b.max, 0.5f); }
 float3 MU_Center(Bounds3 b) { return U_lerp(b.min, b.max, 0.5f); }
-float MU_Size(Bounds1 b) { return b.max - b.min; }
-float2 MU_Size(Bounds2 b) { return b.max - b.min; }
-float3 MU_Size(Bounds3 b) { return b.max - b.min; }
 bool MU_Intersect(Bounds2 b1, Bounds2 b2) { return all(float4(b1.min, b2.min) <= float4(b2.max, b1.max)); }
 bool MU_Intersect(Bounds3 b1, Bounds3 b2) { return all(b1.min <= b2.max) && all(b2.min <= b1.max); }
 

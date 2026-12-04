@@ -8,6 +8,7 @@
 #include "CSCityGroundProps.h"
 #include "CSCityGroundPropsWrite.h"
 #include "CSCityPathActor.h"
+#include "CSRoadMapGpu.h"
 #include "Components/SplineComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -28,20 +29,23 @@ const FVector2D GroundPropsWriteTests_PathA(1000.0, 9500.0);
 const FVector2D GroundPropsWriteTests_PathB(11000.0, 9500.0);
 constexpr double GroundPropsWriteTests_PathHalfWidth = 150.0;
 
-// A square tile of the scene (cm), its inputs as a network's tile takes them.
+// A square tile of the scene (cm), its inputs as a network's tile takes them: the road a straight one from x = -60 m to 180 m on a road map of
+// its own (CityEditGpu C3; the map's data outlives the map, the tile holding it).
 FGroundTile GroundPropsWriteTests_Tile(UWorld* World, const FVector2D& Min, double Size)
 {
 	FGroundTile Tile;
 	Tile.Min = Min;
 	Tile.Size = Size;
-	for (double X = -6000.0; X < 18000.0; X += 800.0)
-	{
-		FGroundRoad& Piece = Tile.Roads.AddDefaulted_GetRef();
-		Piece.A = FVector(X, GroundPropsWriteTests_RoadY, 0.0);
-		Piece.B = FVector(X + 800.0, GroundPropsWriteTests_RoadY, 0.0);
-		Piece.HalfWidth = GroundPropsWriteTests_HalfWidth;
-	}
-	GroundSurfacesOfPieces(Tile.Roads, Tile.Surfaces, Tile.Borders);
+	CSRoad::FRoadMapGpu Map(FVector2D::ZeroVector);
+	CSRoad::FRoadMapSyntheticRoad Road;
+	Road.Key = 1;
+	Road.StartNode = 1;
+	Road.EndNode = 2;
+	Road.Start = FVector(-6000.0, GroundPropsWriteTests_RoadY, 0.0);
+	Road.End = FVector(18000.0, GroundPropsWriteTests_RoadY, 0.0);
+	Road.HalfWidth = GroundPropsWriteTests_HalfWidth;
+	Map.WriteSyntheticForTest({ Road });
+	Tile.RoadMap = Map.GetData();
 	FGroundLot& Lot = Tile.Lots.AddDefaulted_GetRef();
 	Lot.Centre = GroundPropsWriteTests_Plot.GetCenter();
 	Lot.Front = FVector2D(0.0, -1.0);

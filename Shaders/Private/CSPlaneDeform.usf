@@ -1,0 +1,372 @@
+// PlaneDeform port. Internal geometry uses the original Y-up metres.
+#include "/Engine/Public/Platform.ush"
+struct PDNode { float4 Lo, Hi; int4 Link; };
+struct PDAsset { float4 Lo, Hi; int4 Data, Reference; };
+struct PDPose { float4 X, Y, Z, Origin, IX, IY, IZ, IOrigin; };
+StructuredBuffer<PDNode> Nodes;
+StructuredBuffer<PDAsset> Assets;
+StructuredBuffer<float4> Triangles;
+StructuredBuffer<float4> Samples;
+StructuredBuffer<float4> Reference;
+StructuredBuffer<float4> Terrain;
+StructuredBuffer<float4> Points;
+StructuredBuffer<float4> Directions;
+StructuredBuffer<float4> RockFlow;
+StructuredBuffer<PDPose> Poses;
+StructuredBuffer<PDPose> Existing;
+RWStructuredBuffer<float4> State;
+RWStructuredBuffer<float4> Metrics;
+RWStructuredBuffer<float4> Scores;
+RWStructuredBuffer<float4> Reduction;
+RWStructuredBuffer<float4> Decision;
+RWStructuredBuffer<uint> Masks;
+RWStructuredBuffer<uint> Covered;
+RWStructuredBuffer<uint> Nearest;
+RWStructuredBuffer<uint> Owner;
+RWStructuredBuffer<float> Layer;
+RWStructuredBuffer<float> Composed;
+RWStructuredBuffer<float4> MergeTerrain;
+Texture2D<float4> HeightInput;
+RWTexture2D<float4> HeightOutput;
+int4 Counts; // candidates, coverage points, resolution, existing poses
+int4 Work; // candidate offset, candidate count this pass, words, iteration
+int4 Raster; // width, height, max reference triangles, explicit pose (-1: ranked)
+float4 Region; // x,z,width,depth
+float4 Limits; // allowed normal exposure distance, mean deformation, raise penalty, distance penalty
+float3 GridOrigin;
+float3 GridX;
+float3 GridY;
+float2 LandscapeZ; // scale, offset (cm)
+float Alpha;
+float FlowWeight;
+float TeacherHorizontalLimit;
+uint TeacherBatchPass;
+uint MergeMode;
+int2 HeightOffset;
+#include "CSPlaneDeformFlow.ush"
+
+float3 PDTransform(PDPose P, float3 V) { return ((P.X.xyz*V.x+P.Y.xyz*V.y)+P.Z.xyz*V.z)+P.Origin.xyz; }
+float3 PDInverseVector(PDPose P, float3 V) { return (P.IX.xyz*V.x+P.IY.xyz*V.y)+P.IZ.xyz*V.z; }
+float3 PDInverse(PDPose P, float3 V) { return PDInverseVector(P,V)+P.IOrigin.xyz; }
+bool PDBox(float3 P,float3 D,float3 Lo,float3 Hi,float Best)
+{
+    float Near=0,Far=Best;
+    for(int Axis=0;Axis<3;Axis++) {
+        if(abs(D[Axis])<1e-12) { if(P[Axis]<Lo[Axis]||P[Axis]>Hi[Axis]) return false; }
+        else { float A=(Lo[Axis]-P[Axis])/D[Axis],B=(Hi[Axis]-P[Axis])/D[Axis]; Near=max(Near,min(A,B)); Far=min(Far,max(A,B)); }
+    }
+    return Near<=Far+.00001;
+}
+float PDHitFace(PDPose Pose,float3 Point,float3 Normal,out int Face)
+{
+    float3 D=PDInverseVector(Pose,Normal), P=PDInverse(Pose,Point)-D*.0002;
+    int Root=Assets[int(Pose.Origin.w)].Data.x, End=Nodes[Root].Link.z;
+    float Best=1e30; Face=-1;
+    for(int N=Root;N<End;) {
+        PDNode Node=Nodes[N];
+        if(!PDBox(P,D,Node.Lo.xyz,Node.Hi.xyz,Best)) { N=Node.Link.z; continue; }
+        for(int T=Node.Link.x;T<Node.Link.x+Node.Link.y;T++) {
+            precise float3 A=Triangles[T*3].xyz,E1=Triangles[T*3+1].xyz-A,E2=Triangles[T*3+2].xyz-A,H=cross(D,E2);
+            precise float Det=dot(E1,H);
+            if(abs(Det)<.00001) continue;
+            precise float F=1/Det; precise float3 S=P-A;
+            precise float U=F*dot(S,H); if(U<0||U>1) continue;
+            precise float3 Q=cross(S,E1); precise float V=F*dot(D,Q);
+            if(V<0||U+V>1) continue;
+            precise float Hit=F*dot(E2,Q);
+            if(Hit>.00001&&(Hit<Best||(Hit==Best&&T<Face))) { Best=Hit; Face=T; }
+        }
+        N++;
+    }
+    return Best<1e29?max(0,Best-.0002):1e30;
+}
+float PDHit(PDPose Pose,float3 Point,float3 Normal) { int Face; return PDHitFace(Pose,Point,Normal,Face); }
+float3 PDGrid(int Id) { return GridOrigin+GridX*(Id%Raster.x)+GridY*(Id/Raster.x); }
+bool PDBatchFinished() { return TeacherBatchPass>1 && Decision[0].x!=0; }
+float4 PDRest(int Id) { return MergeMode!=0?MergeTerrain[Id]:Terrain[Id]; }
+PDPose PDSelected() { return Poses[Raster.w>=0?Raster.w:int(Decision[0].y)]; }
+uint PDOrdered(float V) { uint U=asuint(V); return (U&0x80000000u)!=0?~U:U^0x80000000u; }
+groupshared float4 Sums[64];
+groupshared uint Bad[64];
+
+[numthreads(64,1,1)]
+void SeedCS(uint3 DT:SV_DispatchThreadID)
+{
+    uint I=DT.x;
+    if(I<uint(Counts.y)) {
+        for(int J=0;J<Counts.w;J++) if(PDHit(Existing[J],Points[I].xyz,Directions[I].xyz)<1e29) { InterlockedOr(Covered[I/32],1u<<(I%32)); break; }
+    }
+    if(I<uint(Counts.z*Counts.z)) Composed[I]=Terrain[I].x;
+}
+
+[numthreads(64,1,1)]
+void EvaluateCS(uint3 GI:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    int Id=int(GI.x)+Work.x;
+    if(Id>=Counts.x||int(GI.x)>=Work.y) return;
+    PDPose Pose=Poses[Id]; PDAsset Asset=Assets[int(Pose.Origin.w)];
+    float Excess=0,Distance=0,Hits=0,FlowCost=0; uint Invalid=0;
+    for(int J=int(Lane);J<Asset.Data.z;J+=64) {
+        float3 P=PDTransform(Pose,Samples[Asset.Data.y+J].xyz);
+        float2 UV=(P.xz-Region.xy)/Region.zw*(Counts.z-1);
+        int2 G=clamp(int2(floor(UV)),int2(0,0),int2(Counts.z-2,Counts.z-2));
+        int I=G.y*Counts.z+G.x;
+        float4 A=Terrain[I],B=Terrain[I+1],C=Terrain[I+Counts.z],D=Terrain[I+Counts.z+1];
+        if(any(UV<0)||any(UV>Counts.z-1)||min(min(A.z,B.z),min(C.z,D.z))==0) Invalid=1;
+        float2 F=saturate(UV-G),H=lerp(lerp(A.xy,B.xy,F.x),lerp(C.xy,D.xy,F.x),F.y);
+        if((P.y-H.x)*H.y>Limits.x) Excess++;
+    }
+    for(int P=int(Lane);P<Counts.y;P+=64) {
+        int Face; float D=PDHitFace(Pose,Points[P].xyz,Directions[P].xyz,Face);
+        if(D<1e29) {
+            Distance+=D; Hits++; InterlockedOr(Masks[Id*Work.z+P/32],1u<<(P%32));
+            if(FlowWeight>0&&Face>=0) {
+                float4 Rock=RockFlow[Face],Target=TargetFlow[P];
+                float3 Direction=Pose.X.xyz*Rock.x+Pose.Y.xyz*Rock.y+Pose.Z.xyz*Rock.z;
+                float Cosine=clamp(dot(Direction/max(length(Direction),1e-20),Target.xyz),-1,1);
+                FlowCost+=saturate(Rock.w*Target.w)*(1-Cosine*Cosine);
+            }
+        }
+    }
+    Sums[Lane]=float4(Excess,Distance,Hits,FlowCost); Bad[Lane]=Invalid; GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) { Sums[Lane]+=Sums[Lane+S]; Bad[Lane]|=Bad[Lane+S]; } GroupMemoryBarrierWithGroupSync(); }
+    if(Lane==0) { State[Id]=float4(Bad[0]!=0?-1:1,Sums[0].x/max(1,Asset.Data.z),0,-1); Metrics[Id]=float4(Sums[0].w/max(1,Sums[0].z),0,Sums[0].y/max(1,Sums[0].z),Sums[0].z); }
+}
+
+float PDScore(float Gain,float Exposure,float Cost,float Distance,float Flow) { return max(0,Gain*(1-Exposure)*(1-FlowWeight*Flow)-Limits.z*Cost-Limits.w*Distance); }
+[numthreads(64,1,1)]
+void ScoreCS(uint3 GI:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    int Id=GI.x; if(Id>=Counts.x) return;
+    float Gain=0;
+    if(State[Id].x>=0) for(int W=int(Lane);W<Work.z;W+=64) {
+        uint Bits=Masks[Id*Work.z+W]&~Covered[W];
+        while(Bits!=0) { int K=firstbitlow(Bits); Gain+=Points[W*32+K].w; Bits&=Bits-1; }
+    }
+    Sums[Lane]=float4(Gain,0,0,0); GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) Sums[Lane]+=Sums[Lane+S]; GroupMemoryBarrierWithGroupSync(); }
+    if(Lane==0) { float Cost=int(State[Id].w)==Work.w?State[Id].z:0; Scores[Id]=float4(Sums[0].x>=1?PDScore(Sums[0].x,State[Id].y,Cost,Metrics[Id].z,Metrics[Id].x):0,Sums[0].x,Id,0); }
+}
+[numthreads(64,1,1)]
+void SelectCS(uint Lane:SV_GroupIndex)
+{
+    if(PDBatchFinished()) return;
+    float4 Best=float4(0,0,1e30,0);
+    for(int I=int(Lane);I<Counts.x;I+=64) if(Scores[I].x>Best.x||(Scores[I].x==Best.x&&Scores[I].z<Best.z)) Best=Scores[I];
+    Sums[Lane]=Best; GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) { float4 B=Sums[Lane+S]; if(B.x>Sums[Lane].x||(B.x==Sums[Lane].x&&B.z<Sums[Lane].z)) Sums[Lane]=B; } GroupMemoryBarrierWithGroupSync(); }
+    if(Lane==0) Decision[0]=float4(Sums[0].x>0?0:-1,Sums[0].x>0?Sums[0].z:0,Sums[0].x,Sums[0].y);
+}
+
+[numthreads(64,1,1)]
+void ClearRasterCS(uint3 DT:SV_DispatchThreadID)
+{
+    if(PDBatchFinished()) return;
+    uint I=DT.x; if(I>=uint(Raster.x*Raster.y)) return;
+    Nearest[I]=0xffffffffu; Owner[I]=0xffffffffu; Layer[I]=PDRest(I).x;
+}
+// Nearest upward hit and stable triangle tie break, in two passes (as in the source).
+void PDRaster(uint Triangle,uint Lane,bool WriteOwner)
+{
+    if(Raster.w<0&&(Decision[0].x<0||PDBatchFinished())) return;
+    PDPose Pose=PDSelected(); PDAsset Asset=Assets[int(Pose.Origin.w)];
+    if(Triangle>=uint(Asset.Reference.y)) return;
+    int T=Asset.Reference.x+Triangle*3;
+    precise float3 A=PDTransform(Pose,Reference[T].xyz),B=PDTransform(Pose,Reference[T+1].xyz),C=PDTransform(Pose,Reference[T+2].xyz);
+    precise float Den=(B.z-C.z)*(A.x-C.x)+(C.x-B.x)*(A.z-C.z);
+    if(abs(Den)<.000001) return;
+    // Convert to the merge area's lattice, including a negative Y direction.
+    float2 Step=float2(GridX.x,GridY.z);
+    float2 G0=(min(A.xz,min(B.xz,C.xz))-GridOrigin.xz)/Step;
+    float2 G1=(max(A.xz,max(B.xz,C.xz))-GridOrigin.xz)/Step;
+    int2 Lo=max(int2(ceil(min(G0,G1))),int2(0,0)),Hi=min(int2(floor(max(G0,G1))),Raster.xy-1);
+    int2 Size=Hi-Lo+1; if(any(Size<=0)) return;
+    for(int J=int(Lane);J<Size.x*Size.y;J+=64) {
+        int2 XY=Lo+int2(J%Size.x,J/Size.x); int I=XY.y*Raster.x+XY.x;
+        if(PDRest(I).z==0) continue;
+        precise float2 P=PDGrid(I).xz;
+        precise float U=((B.z-C.z)*(P.x-C.x)+(C.x-B.x)*(P.y-C.z))/Den;
+        precise float V=((C.z-A.z)*(P.x-C.x)+(A.x-C.x)*(P.y-C.z))/Den,W=1-U-V;
+        if(min(U,min(V,W))<-.00001) continue;
+        precise float H=A.y*U+B.y*V+C.y*W; if(H<PDRest(I).x-.0001) continue;
+        uint Key=PDOrdered(H);
+        if(!WriteOwner) InterlockedMin(Nearest[I],Key);
+        else if(Key==Nearest[I]) InterlockedMin(Owner[I],Triangle);
+    }
+}
+[numthreads(64,1,1)] void NearestCS(uint3 GI:SV_GroupID,uint L:SV_GroupIndex) { PDRaster(GI.x,L,false); }
+[numthreads(64,1,1)] void OwnerCS(uint3 GI:SV_GroupID,uint L:SV_GroupIndex) { PDRaster(GI.x,L,true); }
+[numthreads(64,1,1)]
+void ResolveCS(uint3 DT:SV_DispatchThreadID,uint3 GI:SV_GroupID,uint Lane:SV_GroupIndex)
+{
+    if(PDBatchFinished()) return;
+    int I=DT.x; float4 Sum=0;
+    if(I<Raster.x*Raster.y&&Owner[I]!=0xffffffffu) {
+        PDPose Pose=PDSelected(); int T=Assets[int(Pose.Origin.w)].Reference.x+int(Owner[I])*3;
+        float4 VA=Reference[T],VB=Reference[T+1],VC=Reference[T+2];
+        precise float3 A=PDTransform(Pose,VA.xyz),B=PDTransform(Pose,VB.xyz),C=PDTransform(Pose,VC.xyz);
+        precise float2 P=PDGrid(I).xz;
+        precise float Den=(B.z-C.z)*(A.x-C.x)+(C.x-B.x)*(A.z-C.z);
+        precise float U=((B.z-C.z)*(P.x-C.x)+(C.x-B.x)*(P.y-C.z))/Den;
+        precise float V=((C.z-A.z)*(P.x-C.x)+(A.x-C.x)*(P.y-C.z))/Den,W=1-U-V;
+        precise float H=A.y*U+B.y*V+C.y*W,Weight=saturate(VA.w*U+VB.w*V+VC.w*W);
+        float Value=PDRest(I).x+(H-PDRest(I).x)*Weight;
+        Layer[I]=Value;
+        float Delta=abs(Value-PDRest(I).x); Sum=float4(Delta>.0001?Delta:0,Delta>.0001?1:0,Delta,max(Value-Composed[I],0));
+    }
+    Sums[Lane]=Sum; GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) { Sums[Lane].xyw+=Sums[Lane+S].xyw; Sums[Lane].z=max(Sums[Lane].z,Sums[Lane+S].z); } GroupMemoryBarrierWithGroupSync(); }
+    if(Lane==0) Reduction[GI.x]=Sums[0];
+}
+// Training teacher horizontal.glsl tests the mean hit distance for centroids and four
+// barycentric probes independently, along the horizontal projection of the terrain normal.
+void PDHorizontalTriangle(PDPose Pose,float3 A,float3 B,float3 C,float2 Lo,float2 Hi,inout float4 Accum)
+{
+    float3 N=normalize(cross(C-A,B-A));
+    if(N.y>0.500001 || dot(N.xz,N.xz)<1e-12) return;
+    float3 D=float3(normalize(N.xz).x,0,normalize(N.xz).y);
+    const float3 Weights[5]={float3(1./3.,1./3.,1./3.),float3(.6,.2,.2),float3(.2,.6,.2),float3(.2,.2,.6),float3(.45,.45,.1)};
+    [unroll] for(int K=0;K<5;K++) {
+        float3 P=A*Weights[K].x+B*Weights[K].y+C*Weights[K].z;
+        if(any(P.xz<Lo)||any(P.xz>Hi)) continue;
+        float T=PDHit(Pose,P,D);
+        if(T<1e29) Accum+=K==0?float4(T,1,0,0):float4(0,0,T,1);
+    }
+}
+bool PDTeacherHorizontal(int Winner,uint Lane)
+{
+    PDPose Pose=Poses[Winner];
+    PDNode Root=Nodes[Assets[int(Pose.Origin.w)].Data.x];
+    float2 Center=PDTransform(Pose,(Root.Lo.xyz+Root.Hi.xyz)*.5).xz;
+    float3 Half=(Root.Hi.xyz-Root.Lo.xyz)*.5;
+    float2 Radius=abs(Pose.X.xz)*Half.x+abs(Pose.Y.xz)*Half.y+abs(Pose.Z.xz)*Half.z;
+    float2 Lo=Center-Radius,Hi=Center+Radius,Step=Region.zw/(Counts.z-1);
+    int2 First=clamp(int2(floor((Lo-Region.xy)/Step)),0,Counts.z-1);
+    int2 Last=clamp(int2(ceil((Hi-Region.xy)/Step)),0,Counts.z-1),Size=Last-First;
+    float4 Accum=0;
+    for(int K=int(Lane);K<Size.x*Size.y;K+=64) {
+        int2 Cell=First+int2(K%Size.x,K/Size.x); int I=Cell.y*Counts.z+Cell.x;
+        float4 H=float4(Terrain[I].x,Terrain[I+1].x,Terrain[I+Counts.z].x,Terrain[I+Counts.z+1].x);
+        if(min(min(Terrain[I].z,Terrain[I+1].z),min(Terrain[I+Counts.z].z,Terrain[I+Counts.z+1].z))==0) continue;
+        float2 P=Region.xy+Cell*Step;
+        float3 A=float3(P.x,H.x,P.y),B=float3(P.x+Step.x,H.y,P.y);
+        float3 C=float3(P.x,H.z,P.y+Step.y),D=float3(P.x+Step.x,H.w,P.y+Step.y);
+        PDHorizontalTriangle(Pose,A,B,C,Lo,Hi,Accum); PDHorizontalTriangle(Pose,B,D,C,Lo,Hi,Accum);
+    }
+    Sums[Lane]=Accum; GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) Sums[Lane]+=Sums[Lane+S]; GroupMemoryBarrierWithGroupSync(); }
+    return Sums[0].y>0 && Sums[0].w>0 && all(Sums[0].xz<=(TeacherHorizontalLimit+.0001)*Sums[0].yw);
+}
+void PDRejectWinner(int Winner)
+{
+    State[Winner].x=-3; Scores[Winner].x=0; Decision[0].x=0;
+    if(TeacherBatchPass!=0) Decision[1].x=asfloat(asuint(Decision[1].x)+1u);
+}
+[numthreads(64,1,1)]
+void FinalizeCS(uint Lane:SV_GroupIndex)
+{
+    if(Decision[0].x<0||PDBatchFinished()) return;
+    int Winner=int(Decision[0].y); float4 Sum=0;
+    if(TeacherHorizontalLimit>0 && Metrics[Winner].y==0) {
+        bool Pass=PDTeacherHorizontal(Winner,Lane);
+        GroupMemoryBarrierWithGroupSync();
+        if(!Pass) { if(Lane==0) PDRejectWinner(Winner); return; }
+        if(Lane==0) Metrics[Winner].y=1;
+    }
+    for(int I=int(Lane);I<(Raster.x*Raster.y+63)/64;I+=64) { Sum.xyw+=Reduction[I].xyw; Sum.z=max(Sum.z,Reduction[I].z); }
+    Sums[Lane]=Sum; GroupMemoryBarrierWithGroupSync();
+    for(uint S=32;S>0;S>>=1) { if(Lane<S) { Sums[Lane].xyw+=Sums[Lane+S].xyw; Sums[Lane].z=max(Sums[Lane].z,Sums[Lane+S].z); } GroupMemoryBarrierWithGroupSync(); }
+    if(Lane==0) {
+        float Mean=Sums[0].x/max(1,Sums[0].y),Cost=Sums[0].w*abs(GridX.x*GridY.z)/Limits.x;
+        if(!isfinite(Mean)||Mean>Limits.y+.0001) { PDRejectWinner(Winner); return; }
+        State[Winner].zw=float2(Cost,Work.w);
+        float Score=PDScore(Decision[0].w,State[Winner].y,Cost,Metrics[Winner].z,Metrics[Winner].x);
+        bool Accept=Score>0;
+        for(int I=0;I<Counts.x;I++) if(I!=Winner&&(Scores[I].x>Score||(Scores[I].x==Score&&I<Winner))) Accept=false;
+        Scores[Winner].x=Score;
+        Decision[0]=float4(Accept?1:0,Winner,Score,Mean);
+        if(Accept) State[Winner].x=-4;
+        else if(TeacherBatchPass!=0) Decision[1].x=asfloat(asuint(Decision[1].x)+1u);
+    }
+}
+[numthreads(64,1,1)]
+void AcceptCS(uint3 DT:SV_DispatchThreadID)
+{
+    if(Decision[0].x!=1) return;
+    uint I=DT.x; int Winner=int(Decision[0].y);
+    if(I<uint(Work.z)) Covered[I]|=Masks[Winner*Work.z+I];
+    if(I<uint(Raster.x*Raster.y)) Composed[I]=max(Composed[I],Layer[I]);
+}
+[numthreads(64,1,1)]
+void PrepareMergeCS(uint3 DT:SV_DispatchThreadID)
+{
+    uint I=DT.x; if(I>=uint(Raster.x*Raster.y)) return;
+    float4 P=HeightInput.Load(int3(int2(I%Raster.x,I/Raster.x)+HeightOffset,0));
+    float H=(round(P.r*255)*256+round(P.g*255)-32768)/128*LandscapeZ.x+LandscapeZ.y;
+    MergeTerrain[I]=float4(H*.01,1,1,0); Composed[I]=H*.01;
+}
+[numthreads(64,1,1)]
+void ComposeCS(uint3 DT:SV_DispatchThreadID)
+{
+    uint I=DT.x; if(I<uint(Raster.x*Raster.y)) Composed[I]=max(Composed[I],Layer[I]);
+}
+[numthreads(64,1,1)]
+void PackMergeCS(uint3 DT:SV_DispatchThreadID)
+{
+    uint I=DT.x; if(I>=uint(Raster.x*Raster.y)) return;
+    int2 XY=int2(I%Raster.x,I/Raster.x);
+    float4 Pixel=HeightInput.Load(int3(XY+HeightOffset,0));
+    float H=lerp(MergeTerrain[I].x,Composed[I],Alpha)*100;
+    uint Packed=uint(clamp(round((H-LandscapeZ.y)/LandscapeZ.x*128+32768),0,65535));
+    Pixel.r=float(Packed>>8)/255; Pixel.g=float(Packed&255)/255; HeightOutput[XY]=Pixel;
+}
+
+#include "CSPlaneDeformPost.ush"
+void MembershipCS(uint3 GI,uint Lane)
+{
+    int Id=int(GI.x)+Work.x; if(Id>=Counts.x||int(GI.x)>=Work.y) return;
+    for(int P=int(Lane);P<Counts.y;P+=64) {
+        float4 Point=Points[P];
+        bool Hit=Point.w<0?(int(-Point.w)-1!=Id&&PDContains(Poses[Id],Point.xyz)):(PDHit(Poses[Id],Point.xyz,Directions[P].xyz)<1e29);
+        if(Hit) InterlockedOr(Masks[Id*Work.z+P/32],1u<<(P%32));
+    }
+}
+#ifdef PD_STAGE
+[numthreads(64,1,1)]
+void MainCS(uint3 DT:SV_DispatchThreadID,uint3 GI:SV_GroupID,uint L:SV_GroupIndex)
+{
+#if PD_STAGE == 0
+    SeedCS(DT);
+#elif PD_STAGE == 1
+    EvaluateCS(GI,L);
+#elif PD_STAGE == 2
+    ScoreCS(GI,L);
+#elif PD_STAGE == 3
+    SelectCS(L);
+#elif PD_STAGE == 4
+    ClearRasterCS(DT);
+#elif PD_STAGE == 5
+    NearestCS(GI,L);
+#elif PD_STAGE == 6
+    OwnerCS(GI,L);
+#elif PD_STAGE == 7
+    ResolveCS(DT,GI,L);
+#elif PD_STAGE == 8
+    FinalizeCS(L);
+#elif PD_STAGE == 9
+    AcceptCS(DT);
+#elif PD_STAGE == 10
+    PrepareMergeCS(DT);
+#elif PD_STAGE == 11
+    ComposeCS(DT);
+#elif PD_STAGE == 12
+    PackMergeCS(DT);
+#elif PD_STAGE == 13
+    PDFlow(DT.x);
+#elif PD_STAGE == 14
+    PDPost(DT.x);
+#elif PD_STAGE == 15
+    MembershipCS(GI,L);
+#endif
+}
+#endif

@@ -1,0 +1,23 @@
+// Shared definitions of the native PlaneDeform model kernels (PCGEditorProcess/Private/PlaneDeformModel).
+#pragma once
+#include "/Engine/Public/Platform.ush"
+
+// A placed rock in the tile frame (UE metres around the tile centre, heights above the window minimum):
+// rows of its rotation (asset local -> tile) with the translation in w; Info = (geo, class, round, flags).
+struct PDRow
+{
+	float4 R0;
+	float4 R1;
+	float4 R2;
+	int4 Info;
+};
+
+float3 PDRowTransform(PDRow Row, float3 P)
+{
+	return float3(dot(Row.R0.xyz, P)+Row.R0.w, dot(Row.R1.xyz, P)+Row.R1.w, dot(Row.R2.xyz, P)+Row.R2.w);
+}
+
+float3 PDRowRotate(PDRow Row, float3 V)
+{
+	return float3(dot(Row.R0.xyz, V), dot(Row.R1.xyz, V), dot(Row.R2.xyz, V));
+}

@@ -287,7 +287,7 @@ int32 DebugReadInstancesSync(const FStairBuffers& Buffers, TArray<FVector>* OutO
 		[&Count, &Rows, Work = Buffers, bPebbles, bWantRows = (OutOrigins != nullptr || OutRows != nullptr)](FRHICommandListImmediate& RHICmdList)
 		{
 			// 石阶与石子是同一份代码读两对 buffer —— 分两份实现的话，将来只有一份会跟着
-			// packed 行布局改，而漂掉的那份不报错、只是安静地读出垃圾。
+			// GPU 实例数据布局改，而漂掉的那份不报错、只是安静地读出垃圾。
 			const TRefCountPtr<FRDGPooledBuffer>& SrcRows = bPebbles ? Work.PebbleInstances : Work.PackedInstances;
 			const TRefCountPtr<FRDGPooledBuffer>& SrcCounter = bPebbles ? Work.PebbleCounter : Work.Counter;
 			const uint32 SrcCapacity = bPebbles ? Work.PebbleCapacity : Work.Capacity;

@@ -32,7 +32,7 @@
 
 // 「可见源行号」布局（CSGpuInstancedMeshComponent.h，`r.CSGpuInstanced.VisibleSourceIndex`）的画面判据。
 //
-// 这一步换的是"绘制从哪儿读实例属性"：旧布局读剔除 pass 抄出来的副本，新布局经 4 字节的源行号直接读源实例行。
+// 这一步换的是"绘制从哪儿读实例属性"：旧布局读剔除 pass 抄出来的副本，新布局经 4 字节的源行号直接读源里的 GPU 实例数据。
 // 写错了不报错，只是画面错 —— 实例画在别人的位置上、LOD 区段错位读到另一级的行号、custom data 张冠李戴 ——
 // 而实例数、可见数、每个数值的取值范围全都照常。所以判据只能是画面，而且要两头都守：
 //   ① 新布局的画面与 GPU 自己回读的"每个可见槽指向哪一行、落在哪一级"逐实例对得上（它是对的）；
@@ -727,7 +727,7 @@ bool FCSGpuInstancedMeshVisibleIndexPictureAutomationTest::RunTest(const FString
 	CSIndexTest_ExpectSamePicture(*this, TEXT("新布局重拍"), CSIndexTest_Capture(Scene.World, Scene.Origin, false), IndexPicture);
 
 	// ---------------------------------------------------------------------------
-	// Morton 重排：追加一个很远的实例，packed 行整体换序。可见槽里存的行号全变了，换成稳定槽之后一个都不许变。
+	// Morton 重排：追加一个很远的实例，GPU 实例数据整体换序。可见槽里存的行号全变了，换成稳定槽之后一个都不许变。
 	// ---------------------------------------------------------------------------
 	{
 		const TArray<int32> RowsBefore = Instanced->GetPackedInstanceSlots();

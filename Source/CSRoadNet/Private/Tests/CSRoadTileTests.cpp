@@ -6,11 +6,15 @@
 #include "Async/TaskGraphInterfaces.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFieldActor.h"
+#include "CSCityGrid.h"
+#include "CSCityGround.h"
 #include "CSCityPathActor.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMesh.h"
 #include "CSMeshRenderComponent.h"
 #include "CSMeshWrite.h"
+#include "CSRoadBridgePiers.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadSplineNetwork.h"
@@ -262,7 +266,7 @@ bool FCSRoadTilesSubgraphTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>(FVector(5000.0, -8000.0, 0.0), FRotator(0.0, 7.0, 0.0));
 	if (!TestNotNull(TEXT("network actor"), Network)) return false;
-	Network->TileSize = 96.0f;
+	Network->TileSize = 128.0f;
 	Network->MaxTilesPerBatch = 0;
 	// Whatever else holds video memory on the machine (another editor open): the tiles are written regardless.
 	Network->MinFreeVideoMemory = 0;
@@ -403,9 +407,9 @@ bool FCSRoadTilesBatchesTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("%d tiles in %d batches"), Network->NumTiles, Batches));
 	CSRoadTileTests_Compare(*this, TEXT("placed"), CSRoadTileTests_Read(Network), Reference);
 
-	// A new tile size: the old tiles go and the new ones come, a batch at a time; one batch in, the
-	// easternmost street's north end moves.
-	Network->TileSize = 96.0f;
+	// A new tile size (64 m: sizes are taken to 32 m times a power of two, so 96 m would still be 128 m): the old tiles go and the new
+	// ones come, a batch at a time; one batch in, the easternmost street's north end moves.
+	Network->TileSize = 64.0f;
 	Network->Rebuild();
 	TestTrue(TEXT("resized: tiles left pending"), Network->PendingTiles > 0);
 	Network->FinishWrites();
@@ -620,9 +624,9 @@ bool FCSRoadTilesNaniteTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("edited: baked again"), CSRoadTileTests_Drive(Network, 60.0, AllBaked));
 	TestEqual(TEXT("edited: GPU meshes freed"), CSRoadTileTests_GpuTiles(Network), 0);
 
-	// A budget below two tiles: a batch at a time, each waiting for the last one's bakes.
+	// A budget below two tiles: a batch at a time, each waiting for the last one's bakes (a new size, 64 m: 96 m would still be 128 m).
 	Network->GpuMeshBudget = 1;
-	Network->TileSize = 96.0f;
+	Network->TileSize = 64.0f;
 	Network->Rebuild();
 	TestEqual(TEXT("budget: error"), Network->LastError, FString());
 	TestTrue(TEXT("budget: the others pending"), Network->PendingTiles > 0);
@@ -1035,10 +1039,107 @@ bool FCSRoadTilesPreviewGroundOffTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// Every road taken away (CityEditGpu C3; BuildRoads's Unconverted, CSRoadNetworkActor.cpp): the splines make no road, a build of nothing that
+// succeeds, and what follows the roads goes as after an edit that took the last of them away: no road in the map, no road tile; no traffic
+// lane once edits settle, no preview roads kept and the ground's road shapes none; the batch buildings derived again with no road to cut
+// them (a road drawn after their base, laid out once that edit settled, taken away with the rest), and once this edit settles (Lots.bReslot,
+// on by default) the street plots of every road gone with them: none left.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoRoadLeftTest, "PCGPlugins.CSRoadNet.Tiles.NoRoadLeft",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
+{
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddWarning(Lib.Error + TEXT(" (skipped)"));
+		return true;
+	}
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("editor world"), World)) return false;
+	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>(FVector(40000.0, -20000.0, 0.0), FRotator(0.0, 15.0, 0.0));
+	if (!TestNotNull(TEXT("network actor"), Network)) return false;
+	Network->TileSize = 128.0f;
+	Network->MaxTilesPerBatch = 0;
+	Network->bLocalUpdate = true;
+	Network->bBakeNanite = false;
+	Network->bBuildGround = true;
+	Network->bBatchBuildings = true;
+	// Whatever else holds video memory on the machine.
+	Network->MinFreeVideoMemory = 0;
+	TArray<ACSRoadSplineActor*> Roads = CSRoadTileTests_Grid(World, Network);
+
+	// Frames as the editor runs them, until the build an edit asked for is done, its plots back, and the preview made again once edits settled;
+	// then the traffic's lane count landed (CSRoad.LanesGpu 1 counts the lanes on the GPU a few frames later).
+	auto Settle = [&](int32 Lanes)
+	{
+		for (int32 Frame = 0; Frame < 3000; Frame++)
+		{
+			Network->Tick(0.0f);
+			if (!Network->IsBuilding() && !Network->IsUpdatePending() && !Network->IsPreviewPending() && Network->PendingTiles == 0 && !Network->IsLotsPendingForTest()
+				&& CSMeshWrite::MeshWritesInFlight() == 0) break;
+			FlushRenderingCommands();
+			if (!FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread)) FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+			FPlatformProcess::Sleep(0.002f);
+		}
+		for (int32 Frame = 0; Frame < 120 && (Lanes == 0) != (Network->NumTrafficLanes == 0); Frame++)
+		{
+			Network->Tick(0.0f);
+			FlushRenderingCommands();
+			FPlatformProcess::Sleep(0.002f);
+		}
+	};
+	auto Sorted = [&]()
+	{
+		TArray<FVector3f> Vertices = CSRoadTest::BuildingCorners(Network);
+		Vertices.Sort([](const FVector3f& A, const FVector3f& B) { return A.X != B.X ? A.X < B.X : A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z; });
+		return Vertices;
+	};
+	TArray<CSCity::FGroundSurface> Surfaces;
+	TArray<CSCity::FGroundBorder> Borders;
+
+	Network->Rebuild();
+	Settle(1);
+	TestEqual(TEXT("built: error"), Network->LastError, FString());
+	const TArray<FVector3f> Base = Sorted();
+	TestTrue(TEXT("built: batch buildings"), Base.Num() > 0);
+	TestTrue(TEXT("built: traffic lanes"), Network->NumTrafficLanes > 0);
+	TestTrue(TEXT("built: the roads' shapes for the ground"), Network->GroundShapesForTest(Surfaces, Borders) && Surfaces.Num() > 0);
+
+	// A road drawn after the base: it cuts the plots it crosses, and once the edit settles has plots of its own.
+	Roads.Add(CSRoadTileTests_Road(World, Network, { FVector(-21000.0, -4500.0, 0.0), FVector(21000.0, 4500.0, 0.0) }, TEXT("Small Road")));
+	Settle(1);
+	TestEqual(TEXT("crossed: error"), Network->LastError, FString());
+	Network->ReslotLotsForTest();
+	Settle(1);
+	const TArray<FVector3f> Cut = Sorted();
+	TestTrue(TEXT("crossed: the buildings cut"), Cut != Base);
+
+	for (ACSRoadSplineActor* Road : Roads) Road->Destroy();
+	Settle(0);
+	TestEqual(TEXT("none left: error"), Network->LastError, FString());
+	const CSRoad::FRoadMapGpu* Map = Network->GetRoadMap();
+	TestTrue(TEXT("none left: the road map holds none"), Map && Map->NumRoads() == 0);
+	TestTrue(FString::Printf(TEXT("none left: no road tile (%d tiles, %d roads)"), Network->NumTiles, Network->NumRoads), Network->NumTiles == 0 && Network->NumRoads == 0);
+	TestEqual(TEXT("none left: traffic lanes"), Network->NumTrafficLanes, 0);
+	TestTrue(TEXT("none left: no preview roads kept"), !Network->RoadsForTest() || Network->RoadsForTest()->Roads.Num() == 0);
+	const bool bShapes = Network->GroundShapesForTest(Surfaces, Borders);
+	TestTrue(FString::Printf(TEXT("none left: the roads' shapes for the ground none (%d quads, %d edges)"), Surfaces.Num(), Borders.Num()), bShapes && Surfaces.Num() == 0 && Borders.Num() == 0);
+	// Derived again with no road to cut them (or, the edit settled while this waited, gone already).
+	TestTrue(TEXT("none left: the buildings derived again"), Sorted() != Cut);
+	Network->ReslotLotsForTest();
+	Settle(0);
+	TestEqual(TEXT("settled: error"), Network->LastError, FString());
+	TestEqual(TEXT("settled: no plot"), Network->LotsForTest().Num(), 0);
+	TestEqual(TEXT("settled: no batch building"), Sorted().Num(), 0);
+	return true;
+}
+
 // The whole network's preview is made again only for what it reads (CityEditGpu, CSRoadNetworkPreview.h). A field stroke, a terrace, and
 // a path drawn and then moved each have the network build (its buildings laid out and its ground written again over the box), and leave
-// the preview as it is: no BuildPreview, none asked for. A road moved, and a pier setting changed with the roads as they were, have it
-// made again once edits settle, once each.
+// the preview as it is: no BuildPreview, none asked for. A road moved has it made again once edits settle, once; so does a pier setting
+// changed with the roads as they were, unless the piers follow the road map (CSRoad.BridgeIslands 1: the preview leaves their settings out,
+// TickBridgePiers takes them), when the preview stays as it is.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesPreviewOnlyForRoadsTest, "PCGPlugins.CSRoadNet.Tiles.PreviewOnlyForRoads",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1117,7 +1218,7 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 	};
 	// A block of the grid, by the medium road (world cm).
 	const FVector2D Block(Network->GetActorTransform().TransformPosition(FVector(0.0, 4500.0, 0.0)));
-	Kept(TEXT("field stroke"), [&]() { Field->SetGapStyleInBox(Block - FVector2D(2000.0), Block + FVector2D(2000.0), ECSCityGapStyle::NightMarket); });
+	Kept(TEXT("field stroke"), [&]() { Field->SetOverhangInBox(Block - FVector2D(2000.0), Block + FVector2D(2000.0), ECSCityOverhangField::Always); });
 	Kept(TEXT("terrace"), [&]() { Field->SetTerraceInBox(Block - FVector2D(1500.0), Block + FVector2D(1500.0), 150.0f); });
 	ACSCityPathActor* Path = nullptr;
 	Kept(TEXT("path drawn"), [&]()
@@ -1139,11 +1240,15 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 		TestTrue(Case + TEXT(": traffic lanes"), Network->NumTrafficLanes > 0);
 	};
 	Made(TEXT("road moved"), [&]() { Roads.Last()->Spline->SetLocationAtSplinePoint(2, FVector(18000.0 + 4000.0, 15000.0, 0.0), ESplineCoordinateSpace::Local); });
-	Made(TEXT("pier spacing, roads as they were"), [&]()
+	// A pier setting, the roads as they were: the piers that follow the road map take it once edits settle (TickBridgePiers), and the
+	// preview, which leaves it out (PreviewSignature), stays as it is; else the preview, which lays the piers out, is made again.
+	auto PierSpacing = [&]()
 	{
 		Network->BridgePierSpacing += 5.0f;
 		Network->RequestRebuild();
-	});
+	};
+	if (CSRoadBridgePiers::IslandsOn()) Kept(TEXT("pier spacing, roads as they were"), PierSpacing);
+	else Made(TEXT("pier spacing, roads as they were"), PierSpacing);
 	return true;
 }
 
@@ -1181,12 +1286,14 @@ bool FCSRoadTilesInputDeltaTest::RunTest(const FString& Parameters)
 		}
 		FTileState Incremental;
 		FTileState Reference;
+		// 256 m tiles of a network at the world's origin.
+		const FTileFrame Frame(FTransform::Identity, 25600.0);
 		auto Step = [&](const TCHAR* Label, const FSplineNetworkDiff* Diff, bool bPatched, int32 Keys)
 		{
 			FTileNetwork Local;
 			FTileNetwork Full;
-			Incremental.Prepare(Current, Diff, 256.0, Local);
-			Full.Build(Current->Roads, Current->Nodes, 256.0);
+			Incremental.Prepare(Current, Diff, Frame, Local);
+			Full.Build(Current->Roads, Current->Nodes, Frame);
 			TestEqual(FString(Label) + TEXT(": index path"), Local.bIncremental, bPatched);
 			TestEqual(FString(Label) + TEXT(": keys rebuilt"), Local.KeysBuilt, Keys);
 			for (int32 R = 0; R < Full.Roads.Num(); R++)
@@ -1250,7 +1357,7 @@ bool FCSRoadTilesInputDeltaTest::RunTest(const FString& Parameters)
 		Step(TEXT("pending tiles, same snapshot"), nullptr, true, 0);
 		// A cancelled async job must not leave an index that pretends its inputs were committed.
 		FTileNetwork Cancelled;
-		Incremental.Prepare(Current, nullptr, 256.0, Cancelled);
+		Incremental.Prepare(Current, nullptr, Frame, Cancelled);
 		Step(TEXT("cancelled job"), nullptr, false, Size);
 		{
 			const TSharedPtr<FSavedNetwork> Before = Current;
@@ -1303,7 +1410,7 @@ namespace
 // edge geometry, both edge-node geometries and its three compositions, bit for bit) from a whole build of the network before and after, by
 // road key (CSRoad::FTileNetwork); the tiles of the roads at a node of a road whose output changed or that came, or of a road that went, and
 // the tiles the roads that went were in. False, with Error, when a build fails.
-bool CSRoadTileTests_OutputsChanged(const CSRoad::FSavedNetwork& Before, const CSRoad::FSavedNetwork& After, double TileSize, TSet<FIntPoint>& Out, FString& Error)
+bool CSRoadTileTests_OutputsChanged(const CSRoad::FSavedNetwork& Before, const CSRoad::FSavedNetwork& After, const CSRoad::FTileFrame& Frame, TSet<FIntPoint>& Out, FString& Error)
 {
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	struct FBuilt
@@ -1313,7 +1420,7 @@ bool CSRoadTileTests_OutputsChanged(const CSRoad::FSavedNetwork& Before, const C
 	};
 	auto Build = [&](const CSRoad::FSavedNetwork& Network, FBuilt& Built)
 	{
-		Built.Tiles.Build(Network.Roads, Network.Nodes, TileSize);
+		Built.Tiles.Build(Network.Roads, Network.Nodes, Frame);
 		CSRoad::FGraph Graph;
 		Graph.bLeftHandTraffic = Network.bLeftHandTraffic;
 		CSRoad::FGpuGeometryInput Input;
@@ -1414,7 +1521,8 @@ bool FCSRoadTilesDirtyGpuTest::RunTest(const FString& Parameters)
 		}
 		return Out;
 	};
-	const double TileSize = double(Network->TileSize);
+	// The network's road tiles: squares of the world (CSRoadTiles.h), as it takes them.
+	const CSRoad::FTileFrame TileFrame(Network->GetActorTransform(), CSCity::GridTileCm(double(Network->TileSize) * 100.0));
 	auto Edit = [&](const FString& Case, TFunctionRef<void()> Change)
 	{
 		const CSRoad::FSavedNetwork* Was = Network->RoadsForTest();
@@ -1428,7 +1536,7 @@ bool FCSRoadTilesDirtyGpuTest::RunTest(const FString& Parameters)
 		if (!TestNotNull(Case + TEXT(": the network as built after"), After)) return;
 		TSet<FIntPoint> Expected;
 		FString Error;
-		const bool bCompared = CSRoadTileTests_OutputsChanged(Before, *After, TileSize, Expected, Error);
+		const bool bCompared = CSRoadTileTests_OutputsChanged(Before, *After, TileFrame, Expected, Error);
 		if (!TestTrue(FString::Printf(TEXT("%s: the whole networks before and after built (%s)"), *Case, *Error), bCompared)) return;
 		TSet<FIntPoint> Named;
 		Named.Append(Network->RoadDirtyTilesForTest());

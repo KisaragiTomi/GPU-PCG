@@ -4,6 +4,7 @@
 #include "Misc/Paths.h"
 #include "ShaderCore.h"
 #include "GDFSampleService.h"
+#include "CSClothGDF.h"
 #include "CSDepthBrushSampleService.h"
 #include "CSGpuMeshSceneProxy.h"
 
@@ -23,12 +24,14 @@ void FComputeShaderGeneratorModule::StartupModule()
 
 	// End-of-frame BLAS refresh for GPU-resident meshes; a no-op frame while no proxy is alive.
 	FCSGpuMeshSceneProxy::RegisterRayTracingPump();
+	CSClothGDF::Register();
 }
 
 void FComputeShaderGeneratorModule::ShutdownModule()
 {
 	// This function may be called during shutdown to clean up your module.  For modules that support dynamic reloading,
 	// we call this function before unloading the module.
+	CSClothGDF::Unregister();
 	FGDFSampleService::Get().Shutdown();
 	FCSDepthBrushSampleService::Get().Shutdown();
 	FCSGpuMeshSceneProxy::UnregisterRayTracingPump();

@@ -82,7 +82,7 @@ void CSGpuInstancedBuildAuxStreamDescs(
 	bool bExternalPackedSource);
 
 /**
- * 把**生产者自己的** buffer（packed 行 / custom data）注册进渲染器的图，供一个 pass 读。
+ * 把**生产者自己的** buffer（GPU 实例数据 / custom data）注册进渲染器的图，供一个 pass 读。
  *
  * 与直接 `RegisterExternalBuffer` 的区别只有一步：先把它从外部访问状态拿回来。同一张图里可能已经有人把它交出去了 ——
  * 经典路的剔除、Nanite 路的 GPU-Scene 写入、另一个 view family 的剔除都读同一块 buffer —— 而外部访问状态下的资源
@@ -101,7 +101,7 @@ FRDGBufferRef CSGpuInstancedRegisterProducerBuffer(FRDGBuilder& GraphBuilder, co
 void CSGpuInstancedHandOffProducerBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef Buffer);
 
 /**
- * 点云源 -> packed 实例行（CSGpuInstancedMesh.usf 的 PackPointInstancesCS）。
+ * 点云源 -> GPU 实例数据（CSGpuInstancedMesh.usf 的 PackPointInstancesCS）。
  *
  * 两条路共用这一个入口：经典路每帧在剔除前打进 SourceInstances 槽，Nanite 路在 GPU-Scene 写入前
  * 打进一块临时行。抽出来是为了让"点怎么变成实例"只有一份 —— 两边各写一份的话，法线朝向或随机数

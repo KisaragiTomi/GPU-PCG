@@ -74,6 +74,7 @@ CSMeshWrite::EResult UCSMeshRenderComponent::WriteAsync(const TArray<TObjectPtr<
 	if (Result != CSMeshWrite::EResult::Queued) return Result;
 	LatestMesh = Into;
 	WritesInFlight++;
+	NotifyForm();
 	return Result;
 }
 
@@ -83,6 +84,7 @@ void UCSMeshRenderComponent::Land(UCSMesh* Landed)
 	// The latest mesh on screen if it is the one that landed or has landed since; binding it is what tells the
 	// component its content moved on (NoteBound).
 	CSMeshWrite::ShowLatest(this, LatestMesh, Landed);
+	NotifyForm();
 }
 
 bool UCSMeshRenderComponent::IsWriteInFlight() const
@@ -146,6 +148,13 @@ void UCSMeshRenderComponent::ReleaseContent()
 	// A newer one written for it goes too, now if it has landed (else when it does: Land finds it passed over).
 	if (Latest && Latest != Shown && Latest->GetOuter() == this) Latest->ReleaseDeferred();
 	LatestMesh = nullptr;
+	NotifyForm();
+}
+
+void UCSMeshRenderComponent::NotifyForm()
+{
+	// Not at exit, where everything goes in no particular order and nothing is counted any more.
+	if (!GExitPurge) OnFormChanged.Broadcast(this);
 }
 
 void UCSMeshRenderComponent::DestroyFrozen()
@@ -216,6 +225,7 @@ ECSMeshFreeze UCSMeshRenderComponent::TickFreeze(const FCSMeshFreezeTick& Tick)
 		Freeze.Reset();
 		FreezeTarget = nullptr;
 		bFreezeFailed = true;
+		NotifyForm();
 		return ECSMeshFreeze::Failed;
 	}
 	const FCSMeshBake::EStage Stage = Freeze->Tick(FPlatformTime::Seconds() < Tick.Deadline);
@@ -224,6 +234,7 @@ ECSMeshFreeze UCSMeshRenderComponent::TickFreeze(const FCSMeshFreezeTick& Tick)
 		Freeze.Reset();
 		FreezeTarget = nullptr;
 		bFreezeFailed = true;
+		NotifyForm();
 		return ECSMeshFreeze::Failed;
 	}
 	if (Stage != FCSMeshBake::EStage::Done || FPlatformTime::Seconds() > Tick.Deadline || !Owner) return ECSMeshFreeze::Baking;
@@ -260,6 +271,7 @@ ECSMeshFreeze UCSMeshRenderComponent::TickFreeze(const FCSMeshFreezeTick& Tick)
 	Mesh->ReleaseDeferred();
 	if (LatestMesh && LatestMesh != Mesh && LatestMesh->GetOuter() == this) LatestMesh->ReleaseDeferred();
 	LatestMesh = nullptr;
+	NotifyForm();
 	return ECSMeshFreeze::Frozen;
 #else
 	return ECSMeshFreeze::Idle;

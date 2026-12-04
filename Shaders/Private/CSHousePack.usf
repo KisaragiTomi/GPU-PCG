@@ -1,4 +1,4 @@
-// 房屋实例行打包：摆件、承重柱砖、屋面瓦、墙面藤蔓四支 kernel（TinyGladeHouse D12 / D9 / 四坡屋顶 / D13）。
+// 房屋 GPU 实例数据打包：摆件、承重柱砖、屋面瓦、墙面藤蔓四支 kernel（TinyGladeHouse D12 / D9 / 四坡屋顶 / D13）。
 //
 // 2026-10-23 前四支各占一个文件（CSHouseDecor / CSHousePillar / CSHouseTile / CSHouseVine.usf）。
 // 它们的记录格式与基的约定各不相同，所以仍是四支 kernel，各自的说明写在 kernel 上方；
@@ -12,7 +12,7 @@
 // counter 由 0 号线程直接写死 —— 记录数是 CPU 排定的，不需要原子累加。组件永远不会替我们清 counter，
 // 所以那一句是必需的而不是优化。
 //
-// packed 行布局照抄 CSGpuInstancedMesh.usf：前三行是被缩放过的基（**矩阵的行**，LocalVertexFactory 的
+// GPU 实例数据布局照抄 CSGpuInstancedMesh.usf：前三行是被缩放过的基（**矩阵的行**，LocalVertexFactory 的
 // GetInstanceTransform 就是这么重建的），第 4 行是原点 + 每实例随机数，第 5 行是剔除球。
 
 #include "/Engine/Public/Platform.ush"

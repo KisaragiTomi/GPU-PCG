@@ -6,6 +6,11 @@
 // Costs: a query looks at the grid's cells within its reach (at most 9 x 9) and, of the items in them, every road whose box reaches it,
 // once (in the cell its box first meets the query's); of such a road, the strips and edges whose control points' box reaches it, each taken
 // as chords within 2 cm (a straight one is one chord). Ties go to the lower slot, so the order the grid lists things in never shows.
+//
+// The CPU's twin (CSRoadMapCpu.cpp: RoadMapAtCpu, RoadMapIsRoadCpu, over the mirror) follows RoadMapAt and RoadMapIsRoad step for step
+// (CSRoadMapCommon.ush, "Bit for bit"): whether a point is on a road and on whose (OnRoad, OnPart, RoadMapIsRoad's road) comes out the same
+// bit for bit; the distance, the foot and the surface's height pass a division or a square root and are within a few ulp; the nearest edge's
+// road and part are the same but where two edges are that near a tie.
 #pragma once
 
 #include "CSRoadMapCommon.ush"
@@ -17,7 +22,7 @@ StructuredBuffer<uint> RoadMapGridItems;
 float2 RoadMapShift;
 float RoadMapInvCell;
 uint RoadMapItems;
-uint RoadMapOn;
+// RoadMapOn: CSRoadMapCommon.ush.
 
 // The cells a query looks at each way, at most (a reach past 4 cells, 128 m, is cut there).
 #define ROADMAP_QUERY_CELLS 9
@@ -50,6 +55,12 @@ float RoadMapHalfWidthOf(uint Road)
 	return RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 2u].z;
 }
 
+// Its deck's bottom below its surface, in the build's metres (CSRoadMapCommon.ush, ROADMAP_DECK_ROW).
+float RoadMapDeckBottomOf(uint Road)
+{
+	return RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + ROADMAP_DECK_ROW].x;
+}
+
 FRoadMapCurve RoadMapCurveOf(uint Road, uint K)
 {
 	const uint Base = Road * ROADMAP_ROAD_STRIDE + 3u + K * 3u;
@@ -74,26 +85,38 @@ bool RoadMapSkips(uint Flags, uint Exclude)
 // One road.
 // ---------------------------------------------------------------------------------------------------------------------
 
-// As the ground's GroundInTriangle (CSCityGroundQuery.ush): P inside triangle ABC (seen from above), Z its height there.
+// As the ground's GroundInTriangle (CSCityGroundQuery.ush): P inside triangle ABC (seen from above), Z its height there. Its barycentric
+// U = NU / Den and V = NV / Den are tested without the division (above): NU and NV against |Den|, Den's sign taken out, each product rounded
+// on its own before the difference (RoadMapKeep). Z divides.
 bool RoadMapInTriangle(float2 P, float3 A, float3 B, float3 C, out float Z)
 {
 	Z = 0.0;
-	const float2 V0 = B.xy - A.xy;
-	const float2 V1 = C.xy - A.xy;
-	const float2 V2 = P - A.xy;
-	const float Den = V0.x * V1.y - V1.x * V0.y;
+	precise const float2 V0 = B.xy - A.xy;
+	precise const float2 V1 = C.xy - A.xy;
+	precise const float2 V2 = P - A.xy;
+	precise const float Den = RoadMapKeep(RoadMapKeep(V0.x * V1.y) - RoadMapKeep(V1.x * V0.y));
 	if (abs(Den) < 1e-2) return false;
-	const float U = (V2.x * V1.y - V1.x * V2.y) / Den;
-	const float V = (V0.x * V2.y - V2.x * V0.y) / Den;
-	if (U < -1e-5 || V < -1e-5 || U + V > 1.0 + 1e-5) return false;
-	Z = A.z + U * (B.z - A.z) + V * (C.z - A.z);
+	precise const float NU = RoadMapKeep(RoadMapKeep(V2.x * V1.y) - RoadMapKeep(V1.x * V2.y));
+	precise const float NV = RoadMapKeep(RoadMapKeep(V0.x * V2.y) - RoadMapKeep(V2.x * V0.y));
+	const float Sign = Den < 0.0 ? -1.0 : 1.0;
+	precise const float SU = NU * Sign;
+	precise const float SV = NV * Sign;
+	precise const float AD = Den * Sign;
+	precise const float Low = -1e-5 * AD;
+	precise const float High = 1.00001 * AD;
+	precise const float Sum = SU + SV;
+	if (SU < Low || SV < Low || Sum > High) return false;
+	precise const float U = NU / Den;
+	precise const float V = NV / Den;
+	precise const float Height = A.z + U * (B.z - A.z) + V * (C.z - A.z);
+	Z = Height;
 	return true;
 }
 
 bool RoadMapOutside(float2 P, FRoadMapCurve K, float Margin)
 {
-	const float2 Lo = min(min(K.A.xy, K.B.xy), min(K.C.xy, K.D.xy)) - Margin;
-	const float2 Hi = max(max(K.A.xy, K.B.xy), max(K.C.xy, K.D.xy)) + Margin;
+	precise const float2 Lo = min(min(K.A.xy, K.B.xy), min(K.C.xy, K.D.xy)) - Margin;
+	precise const float2 Hi = max(max(K.A.xy, K.B.xy), max(K.C.xy, K.D.xy)) + Margin;
 	return any(P < Lo) || any(P > Hi);
 }
 
@@ -109,6 +132,16 @@ uint RoadMapShareSteps(uint Road, uint Flags, bool bEnd)
 	// The middle curve, where there is one (its strips' bits: 4, 5 at the start, 9, 10 at the end).
 	if ((Flags & (1u << (ROADMAP_STRIP_SHIFT + (bEnd ? 9u : 4u)))) != 0u) Steps = max(Steps, RoadMapSteps(RoadMapCurveOf(Road, First + 4u)));
 	return Steps;
+}
+
+// The steps both curves of a strip are taken at (as RoadMapOnRoad takes them): a stretch's strip the more its two curves need, a share's the
+// share's (RoadMapShareSteps). The CPU's twin: RoadMapStripStepsCpu.
+uint RoadMapStripSteps(uint Road, uint Flags, uint Strip)
+{
+	const uint Of = RoadMapStripPart(Strip);
+	if (Of != 0u) return RoadMapShareSteps(Road, Flags, Of == 2u);
+	const uint2 Pair = RoadMapStripCurves(Strip);
+	return max(RoadMapSteps(RoadMapCurveOf(Road, Pair.x)), RoadMapSteps(RoadMapCurveOf(Road, Pair.y)));
 }
 
 // Whether P (the map's frame) is on Road's surface: a strip of it, as the ground takes it (two curves at the same steps, a quad between each
@@ -150,9 +183,8 @@ bool RoadMapOnRoad(uint Road, uint Flags, float2 P, out float Z, out uint Part)
 		float3 R0 = R.A;
 		[loop] for (uint S = 1u; S <= Steps; S++)
 		{
-			const float T = float(S) / float(Steps);
-			const float3 L1 = S == Steps ? L.D : RoadMapPointOn(L, T);
-			const float3 R1 = S == Steps ? R.D : RoadMapPointOn(R, T);
+			const float3 L1 = RoadMapChordPoint(L, S, Steps);
+			const float3 R1 = RoadMapChordPoint(R, S, Steps);
 			if (RoadMapInTriangle(P, L0, R0, R1, Z) || RoadMapInTriangle(P, L0, R1, L1, Z))
 			{
 				Part = RoadMapStripPart(Strip);
@@ -182,16 +214,21 @@ void RoadMapNearestEdgeOf(uint Road, uint Flags, float2 P, inout float Best, out
 		float3 A = K.A;
 		[loop] for (uint S = 1u; S <= Steps; S++)
 		{
-			const float3 B = S == Steps ? K.D : RoadMapPointOn(K, float(S) / float(Steps));
-			const float2 AB = B.xy - A.xy;
-			const float Span = dot(AB, AB);
-			const float T = Span > 1e-6 ? saturate(dot(P - A.xy, AB) / Span) : 0.0;
-			const float2 At = A.xy + AB * T;
-			const float Dist = length(P - At);
+			const float3 B = RoadMapChordPoint(K, S, Steps);
+			precise const float2 AB = B.xy - A.xy;
+			precise const float Span = AB.x * AB.x + AB.y * AB.y;
+			precise const float2 AP = P - A.xy;
+			precise const float Dot = AP.x * AB.x + AP.y * AB.y;
+			// The one division and the one square root of a chord: within a few ulp of the CPU's.
+			precise const float T = Span > 1e-6 ? saturate(Dot / Span) : 0.0;
+			precise const float2 At = A.xy + AB * T;
+			precise const float2 Off = P - At;
+			precise const float Dist = sqrt(Off.x * Off.x + Off.y * Off.y);
 			if (Dist < Best || (Dist == Best && !bFound))
 			{
+				precise const float FootZ = A.z + T * (B.z - A.z);
 				Best = Dist;
-				Foot = float3(At, lerp(A.z, B.z, T));
+				Foot = float3(At, FootZ);
 				Along = Span > 1e-6 ? AB * rsqrt(Span) : float2(1.0, 0.0);
 				Part = RoadMapBorderPart(Border);
 				bFound = true;
@@ -233,11 +270,15 @@ FRoadMapHit RoadMapAt(float2 P, float Reach, uint Exclude)
 	Hit.OnPart = 0u;
 	Hit.SurfaceZ = 0.0;
 	if (RoadMapOn == 0u) return Hit;
-	const float2 Q = P + RoadMapShift;
-	const float2 QLo = Q - Reach;
-	const float2 QHi = Q + Reach;
-	const int2 First = int2(floor(QLo * RoadMapInvCell));
-	const int2 Last = min(int2(floor(QHi * RoadMapInvCell)), First + (ROADMAP_QUERY_CELLS - 1));
+	precise const float2 Q = P + RoadMapShift;
+	// A point or a reach not a number or infinite, or a reach below zero: nothing found, nothing looked at. A far one's cells are clamped.
+	if (!RoadMapFinite2(Q) || !RoadMapFinite(Reach) || !(Reach >= 0.0)) return Hit;
+	precise const float2 QLo = Q - Reach;
+	precise const float2 QHi = Q + Reach;
+	precise const float2 FirstAt = QLo * RoadMapInvCell;
+	precise const float2 LastAt = QHi * RoadMapInvCell;
+	const int2 First = RoadMapCellOf(FirstAt);
+	const int2 Last = min(RoadMapCellOf(LastAt), First + (ROADMAP_QUERY_CELLS - 1));
 	float Best = Reach;
 	float3 Foot = float3(Q, 0.0);
 	[loop] for (int Y = First.y; Y <= Last.y; Y++)
@@ -254,7 +295,8 @@ FRoadMapHit RoadMapAt(float2 P, float Reach, uint Exclude)
 				const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
 				if (any(Box.xy > QHi) || any(Box.zw < QLo)) continue;
 				// Once: in the cell where its box first meets the query's.
-				const int2 Own = int2(floor(max(Box.xy, QLo) * RoadMapInvCell));
+				precise const float2 OwnAt = max(Box.xy, QLo) * RoadMapInvCell;
+				const int2 Own = RoadMapCellOf(OwnAt);
 				if (Own.x != X || Own.y != Y) continue;
 				const uint Flags = RoadMapFlagsOf(Road);
 				if (RoadMapSkips(Flags, Exclude)) continue;
@@ -286,8 +328,9 @@ FRoadMapHit RoadMapAt(float2 P, float Reach, uint Exclude)
 	}
 	if (Hit.Road != ROADMAP_NONE)
 	{
+		precise const float2 FootXY = Foot.xy - RoadMapShift;
 		Hit.Dist = Best;
-		Hit.Foot = float3(Foot.xy - RoadMapShift, Foot.z);
+		Hit.Foot = float3(FootXY, Foot.z);
 	}
 	if (Hit.OnRoad != ROADMAP_NONE) Hit.Dist = -min(Hit.Dist, Reach);
 	return Hit;
@@ -299,8 +342,11 @@ bool RoadMapIsRoad(float2 P, uint Exclude, out uint Road, out float Z)
 	Road = ROADMAP_NONE;
 	Z = 0.0;
 	if (RoadMapOn == 0u) return false;
-	const float2 Q = P + RoadMapShift;
-	const int2 Cell = int2(floor(Q * RoadMapInvCell));
+	precise const float2 Q = P + RoadMapShift;
+	// Not a number or infinite: on no road.
+	if (!RoadMapFinite2(Q)) return false;
+	precise const float2 CellAt = Q * RoadMapInvCell;
+	const int2 Cell = RoadMapCellOf(CellAt);
 	const uint Bucket = RoadMapBucket(Cell);
 	const uint Begin = RoadMapGridOffsets[Bucket];
 	const uint End = min(min(RoadMapGridOffsets[Bucket + 1u], RoadMapItems), Begin + ROADMAP_QUERY_ITEMS);
@@ -367,11 +413,13 @@ uint RoadMapNearestNode(float2 P, float Reach, uint MinRoads, out float Dist)
 {
 	Dist = 1.0e9;
 	if (RoadMapOn == 0u) return ROADMAP_NONE;
-	const float2 Q = P + RoadMapShift;
+	precise const float2 Q = P + RoadMapShift;
+	// As RoadMapAt: not a number, infinite or a reach below zero finds none; a far one's cells are clamped.
+	if (!RoadMapFinite2(Q) || !RoadMapFinite(Reach) || !(Reach >= 0.0)) return ROADMAP_NONE;
 	const float2 QLo = Q - Reach;
 	const float2 QHi = Q + Reach;
-	const int2 First = int2(floor(QLo * RoadMapInvCell));
-	const int2 Last = min(int2(floor(QHi * RoadMapInvCell)), First + (ROADMAP_QUERY_CELLS - 1));
+	const int2 First = RoadMapCellOf(QLo * RoadMapInvCell);
+	const int2 Last = min(RoadMapCellOf(QHi * RoadMapInvCell), First + (ROADMAP_QUERY_CELLS - 1));
 	uint Best = ROADMAP_NONE;
 	float BestDist = Reach;
 	[loop] for (int Y = First.y; Y <= Last.y; Y++)
@@ -393,7 +441,7 @@ uint RoadMapNearestNode(float2 P, float Reach, uint MinRoads, out float Dist)
 				const float2 BoxLo = Head.xy - NodeReach;
 				const float2 BoxHi = Head.xy + NodeReach;
 				if (any(BoxLo > QHi) || any(BoxHi < QLo)) continue;
-				const int2 Own = int2(floor(max(BoxLo, QLo) * RoadMapInvCell));
+				const int2 Own = RoadMapCellOf(max(BoxLo, QLo) * RoadMapInvCell);
 				if (Own.x != X || Own.y != Y) continue;
 				const float D = length(Q - Head.xy);
 				if (D < BestDist || (D == BestDist && Node < Best))

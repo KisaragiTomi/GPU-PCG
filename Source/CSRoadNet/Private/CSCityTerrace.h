@@ -32,11 +32,12 @@
 // Roads cut terraces, the largest piece kept (the user, 2026-11-22: "after a road cuts a terrace, if it is in two pieces, keep the largest";
 // CityEditGpu wave 7 T7, CSCityTerraceCut.h works it out). A terrace here is a region: the cells of one painted level joined side to side
 // (4-connected, as the outlines take two cells corner to corner as two shapes). A road cuts a region only where it does not run on its top: at
-// the cells whose middles lie under a road's surface (the quads the ground takes of the roads: as built, or as its curve a road the network
-// has no shape of yet, by GroundRoadAt's own test; bridges, viaducts and tunnels cut nothing, as the height map's fill takes none of them;
-// ACSRoadNetworkActor::GroundCutQuads) where that surface is TerraceCutRise (half a step) or more above or below the cell's top: where the
-// ground shows a wall. Not every road cell, because the fill paints under the roads too, at their height rounded to a level, so every road
-// would split the level it lies on: on L_NCCornerTest (its 568,706 cells and its road surfaces, offline, 11-22) cutting at every road cell
+// the cells whose middles lie under a road's surface (CityEditGpu C3: the surfaces the road maps of the networks that write ground for batch
+// buildings hold, ACSRoadNetworkActor::TerraceCutMap, every road as built, by the map's own test; bridges, viaducts and tunnels cut nothing,
+// as the ground takes none of them; CSCityTerraceCut.h) where that surface is TerraceCutRise (half a step) or more above or below the
+// cell's top: where the ground shows a wall. Not every road cell, because the fill paints under the roads too, at their height rounded to a
+// level, so every road would split the level it lies on: on L_NCCornerTest (its 568,706 cells and its road surfaces, offline, 11-22) cutting
+// at every road cell
 // split 16 of its 60 regions and moved 24 pieces, 95,507 cells (23,900 m2), to another level; with the rise, 1 region splits, 2 pieces of 33
 // cells. And not cell by cell but a stretch at a time (T7, 11-22, after the ground's tests failed with the cut on: a road over its own filled
 // ground steps through its levels, each up to a whole step off the road at its ends): the cells of one level under roads, joined side to side,

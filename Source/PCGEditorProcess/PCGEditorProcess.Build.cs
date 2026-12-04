@@ -30,6 +30,8 @@ public class PCGEditorProcess : ModuleRules
 				"Engine",
 				"Foliage",
 				"Landscape",
+				"Json",
+				"NNE",
 				"RenderCore",
 				"ComputeShaderGenerator",
 				"CSRoadNet", 

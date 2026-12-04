@@ -5,6 +5,10 @@
 #include "DetailsCategoryAliasCustomization.h"
 #include "ViewEditCategoryViewportOverlay.h"
 
+#include "CSCityBuildingActor.h"
+#include "CSCityLotEditSetup.h"
+#include "CSCityLotHandleActor.h"
+
 #include "EdGraphSchema_K2.h"                  // PC_Boolean / K2 schema
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -35,6 +39,10 @@
 //   ② `MergedLayout`：真造一个两种写法混用的蓝图，走引擎真的 details 布局（IPropertyRowGenerator，与浮窗的
 //      IDetailsView 同一套 DetailLayoutHelpers 与定制查询），断言属性与按钮都进了同一个 ViewEdit 分类、按钮只拼成一行。
 //   ③ `AliasOnlyActor`：只有别名写法成员的 actor 也要浮出窗来（属性、函数两条路各钉一次）。
+//   ④ `CityLotEditButtons`（2026-11-27，用户：「从面板拖进关卡的建筑，通过一个按钮加入gpu体系。同样在左上角UI中显示按钮」）：手放楼
+//      （C++ 类 ACSCityBuildingActor，不是蓝图）的 JoinGpuTable、BP_CityLotEdit 的 ToggleHandles 与 CollectBuildings 都浮出窗、进 ViewEdit 那一行。
+//   ⑤ `CityLotHandlePanel`（2026-11-30，用户：「能不能将参数绑定到上面」「先暂时做8个最重要的参数」）：楼块抓手 ACSCityLotHandleActor 选中就浮出窗，
+//      ViewEdit 里正好是状态一行加 8 个参数（套件、风格套件、高度、退让、体量形状、叠法、悬挑、转角），别的不进来。
 // 做不到：浮窗 Slate 控件真画出来的样子（要真视口）。那一层靠浮窗的过滤委托调 ① 的规则，编辑器里人工看。
 // -----------------------------------------------------------------------------
 
@@ -276,6 +284,82 @@ bool FViewEditOverlayAliasOnlyActorTest::RunTest(const FString& Parameters)
 
 	ReleaseBlueprint(SpacedVarOnly);
 	ReleaseBlueprint(SpacedFuncOnly);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FViewEditOverlayCityLotEditButtonsTest,
+	"PCGPlugins.PCGEditorProcess.ViewEditOverlay.CityLotEditButtons",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FViewEditOverlayCityLotEditButtonsTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	UPackage* Package = GetTransientPackage();
+	UBlueprint* Blueprint = UCSCityLotEditSetup::BuildLotEditBlueprint(Package, MakeUniqueObjectName(Package, UBlueprint::StaticClass(), TEXT("BP_CityLotEditOverlay")).ToString());
+	if (!TestNotNull(TEXT("BP_CityLotEdit built"), Blueprint)) return false;
+	AActor* Building = World->SpawnActor<ACSCityBuildingActor>();
+	AActor* Tool = World->SpawnActor<AActor>(Blueprint->GeneratedClass);
+	if (!TestNotNull(TEXT("Building placed by hand"), Building) || !TestNotNull(TEXT("BP_CityLotEdit placed"), Tool)) return false;
+
+	struct FCase
+	{
+		AActor* Actor;
+		TArray<const TCHAR*> Buttons;
+	};
+	FViewEditOverlayProbe Overlay;
+	for (const FCase& Case : { FCase{ Building, { TEXT("JoinGpuTable") } }, FCase{ Tool, { TEXT("ToggleHandles"), TEXT("CollectBuildings") } } })
+	{
+		const FString Name = Case.Actor->GetClass()->GetName();
+		TestTrue(FString::Printf(TEXT("%s gets the overlay"), *Name), Overlay.ActorHasRequiredDetailsCategory(Case.Actor));
+		const TSharedRef<IPropertyRowGenerator> Generator = MakeOverlayRowGenerator(Case.Actor);
+		TSharedPtr<IDetailTreeNode> ViewEditNode;
+		for (const TSharedRef<IDetailTreeNode>& Root : Generator->GetRootTreeNodes()) if (Root->GetNodeType() == EDetailNodeType::Category && Root->GetNodeName() == ViewEditCategory) ViewEditNode = Root;
+		if (!TestTrue(FString::Printf(TEXT("%s has a ViewEdit category"), *Name), ViewEditNode.IsValid())) continue;
+		const FString Row = FString::Join(CollectCategoryRows(ViewEditNode.ToSharedRef()).OtherRows, TEXT("\n"));
+		for (const TCHAR* Button : Case.Buttons) TestTrue(FString::Printf(TEXT("%s: its button %s in the ViewEdit row"), *Name, Button), Row.Contains(Button));
+	}
+	ReleaseBlueprint(Blueprint);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FViewEditOverlayCityLotHandlePanelTest,
+	"PCGPlugins.PCGEditorProcess.ViewEditOverlay.CityLotHandlePanel",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FViewEditOverlayCityLotHandlePanelTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	// 与 BP_CityLotEdit 生成抓手时同样的旗标（CSCityLotEditActor.cpp 的 MakeHandle）。
+	FActorSpawnParameters Params;
+	Params.ObjectFlags = RF_Transient;
+	ACSCityLotHandleActor* Handle = World->SpawnActor<ACSCityLotHandleActor>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
+	if (!TestNotNull(TEXT("A plot's handle"), Handle)) return false;
+
+	FViewEditOverlayProbe Overlay;
+	TestTrue(TEXT("A plot's handle gets the overlay"), Overlay.ActorHasRequiredDetailsCategory(Handle));
+	const TSharedRef<IPropertyRowGenerator> Generator = MakeOverlayRowGenerator(Handle);
+	TSharedPtr<IDetailTreeNode> ViewEditNode;
+	for (const TSharedRef<IDetailTreeNode>& Root : Generator->GetRootTreeNodes()) if (Root->GetNodeType() == EDetailNodeType::Category && Root->GetNodeName() == ViewEditCategory) ViewEditNode = Root;
+	if (!TestTrue(TEXT("Its ViewEdit category"), ViewEditNode.IsValid())) return false;
+
+	const TArray<FName> Rows = CollectCategoryRows(ViewEditNode.ToSharedRef()).Properties;
+	const FName Expected[] = {
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, Status),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, Kit),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, StyleKits),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, Height),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, Setback),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, MassShape),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, MassStack),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, MassOverhang),
+		GET_MEMBER_NAME_CHECKED(ACSCityLotHandleActor, CornerStyle) };
+	for (const FName& Name : Expected) TestTrue(FString::Printf(TEXT("%s in the panel"), *Name.ToString()), Rows.Contains(Name));
+	TestEqual(TEXT("The panel holds the status and the 8 values, nothing else"), Rows.Num(), int32(UE_ARRAY_COUNT(Expected)));
+	Handle->Destroy();
 	return true;
 }
 

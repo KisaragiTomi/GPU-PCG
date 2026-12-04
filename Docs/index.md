@@ -23,10 +23,10 @@
 | 分块网格：tile 大小热调、旧 tile 画到新 tile 落地（城市路面与地面在用） | `ComputeShaderGenerator/Public/CSTiledMeshSet.h` |
 | 路网分 tile 局部更新（哪条路归哪个 tile、一次编辑弄脏哪些 tile） | `CSRoadNet/Private/CSRoadTiles.h` |
 | 路图：路网画的路常驻显存（轮廓曲线、路口、网格），任何 pass 查是否是路、离路缘多远、最近路口、拐角两侧的路 | `CSRoadNet/Private/CSRoadMapGpu.h`、`Shaders/Private/CSRoad/CSRoadMap.ush` |
-| 悬空体量：路网的在楼 tile 的 GPU 扫描里排、算进指纹，沿街楼带的单独跑一次 GPU | `CSRoadNet/Private/CSCityAirLotsGpu.h`、`CSCityAirLots.h` |
+| 悬空体量：路网的在楼 dirty tile 的 GPU 扫描里排、算进指纹，沿街楼带的单独跑一次 GPU | `CSRoadNet/Private/CSCityAirLotsGpu.h`、`CSCityAirLots.h` |
 | 城市地面（只读高度图、单层 mesh）、台地（含切掉小于 90° 的尖角） | `CSRoadNet/Private/CSCityGround.h`、`CSCityTerrace.h` |
-| 城市地面附属物（三层画笔层、每个 mesh 一份 profile、GPU 按地面 tile 放置） | `CSRoadNet/Public/CSCityGroundProps.h` |
-| GPU 立面套件；立面写入的流程（楼的盒子怎样变成墙面模块：两张 RDG 图、计数回读、风格 bank）见 [CityBuildings_Facade.svg](../CityBuildings_Facade.svg)（图画的是 11-23 B6、C7 之前的写法：现在一次写入只建一个 job、按页落地，以头文件为准） | `CSRoadNet/Public/CSCityFacadeKit.h`、`CSRoadNet/Private/CSCityFacade.h` |
+| 城市地面附属物（三层画笔层、每个 mesh 一份 profile、GPU 按地面 data 放置） | `CSRoadNet/Public/CSCityGroundProps.h` |
+| GPU 立面套件；立面写入的流程（楼的盒子怎样变成墙面模块：两张 RDG 图、计数回读、风格 bank）见 [CityBuildings_Facade.svg](../CityBuildings_Facade.svg)（图画的是 11-23 B6、C7 之前的写法：现在一次写入只建一个 job、按楼 data 落地，以头文件为准） | `CSRoadNet/Public/CSCityFacadeKit.h`、`CSRoadNet/Private/CSCityFacade.h` |
 | 批量楼的楼块：底稿在 GPU 上排、编辑时只推导附近的楼块；四张楼图（密度、大小、层数、朝向）；编辑器里鼠标附近的楼块外框 | `CSRoadNet/Private/CSCityLotsGpu.h`、`CSCityLotsLayoutGpu.h`、`CSCityFieldBuildingMaps.h`、`CSCityLotHints.h` |
 | 手放楼的判脏（GPU 指纹） | `CSRoadNet/Private/CSCityBuildingPrint.h` |
 | 立面附属件、可放置区域、夜之城附属物简模 | `CSCityAttachmentProfile.h`、`CSCityPlacementProfile.h` |
@@ -39,6 +39,8 @@
 ## 计划与调研（未实现）
 
 - [城市编辑：CPU 部分搬上 GPU 的计划](../CityEditGpu_Plan.md)（插件根；2026-11-18：路网、楼宇、地面每种编辑在 CPU 上做什么及实测耗时，三批迁移项，帧配额、分块烘焙、GPU 网格层收紧这些底座。原「分块脏区」「帧配额调度」「GPU 网格收紧审查」三份没做的部分并在这里；台地图：[现在的问题](../TerraceVectorize_Problems.svg) / [整图版流程](../TerraceVectorize_Flow.svg)；[拖路耗时](../RoadDrag_Timing.svg)；[各阶段耗时：最早实测 → 现在](../CityEdit_StageTiming.svg)；[楼宇各阶段在 CPU 还是 GPU](../CityBuildings_GpuMigration.svg)）
+- [城市各套 tile 整理：剩下没做的](../CityTiles_Plan.md)（插件根；11-30 已实现：所有 tile 从世界原点起、取 32 m × 2^k，路面 tile 和楼 dirty tile 按世界坐标归属，楼 dirty tile 256 m，地面格 32 m，旧花坛推车退役。没做的：自动的楼 data 按米定、楼 dirty tile 和地面 data 并入路面 tile、地面只等碰得到的楼 dirty tile、迁移代码的去留；地面 32 m 的耗时和画面没测）
+- [楼块交互：拖动楼块与手动楼 data](../CityLotEdit_Plan.md)（插件根；11-27 已实现：手动楼块表在 GPU、归属性场 actor，路网 derive 直接读；抓手每帧从 GPU 读，拖动自动楼转成手动，拖走后原处照底稿长回来；手放楼按按钮进表，一个关卡只认第一个 BP_CityLotEdit；车库跟着进表。11-30：选中抓手，左上角浮窗里改 8 个参数（套件、风格套件、高度、退让、体量、转角），自动楼改了就原地变成手动楼。没做的：进表后变回 actor、车库换路网、面板里的车库和宽深轮廓；待确认：出现距离、BP_CityLotEdit 放哪些关卡）
 - [GPU 批量刚体沉降](GpuRigidSettle_Plan.md)（粒子簇形状匹配，布料的姊妹篇）
 - [GPU 肉模拟：开源方案对比与 RDG 肉-肉交互选型](GpuFleshSim_Survey.md)（2026-11-11 调研，11-12 补充）
   - [人体肉的分层：骨、肌肉、脂肪、皮肤](GpuFleshSim_HumanLayers.md)（2026-11-12）

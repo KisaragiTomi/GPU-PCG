@@ -77,14 +77,12 @@ public:
 	const FPlots* Plots(const FString& Name) const { return PlotSettings.Find(Name); }
 	bool HasRoad(const FString& Name) const { return RoadIds.Contains(Name); }
 	int32 RoadId(const FString& Name) const { return RoadIds.FindChecked(Name); }
-	const FString& RoadName(int32 Id) const { return IdNames.FindChecked(Id); }
 
 	// Compose(name, flags, resolveStates) with the (name, flags) cache of RoadAssets.Compose.
 	const FComposition& Compose(const FString& Name, CompositionFlags Flags, bool bResolveStates = true);
 	NetGeometryData Geometry(const FString& Name);
 	NetData Network(const FString& Name);
 	RoadData Road(const FString& Name);
-	PlaceableNetData Placeable(const FString& Name);
 	const TArray<NetGeometryEdgeState>& EdgeStates(int32 Road) const { return EdgeStateData.FindChecked(Road); }
 	const TArray<NetGeometryNodeState>& NodeStates(int32 Road) const { return NodeStateData.FindChecked(Road); }
 
@@ -117,7 +115,6 @@ private:
 	TArray<FString> Names;
 	TMap<FString, FPlots> PlotSettings;
 	TMap<FString, int32> RoadIds;
-	TMap<int32, FString> IdNames;
 	TArray<FString> RequirementNames;
 	TBufferLookup<NetGeometryEdgeState> EdgeStateData;
 	TBufferLookup<NetGeometryNodeState> NodeStateData;

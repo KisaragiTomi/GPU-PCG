@@ -1,4 +1,4 @@
-// UCSGpuInstancedMeshComponent 的 Nanite 路（BaseMesh 开了 Nanite 时自动走）：把本组件的 packed 实例行改写成引擎的 instance scene
+// UCSGpuInstancedMeshComponent 的 Nanite 路（BaseMesh 开了 Nanite 时自动走）：把本组件的 GPU 实例数据改写成引擎的 instance scene
 // data，写进 UCSGpuInstancedNaniteComponent 那个图元在 GPU-Scene 里的实例区间，之后剔除 / LOD /
 // 光栅全归引擎的 Nanite 管线（非 Nanite 资产则是引擎的 ISM 代理）。
 //

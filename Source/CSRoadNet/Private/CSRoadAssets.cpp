@@ -346,7 +346,6 @@ bool FAssets::Load(const TArray<uint8>& PrefabsJson, const TArray<uint8>& RawPre
 		const int32 Id = CSRoadAssets_I(Road, TEXT("path_id"));
 		Names.Add(Name);
 		RoadIds.Add(Name, Id);
-		IdNames.Add(Id, Name);
 		const TSharedPtr<FJsonObject> RawRoad = RoadRaw(Name);
 		auto RawFlags = [](const TSharedPtr<FJsonObject>& State, const TCHAR* Key)
 		{
@@ -685,21 +684,6 @@ RoadData FAssets::Road(const FString& Name)
 	RoadData Data{};
 	Data.m_Flags = F;
 	Data.m_SpeedLimit = CSRoadAssets_F(RawRoad, TEXT("m_SpeedLimit")) / 3.6f;
-	return Data;
-}
-
-PlaceableNetData FAssets::Placeable(const FString& Name)
-{
-	PlaceableNetData Data{};
-	Data.m_SnapDistance = 8.0f;
-	Data.m_MinWaterElevation = 5.0f;
-	Data.m_ElevationRange = Bounds1(-50.0f, 50.0f);
-	Data.m_PlacementFlags = PlacementFlags_OnGround;
-	// NetInitializeSystem: AuxiliaryNets.m_LinkEndOffsets sets LinkAuxOffsets.
-	for (const TSharedPtr<FJsonObject>& C : Components(RoadRaw(Name)))
-	{
-		if (C->GetStringField(TEXT("_type")) == TEXT("AuxiliaryNets") && CSRoadAssets_B(C, TEXT("m_LinkEndOffsets"))) Data.m_PlacementFlags |= PlacementFlags_LinkAuxOffsets;
-	}
 	return Data;
 }
 

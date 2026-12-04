@@ -2,7 +2,7 @@
 // pages of their own, kept on the GPU (CityEditGpu G4, CSCityFieldProps.h). What the boxes and the brush paint there, the CPU's copy of
 // them (it follows by readback), the map of them and their copy for the props' passes. A prop edit tells only the road networks
 // (PropsChanged), which write again only the props of the ground tiles whose cells it changed (ACSRoadNetworkActor::PropsChanged): it
-// changes neither HashBox nor GpuField, and no building or street is told.
+// changes neither the field's pages nor GpuField, and no building or street is told.
 #include "CSCityFieldProps.h"
 
 #include "ComputeShaderGenerateHelper.h"

@@ -42,8 +42,18 @@
 // 每个钉组 6 个 float4：上一帧 3x4 仿射的三行 + 本帧三行（sim 空间 → sim 空间，作用在粒子的 rest 位置上）。
 #define CS_CLOTH_PIN_GROUP_FLOAT4S 6
 
-// 状态 buffer 的 uint 数：[0] = 本帧写回时遇到的非有限粒子数（这些角点不写回，保留上一帧的值），其余保留。
-#define CS_CLOTH_STATUS_UINTS 4
+// 状态 buffer 的 uint 数：[0] = 本帧写回时遇到的非有限粒子数（这些角点不写回，保留上一帧的值）；
+// [1] = 写回时数到的带锚点的渲染顶点数、[2] = 其中离锚点不到 ArrivalDistance 的（到位了）——只在数到位时写（bCountArrival）；
+// [3] = 抽样（每 CS_CLOTH_OFFSET_SAMPLE_STRIDE 个带锚点的渲染顶点一个）的个数，[4..6] = 它们离锚点的偏移 xyz 之和（定点，
+// × CS_CLOTH_OFFSET_SCALE，按 int 补码累加）—— 布离身体的平均偏移（UCSClothSimComponent::GetClothOffsetFromAnchors），同样只在
+// bCountArrival 时写；[7] 保留。
+#define CS_CLOTH_STATUS_UINTS 8
+#define CS_CLOTH_STATUS_ANCHORED 1
+#define CS_CLOTH_STATUS_ARRIVED  2
+#define CS_CLOTH_STATUS_OFFSET_COUNT 3
+#define CS_CLOTH_STATUS_OFFSET_X 4
+#define CS_CLOTH_OFFSET_SAMPLE_STRIDE 16
+#define CS_CLOTH_OFFSET_SCALE 4.0
 
 // 带锚点的布（AnimationFallSplit 的移植，CSClothBandSplit.h）一帧所处的阶段：
 // 放开前粒子硬跟着锚点走；放开那一帧的第一个 substep 给初速度；之后是按曲线变化的软绳 + 场。
@@ -56,6 +66,10 @@
 #define CS_CLOTH_TOW_OUTER          1
 #define CS_CLOTH_TOW_CUT            2
 
-// 每一块收回进度的形状（ECSClothReturnEase 的值）：smoothstep / 1 − (1 − x)³。
+// 每一块收回进度的形状（ECSClothReturnEase 的值）：smoothstep / 1 − (1 − x)³ / 不过形状（就是全局进度 × 快慢倍数）。
 #define CS_CLOTH_EASE_SMOOTHSTEP    0
 #define CS_CLOTH_EASE_OUT           1
+#define CS_CLOTH_EASE_LINEAR        2
+
+// 跑动尾流（UCSClothSimComponent::WakeGain）每帧最多交多少个轨迹采样；每个 2 个 float4。
+#define CS_CLOTH_MAX_WAKE_SAMPLES   32

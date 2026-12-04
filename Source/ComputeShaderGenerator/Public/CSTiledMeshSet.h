@@ -27,10 +27,16 @@
 //    is not done.
 //  - Budgets are the host's: GpuBytes counts every GPU mesh the set holds, old grids' tiles included; a host with
 //    several sets adds them up.
+//  - Counts follow changes, not tiles (CityEditGpu wave 9 F8, 2026-11-26: Palmsland's 5.8k tiles of 32 m had the road network's tick walk
+//    them several times a frame, 1 ms): NumFrozen, GpuBytes and the components that wait to freeze (GetFreezing) are kept as each tile's
+//    component tells (UCSMeshRenderComponent::OnFormChanged), and read without a walk. So a tile's component is the set's to make (Ensure)
+//    and to let go (Remove, Clear, ReleaseCovered); one destroyed under it (its actor torn down) counts no more. CheckCountsForTest weighs
+//    the counts against a walk.
 // ---------------------------------------------------------------------------------------------------------------------
 
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
+#include "UObject/ObjectKey.h"
 #include "CSTiledMeshSet.generated.h"
 
 class AActor;
@@ -95,6 +101,8 @@ struct FCSTiledMeshSetup
 	// Whether the tile of a cell of the grid as it is now is still to be written or removed (the host's backlog):
 	// while it is, the old grids' tiles over it stay. Unset: the host has no backlog.
 	TFunction<bool(const FIntPoint&)> IsPending;
+	// A tile's component began to wait to freeze (CanFreeze): the host's tick is wanted (ACSGpuMeshActor::WakeForFreeze). Unset: none.
+	TFunction<void()> OnFreezing;
 };
 
 /** One tile: the component that draws its mesh, and what goes with it. */
@@ -165,10 +173,16 @@ public:
 	// Tiles of old grids still drawn.
 	int32 NumRetired() const { return Retired.Num(); }
 	// Tiles of the grid as it is now drawn from their bakes.
-	int32 NumFrozen() const;
+	int32 NumFrozen() const { return FrozenCount; }
 	// What every GPU mesh the set holds takes as a budget counts it (UCSMeshRenderComponent::GetGpuBytes), the old grids'
 	// tiles included.
-	int64 GpuBytes() const;
+	int64 GpuBytes() const { return HeldBytes; }
+	// The tiles' components that hold a GPU mesh TickFreeze could freeze (UCSMeshRenderComponent::CanFreeze), the old grids'
+	// included: what the host's freezing ticks (ACSGpuMeshActor::GetFreezing), and how many there are.
+	void GetFreezing(TArray<UCSMeshRenderComponent*>& OutComponents) const;
+	int32 NumFreezing() const { return Freezing.Num(); }
+	// Tests: whether the counts and the components waiting to freeze are what a walk over every tile finds now (else what differs).
+	bool CheckCountsForTest(FString& OutDifference) const;
 
 	// Every tile's component, the old grids' included (the actor freezes those too: frozen, they give back what they hold
 	// of the budget until they go).
@@ -179,6 +193,21 @@ public:
 	int32 ReleaseCovered();
 
 private:
+	// What a tile's component last told of itself (OnFormChanged), and whether its tile is of the grid as it is now.
+	struct FCounted
+	{
+		bool bCurrent = true;
+		bool bFrozen = false;
+		bool bFreezing = false;
+		int64 Bytes = 0;
+	};
+
+	// A tile's component counted from now on (bCurrent: a tile of the grid as it is now), and no longer (before it goes).
+	void Track(UCSMeshRenderComponent* Component, bool bCurrent);
+	void Untrack(UCSMeshRenderComponent* Component);
+	// What it tells of itself now, against what it told last.
+	void Recount(UCSMeshRenderComponent* Component);
+
 	UPROPERTY(Transient)
 	TMap<FIntPoint, FCSMeshTile> Tiles;
 
@@ -187,4 +216,8 @@ private:
 
 	FCSTiledMeshSetup Setup;
 	FCSTileGrid Grid;
+	TMap<TObjectKey<UCSMeshRenderComponent>, FCounted> Counted;
+	TSet<TObjectKey<UCSMeshRenderComponent>> Freezing;
+	int32 FrozenCount = 0;
+	int64 HeldBytes = 0;
 };

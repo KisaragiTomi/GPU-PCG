@@ -143,8 +143,8 @@ bool CSCityTerraceWiringTests_Inside(const TArray<FVector2D>& Points, int32 X, i
 // The terrace outlines worked out a tile at a time (CSCityFieldActor.h): after each write - a box, a stroke, a polygon, a box cleared, Erase Box,
 // an undo and a redo, a fill from the roads' kind, the squaring switched off and on - the tiles the field keeps are, tile for tile, every tile
 // worked out anew from its cells, and TerraceChains is theirs. A write logs only tiles near it (TerraceTilesChangedSince), and the map's lines
-// of a tile it did not reach are the very set they were; the squaring switched, the log cannot say. The tiles are the ground's, 72 cells here (a
-// network's GroundTileSize of 36 m), so that the writes cross many tiles' borders.
+// of a tile it did not reach are the very set they were; the squaring switched, the log cannot say. The tiles are the ground's, 64 cells here (a
+// network's GroundTileSize of 32 m, the least), so that the writes cross many tiles' borders.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceTilesWiredTest, "PCGPlugins.CSRoadNet.City.TerraceTilesWired",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -157,12 +157,12 @@ bool FCSCityTerraceTilesWiredTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("network"), Network)) return false;
 	Network->bBatchBuildings = true;
 	Network->bBuildGround = true;
-	Network->GroundTileSize = 36.0f;
+	Network->GroundTileSize = 32.0f;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
 	Field->BrushChannel = ECSCityFieldChannel::Terrace;
-	TestEqual(TEXT("the tiles' size: the network's ground tiles' (36 m)"), Field->TerraceTileCells(), 72);
+	TestEqual(TEXT("the tiles' size: the network's ground tiles' (32 m)"), Field->TerraceTileCells(), 64);
 
 	// Two places far apart: a terrace about the origin, and one 300 m off whose tiles no write below reaches.
 	Field->SetTerraceInBox(FVector2D(-2000.0, -1500.0), FVector2D(5200.0, 4100.0), 150.0f);
@@ -170,7 +170,7 @@ bool FCSCityTerraceTilesWiredTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("two boxes: every tile as worked out anew"), CSCityTerraceWiringTests_Differ(*this, TEXT("two boxes"), *Field), 0);
 	const FTerraceTileCache* Cache = Field->TerraceTilesForTest();
 	if (!TestNotNull(TEXT("two boxes: the tiles"), Cache)) return false;
-	TestEqual(TEXT("two boxes: tiles of 72 cells"), Cache->GetTileCells(), 72);
+	TestEqual(TEXT("two boxes: tiles of 64 cells"), Cache->GetTileCells(), 64);
 	const int32 Cells = Cache->GetTileCells();
 	const FBox2D FarBox(FVector2D(30000.0, 30000.0), FVector2D(34000.0, 33000.0));
 	const TArray<FIntPoint> FarTiles = CSCityTerraceWiringTests_TilesOf(FarBox.ExpandBy(Cells * TerraceCellCm), Cells);
@@ -245,8 +245,8 @@ bool FCSCityTerraceTilesWiredTest::RunTest(const FString& Parameters)
 		Field->EndPaintStroke();
 	}, FBox2D(FVector2D(-1800.0, 250.0), FVector2D(2800.0, 2050.0)));
 
-	// A triangle whose sharp point squaring cuts off, its point near a corner of four tiles.
-	const TArray<FVector2D> Triangle = { FVector2D(3700.0, 3500.0), FVector2D(7700.0, 2428.0), FVector2D(7700.0, 4572.0) };
+	// A triangle whose sharp point squaring cuts off, its point near a corner of four tiles (32 m, 32 m).
+	const TArray<FVector2D> Triangle = { FVector2D(3300.0, 3100.0), FVector2D(7300.0, 2028.0), FVector2D(7300.0, 4172.0) };
 	Check(TEXT("triangle"), [&]() { Field->SetTerraceInPolygon(Triangle, 375.0f); }, FBox2D(Triangle));
 
 	// Part of it cleared.
@@ -372,7 +372,7 @@ bool FCSCityTerraceStrokeLocalTest::RunTest(const FString& Parameters)
 	};
 	Build();
 	Network->FillGroundHeightMap();
-	// Two terraces by the road, 400 m apart, each across a border of the 72 m tiles.
+	// Two terraces by the road, 400 m apart, each across a border of the 64 m tiles (x = 64 m, x = 448 m).
 	Field->SetTerraceInBox(FVector2D(3000.0, 1500.0), FVector2D(9000.0, 4500.0), 150.0f);
 	Field->SetTerraceInBox(FVector2D(43000.0, 1500.0), FVector2D(46000.0, 4500.0), 225.0f);
 	Build();

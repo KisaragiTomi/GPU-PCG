@@ -166,7 +166,7 @@ COMPUTESHADERGENERATOR_API void BuildPlan(const FCSRoofDesc& Roof, const FTransf
 COMPUTESHADERGENERATOR_API int32 MaxTilesBound(const FCSRoofDesc& Roof, const FParams& Params);
 
 /**
- * 录一趟打包 pass：上传记录 → 一个 dispatch 写满 packed 行 + counter。
+ * 录一趟打包 pass：上传记录 → 一个 dispatch 写满 GPU 实例数据 + counter。
  *
  * **录完直接返回，不阻塞**。前置条件是 `CSShaperSteps::ReserveCapacity` 已经把容量备好 ——
  * 这里只用现有容量，一个字节都不分配。返回是否真的录了 pass。

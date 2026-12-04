@@ -9,12 +9,12 @@
 #include "CSCityGroundKit.h"
 #include "CSCityTerrace.h"
 #include "CSCityTerraceCut.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
-#include "Misc/ScopeExit.h"
 #include "RenderingThread.h"
 #include "Tests/AutomationEditorCommon.h"
 
@@ -23,6 +23,37 @@
 // it started), the cut is then still stale, and the next run takes the roads as they are. A road dragged over a terrace in steps, nothing
 // settled between them, comes out as the CPU's twin has the roads as they are; with CSCity.TerraceRoadCut and CSCity.TerraceRoadSquare both off
 // a road's change does nothing.
+// CityEditGpu C3: the roads that cut are road maps', the network's and after it one of the test's own, whose one road lies flush with the ground
+// along the far road (it cuts nothing). A notice with no map changed starts no run, so each change while a run is on its way moves that road
+// (its mirror caught up: a road's change alone waits for it); the twin reads the maps' mirrors.
+
+namespace
+{
+// The switches Set sets, each put back as it was.
+struct FCSCityTerraceRoadCoalesceTests_Switches
+{
+	TArray<TPair<IConsoleVariable*, int32>> Was;
+
+	// The switch Name set to Value (null, told as an error: no such switch).
+	IConsoleVariable* Set(FAutomationTestBase& Test, const TCHAR* Name, int32 Value)
+	{
+		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+		if (Test.TestNotNull(Name, Variable)) Keep(Variable, Value);
+		return Variable;
+	}
+
+	void Keep(IConsoleVariable* Variable, int32 Value)
+	{
+		Was.Emplace(Variable, Variable->GetInt());
+		Variable->Set(Value, ECVF_SetByCode);
+	}
+
+	~FCSCityTerraceRoadCoalesceTests_Switches()
+	{
+		for (int32 I = Was.Num() - 1; I >= 0; I--) Was[I].Key->Set(Was[I].Value, ECVF_SetByCode);
+	}
+};
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceRoadCoalesceTest, "PCGPlugins.CSRoadNet.City.TerraceRoadCoalesce",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
@@ -41,22 +72,11 @@ bool FCSCityTerraceRoadCoalesceTest::RunTest(const FString& Parameters)
 		AddWarning(TEXT("no ground kit: run Scripts/NightCity/MakeNCSimpleModules.py (skipped)"));
 		return true;
 	}
-	IConsoleVariable* TilesGpu = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceTilesGpu"));
-	IConsoleVariable* RoadCut = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceRoadCut"));
-	IConsoleVariable* RoadSquare = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceRoadSquare"));
-	if (!TestNotNull(TEXT("CSCity.TerraceTilesGpu"), TilesGpu) || !TestNotNull(TEXT("CSCity.TerraceRoadCut"), RoadCut) || !TestNotNull(TEXT("CSCity.TerraceRoadSquare"), RoadSquare)) return false;
-	const int32 WasGpu = TilesGpu->GetInt();
-	const int32 WasCut = RoadCut->GetInt();
-	const int32 WasSquare = RoadSquare->GetInt();
-	TilesGpu->Set(1, ECVF_SetByCode);
-	RoadCut->Set(1, ECVF_SetByCode);
-	RoadSquare->Set(1, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		TilesGpu->Set(WasGpu, ECVF_SetByCode);
-		RoadCut->Set(WasCut, ECVF_SetByCode);
-		RoadSquare->Set(WasSquare, ECVF_SetByCode);
-	};
+	FCSCityTerraceRoadCoalesceTests_Switches Switches;
+	IConsoleVariable* TilesGpu = Switches.Set(*this, TEXT("CSCity.TerraceTilesGpu"), 1);
+	IConsoleVariable* RoadCut = Switches.Set(*this, TEXT("CSCity.TerraceRoadCut"), 1);
+	IConsoleVariable* RoadSquare = Switches.Set(*this, TEXT("CSCity.TerraceRoadSquare"), 1);
+	if (!TilesGpu || !RoadCut || !RoadSquare) return false;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
@@ -92,6 +112,31 @@ bool FCSCityTerraceRoadCoalesceTest::RunTest(const FString& Parameters)
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
+	// CityEditGpu C3: the roads that cut, the network's road map's and after them those of a map of the test's own (both held by the hook: the
+	// field's ticker may ask after the test), whose one road lies flush with the ground along the far road, under it (the far road decides where
+	// both have one): moving it is a road's change alone with no build, and cuts nothing.
+	const TSharedRef<CSRoad::FRoadMapGpu> Extra = MakeShared<CSRoad::FRoadMapGpu>(FVector2D::ZeroVector);
+	const TWeakObjectPtr<ACSRoadNetworkActor> Held = Network;
+	Field->CutMapsForTest = [Held, Extra](TArray<FTerraceCutNetIn>& Out)
+	{
+		if (const ACSRoadNetworkActor* Owner = Held.Get()) Out.Add({ Owner->GetPathName(), Owner->TerraceCutMap() });
+		Out.Add({ TEXT("Extra"), &Extra.Get() });
+	};
+	// The extra road at step Step: along y 16000 from x 4000 + 100 Step to 8000 + 100 Step cm, 2 m wide, at the ground's level (its key and
+	// nodes the same each time, so its slot too); written, and whether its mirror caught up.
+	auto PutFlat = [&](int32 Step)
+	{
+		CSRoad::FRoadMapSyntheticRoad Flat;
+		Flat.Key = 1;
+		Flat.StartNode = 1000002;
+		Flat.EndNode = 1000003;
+		Flat.Start = FVector(4000.0 + 100.0 * Step, 16000.0, 0.0);
+		Flat.End = FVector(8000.0 + 100.0 * Step, 16000.0, 0.0);
+		Flat.HalfWidth = 100.0;
+		Extra->WriteSyntheticForTest({ Flat });
+		return Extra->CatchUpMirror();
+	};
+	if (!TestTrue(TEXT("the extra road: its mirror caught up"), PutFlat(0))) return false;
 	auto Build = [&]()
 	{
 		Network->Rebuild();
@@ -115,17 +160,21 @@ bool FCSCityTerraceRoadCoalesceTest::RunTest(const FString& Parameters)
 	Settle();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	if (!TestTrue(TEXT("built: ground tiles"), Network->NumGroundTiles > 1)) return false;
-	// The field's cut against the CPU's twin of the roads as they are, from the cells as painted.
+	// The field's cut against the CPU's twin of the roads as they are, from the cells as painted. CityEditGpu C3: the roads as built, from the
+	// road maps the field cuts with (the network's, then the extra one; their mirrors caught up).
 	auto Same = [&](const TCHAR* What)
 	{
-		TArray<FGroundSurface> Quads;
-		Network->GroundCutQuads(Quads);
+		TArray<FTerraceCutNetIn> Nets;
+		if (const CSRoad::FRoadMapGpu* Map = Network->TerraceCutMap()) Nets.Add({ Network->GetPathName(), Map });
+		TestEqual(FString::Printf(TEXT("%s: the network's road map cuts"), What), Nets.Num(), 1);
+		Nets.Add({ TEXT("Extra"), &Extra.Get() });
+		for (const FTerraceCutNetIn& Net : Nets) Net.Map->CatchUpMirror();
 		const TFunction<int16(int32, int32)> Painted = Field->TerraceCellReader();
 		TArray<FBox2D> Boxes;
 		Field->TerracePageBoxes(Boxes);
 		TArray<FIntPoint> Pages;
 		for (const FBox2D& Box : Boxes) Pages.Add(FIntPoint(FMath::FloorToInt32(Box.Min.X / (TerracePageCells * TerraceCellCm) + 0.5), FMath::FloorToInt32(Box.Min.Y / (TerracePageCells * TerraceCellCm) + 0.5)));
-		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, Quads, double(Field->TerraceStep), ACSCityFieldActor::TerraceRoadWork());
+		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, *MakeTerraceCutRoads(Nets, nullptr), double(Field->TerraceStep), ACSCityFieldActor::TerraceRoadWork());
 		const TMap<FIntPoint, int16> Got = Field->TerraceCutCellsForTest();
 		int32 Differ = Cpu.Num() == Got.Num() ? 0 : 1;
 		for (const TPair<FIntPoint, int16>& Pair : Cpu)
@@ -141,18 +190,20 @@ bool FCSCityTerraceRoadCoalesceTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("settled: the cut is not stale"), Field->CutStaleForTest());
 
 	// One run at a time: a road's change starts a run of its own; six more while it is on its way, or back and not taken, start none.
+	// CityEditGpu C3: each a move of the extra road (a notice with no map changed starts no run), the field told the box it moves in.
 	const FBox2D Box(FVector2D(7000.0, -5000.0), FVector2D(15000.0, 3000.0));
-	const int32 Before = int32(Field->OutlineRunsForTest());
-	Field->RoadsChanged(Box);
-	ACSCityFieldActor::IsReadbackPending(World);
-	FlushRenderingCommands();
-	TestEqual(TEXT("a road's change: a run started"), int32(Field->OutlineRunsForTest()), Before + 1);
-	for (int32 Step = 0; Step < 6; Step++)
+	const FBox2D Along(FVector2D(3000.0, 15000.0), FVector2D(10000.0, 17000.0));
+	auto Nudge = [&](int32 Step)
 	{
-		Field->RoadsChanged(Box);
+		TestTrue(FString::Printf(TEXT("the extra road moved (%d): its mirror caught up"), Step), PutFlat(Step));
+		Field->RoadsChanged(Along);
 		ACSCityFieldActor::IsReadbackPending(World);
 		FlushRenderingCommands();
-	}
+	};
+	const int32 Before = int32(Field->OutlineRunsForTest());
+	Nudge(1);
+	TestEqual(TEXT("a road's change: a run started"), int32(Field->OutlineRunsForTest()), Before + 1);
+	for (int32 Step = 0; Step < 6; Step++) Nudge(Step + 2);
 	TestEqual(TEXT("six changes while it is on its way: no run started"), int32(Field->OutlineRunsForTest()), Before + 1);
 	TestTrue(TEXT("six changes while it is on its way: the cut stale"), Field->CutStaleForTest());
 	// Taken, then one run more with the roads as they are, and the cut no longer stale.

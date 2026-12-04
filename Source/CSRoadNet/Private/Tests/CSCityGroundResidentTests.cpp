@@ -14,6 +14,8 @@
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // CityEditGpu G2 (CSCityGroundResident.h): the ground's inputs kept on the GPU, a set of each kind for the world and an index of it by ground
@@ -108,6 +110,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundResidentTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -183,7 +193,6 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 	// Every tile, its inputs both ways; every Every'th tile's ground both ways. How many of each kind all the tiles read.
 	auto Compare = [&](const FString& What, int32 Every)
 	{
-		const TSharedPtr<FFacadeFieldGpu> FieldGpu = Field->GpuField();
 		TArray<FIntPoint> Keys;
 		Network->GroundHashesForTest().GetKeys(Keys);
 		Keys.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
@@ -226,13 +235,13 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 			if (Index % Every != 0) continue;
 			// The ground from either.
 			Meshes++;
-			const FGroundLayout LayoutA = LayoutGround(Shape, Cpu, FieldGpu);
-			const FGroundLayout LayoutB = LayoutGround(Shape, Gpu, FieldGpu);
+			const FGroundLayout LayoutA = LayoutGround(Shape, Cpu);
+			const FGroundLayout LayoutB = LayoutGround(Shape, Gpu);
 			bool bSame = LayoutA.EdgeWalls.Num() == LayoutB.EdgeWalls.Num() && LayoutA.Tops() == LayoutB.Tops();
 			for (int32 Slot = 0; Slot < GroundSlots; Slot++) bSame &= LayoutA.Counts[Slot] == LayoutB.Counts[Slot];
 			if (!bSame && Wrong++ < 6) AddError(FString::Printf(TEXT("%s: the ground's instances or pieces differ (%d faces, %u tops; %d faces, %u tops)"), *Tile, LayoutA.EdgeWalls.Num(), LayoutA.Tops(), LayoutB.EdgeWalls.Num(), LayoutB.Tops()));
-			const FGroundMeshData MeshA = MeshGround(Shape, Cpu, FieldGpu);
-			const FGroundMeshData MeshB = MeshGround(Shape, Gpu, FieldGpu);
+			const FGroundMeshData MeshA = MeshGround(Shape, Cpu);
+			const FGroundMeshData MeshB = MeshGround(Shape, Gpu);
 			const int32 Unmatched = MeshA.Indices.Num() == MeshB.Indices.Num() ? CSCityGroundResidentTests_Unmatched(MeshA, MeshB, 0.1) : -1;
 			if (Unmatched != 0 && Wrong++ < 6)
 			{
@@ -240,7 +249,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 					MeshA.Positions.Num(), MeshB.Positions.Num(), Unmatched));
 			}
 			// CityEditGpu G3: the same inputs again, the very same mesh (the same vertices and triangles, in whatever order).
-			const FGroundMeshData MeshAgain = MeshGround(Shape, Gpu, FieldGpu);
+			const FGroundMeshData MeshAgain = MeshGround(Shape, Gpu);
 			const int32 Again = MeshAgain.Indices.Num() == MeshB.Indices.Num() && MeshAgain.Positions.Num() == MeshB.Positions.Num() ? CSCityGroundResidentTests_Unmatched(MeshAgain, MeshB, 0.0) : -1;
 			if (Again != 0 && Wrong++ < 6)
 			{
@@ -322,7 +331,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 
 	// Ground tiles of another size: every kind made again for them.
 	const TArray<int32> BeforeSize = Uploads();
-	Network->GroundTileSize = 36.0f;
+	Network->GroundTileSize = 32.0f;
 	Build();
 	{
 		const TArray<int32> Now = Uploads();
@@ -342,6 +351,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadSetsTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityGroundRoadSetsTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -306,8 +306,8 @@ float4 AirSizes2;                              // Embed, JunctionMargin, Bay, St
 int4 AirCounts;                                // least and most bays along, least and most bays deep
 int4 AirCounts2;                               // least and most storeys, least and most first storey
 uint AirSeed;
-float4 AirTileFrame;                           // as LotsTileFrame: the tile frame at the origin, and along x
-float4 AirTileFrame2;                          // along y, 1 / the tile's side
+float4 AirTileFrame;                           // the building tiles, as CSCityLots.usf's LotsTileFrame
+int4 AirTileOrigin;                            // the tile the origin is in, as CSCityLots.usf's LotsTileOrigin
 RWStructuredBuffer<uint4> AirBlocksRW;
 RWStructuredBuffer<uint> AirCounters;
 uint AirCapacity;
@@ -529,10 +529,10 @@ void AirRect(float2 Middle, float2 Along, float2 Outward, float Half, float Near
 	for (uint I = 4u; I < AIR_MAX_VERTS; I++) Q[I] = C0;
 }
 
+// The building tile a point (relative to the origin) is in, as CSCityLots.usf's LotsTileOf has it.
 int2 AirTileOf(float2 P)
 {
-	const float2 Local = AirTileFrame.xy + AirTileFrame.zw * P.x + AirTileFrame2.xy * P.y;
-	return int2(floor(Local.x * AirTileFrame2.z), floor(-Local.y * AirTileFrame2.z));
+	return AirTileOrigin.xy + int2(clamp(floor((P + AirTileFrame.xy) * AirTileFrame.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
 }
 
 [numthreads(64, 1, 1)]

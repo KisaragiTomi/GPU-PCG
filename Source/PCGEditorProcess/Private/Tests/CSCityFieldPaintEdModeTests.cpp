@@ -52,10 +52,11 @@ bool FCSCityFieldPaintModeTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("a ray that never crosses it misses"), Mode->TraceCandidatePoint(FVector(0.0, 0.0, 9000.0), FVector(0.0, 0.0, 500.0), Hit));
 
 	// A stroke's end with nothing painted is nothing; with a dab, the field stays as painted.
-	Field->BrushGap = ECSCityGapStyle::NightMarket;
+	Field->BrushChannel = ECSCityFieldChannel::Overhang;
+	Field->BrushOverhang = ECSCityOverhangField::Always;
 	Field->PaintDab(FVector2D(1000.0, 2000.0));
 	Mode->CommitSamples({});
-	TestEqual(TEXT("a stroke's end keeps what it painted"), Field->GapStyleAt(FVector2D(1000.0, 2000.0)), ECSCityGapStyle::NightMarket);
+	TestEqual(TEXT("a stroke's end keeps what it painted"), Field->OverhangAt(FVector2D(1000.0, 2000.0)), ECSCityOverhangField::Always);
 	TestTrue(TEXT("still up after a stroke"), ModeTools.IsModeActive(ModeID));
 
 	TestTrue(TEXT("with a target, Esc is taken"), Mode->InputKey(nullptr, nullptr, EKeys::Escape, IE_Pressed));

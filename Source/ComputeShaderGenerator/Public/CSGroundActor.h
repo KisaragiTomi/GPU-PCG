@@ -833,7 +833,7 @@ public:
 	// **随机源是格身份（格坐标 + 层号 + 段号 + 种子），不是 InterlockedAdd 拿到的槽位。**
 	// 槽位由线程组完成顺序决定，同一份世界状态两次 dispatch 可以给同一块石阶不同的槽；
 	// 而这条路上重扫是**每一 dab 一次**的，用槽位当种子的症状就是"画一笔路，整片石阶乱跳"。
-	// （S1 写 packed 行 .w 的 PerInstanceRandom 用的正是槽位，本轮一并订正。）
+	// （S1 写 GPU 实例数据 .w 的 PerInstanceRandom 用的正是槽位，本轮一并订正。）
 	//
 	// TG 的对位物：`_rocky_terrain_stairs_stairs.cs:504` 的种子是 `uint((Tx+Ty+Tz)*100)`
 	// —— 实例平移量之和量化到 cm，同样是位置派生、与槽位无关。改用格身份是因为拖塑形物时
@@ -1500,7 +1500,7 @@ public:
 	int32 DebugReadStairsSync(TArray<FVector>& OutWorldOrigins);
 
 	/**
-	 * **自动化测试专用**：连 packed 行一起回读（5 行 / 实例，**组件空间**）。
+	 * **自动化测试专用**：连 GPU 实例数据一起回读（5 行 / 实例，**组件空间**）。
 	 * S2 的抖动只体现在被缩放过的基上，不看基就断言不了"同一格同一层恒等"。
 	 * 不是 UFUNCTION —— 回读是阻塞的，不该出现在任何脚本/蓝图路径上。
 	 */
@@ -1516,7 +1516,7 @@ public:
 	int32 DebugReadStairPebblesSync(TArray<FVector>& OutWorldOrigins);
 
 	/**
-	 * **自动化测试专用**：石子的 packed 行（5 行 / 实例，**组件空间**）。
+	 * **自动化测试专用**：石子的 GPU 实例数据（5 行 / 实例，**组件空间**）。
 	 * "石子的随机源是格身份不是槽位"这条纪律只能靠**复算哈希**来证明，而哈希落在被缩放过的基
 	 * 与第 4 行的 `.w` 上 —— 只看数量/位置的断言在槽位恰好稳定时会静默通过。
 	 */
@@ -1870,7 +1870,7 @@ public:
 	/**
 	 * **诊断 / 验收专用，阻塞**：实例的世界原点 + **水平朝向**（单位向量）。
 	 *
-	 * 朝向从 packed 行的第 2 行（`LocalY`，= 株的朝向轴 = 基础网格的弯曲方向）取，去掉缩放
+	 * 朝向从 GPU 实例数据的第 2 行（`LocalY`，= 株的朝向轴 = 基础网格的弯曲方向）取，去掉缩放
 	 * 与 Z 分量再单位化。存在的理由是"朝向成簇"这条**只能量、不能看**：肉眼分不清
 	 * "逐叶随机"和"簇权重 0.15"，而两者的画面差别恰恰是这一轮要复刻的东西。
 	 * 判据配方见 `Scripts/TinyGladeVerifyCoverOrientation.py`。
@@ -1883,9 +1883,9 @@ public:
 	 * **诊断 / 验收专用，阻塞**：逐实例 custom data 的两个通道 + 该实例的世界原点。
 	 *
 	 * `OutBendAmp` = custom data[0]（弯曲幅度）、`OutReserved` = custom data[1]（保留，应恒 0）、
-	 * `OutWorldOrigins` = packed 行第 4 行的原点。
+	 * `OutWorldOrigins` = GPU 实例数据第 4 行的原点。
 	 *
-	 * 带出原点是为了让"custom data 与 packed 行**逐实例配对**"这条**可断言**：弯曲幅度的公式
+	 * 带出原点是为了让"custom data 与 GPU 实例数据**逐实例配对**"这条**可断言**：弯曲幅度的公式
 	 * 末尾有 `× (1 − 遮罩)`，所以每一株都必须满足
 	 * `BendAmp ≤ BendRange.Max × (1 − 遮罩(该株原点))`。下标错位的症状是数值张冠李戴、
 	 * 剔除一变就换一批 —— 光看数值范围是绝对看不出来的，必须有一条把两块缓冲绑在一起的判据。
@@ -2197,7 +2197,7 @@ private:
 	 */
 	uint32 PaintRevision = 0;
 
-	/** 固定容量的实例行与计数（渲染线程分配、渲染线程释放）。 */
+	/** 固定容量的 GPU 实例数据与计数（渲染线程分配、渲染线程释放）。 */
 	CSGroundStairs::FStairBuffers StairBuffers;
 
 	/**

@@ -79,20 +79,12 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityGroundCommon, Common)
-		SHADER_PARAMETER(FUintVector4, GroundCapacityA)
-		SHADER_PARAMETER(FUintVector4, GroundCapacityB)
+		// The slots' room: the stairs' (.x), the paving's (.y).
+		SHADER_PARAMETER(FUintVector4, GroundCapacity)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows0)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows1)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows2)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows3)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows4)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, GroundRows5)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter0)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter1)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter2)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter3)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter4)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, GroundCounter5)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, GroundEdges)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, GroundEdgeCounter)
 		SHADER_PARAMETER(uint32, GroundEdgeWallCap)
@@ -240,15 +232,7 @@ namespace
 {
 const FCSCityFacadeModule& CSCityGround_Module(const UCSCityGroundKit& Kit, int32 Slot)
 {
-	switch (EGroundSlot(Slot))
-	{
-	case EGroundSlot::Planter2: return Kit.Planter2;
-	case EGroundSlot::CartShop: return Kit.CartShop;
-	case EGroundSlot::CartShop2: return Kit.CartShop2;
-	case EGroundSlot::Stair: return Kit.Stair;
-	case EGroundSlot::Path: return Kit.Path;
-	default: return Kit.Planter;
-	}
+	return EGroundSlot(Slot) == EGroundSlot::Path ? Kit.Path : Kit.Stair;
 }
 
 FBox CSCityGround_Turned(const FBox& Box, int32 Turns)
@@ -415,6 +399,10 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 	TWeakObjectPtr<USceneComponent> Parent;
 	FString Name;
 	FBox Bounds = FBox(ForceInit);
+	// The heights the bounds take (cm; Low > High: none): the map's levels round it and, without the road map, its roads' outer edges; with it,
+	// those come back with the counts (CityEditGpu C3, P2), and the bounds are made once they have (FinishBounds).
+	double BoundsLow = TNumericLimits<double>::Max();
+	double BoundsHigh = TNumericLimits<double>::Lowest();
 	TWeakObjectPtr<UStaticMesh> Meshes[GroundSlots];
 	FFacadeComponents Components;
 	FGroundMeshSink MeshSink;
@@ -433,6 +421,15 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 	uint32 Walls() const { return Counts[GroundSlots]; }
 	uint32 Surfaces() const { return Counts[GroundSlots + 1]; }
 	uint32 NumEdgePieces() const { return Walls() + Surfaces(); }
+
+	// The bounds from the heights (what stands on the ground and the walls' feet are within 6 m of them; none: 0).
+	void FinishBounds()
+	{
+		const double Low = BoundsLow <= BoundsHigh ? BoundsLow : 0.0;
+		const double High = BoundsLow <= BoundsHigh ? BoundsHigh : 0.0;
+		const double Half = double(TileSize) * 0.5 + 200.0;
+		Bounds = FBox(FVector(-Half, -Half, Low - 600.0), FVector(Half, Half, High + 600.0));
+	}
 
 	// Lists the stairs along the paths, and has Common read the list: before its passes, each time, so that both runs see the same. CityEditGpu
 	// G3: then put in order (GroundStairSortCS), the order the cells' cuts take them in.
@@ -469,13 +466,17 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_GroundRunCount);
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityGround.Count"));
-		FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), GroundCounts);
+		// The counts, then the road rows' info (CityEditGpu C3, P2: how many there are, their heights; zero without the road map).
+		const uint32 Words = GroundCounts + GroundRoadInfoWords;
+		FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Words);
 		Desc.Usage |= EBufferUsageFlags::SourceCopy;
 		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(Desc, TEXT("CSCityGround.Counts"));
 		FRDGBufferUAVRef UAV = GraphBuilder.CreateUAV(Buffer);
 		AddClearUAVPass(GraphBuilder, UAV, 0u);
+		// The roads' rows from the map, made once here and kept for the write (the map may change before it).
+		const FGroundRoadRowsRdg MapRows = MakeRoadRows(GraphBuilder);
 		FCSCityGroundCountCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundCountCS::FParameters>();
-		FillCommon(GraphBuilder, Params->Common);
+		FillCommon(GraphBuilder, MapRows, Params->Common);
 		ListStairs(GraphBuilder, Params->Common);
 		Params->GroundCounts = UAV;
 		// AddPass clears what its shader does not read, so each pass gets its own copy.
@@ -488,8 +489,9 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 			TShaderMapRef<FCSCityGroundEdgeCountCS> EdgeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityGround.CountEdges"), EdgeShader, EdgeParams, FComputeShaderUtils::GetGroupCount(int32(EdgeThreads()), 64));
 		}
+		if (MapRows.Info) AddCopyBufferPass(GraphBuilder, Buffer, uint64(GroundCounts) * sizeof(uint32), MapRows.Info, 0, uint64(GroundRoadInfoWords) * sizeof(uint32));
 		CountsReadback = new FRHIGPUBufferReadback(TEXT("CSCityGround.CountsReadback"));
-		AddEnqueueCopyPass(GraphBuilder, CountsReadback, Buffer, sizeof(uint32) * GroundCounts);
+		AddEnqueueCopyPass(GraphBuilder, CountsReadback, Buffer, sizeof(uint32) * Words);
 		GraphBuilder.Execute();
 	}
 
@@ -531,11 +533,11 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 		if (bAny)
 		{
 			FCSCityGroundWriteCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundWriteCS::FParameters>();
-			FillCommon(GraphBuilder, Params->Common);
+			// The road rows the count was made from (CityEditGpu C3, P2).
+			FillCommon(GraphBuilder, KeptRoadRows(GraphBuilder), Params->Common);
 			ListStairs(GraphBuilder, Params->Common);
 			const FFacadeGpu::FSlot* S = Gpu->Slots;
-			Params->GroundCapacityA = FUintVector4(S[0].Capacity, S[1].Capacity, S[2].Capacity, S[3].Capacity);
-			Params->GroundCapacityB = FUintVector4(S[4].Capacity, S[5].Capacity, 0u, 0u);
+			Params->GroundCapacity = FUintVector4(S[int32(EGroundSlot::Stair)].Capacity, S[int32(EGroundSlot::Path)].Capacity, 0u, 0u);
 			// The edges' pieces: walls from the start, cells' tops after them.
 			FRDGBufferDesc EdgeDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), FMath::Max(NumEdges, 1u) * CSCityGround_EdgeFloat4s);
 			FRDGBufferDesc EdgeCounterDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 2);
@@ -552,8 +554,8 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 			Params->GroundEdgeCounter = EdgeCounterUAV;
 			Params->GroundEdgeWallCap = Walls();
 			Params->GroundEdgeSurfaceCap = Surfaces();
-			FRDGBufferUAVRef* RowUAVs[GroundSlots] = { &Params->GroundRows0, &Params->GroundRows1, &Params->GroundRows2, &Params->GroundRows3, &Params->GroundRows4, &Params->GroundRows5 };
-			FRDGBufferUAVRef* CounterUAVs[GroundSlots] = { &Params->GroundCounter0, &Params->GroundCounter1, &Params->GroundCounter2, &Params->GroundCounter3, &Params->GroundCounter4, &Params->GroundCounter5 };
+			FRDGBufferUAVRef* RowUAVs[GroundSlots] = { &Params->GroundRows0, &Params->GroundRows1 };
+			FRDGBufferUAVRef* CounterUAVs[GroundSlots] = { &Params->GroundCounter0, &Params->GroundCounter1 };
 			for (int32 Slot = 0; Slot < GroundSlots; Slot++)
 			{
 				*RowUAVs[Slot] = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(RowBuffers[Slot], PF_A32B32G32R32F));
@@ -594,25 +596,46 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 		}
 		GraphBuilder.Execute();
 		for (int32 Slot = 0; Slot < GroundSlots; Slot++) Landed[Slot] = Gpu->Slots[Slot];
+		// Written: the road rows are not needed any more.
+		RoadRows = FGroundRoadRows();
 	}
 
 	virtual void Look(FRHICommandListImmediate& RHICmdList) override
 	{
 		if (State.load(std::memory_order_relaxed) != 0 || !CountsReadback || !CountsReadback->IsReady()) return;
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_GroundLook);
-		const void* Data = CountsReadback->Lock(sizeof(uint32) * GroundCounts);
+		const uint32 Words = GroundCounts + GroundRoadInfoWords;
+		const uint32* Data = static_cast<const uint32*>(CountsReadback->Lock(sizeof(uint32) * Words));
 		if (!Data)
 		{
 			State.store(2, std::memory_order_release);
 			return;
 		}
 		FMemory::Memcpy(Counts, Data, sizeof(uint32) * GroundCounts);
+		FMemory::Memcpy(RoadInfo, Data + GroundCounts, sizeof(uint32) * GroundRoadInfoWords);
 		CountsReadback->Unlock();
 		if (Serial != Gpu->Latest.load(std::memory_order_acquire))
 		{
 			State.store(2, std::memory_order_release);
 			return;
 		}
+		// CityEditGpu C3 (P2): the road rows had too little room: counted again with what they need, here on the render thread.
+		if (RoadRowsAgain())
+		{
+			delete CountsReadback;
+			CountsReadback = nullptr;
+			RunCount(RHICmdList);
+			return;
+		}
+		// The bounds take the roads' outer edges' heights, back with the counts.
+		double Low = 0.0;
+		double High = 0.0;
+		if (RoadRowsZ(Low, High))
+		{
+			BoundsLow = FMath::Min(BoundsLow, Low);
+			BoundsHigh = FMath::Max(BoundsHigh, High);
+		}
+		if (RoadMap) FinishBounds();
 		RunWrite(RHICmdList);
 		State.store(1, std::memory_order_release);
 	}
@@ -621,6 +644,9 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_GroundLand);
 		if (Serial != Gpu->Latest.load(std::memory_order_acquire)) return;
+		const uint32 Past = RoadInfo[6] & (GroundRoadFlag::RoadsPast | GroundRoadFlag::QuadsPast | GroundRoadFlag::BordersPast | GroundRoadFlag::CellsPast);
+		if (RoadMap && Past != 0u) UE_LOG(LogCSRoadNet, Warning, TEXT("%s: the ground's roads were cut short (%u roads, %u of %u quads, %u of %u pieces of edge; flags %u): a smaller GroundTileSize keeps them whole"),
+			*Name, RoadInfo[7], RoadInfo[0], RoadInfo[2], RoadInfo[1], RoadInfo[3], RoadInfo[6]);
 		AActor* Target = Owner.Get();
 		TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>* Held = Components ? Components() : nullptr;
 		if (!IsValid(Target) || !Held) return;
@@ -685,12 +711,6 @@ FGroundKitShape GroundKitShape(const UCSCityGroundKit& Kit)
 		Shape.Bounds[Slot] = CSCityGround_Turned(Box, Shape.Turns[Slot]);
 	}
 	Shape.Reach = FMath::Max(double(Kit.Reach), 0.0) * 100.0;
-	Shape.BuildingClearance = FMath::Max(double(Kit.BuildingClearance), 0.0) * 100.0;
-	Shape.RoadClearance = FMath::Max(double(Kit.RoadClearance), 0.0) * 100.0;
-	Shape.MaxPropSlope = FMath::Clamp(double(Kit.MaxPropSlope), 0.0, 1.0);
-	Shape.AutoPlanterChance = FMath::Clamp(double(Kit.AutoPlanterChance), 0.0, 1.0);
-	Shape.PlanterChance = FMath::Clamp(double(Kit.PlanterChance), 0.0, 1.0);
-	Shape.CartChance = FMath::Clamp(double(Kit.CartChance), 0.0, 1.0);
 	Shape.StairRise = FMath::Max(double(Kit.StairRise), 1.0);
 	Shape.LevelStep = FMath::Max(double(Kit.LevelStep), 10.0);
 	Shape.StepSlope = FMath::Clamp(double(Kit.StepSlope), 0.0, 1.0);
@@ -710,8 +730,8 @@ uint64 GroundKitHash(const UCSCityGroundKit& Kit)
 		// Not the FBox whole: what pads it is anything.
 		if (Shape.bHas[Slot]) for (const FVector& Corner : { Shape.Bounds[Slot].Min, Shape.Bounds[Slot].Max }) Hash.Update(&Corner, sizeof(Corner));
 	}
-	// LevelStep, StepSlope and LevelSpacing only bear on the height map's fill, not on the ground drawn from the map.
-	for (const double Value : { Shape.Reach, Shape.BuildingClearance, Shape.RoadClearance, Shape.MaxPropSlope, Shape.AutoPlanterChance, Shape.PlanterChance, Shape.CartChance, Shape.StairRise }) Hash.Update(&Value, sizeof(Value));
+	// Reach, LevelStep, StepSlope and LevelSpacing only bear on the height map's fill, not on the ground drawn from the map.
+	Hash.Update(&Shape.StairRise, sizeof(Shape.StairRise));
 	// The mesh's materials: a tile takes them when it is written.
 	for (const UMaterialInterface* Material : { Kit.FaceMaterial.Get(), Kit.TopMaterial.Get() }) Hash.Update(&Material, sizeof(Material));
 	return Hash.Finalize().Hash;
@@ -969,10 +989,10 @@ FLotObstacles GroundLotObstacles(const UWorld* World)
 {
 	FLotObstacles Out;
 	if (!World) return Out;
-	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(World); Field && Field->HasTerraces()) Out.Field = Field;
 	for (const ACSCityPathActor* Path : TActorRange<ACSCityPathActor>(const_cast<UWorld*>(World)))
 	{
-		if (!IsValid(Path)) continue;
+		// One being taken away tells what was about it as it goes (ACSCityPathActor::Destroyed): it is gone already.
+		if (!IsValid(Path) || Path->IsActorBeingDestroyed()) continue;
 		for (const TPair<FVector2D, FVector2D>& Piece : Path->Pieces())
 		{
 			FGroundPath& One = Out.Paths.AddDefaulted_GetRef();
@@ -984,88 +1004,6 @@ FLotObstacles GroundLotObstacles(const UWorld* World)
 	return Out;
 }
 
-namespace
-{
-// How near two segments come (0 where they cross).
-double CSCityGround_SegmentGap(const FVector2D& A, const FVector2D& B, const FVector2D& C, const FVector2D& D)
-{
-	auto Side = [](const FVector2D& P, const FVector2D& Q, const FVector2D& R) { return FVector2D::CrossProduct(Q - P, R - P); };
-	const double S1 = Side(A, B, C);
-	const double S2 = Side(A, B, D);
-	const double S3 = Side(C, D, A);
-	const double S4 = Side(C, D, B);
-	if (((S1 > 0.0) != (S2 > 0.0)) && ((S3 > 0.0) != (S4 > 0.0))) return 0.0;
-	return FMath::Min(FMath::Min(FVector2D::Distance(A, FMath::ClosestPointOnSegment2D(A, C, D)), FVector2D::Distance(B, FMath::ClosestPointOnSegment2D(B, C, D))),
-		FMath::Min(FVector2D::Distance(C, FMath::ClosestPointOnSegment2D(C, A, B)), FVector2D::Distance(D, FMath::ClosestPointOnSegment2D(D, A, B))));
-}
-}
-
-ELotSite LotSite(const FLot& Lot, const FLotObstacles& Obstacles, double& OutTop)
-{
-	OutTop = 0.0;
-	// What stands there stands in the Width by Depth rectangle on its front, not the whole plot (a filled plot's slanted back runs on
-	// further): that is what may not touch a path or straddle a terrace's side.
-	const FVector2D Front = Lot.Front.GetSafeNormal();
-	const FVector2D HalfX = FVector2D(Front.Y, -Front.X) * (Lot.Width * 0.5);
-	const FVector2D HalfY = Front * (Lot.Depth * 0.5);
-	if (Lot.Width <= 0.0 || Lot.Depth <= 0.0) return ELotSite::Ground;
-	return FootprintSite({ Lot.Centre - HalfX - HalfY, Lot.Centre + HalfX - HalfY, Lot.Centre + HalfX + HalfY, Lot.Centre - HalfX + HalfY }, Obstacles, OutTop);
-}
-
-ELotSite FootprintSite(const FPolygon& Footprint, const FLotObstacles& Obstacles, double& OutTop)
-{
-	OutTop = 0.0;
-	const int32 Count = Footprint.Num();
-	if (Count < 3) return ELotSite::Ground;
-	const FBox2D Box(Footprint);
-	FVector2D Middle = FVector2D::ZeroVector;
-	for (const FVector2D& Corner : Footprint) Middle += Corner / double(Count);
-	// A path across it, or near enough to be built over.
-	for (const FGroundPath& Path : Obstacles.Paths)
-	{
-		const double Reach = Path.HalfWidth + LotPathClearance;
-		FBox2D Around(ForceInit);
-		Around += Path.A;
-		Around += Path.B;
-		if (!Around.ExpandBy(Reach).Intersect(Box)) continue;
-		if (Contains(Footprint, Path.A) || Contains(Footprint, Path.B)) return ELotSite::None;
-		for (int32 I = 0; I < Count; I++) if (CSCityGround_SegmentGap(Path.A, Path.B, Footprint[I], Footprint[(I + 1) % Count]) < Reach) return ELotSite::None;
-	}
-	// The terrace under its corners (a little in from them) and its middle: one top under all of them, or none under any.
-	const ACSCityFieldActor* Field = Obstacles.Field.Get();
-	if (!Field) return ELotSite::Ground;
-	int32 On = 0;
-	float First = 0.0f;
-	for (int32 I = 0; I <= Count; I++)
-	{
-		const FVector2D P = I < Count ? Footprint[I] + (Middle - Footprint[I]).GetSafeNormal() * 30.0 : Middle;
-		float Top = 0.0f;
-		if (!Field->TerraceAt(P, Top)) continue;
-		if (On > 0 && Top != First) return ELotSite::None;
-		First = Top;
-		On++;
-	}
-	if (On == 0) return ELotSite::Ground;
-	if (On <= Count) return ELotSite::None;
-	OutTop = double(First);
-	return ELotSite::Terrace;
-}
-
-bool SiteLot(FLot& Lot, const FLotObstacles& Obstacles, bool bPlinth, bool& bOutSeated)
-{
-	bOutSeated = false;
-	if (Obstacles.IsEmpty()) return true;
-	double Top = 0.0;
-	const ELotSite Site = LotSite(Lot, Obstacles, Top);
-	if (Site != ELotSite::Terrace) return Site == ELotSite::Ground;
-	Lot.FrontHeightStart = Top;
-	Lot.FrontHeightEnd = Top;
-	if (bPlinth) SeatLot(Lot, Top, [Top](const FVector2D&) { return Top; });
-	else Lot.Base = Top - 50.0;
-	bOutSeated = true;
-	return true;
-}
-
 void WriteGround(AActor& Owner, USceneComponent* Parent, const FString& Name, const UCSCityGroundKit& Kit, const FGroundTile& Tile, FFacadeComponents Components, FGroundMeshSink Mesh,
 	TSharedPtr<FFacadeGpu>& Gpu)
 {
@@ -1074,7 +1012,6 @@ void WriteGround(AActor& Owner, USceneComponent* Parent, const FString& Name, co
 	const FGroundKitShape Shape = GroundKitShape(Kit);
 	const TSharedRef<FGroundJob> Job = MakeShared<FGroundJob>();
 	CSCityGround_Inputs(Shape, Tile, *Job);
-	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(Owner.GetWorld())) Job->Field = Field->GpuField();
 	Job->Gpu = Gpu;
 	Job->Serial = Gpu->Latest.fetch_add(1, std::memory_order_acq_rel) + 1u;
 	Job->Owner = &Owner;
@@ -1096,31 +1033,27 @@ void WriteGround(AActor& Owner, USceneComponent* Parent, const FString& Name, co
 		Low = FMath::Min3(Low, Border.A.Z, Border.B.Z);
 		High = FMath::Max3(High, Border.A.Z, Border.B.Z);
 	}
-	// CityEditGpu G2: the borders kept on the GPU, their range over the tile kept with their index.
+	// CityEditGpu G2: the borders kept on the GPU, their range over the tile kept with their index (CityEditGpu C3, P2: with the road map, the
+	// rows' range comes back with the counts, and the bounds are made then).
 	double BorderLow = 0.0;
 	double BorderHigh = 0.0;
-	if (Tile.Inputs && Tile.Inputs->BorderHeights(Tile.InputsKey, BorderLow, BorderHigh))
+	if (!Tile.RoadMap && Tile.Inputs && Tile.Inputs->BorderHeights(Tile.InputsKey, BorderLow, BorderHigh))
 	{
 		Low = FMath::Min(Low, BorderLow);
 		High = FMath::Max(High, BorderHigh);
 	}
-	if (Low > High)
-	{
-		Low = 0.0;
-		High = 0.0;
-	}
-	const double Half = Tile.Size * 0.5 + 200.0;
-	Job->Bounds = FBox(FVector(-Half, -Half, Low - 600.0), FVector(Half, Half, High + 600.0));
+	Job->BoundsLow = Low;
+	Job->BoundsHigh = High;
+	Job->FinishBounds();
 	ENQUEUE_RENDER_COMMAND(CSCityGroundCount)([Job](FRHICommandListImmediate& RHICmdList) { Job->RunCount(RHICmdList); });
 	AddGpuWrite(Job);
 }
 
-FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile, const TSharedPtr<FFacadeFieldGpu>& Field)
+FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile)
 {
 	FGroundLayout Out;
 	const TSharedRef<FGroundJob> Job = MakeShared<FGroundJob>();
 	CSCityGround_Inputs(Kit, Tile, *Job);
-	Job->Field = Field;
 	Job->Gpu = MakeShared<FFacadeGpu>();
 	Job->Serial = 1;
 	Job->Gpu->Latest = 1;
@@ -1129,10 +1062,11 @@ FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile, 
 	{
 		Job->RunCount(RHICmdList);
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		// Not done yet: the counts not back, or counted again for want of road rows' room (CityEditGpu C3): the GPU given it and waited for.
 		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
 		{
 			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) FPlatformProcess::Sleep(0.001f);
+			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
 		}
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
 		for (int32 Slot = 0; Slot < GroundSlots; Slot++)
@@ -1215,12 +1149,11 @@ FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile, 
 	return Out;
 }
 
-FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile, const TSharedPtr<FFacadeFieldGpu>& Field)
+FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile)
 {
 	FGroundMeshData Out;
 	const TSharedRef<FGroundJob> Job = MakeShared<FGroundJob>();
 	CSCityGround_Inputs(Kit, Tile, *Job);
-	Job->Field = Field;
 	Job->Gpu = MakeShared<FFacadeGpu>();
 	Job->Serial = 1;
 	Job->Gpu->Latest = 1;
@@ -1228,10 +1161,11 @@ FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile, 
 	{
 		Job->RunCount(RHICmdList);
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		// As LayoutGround: a count run again for want of road rows' room is given to the GPU and waited for.
 		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
 		{
 			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) FPlatformProcess::Sleep(0.001f);
+			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
 		}
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
 		if (Job->State.load() != 1 || !Job->Edges || !Job->EdgeCounter) return;
@@ -1306,13 +1240,12 @@ FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile, 
 	return Out;
 }
 
-TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile, const TArray<FVector2D>& Points, const TSharedPtr<FFacadeFieldGpu>& Field)
+TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile, const TArray<FVector2D>& Points)
 {
 	TArray<double> Out;
 	if (Points.Num() == 0) return Out;
 	const TSharedRef<FGroundJob> Job = MakeShared<FGroundJob>();
 	CSCityGround_Inputs(Kit, Tile, *Job);
-	Job->Field = Field;
 	TArray<FVector4f> Query;
 	for (const FVector2D& P : Points) Query.Add(FVector4f(float(P.X - Job->Origin.X), float(P.Y - Job->Origin.Y), 0.0f, 0.0f));
 	TArray<float> Heights;
@@ -1323,7 +1256,9 @@ TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile
 		Desc.Usage |= EBufferUsageFlags::SourceCopy;
 		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(Desc, TEXT("CSCityGround.QueryHeights"));
 		FCSCityGroundQueryCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundQueryCS::FParameters>();
-		Job->FillCommon(GraphBuilder, Params->Common);
+		// The road rows with all the room there is (one graph, nothing to count first).
+		Job->RoadRoom = FUintVector2(GroundRoadRowsMax, GroundRoadRowsMax);
+		Job->FillCommon(GraphBuilder, Job->MakeRoadRows(GraphBuilder), Params->Common);
 		Params->GroundQueryPoints = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Query, TEXT("CSCityGround.QueryPoints"), false, true).SRV;
 		Params->GroundQueryHeights = GraphBuilder.CreateUAV(Buffer);
 		Params->GroundNumQuery = uint32(Query.Num());

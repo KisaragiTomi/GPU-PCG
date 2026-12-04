@@ -53,7 +53,7 @@ namespace
 		for (int32 Index = 0; Index < BendCount; ++Index)
 		{
 			FCSGroundMaskTest_Plant* Plant = Out.Find(CSGroundMaskTest_Key(BendOrigins[Index]));
-			if (!Test.TestNotNull(TEXT("custom data 与 packed 行按原点配得上"), Plant)) return false;
+			if (!Test.TestNotNull(TEXT("custom data 与 GPU 实例数据按原点配得上"), Plant)) return false;
 			Plant->Bend = Bends[Index];
 		}
 		return true;

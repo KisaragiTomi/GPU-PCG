@@ -251,8 +251,8 @@ struct FGpuRoadMeshInput
 	bool Build(const FGraph& Graph, FAssets& Assets, FString& OutError, bool bRefine = true);
 	// Some instances: Drawn ones, then Context ones, which are written but not drawn. The parameters,
 	// seams and refinement of an instance do not depend on which others are written, so each comes out
-	// as it does in a whole build. Cache (optional) keeps the composition meshes between builds.
-	bool BuildSubset(const FGraph& Graph, FAssets& Assets, const TArray<FGpuInstanceRef>& Drawn, const TArray<FGpuInstanceRef>& Context, FCompositionMeshCache* Cache,
+	// as it does in a whole build. Only the tests build one: the reference BuildResident is held to.
+	bool BuildSubset(const FGraph& Graph, FAssets& Assets, const TArray<FGpuInstanceRef>& Drawn, const TArray<FGpuInstanceRef>& Context,
 		FString& OutError, bool bRefine = true);
 	// CityEditGpu B2: BuildSubset drawn from Cache's pool on the GPU: the same instances, layout and slots, each composition a range there (the
 	// ones not there yet appended and sent, Flush) instead of a copy of its mesh.

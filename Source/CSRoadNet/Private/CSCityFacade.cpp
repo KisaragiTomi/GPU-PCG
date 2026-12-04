@@ -456,7 +456,8 @@ void GrowSlot(FFacadeGpu::FSlot& Slot, uint32 Count)
 	Slot.Capacity = Capacity;
 }
 
-void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool bFollowParent, const FVector& Origin, const FBox& Bounds, UStaticMesh* Mesh, uint32 Count, const FFacadeGpu::FSlot& Landed, TObjectPtr<UCSGpuInstancedMeshComponent>& Component)
+void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool bFollowParent, const FVector& Origin, const FBox& Bounds, UStaticMesh* Mesh, uint32 Count, const FFacadeGpu::FSlot& Landed, TObjectPtr<UCSGpuInstancedMeshComponent>& Component,
+	const FTransform* ParentAtWrite)
 {
 	if (Count == 0 || !Mesh)
 	{
@@ -477,7 +478,16 @@ void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool 
 		Component->RegisterComponent();
 	}
 	if (Component->BaseMesh != Mesh) Component->SetBaseMesh(Mesh);
-	if (!Component->GetComponentLocation().Equals(Origin, 0.01) || !Component->GetComponentQuat().Equals(FQuat::Identity, 1e-6)) Component->SetWorldLocationAndRotation(Origin, FQuat::Identity);
+	if (bFollowParent && Parent && ParentAtWrite && Component->GetAttachParent() == Parent)
+	{
+		// CityLotEdit: where the write put it, unturned, relative to the parent as it was then.
+		const FTransform Relative = FTransform(FQuat::Identity, Origin).GetRelativeTransform(*ParentAtWrite);
+		if (!Component->GetRelativeLocation().Equals(Relative.GetLocation(), 0.01) || !Component->GetRelativeRotation().Quaternion().Equals(Relative.GetRotation(), 1e-6))
+		{
+			Component->SetRelativeLocationAndRotation(Relative.GetLocation(), Relative.GetRotation());
+		}
+	}
+	else if (!Component->GetComponentLocation().Equals(Origin, 0.01) || !Component->GetComponentQuat().Equals(FQuat::Identity, 1e-6)) Component->SetWorldLocationAndRotation(Origin, FQuat::Identity);
 	FCSGpuInstanceSourceGPU Source;
 	Source.PackedInstances = Landed.Rows;
 	Source.Counter = Landed.Counter;
@@ -882,6 +892,8 @@ struct FFacadeJob : public FGpuWrite
 	TSharedPtr<FFacadePageGpu> PageGpu;
 	FIntPoint Key = FIntPoint::ZeroValue;
 	bool bManyKeys = false;
+	// CityLotEdit: a page whose components follow their parent: where the parent was when the write was asked for (LandSlot).
+	TOptional<FTransform> ParentAtWrite;
 	TArray<int32> FamilyIds;
 	TArray<FFacadeFamilyLanded> FamiliesLanded;
 	bool bModulesRan = false;
@@ -1673,7 +1685,8 @@ std::atomic<bool> GGpuWritesLooking { false };
 // has rows (LandSlot), given new rows when they are another buffer, else told they changed; one whose rows are older than its component's
 // (a later write landed first) is only told. Its box: several keys, every key's box of its bank; one key, the write's (Results). Several
 // keys' components are named after the family's bank and slot.
-void CSCityFacade_LandFamilies(FFacadePage& Page, AActor& Target, TConstArrayView<FFacadeFamilyLanded> Entries, const FVector& Origin, TConstArrayView<FFacadeBankResult> Results)
+void CSCityFacade_LandFamilies(FFacadePage& Page, AActor& Target, TConstArrayView<FFacadeFamilyLanded> Entries, const FVector& Origin, TConstArrayView<FFacadeBankResult> Results,
+	const FTransform* ParentAtWrite = nullptr)
 {
 	for (const FFacadeFamilyLanded& Entry : Entries)
 	{
@@ -1692,7 +1705,7 @@ void CSCityFacade_LandFamilies(FFacadePage& Page, AActor& Target, TConstArrayVie
 		if (!Page.Setup.bManyKeys) Family->Mesh = Entry.Mesh;
 		const FString Name = Page.Setup.bManyKeys ? FString::Printf(TEXT("%s_%d_%d"), *Page.Setup.Name, Family->Bank, Family->Slot) : Page.Setup.Name;
 		LandSlot(Target, Page.Setup.Parent.Get(), Name, Page.Setup.bFollowParent, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, CSCityFacade_StableBounds(Needed, Kept), Family->Mesh.Get(),
-			Entry.Count, Entry.Rows, Component);
+			Entry.Count, Entry.Rows, Component, ParentAtWrite);
 		Family->Component = Component;
 		Family->Serial = Entry.Serial;
 	}
@@ -1767,7 +1780,7 @@ void FFacadeJob::Land()
 	}
 	const bool bLatest = Job.Serial == Job.Gpu->Latest.load(std::memory_order_acquire);
 	if (bLatest && !Into.Setup.bManyKeys) Into.Banks = Job.NumBanks();
-	CSCityFacade_LandFamilies(Into, *Target, Job.FamiliesLanded, Job.Origin, Job.Results);
+	CSCityFacade_LandFamilies(Into, *Target, Job.FamiliesLanded, Job.Origin, Job.Results, Job.ParentAtWrite.GetPtrOrNull());
 	if (Held && bLatest)
 	{
 		Held->bWritten = true;
@@ -2263,6 +2276,7 @@ void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin,
 	Job->PageGpu = Page.Gpu;
 	Job->Key = Key;
 	Job->bManyKeys = Page.Setup.bManyKeys;
+	if (Page.Setup.bFollowParent && Page.Setup.Parent.IsValid()) Job->ParentAtWrite = Page.Setup.Parent->GetComponentTransform();
 	Job->bReadMass = bool(OnMassing);
 	Job->OnMassing = MoveTemp(OnMassing);
 	// Each bank's slots' meshes where its kit has them, the attachments' when they go on (FFacadeKitTables::Meshes), and their families.

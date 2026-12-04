@@ -52,6 +52,13 @@ public:
 	FRuntimeFloatCurve RopeStiffness;
 
 	/**
+	 * 逐粒子放开的阈值 0–1（帧 →）：带锚点的粒子要放开顺序（绑定的 AnchorParams.x）≥ 它才自由，还没轮到的贴在身上（组件的 ReleaseSweep）。
+	 * RunSplit 是 Houdini AnimetionRunSplit 里那条 1/3 s 从 6 降到 0 的关键帧通道 ÷ 6：从头扫到脚。没有键时全身同一刻放开（FallSplit）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Curves", meta = (XAxisName = "帧", YAxisName = "放开阈值"))
+	FRuntimeFloatCurve ReleaseSweep;
+
+	/**
 	 * 三种力的强度 0–1（帧 →），各乘 ForceSpeed 的那一路。
 	 * X 旋涡：绕身体竖轴的水平旋转（唯一的旋流），离自己的锚点最后 40 cm 里渐弱，回到身上就不转；同时按它去掉场里背离锚点的那份。
 	 * Y 往外：沿 rest 法线把条带往外推，只推到绳当前的长度为止。
@@ -90,7 +97,7 @@ public:
 	/** 横轴的帧 → 放开后的秒数。 */
 	float ToSeconds(float Frame) const { return (Frame - ReleaseFrame) / FMath::Max(FrameRate, 1.0f); }
 
-	/** 一路曲线：Curve 为 Rope / Forces（Channel 0–2 = X / Y / Z）或 RopeStiffness / Pace（Channel 0）。找不到时 nullptr。 */
+	/** 一路曲线：Curve 为 Rope / Forces（Channel 0–2 = X / Y / Z）或 RopeStiffness / ReleaseSweep / Pace（Channel 0）。找不到时 nullptr。 */
 	FRichCurve* FindChannel(FName Curve, int32 Channel);
 	const FRichCurve* FindChannel(FName Curve, int32 Channel) const;
 
@@ -105,6 +112,10 @@ public:
 	/** 换回 FallSplit 演示的那一套（新建的资产就是它）。 */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS Cloth|Curves")
 	void ResetToFallSplitDefaults();
+
+	/** 换成 RunSplit 演示的那一套（第 35 帧放开、从头扫到脚，第 115 帧起拉回；见 CSClothRunSplitActor.h）。 */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS Cloth|Curves")
+	void ResetToRunSplitDefaults();
 };
 
 /** FallSplit 演示的曲线：新建的 UCSClothCurveSet 与 ACSClothSplitActor 给组件的默认值都从这里来（同一套键，资产按帧、组件按秒）。 */
@@ -113,6 +124,20 @@ namespace CSClothFallSplitCurves
 	/** 写进资产（帧）。 */
 	COMPUTESHADERGENERATOR_API void Apply(UCSClothCurveSet& Set);
 
-	/** 写进组件自己的曲线（秒）：绳长、刚度、收回、近约束下限、三种力的曲线与速度、胶与开口的时刻；效果时钟清空。 */
+	/** 写进组件自己的曲线（秒）：绳长、刚度、收回、近约束下限、三种力的曲线与速度、胶与开口的时刻；效果时钟与逐粒子放开清空。 */
+	COMPUTESHADERGENERATOR_API void Apply(UCSClothSimComponent& Component);
+}
+
+/**
+ * RunSplit 演示的曲线（Houdini AnimetionRunSplit，24 fps 1001–1098 帧；录像 60 fps，Houdini 1001 帧 = 第 0 帧，录像帧 = (F − 1001) × 2.5）：
+ * 第 35–55 帧从头扫到脚放开，第 115–175 帧绳按那条先慢后快的 stiffness 通道起作用，一部分块停在 1.5 m、第 197 帧再收；
+ * 旋涡第 85–130 帧渐入。没有用到的几路（绳长节奏、刚度、往外、下沉、效果时钟）清空。
+ */
+namespace CSClothRunSplitCurves
+{
+	/** 写进资产（帧，第 35 帧放开）。 */
+	COMPUTESHADERGENERATOR_API void Apply(UCSClothCurveSet& Set);
+
+	/** 写进组件自己的曲线（放开后的秒数）。 */
 	COMPUTESHADERGENERATOR_API void Apply(UCSClothSimComponent& Component);
 }

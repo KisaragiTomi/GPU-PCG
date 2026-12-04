@@ -36,7 +36,9 @@
 #include "CSRoadNetworkActor.generated.h"
 
 class ACSCityBuildingActor;
+struct FCSCityManualLot;
 class ACSRoadNetworkContent;
+class ALandscape;
 class UCSRoadTerrainRenderer;
 class UCSRoadSplineComponent;
 class ULevel;
@@ -84,6 +86,8 @@ struct FSplineRoad;
 struct FSplineNetworkDiff;
 class FGraph;
 class FRoadLanes;
+// The traffic's lane table on the GPU (CSRoadLanesGpu.h).
+struct FLaneUpdate;
 class FTileState;
 struct FGpuGeometryInput;
 struct FGpuGeometryResult;
@@ -109,6 +113,8 @@ struct FGroundSurface;
 struct FGroundBorder;
 // CityEditGpu wave 8 L8
 class FLotsGpu;
+// CityEditGpu C3 (P2)
+struct FGroundRoadRowsRead;
 }
 class UCSCityFacadeKit;
 class UCSCityGroundKit;
@@ -195,7 +201,7 @@ struct FCSCityLotSettings
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m"))
 	float MinWidth = 10.0f;
 
-	/** How many plots are left empty, drawn from their ids: the ground they leave is free for planters and cart shops. */
+	/** How many plots are left empty, drawn from their ids: the ground they leave is free for the ground props. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1"))
 	float Vacancy = 0.0f;
 
@@ -207,6 +213,42 @@ struct FCSCityLotSettings
 
 	UPROPERTY(EditAnywhere, Category = "CS2 Road")
 	int32 Seed = 1;
+
+	/** Once a road edit settles, the plots along the roads that changed are laid out again from the roads as they are now (CityEditGpu wave 9):
+	 *  a road drawn gets plots of its own, one moved or reshaped is laid out along where it now is, one taken away loses its plots; the plots
+	 *  along every other road stay as they were laid out. Off: only the Rebuild button lays the plots out again. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road")
+	bool bReslot = true;
+
+	/** Plots over the blocks' interiors too (CityEditGpu wave 9): rows of them back to back along a direction field, within InteriorReach of
+	 *  the roads there are when the plots are laid out (the Rebuild button). Roads and the plots along the roads cut them (a Gap from those);
+	 *  they never face a road. Off until how far they fill and what stands on them is settled. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road")
+	bool bInterior = false;
+
+	/** An interior plot's depth: the field's lines are 2 x (InteriorDepth + Gap) apart, a row of plots either side of each. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "2", Units = "m", EditCondition = "bInterior"))
+	float InteriorDepth = 18.0f;
+
+	/** How far from the roads the interior plots are laid out. 0: over the terrain snapshot's playable area (without one, the box round the
+	 *  roads). */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m", EditCondition = "bInterior"))
+	float InteriorReach = 150.0f;
+
+	/** The direction field the interior plots follow, for now parallel gentle waves: their direction (0 along +X), how far they swing either
+	 *  way (0: straight) and how long a swing is. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (Units = "Degrees", EditCondition = "bInterior"))
+	float FieldAngle = 0.0f;
+
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m", EditCondition = "bInterior"))
+	float FieldWave = 40.0f;
+
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "1", Units = "m", EditCondition = "bInterior"))
+	float FieldWavelength = 800.0f;
+
+	/** The steepest the back of an interior plot a road cut may slant (rise over run). 0: rectangles only, no corner under 90 degrees. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1.5", EditCondition = "bInterior"))
+	float InteriorSlant = 0.0f;
 };
 
 /** The ground of one tile, written on the GPU (CSCityGround.h): what stands on it, as instances. Its mesh is the tile of the same key in the
@@ -315,10 +357,12 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Local Update")
 	bool bLocalUpdate = false;
 
-	/** A road belongs to the tile its curve's middle lies in. Changed at any time: the tiles of the old size stay drawn until those of the
-	 *  new size over them are written, a batch a tick (the batch buildings' and the ground's tiles follow it unless given a size of their
-	 *  own: BuildingTileSize, GroundTileSize). Small tiles: an edit rewrites less, more components and bakes. Large: the reverse. */
-	UPROPERTY(EditAnywhere, Category = "CS2 Road|Local Update", meta = (ClampMin = "16", Units = "m", EditCondition = "bLocalUpdate"))
+	/** A road belongs to the tile its curve's middle lies in. The tiles are squares of the world from its origin, along its x and y
+	 *  (CSCityGrid.h), TileSize wide taken to 32 m times a power of two, the nearest (TileSizeInUse), however the network lies. Changed at
+	 *  any time: the tiles of the old size stay drawn until those of the new size over them are written, a batch a tick (the ground's
+	 *  tiles follow it unless given a size of their own, GroundTileSize; the batch buildings' have theirs, BuildingTileSize). Small tiles:
+	 *  an edit rewrites less, more components and bakes. Large: the reverse. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road|Local Update", meta = (ClampMin = "32", Units = "m", EditCondition = "bLocalUpdate"))
 	float TileSize = 256.0f;
 
 	/** Road tiles, and batch building tiles, a rebuild writes at most (0: no limit). The rest wait for the next ticks, a
@@ -353,6 +397,10 @@ public:
 	 *  first value that differs, and the whole conversion used. Slow; for checking. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Local Update", meta = (EditCondition = "bIncrementalSplines"))
 	bool bVerifyIncremental = false;
+
+	/** How wide the road tiles are (m): TileSize to 32 m times a power of two. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats", meta = (Units = "m"))
+	float TileSizeInUse = 0.0f;
 
 	/** Tiles with roads. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
@@ -409,10 +457,16 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings")
 	bool bBatchBuildings = false;
 
-	/** The batch buildings' tiles: a building belongs to the tile its plot's middle lies in. 0: as wide as the roads' (TileSize); else at
-	 *  least 16 m. Changed at any time, as TileSize. */
+	/** The batch buildings' tiles: a building belongs to the tile its plot's middle lies in. Squares of the world as the roads' are, this wide
+	 *  taken to 32 m times a power of two, the nearest (BuildingTileSizeInUse); 256 m whatever the roads' tiles (the user's ruling of
+	 *  2026-11-27: the buildings at 256 m for now); 0: as wide as the roads'. The facade pages hold CSCity.BuildingPageTiles of them a
+	 *  side. Changed at any time, as TileSize. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings", meta = (ClampMin = "0", Units = "m", EditCondition = "bBatchBuildings"))
-	float BuildingTileSize = 0.0f;
+	float BuildingTileSize = 256.0f;
+
+	/** How wide the batch buildings' tiles are (m): BuildingTileSize, or TileSize, to 32 m times a power of two. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats", meta = (Units = "m"))
+	float BuildingTileSizeInUse = 0.0f;
 
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings", meta = (EditCondition = "bBatchBuildings"))
 	FCSCityLotSettings Lots;
@@ -452,8 +506,8 @@ public:
 
 	/** Ground wherever the city field's height map (its terraces, ACSCityFieldActor) is painted, and nothing else bears on its height
 	 *  (CSCityGround.h): cut at the roads' surfaces, walled where its levels step and where it stands off a road's edge, written on the
-	 *  GPU in squares of the world about GroundTileSize wide; the free ground between the buildings has planters or, where the field says it is a night
-	 *  market, cart shops. Nothing painted, no ground: Fill Ground Height Map paints the map once from the roads. It has no collision; its
+	 *  GPU in squares of the world about GroundTileSize wide; the free ground between the buildings has the ground kit's props where the field's
+	 *  prop layers ask (CSCityGroundProps.h). Nothing painted, no ground: Fill Ground Height Map paints the map once from the roads. It has no collision; its
 	 *  mesh is the GPU's alone until it is baked (bBakeNanite). */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (EditCondition = "bBatchBuildings"))
 	bool bBuildGround = false;
@@ -462,12 +516,12 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (EditCondition = "bBuildGround"))
 	TObjectPtr<UCSCityGroundKit> GroundKit;
 
-	/** The ground's tiles, squares of the world: the nearest whole number of 36 m to this (its passes work in 36 m cells; GroundTileSizeInUse
-	 *  says what it comes to). 0: from the roads' TileSize. Changed at any time, as TileSize. */
+	/** The ground's tiles, squares of the world from its origin: this taken to 32 m times a power of two, the nearest (CSCityGrid.h; its passes
+	 *  work in 32 m cells; GroundTileSizeInUse says what it comes to). 0: from the roads' TileSize. Changed at any time, as TileSize. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (ClampMin = "0", Units = "m", EditCondition = "bBuildGround"))
 	float GroundTileSize = 0.0f;
 
-	/** How wide the ground's tiles are (m): GroundTileSize, or TileSize, to a whole number of 36 m. */
+	/** How wide the ground's tiles are (m): GroundTileSize, or TileSize, taken to 32 m times a power of two. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats", meta = (Units = "m"))
 	float GroundTileSizeInUse = 0.0f;
 
@@ -567,6 +621,11 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Bridge")
 	TObjectPtr<UMaterialInterface> BridgePierMaterial;
 
+	/** Traces the ground under every bridge pier again and lays them out again on it (a landscape sculpted or a mesh placed under a bridge
+	 *  since). With CSRoad.BridgeIslands 1, from the road map at once; else the whole network's preview, made again. */
+	UFUNCTION(CallInEditor, Category = "CS2 Road|Bridge", meta = (DisplayName = "Reground Bridge Piers"))
+	void RegroundBridgePiers();
+
 	/** Shape the level's Landscape to the ground roads (bridges, viaducts and tunnels apart) through an edit layer of
 	 *  its own, "CS2 Roads": the ground under a road goes to its surface, stays flat TerrainMargin past its edge, then
 	 *  blends back into the terrain over TerrainShoulder. The layer is made when the network next builds its whole
@@ -583,12 +642,12 @@ public:
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Terrain", meta = (Units = "cm", EditCondition = "bShapeTerrain"))
 	float TerrainHeightOffset = -30.0f;
 
-	/** How far past a road's edge (its sidewalks included) the ground stays flat. */
-	UPROPERTY(EditAnywhere, Category = "CS2 Road|Terrain", meta = (ClampMin = "0", Units = "cm", EditCondition = "bShapeTerrain"))
+	/** How far past a road's edge (its sidewalks included) the ground stays flat. With TerrainShoulder at most 128 m (the road map's reach). */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road|Terrain", meta = (ClampMin = "0", ClampMax = "12800", Units = "cm", EditCondition = "bShapeTerrain"))
 	float TerrainMargin = 100.0f;
 
-	/** Over how far beyond the flat part the ground blends back into the terrain. */
-	UPROPERTY(EditAnywhere, Category = "CS2 Road|Terrain", meta = (ClampMin = "0", Units = "cm", EditCondition = "bShapeTerrain"))
+	/** Over how far beyond the flat part the ground blends back into the terrain. With TerrainMargin at most 128 m (the road map's reach). */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road|Terrain", meta = (ClampMin = "0", ClampMax = "12800", Units = "cm", EditCondition = "bShapeTerrain"))
 	float TerrainShoulder = 800.0f;
 
 	/** Cars driving, as the GPU last told (read back once a second, without waiting). */
@@ -620,9 +679,13 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 SkippedBridgePiers = 0;
 
-	/** Road pieces (about 4 m each) the terrain layer holds the ground to. */
+	/** Road pieces (about 4 m each) the terrain layer holds the ground to (CSRoad.TerrainRoadMap 0). */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 TerrainPieces = 0;
+
+	/** Roads of the road map the terrain layer reads (CSRoad.TerrainRoadMap 1; bridges and tunnels among them, which it leaves out). */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
+	int32 TerrainRoads = 0;
 
 	UFUNCTION(BlueprintCallable, BlueprintSetter, Category = "CS2 Road|Traffic")
 	void SetShowTraffic(bool bShow);
@@ -710,7 +773,7 @@ public:
 	/** Paints the city field's height map (its terraces) once from the roads, where nothing is painted yet: every cell within the ground kit's
 	 *  Reach of a road, at the roads' height there plus what the field's elevation channel raises or lowers, to the nearest of the kit's levels
 	 *  (CSCityGround.h). What is painted stays; from then on the ground is the map's alone. Makes a field if the level has none. Needs
-	 *  a build with Build Ground on. */
+	 *  a build with Build Ground on; with CSCity.GroundRoadMap 1 only the road map (any build of the roads), whose bridges and tunnels it leaves out. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Ground")
 	void FillGroundHeightMap();
 
@@ -726,6 +789,10 @@ public:
 	// What the field, a path or a terrace says over a world box has changed (ACSCityFieldActor::GroundChanged): the batch buildings and
 	// the ground there are laid out and written again, the streets under it with the build; nothing for a network with neither.
 	void FieldChanged(const FBox2D& Box);
+	// CityLotEdit: the field's manual buildings changed over a world box (one came, went or moved there: ACSCityFieldActor::ManualLotsChanged): the
+	// batch plots there are derived again (they read the table on the GPU and give way to it), the ground there written again, the streets under
+	// it laid out again with the build. Nothing is laid out again from the building maps (a field's box is: FieldChanged).
+	void ManualLotsChanged(const FBox2D& Box);
 	// What the field's prop layers say over a world box has changed: the props of the ground tiles written already that read cells there
 	// are written again, there and then, and nothing else (no rebuild, so no plot layout, and no ground). Tiles not written yet, or
 	// a tile size changed since, wait for the next build, which compares every tile's prop hash.
@@ -742,6 +809,14 @@ public:
 
 	// The renderer of the landscape edit layer LayerGuid, when the network shapes the terrain through it.
 	UCSRoadTerrainRenderer* TerrainRendererOf(const FGuid& LayerGuid) const;
+	// The terrain layer following the road map (CSRoad.TerrainRoadMap 1, CSRoadTerrainLayer.h). Tests: whether it has more to ask of the
+	// landscape or to land.
+	bool IsTerrainPending() const;
+	// Where the terrain layer changed the ground's heights and collision since the last take (world cm boxes; bOutAll: anywhere), for what
+	// stands on it (the bridge piers' ForgetGround). False with nothing.
+	bool TakeTerrainGroundChanges(TArray<FBox2D>& OutWorldBoxes, bool& bOutAll);
+	// Tests: the snapshot the terrain layer's departure rule keeps to (null: the build's, PreviewTerrain).
+	void SetTerrainSnapshotForTest(const TSharedPtr<const CSRoad::FSavedNetwork>& Snapshot) { TerrainSnapshotForTest = Snapshot; }
 
 	// Tests: waits until every mesh write on its way has run and every decal fit has landed, and
 	// draws them.
@@ -751,6 +826,9 @@ public:
 	// Tests: whether the preview is still to be made again for the network as last built (edits settling), or its GPU
 	// round trip is on its way.
 	bool IsPreviewPending() const;
+	// Tests: whether the bridge piers that follow the road map (CSRoad.BridgeIslands 1, CSRoadNetworkPreview.h) are still to be laid out for
+	// the map and the settings as they are now (edits settling, or the map's mirror behind).
+	bool IsBridgePiersPending() const;
 	// Tests: TileLots written into one building tile as a build writes them, with no roads and no prefab data.
 	void WriteBuildingTileForTest(const FIntPoint& Key, const TArray<CSCity::FLot>& TileLots);
 	// CityEditGpu C7. Tests: what changes when a building tile is written (its page's landed writes of it, its whole-mesh components and
@@ -780,9 +858,11 @@ public:
 	// and whether the network holds any.
 	int32 GroundShapeUpdatesForTest() const { return GroundShapeUpdates; }
 	bool HasGroundShapesForTest() const { return GroundShapes.IsValid(); }
-	// The road map (CSRoadMapGpu.h): the roads the tiles draw, their junctions and the grid of both, kept on the GPU for whatever has to ask
-	// where the roads are (CSRoadMap.ush); null until a build has written roads.
+	// The road map (CSRoadMapGpu.h): the network's roads as they are now, their junctions and the grid of both, kept on the GPU (with a
+	// mirror on the CPU) for whatever has to ask where the roads are (CSRoadMap.ush); null until a build has written roads.
 	const CSRoad::FRoadMapGpu* GetRoadMap() const { return RoadMap.Get(); }
+	// Tests: the road map, made if there is none yet (to write synthetic roads into: FRoadMapGpu::WriteSyntheticForTest).
+	CSRoad::FRoadMapGpu& EnsureRoadMapForTest() { return EnsureRoadMap(); }
 	// Tests: every road's surface quads and outer edges as the ground takes them (UpdateGroundShapes), world cm; false when the network keeps
 	// none (bBuildGround off, or no preview made yet).
 	bool GroundShapesForTest(TArray<CSCity::FGroundSurface>& OutSurfaces, TArray<CSCity::FGroundBorder>& OutBorders) const;
@@ -819,18 +899,27 @@ public:
 	TSet<FIntPoint> GroundLookedAtSinceMarkForTest() const;
 	bool GroundIndexForTest(int32 Kind, TMap<FIntPoint, TArray<uint32>>& OutCpu, TMap<FIntPoint, TArray<uint32>>& OutGpu) const;
 	// End of CityEditGpu wave 6 G6.
+	// CityEditGpu C3 (P2; CSCityGroundRoads.h). Tests: a ground tile's road rows as its write makes them from the road map, the GPU's (read back:
+	// waits for it) and, with OutCpu, the CPU twin's from the map's mirror (caught up first); false without a map or with CSCity.GroundRoadMap 0.
+	// The tiles the map's changes had the scans of writes not of props only look at since MarkGroundForTest, and how many such writes there were;
+	// the map's serial the last such write took its changes up to (0: none).
+	bool GroundRoadRowsForTest(const FIntPoint& Key, CSCity::FGroundRoadRowsRead& OutGpu, CSCity::FGroundRoadRowsRead* OutCpu = nullptr) const;
+	TSet<FIntPoint> GroundRoadMapTilesSinceMarkForTest() const;
+	int32 GroundWritesSinceMarkForTest() const;
+	uint64 GroundSeenRoadMapForTest() const;
 
 	// CityEditGpu wave 4 W:
-	// The ground's tiles' width as the network writes them (cm; GroundTileSize, or TileSize, to a whole number of 36 m), which the field's
+	// The ground's tiles' width as the network writes them (cm; GroundTileSize, or TileSize, taken to 32 m times a power of two), which the field's
 	// terrace tiles take theirs from (ACSCityFieldActor::TerraceTileCells, CSCityTerraceTiles.h).
 	double GroundTileCmInUse() const { return GroundTileCm(); }
 
-	// CityEditGpu wave 7 T7: the roads that cut terraces (CSCityTerrace.h, CSCityTerraceCut.h), appended to Out: the surface quads the ground
-	// takes of each road, the roads by key, as the last ground write had them (world cm); none from a network that writes no ground. A road as
-	// built where the network's shapes have it, else as its curve (a road just laid or moved, until the shapes are taken again once edits
-	// settle: then as built), as the ground takes it. Bridges, viaducts and tunnels (as the shapes say: one not known yet cuts as its curve
-	// meanwhile) cut none, as the height map's fill takes none. A write that changed them tells the field (ACSCityFieldActor::RoadsChanged).
-	void GroundCutQuads(TArray<CSCity::FGroundSurface>& Out) const;
+	// CityEditGpu C3 (CSCityTerraceCut.h): the road map the terraces are cut by; null where the network cuts none (no ground written by batch
+	// buildings: bBatchBuildings or bBuildGround off; being destroyed; no map yet).
+	const CSRoad::FRoadMapGpu* TerraceCutMap() const;
+	// CityEditGpu C3: whatever the terraces' cut reads of this network changed since it was last told (its map's serial, or whether it cuts)
+	// told to the fields (ACSCityFieldActor::RoadsChanged: the boxes its map logged since, or everything). At every tick's end, every build's
+	// end and as it goes, and from a field's settle for tests.
+	void TellTerraceCut();
 
 	// The road prefabs of the network's asset directory (the default one without a network).
 	static TArray<FString> RoadPrefabNames(const ACSRoadNetworkActor* Network);
@@ -872,6 +961,9 @@ protected:
 	// The tiles, road and ground, the old sizes' too, when the network builds in tiles: a whole build's mesh is rewritten whole on
 	// every edit and never baked.
 	virtual void GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const override;
+	// Of them, those that can freeze, as the tile sets keep them (UCSTiledMeshSet::GetFreezing): a tick walks those, not every tile.
+	virtual void GetFreezing(TArray<UCSMeshRenderComponent*>& OutComponents) const override;
+	virtual bool HasFreezing() const override;
 
 private:
 	// Everything built, in an actor of its own (ACSRoadNetworkContent). Kept out of undo and copies: it is
@@ -897,6 +989,18 @@ private:
 	// the landscape merged again when what it draws changed; gone when bShapeTerrain is off.
 	void UpdateTerrain(const TSharedPtr<const CSRoad::FTerrainFootprint>& Footprint);
 	void RemoveTerrainLayer();
+	// CSRoad.TerrainRoadMap 1, every tick (CSRoadTerrainLayer.h): the layer as the settings ask (editor worlds), its renderer handed the road
+	// map, the settings and the snapshot; gone when bShapeTerrain is off.
+	void TickTerrain();
+	// The layer on the level's first Landscape, made if missing, and its renderer (null: no landscape, or the layer could not be made).
+	ALandscape* EnsureTerrainLayer();
+	// The landscape the layer is on, as last found; one that would not take the layer (not asked again).
+	TWeakObjectPtr<ALandscape> TerrainLandscape;
+	TWeakObjectPtr<ALandscape> TerrainLayerRefusedBy;
+	// The ground the layer changed and nothing has taken yet (TakeTerrainGroundChanges).
+	TArray<FBox2D> TerrainGroundChanges;
+	bool bTerrainGroundAll = false;
+	TSharedPtr<const CSRoad::FSavedNetwork> TerrainSnapshotForTest;
 
 	// The unit meshes the decal instances draw, and DecalMaterial or FittedDecalMaterial per decal
 	// surface (keyed "<surface>" and "<surface>|fitted").
@@ -916,11 +1020,19 @@ private:
 	// A build went on this tick (one waiting for the GPU): no other starts until the next (RunUpdate).
 	bool bBuildTicked = false;
 	TArray<FBox2D> FieldBoxes;
+	// CityLotEdit: the boxes the field's manual buildings changed over since the last build (ManualLotsChanged): derived again, never laid out.
+	TArray<FBox2D> ManualBoxes;
 	TUniquePtr<FCSRoadNetworkPreview> Preview;
 	void BuildPreview(const CSRoad::FGraph& Graph, const CSRoad::FRoadLanes& Lanes, const CSRoad::FGpuGeometryResult& Geometry, const CSRoad::FSavedTerrain* Terrain);
 	void TickPreview(float DeltaSeconds);
 	void RenderTraffic();
 	void ClearPreview();
+	// The traffic's lanes from the preview's CPU lanes (CSRoad.LanesGpu 0); with CSRoad.LanesGpu 1 the lane table on the GPU updated instead as
+	// builds land, the cars on it carried over, its counts landed at once by a build that waits (CityEditGpu C3 P5, CSRoadNetworkPreview.h).
+	void PreviewTraffic(const CSRoad::FGraph& Graph, const CSRoad::FRoadLanes& Lanes);
+	void UpdateTrafficLanes(CSRoad::FLaneUpdate&& Update, bool bWait);
+	// CityEditGpu C3 P6: the bridge piers that follow the road map (CSRoad.BridgeIslands 1), laid out once edits settle (CSRoadNetworkPreview.h).
+	void TickBridgePiers();
 
 	// The traffic lanes and bridge piers need the whole network's lanes and geometry, which a rebuild in
 	// tiles no longer makes: the last preview stays up while edits go on, and is made again for the
@@ -936,7 +1048,7 @@ private:
 	void TickPreviewJob();
 	TUniquePtr<FCSRoadNetworkActor_PreviewJob> PreviewJob;
 
-	// The road surface in tiles (CSTiledMeshSet.h), by (column, row) of the network's ground plane, TileSize a tile: a tile's
+	// The road surface in tiles (CSTiledMeshSet.h), by (column, row) of the world, RoadTileCm a tile (world cm): a tile's
 	// component, which draws its mesh as a GPU mesh or frozen into Nanite, and its decals as the tile's companions. Kept out of undo and copies: the tiles are rebuilt outside
 	// transactions, so a restored set would name components gone since.
 	UPROPERTY(Transient, DuplicateTransient, NonTransactional)
@@ -951,15 +1063,18 @@ private:
 	// The tiles of old tile sizes let go where those of the size as it is now are written over them: the road tiles', the
 	// ground's, the buildings'. Sets NumOldTiles.
 	void ReleaseOldTiles();
-	// How wide the buildings' and the ground's tiles are (cm).
+	// How wide the roads', the buildings' and the ground's tiles are (cm): 32 m times a power of two each (CSCityGrid.h).
+	double RoadTileCm() const;
 	double BuildingTileCm() const;
 	double GroundTileCm() const;
 
 	TUniquePtr<CSRoad::FTileState> TileState;
-	// The road map (CSRoadMapGpu.h): written with the road tiles (AdvanceTiles) and by a whole build (FinishWholeBuild), cleared with the
-	// tiles; made on first use, its origin the actor's place in whole 64 m pages.
+	// The road map (CSRoadMapGpu.h): updated when a build in tiles' detection lands (AdvanceTiles), replaced by a build of everything and by a
+	// whole build (FinishWholeBuild), cleared with the content; made on first use, its origin the actor's place in whole 64 m pages.
 	TSharedPtr<CSRoad::FRoadMapGpu> RoadMap;
 	CSRoad::FRoadMapGpu& EnsureRoadMap();
+	// CityEditGpu C3: the map's serial the terraces' cut was last told of (TellTerraceCut; 0: none, or the network cut none then).
+	uint64 TerraceCutTold = 0;
 	// What the road tiles are made from besides the roads, as the last build in tiles found it: until a build is committed with it
 	// (FTileState::Matches), every tile counts as still to be written.
 	uint64 RoadSignature = 0;
@@ -1020,9 +1135,18 @@ private:
 	struct FGarageOnSmallRoad
 	{
 		TWeakObjectPtr<ACSCityBuildingActor> Building;
+		// CityLotEdit: or a manual building's (its id; its status in ManualGarageStatus).
+		int64 ManualId = 0;
 		uint64 Start = 0;
 	};
 	TArray<FGarageOnSmallRoad> GaragesOnSmallRoads;
+	// CityLotEdit: what became of the garages of the field's manual buildings this network joins (CSCityManualLot.h's GarageNetwork), by id, as
+	// a building placed by hand's GarageStatus says it.
+	TMap<int64, FString> ManualGarageStatus;
+public:
+	// Tests: a manual building's garage status (empty: none).
+	FString ManualGarageStatusForTest(int64 Id) const { return ManualGarageStatus.FindRef(Id); }
+private:
 	// For each of those, whether the network built from Splines leads from it to a main road; counts it joined and says
 	// which road in its GarageStatus, or that none.
 	void CheckGarageReach(const TArray<CSRoad::FSplineRoad>& Splines, const TArray<CSRoad::FRoadSpec>& Roads);
@@ -1047,10 +1171,8 @@ private:
 	bool WriteMeshes(const CSRoad::FGpuGeometryInput& Geometry, const CSRoad::FPooledGeometry& SharedGeometry, const CSRoad::FGpuRoadMeshInput& MeshInput,
 		const TMap<FString, UMaterialInterface*>& ByBaseColor, const CSRoad::FAssets& Assets, FMeshTargets& Targets, FString& OutError);
 	// CityEditGpu B3: decals written with the road mesh (Fit, WriteMeshes', null when the decals have no fitted grid) wait in Fits for the
-	// round that draws them into Tile's rows of the decal pool (TickAllDecalFits; CSRoadDecalInstances.h); returns INDEX_NONE (drawn later).
-	// Name is not used.
-	int32 DrawDecals(const CSRoad::FGpuDecalInput& Decals, const TSharedPtr<CSRoad::FDecalFitReadback>& Fit, TArray<TSharedPtr<CSRoad::FDecalFitReadback>>& Fits,
-		TSharedPtr<CSRoad::FDecalTile>& Tile, const FString& Name);
+	// round that draws them into their tile's rows of the decal pool (TickAllDecalFits; CSRoadDecalInstances.h).
+	void DrawDecals(const CSRoad::FGpuDecalInput& Decals, const TSharedPtr<CSRoad::FDecalFitReadback>& Fit, TArray<TSharedPtr<CSRoad::FDecalFitReadback>>& Fits);
 	// The latest of Fits into the round, Tile's (those before it go); false when none waits.
 	bool TickDecalFits(TArray<TSharedPtr<CSRoad::FDecalFitReadback>>& Fits, TSharedPtr<CSRoad::FDecalTile>& Tile, TArray<CSRoad::FDecalRoundEntry>& Round);
 	// Draws every tile's latest decals, and the whole build's, in one round (FDecalPool::Flush): a GPU graph after the road meshes' that fits
@@ -1103,11 +1225,11 @@ private:
 	void ClearTiles();
 	// What the tiles' meshes depend on besides the roads.
 	uint64 TileSignature(bool bLeftHand) const;
-	// Where the camera is (CameraLocation) in tiles TileCm wide of the network's ground plane (fractional): the tiles waiting to be
-	// written go nearest it first.
+	// Where the camera is (CameraLocation) in tiles TileCm wide of the world (fractional): the tiles waiting to be written go nearest
+	// it first.
 	bool TileFocus(double TileCm, FVector2D& OutFocus) const;
 
-	// By (column, row) of the network's ground plane, BuildingTileCm a tile.
+	// By (column, row) of the world, BuildingTileCm a tile.
 	UPROPERTY(Transient, NonTransactional)
 	TMap<FIntPoint, FCSCityBuildingTile> BuildingTiles;
 	// The size BuildingTiles are of (cm; 0: none yet).
@@ -1115,10 +1237,10 @@ private:
 
 	// CityEditGpu C7: the building tiles' pages (CSCityFacade.h), BuildingPageTilesInUse x BuildingPageTilesInUse tiles each, a set's tile
 	// a page (its Host the page, its Companions the page's components and the whole-mesh instances of its tiles). The page size is
-	// CSCity.BuildingPageTiles as the tiles were last laid out anew; a page of a layout before stays drawn until the new pages over it have
-	// landed (ReleaseOldTiles). A page keeps the world origin it was made with: the network moved, its tiles are written again (the layout's
-	// signature holds the placement) relative to it, as floats (about 0.06 cm off with the network 10 km away: CSCityFacade.h). Kept out of
-	// undo and copies, as RoadTiles.
+	// CSCity.BuildingPageTiles as the tiles were last laid out anew (2: 512 m squares of the world with the tiles at their 256 m); a page of
+	// a layout before stays drawn until the new pages over it have landed (ReleaseOldTiles). A page keeps the world origin it was made with,
+	// its middle: the network moved, its tiles are written again (the layout's signature holds the placement) relative to it, as floats
+	// (about 0.06 cm off with the network 10 km away: CSCityFacade.h). Kept out of undo and copies, as RoadTiles.
 	UPROPERTY(Transient, DuplicateTransient, NonTransactional)
 	TObjectPtr<UCSTiledMeshSet> BuildingPages;
 	int32 BuildingPageTilesInUse = 0;
@@ -1169,14 +1291,33 @@ private:
 	// Every plot of a new base whose rows are back, derived, and every base tile's neighbourhood, every building tile and every pending one
 	// looked at; bEveryRow: every row, those with no plot too (their pieces go: a relayout's rows read back whole, FLotsGpu::Relist).
 	void StartBaseDerive(bool bEveryRow = false);
-	// CityEditGpu wave 8 L8: the base laid out again where the building maps changed (the boxes kept for it, FLotsGpu::Relayout), once its rows
-	// are back and no relayout is on its way; landing on LandLots, which derives the rows that changed again.
+	// CityEditGpu wave 8 L8: the base laid out again where the building maps changed (the boxes kept for it, FLotsGpu::Reslot), once its rows
+	// are back and no relayout is on its way; landing on LandLots, which derives the rows that changed again. CityEditGpu wave 9 L8: StartReslot
+	// (once edits settle, Lots.bReslot) lays out again the street plots of the anchors that came and went since, the boxes kept with them.
 	void StartRelayout();
+	void StartReslot();
+	void StartLotsRelayout(bool bReslot);
 	// A batch of the tiles found changed and not written yet, nearest the camera first, written from the plots as they came back and the air
 	// blocks the scan laid out for them (CityEditGpu C2). Returns how many are left.
 	int32 WritePendingBuildingTiles();
 	// The ground, once no building tile is left to write and no plots are on their way (it goes by what stands).
 	void WriteGroundAfterLots();
+	// CityEditGpu C3 (P2; CSCity.GroundRoadMap, CSCityGround.h): a build that may change the roads holds the ground's write back until its road
+	// map is updated (AwaitRoadMapForGround as it starts its buildings; RoadMapReadyForGround once the map is updated, a whole build's or a
+	// batch's, and as any build ends), so that an edit writes the ground once, with the roads as they are; bGroundDeferred: one was held back.
+	bool bGroundAwaitsRoadMap = false;
+	bool bGroundDeferred = false;
+	void AwaitRoadMapForGround();
+	void RoadMapReadyForGround();
+	// CityEditGpu P8 (CSCity.LotsRoadMap 1; CSCityLotsGpu.h, what the CPU does per edit): a build that may change the roads starts its plots'
+	// derives and building dirty tile scans once its road map is written (AwaitRoadMapForLots as it starts its buildings; RoadMapReadyForLots
+	// where the map is written: a batch's update, a whole build's replace, the splines making no road), so that the buildings follow the roads
+	// as the map has them and an edit scans once (the user, 2026-12-03: the buildings wait for the roads, no second scan after the map). What
+	// starts meanwhile is held in LotsGpu and started as one, landed there if the build letting it go waits (bWait); a build that fails before
+	// its map leaves the wait to the next one that writes it. While it waits no reslot starts and the ground is not written.
+	bool bLotsAwaitRoadMap = false;
+	void AwaitRoadMapForLots(const CSRoad::FSplineNetworkDiff* Diff);
+	void RoadMapReadyForLots(bool bWait);
 public:
 	// CityEditGpu wave 4 L. Tests: every plot standing in the building tiles (as written, by id); the base as the GPU holds it (read back: waits
 	// for the GPU); how many times the base was laid out; the base plots the last build derived again; whether plots or tiles are still to land.
@@ -1188,9 +1329,27 @@ public:
 	// CityEditGpu wave 8 L8. Tests: how many times this base was laid out again where the building maps changed, the rows those times changed in
 	// all, and the candidate plots this base's layout and relayouts left out at the layout's limits (none in a sound layout).
 	FIntVector LotRelayoutsForTest() const;
+	// CityEditGpu wave 9 L8. Tests: the interior layer's plots (CSCityLotsInterior.h), by id: as the base has them (read back: waits for the
+	// GPU), or as they came back from the derives (their pieces). The street layer's reslots there were, whether one is to come (anchors came or
+	// went since), and one now as a settled edit starts it, landed.
+	TArray<CSCity::FLot> InteriorLotsForTest(bool bBase) const;
+	int32 LotReslotsForTest() const;
+	bool IsReslotPendingForTest() const;
+	void ReslotLotsForTest();
+	// CityEditGpu P8. Tests: (1 while the plots wait for the road map, the rows held, the tiles held); (the derives and scans started, the holds
+	// let go); the road map's serial when the last one started (0: none); every base plot derived again and every tile looked at, landed, with
+	// BuildingTilesRebuilt counted from 0 (a tile written then is one an edit missed).
+	FIntVector LotsHeldForTest() const;
+	FIntPoint LotsStartsForTest() const;
+	uint64 LotsStartSerialForTest() const;
+	void RederiveAllLotsForTest();
 	// CityEditGpu wave 8 L8: the batch buildings' plots on the GPU as they are now (CSCityLotsGpu.h: the rows, the current set, the base tiles'
 	// bounds), for what reads them on the GPU (wave 8 H8's outlines); null with none (no batch buildings, no content). A new base is a new one.
 	const CSCity::FLotsGpu* CurrentLotsGpu() const;
+	// CityLotEdit (CSCityLotHandles.h): a batch plot standing now (its id, as the current set and the tiles written have it) as a manual building
+	// (CSCityManualLot.h), with the look this network gives it: its plot, its building's box and seat, its seed (its id's), this network's kit and
+	// style kits. False: no plot of that id stands (or it is an air block's).
+	bool ManualLotOf(uint64 LotId, FCSCityManualLot& Out) const;
 	// CityEditGpu C2. Tests: every air block in the building tiles (as written, by id); those the last scan with air blocks listed.
 	TArray<CSCity::FAirLot> AirLotsForTest() const;
 	int32 AirListedForTest() const;
@@ -1202,7 +1361,7 @@ private:
 	void BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>& Splines, const TSharedPtr<const CSRoad::FSavedNetwork>& Network, CSRoad::FAssets& Assets, const CSRoad::FSavedTerrain* Terrain, const CSRoad::FSplineNetworkDiff* Diff);
 	// The city streets that are this network's, in name order, each laid out with the roads as built (Roads, the
 	// network's space) near it and the width of the road it follows; before the batch buildings, which keep out of them.
-	void UpdateStreets(const TArray<CSRoad::FSplineRoad>& Splines, const TArray<CSRoad::FRoadSpec>& Roads, CSRoad::FAssets& Assets);
+	void UpdateStreets(const TArray<CSRoad::FSplineRoad>& Splines, const TArray<CSRoad::FRoadSpec>& Roads, CSRoad::FAssets& Assets, bool bWait);
 	void ClearBuildingTiles();
 	void ClearGroundTiles();
 	// What the last ground write was made from, for GroundHeightAt and for writing it again when the roads' shapes land.
@@ -1218,8 +1377,8 @@ private:
 	// found changed. Returns how many are left for a later build (not those a scan on its way looks at again). A tile's props are written
 	// with its ground, and on their own where only what they read changed (the prop layers, the building styles, the kit's prop set).
 	// PropsOnly: the props of the tiles written already that read cells in that box, and nothing else: no ground, none removed
-	// (PropsChanged). Camera is not used: CameraLocation is asked when the writes go.
-	int32 WriteGroundTiles(const TArray<CSCity::FGroundCurve>& Curves, const TArray<TArray<FVector2D>>& Reserved, const FVector* Camera, const FBox2D* PropsOnly = nullptr);
+	// (PropsChanged). The camera (nearest first) is asked when the writes go (CameraLocation).
+	int32 WriteGroundTiles(const TArray<CSCity::FGroundCurve>& Curves, const TArray<TArray<FVector2D>>& Reserved, const FBox2D* PropsOnly = nullptr);
 	// BuildingMeshes that are set.
 	TArray<UStaticMesh*> ResolveBuildingMeshes() const;
 	// BuildingKit, else the default one.

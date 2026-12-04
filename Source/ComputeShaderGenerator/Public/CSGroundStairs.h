@@ -142,8 +142,8 @@ COMPUTESHADERGENERATOR_API void ReleaseOnRenderThread(FStairBuffers& Buffers);
  * 运行路径一个字节都不回读 —— 这个函数存在的唯一理由是让"接合处不断裂"这条验收项可断言：
  * 摆位判定全在 GPU 上，除了把结果读回来，没有别的办法证明它。别在任何每帧路径上调它。
  *
- * `OutOrigins` 非空时填**组件空间**的实例原点（packed 行的第 4 行 xyz）。
- * `OutRows` 非空时把整份 packed 行原样带出（**5 行 / 实例**，含被缩放过的基与剔除球）——
+ * `OutOrigins` 非空时填**组件空间**的实例原点（GPU 实例数据的第 4 行 xyz）。
+ * `OutRows` 非空时把整份 GPU 实例数据原样带出（**5 行 / 实例**，含被缩放过的基与剔除球）——
  * S2 的抖动只体现在基上，不看基就断言不了"同一格同一层恒等"。返回实例数
  * （已按容量钳过：GPU 侧的 counter 会数到越界丢弃的那些）。
  *

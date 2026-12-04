@@ -1,0 +1,166 @@
+// Unified added-height reduction. Original height and raw raise remain immutable.
+// The source's feasible-interval smoother is also used for attenuation, starting
+// from the feasible raw surface. This avoids a CPU readback / component restore.
+float4 ReductionSettings; // slope tangent, strength, preserve, full decay
+float4 SmoothingSettings; // opening radius, smoothing radius, strength
+int4 PostPhase; // mode, color x, color y, opening count
+RWStructuredBuffer<float4> PostData;
+RWStructuredBuffer<float4> WorldOpenings;
+StructuredBuffer<float4> OpeningSource;
+RWStructuredBuffer<uint> PostCoverage;
+
+float PDLocalHit(float3 P,float3 D,int Root)
+{
+    float Best=1e30;
+    for(int N=Root;N<Nodes[Root].Link.z;) {
+        PDNode Node=Nodes[N];
+        if(!PDBox(P,D,Node.Lo.xyz,Node.Hi.xyz,Best)) { N=Node.Link.z; continue; }
+        for(int T=Node.Link.x;T<Node.Link.x+Node.Link.y;T++) {
+            precise float3 A=Triangles[T*3].xyz,E1=Triangles[T*3+1].xyz-A,E2=Triangles[T*3+2].xyz-A,H=cross(D,E2);
+            precise float Det=dot(E1,H); if(abs(Det)<.00001) continue;
+            precise float F=1/Det; precise float3 S=P-A;
+            precise float U=F*dot(S,H); if(U<0||U>1) continue;
+            precise float3 Q=cross(S,E1); precise float V=F*dot(D,Q);
+            if(V<0||U+V>1) continue;
+            precise float Hit=F*dot(E2,Q); if(Hit>.00001) Best=min(Best,Hit);
+        }
+        N++;
+    }
+    return Best;
+}
+bool PDOdd(float3 P,float3 D,int Root)
+{
+    float3 Origin=P; int Hits=0;
+    for(int K=0;K<64;K++) {
+        float T=PDLocalHit(Origin,D,Root); if(T==1e30) return (Hits&1)!=0;
+        float3 Hit=Origin+D*T; if(dot(Hit-P,Hit-P)<=.0002*.0002) return true;
+        Hits++; Origin=Hit+D*.0002;
+    }
+    return false;
+}
+bool PDContains(PDPose Pose,float3 World)
+{
+    float3 P=PDInverse(Pose,World); PDAsset A=Assets[int(Pose.Origin.w)];
+    if(any(P<A.Lo.xyz-.0002)||any(P>=A.Hi.xyz+.0002)) return false;
+    const float3 Dirs[3]={float3(.936,.213,.281),float3(-.173,.951,.257),float3(.219,-.307,.926)};
+    for(int K=0;K<3;K++) { float3 D=normalize(Dirs[K]); if(!PDOdd(P,D,A.Data.x)||!PDOdd(P,-D,A.Data.x)) return false; }
+    return true;
+}
+int3 PDCorners(int X,int Y,int Tri)
+{
+    int I=Y*Raster.x+X;
+    // The source Z axis is reversed in Landscape's XY lattice. Preserve the
+    // same physical diagonal when assembling source-oriented triangles.
+    if(GridY.z<0) return Tri==0?int3(I+Raster.x,I+Raster.x+1,I):int3(I+Raster.x+1,I+1,I);
+    return Tri==0?int3(I,I+1,I+Raster.x):int3(I+1,I+Raster.x+1,I+Raster.x);
+}
+float2 PDGradient(float3 H,int Tri)
+{
+    float2 Step=float2(GridX.x,abs(GridY.z));
+    return Tri==0?float2(H.y-H.x,H.z-H.x)/Step:float2(H.y-H.z,H.y-H.x)/Step;
+}
+float3 PDHeights(int3 IDs,int Field)
+{
+    if(Field==0) return float3(PDRest(IDs.x).x,PDRest(IDs.y).x,PDRest(IDs.z).x);
+    if(Field==1) return float3(Layer[IDs.x],Layer[IDs.y],Layer[IDs.z]);
+    return float3(Composed[IDs.x],Composed[IDs.y],Composed[IDs.z]);
+}
+float3 PDVertexNormal(int I,bool Raw)
+{
+    int X=min(I%Raster.x,Raster.x-2),Y=clamp(I/Raster.x-(GridY.z<0?1:0),0,Raster.y-2);
+    int Z=GridY.z<0?1-(I/Raster.x-Y):I/Raster.x-Y;
+    int Tri=(I%Raster.x-X)+Z>1?1:0;
+    int3 IDs=PDCorners(X,Y,Tri);
+    float3 H=Raw?float3(Composed[IDs.x],Composed[IDs.y],Composed[IDs.z]):PDHeights(IDs,0);
+    float2 G=PDGradient(H,Tri); return normalize(float3(-G.x,1,-G.y));
+}
+bool PDFixed(int I) { return PostCoverage[I]==2 || Layer[I]-PDRest(I).x<=ReductionSettings.z; }
+// All vertices of a color have disjoint incident triangles. Every update is
+// constrained by all six incident triangles and stays between rest and raw.
+void PDFeasible(int I)
+{
+    int X=I%Raster.x,Y=I/Raster.x;
+    if(X%2!=PostPhase.y||Y%2!=PostPhase.z||PDFixed(I)) return;
+    float Current=Composed[I]; float2 Interval=float2(PDRest(I).x,Layer[I])-Current;
+    for(int DY=-1;DY<=0;DY++) for(int DX=-1;DX<=0;DX++) {
+        int CX=X+DX,CY=Y+DY;
+        if(CX<0||CY<0||CX>=Raster.x-1||CY>=Raster.y-1) continue;
+        for(int Tri=0;Tri<2;Tri++) {
+            int3 IDs=PDCorners(CX,CY,Tri); if(all(IDs!=I)) continue;
+            float2 G=PDGradient(PDHeights(IDs,2),Tri);
+            float Limit=max(ReductionSettings.x,max(length(PDGradient(PDHeights(IDs,0),Tri)),length(PDGradient(PDHeights(IDs,1),Tri))));
+            Limit=max(Limit,length(G));
+            float2 Step=float2(GridX.x,abs(GridY.z)),A;
+            if(Tri==0) A=I==IDs.x?-1/Step:(I==IDs.y?float2(1/Step.x,0):float2(0,1/Step.y));
+            else A=I==IDs.y?1/Step:(I==IDs.x?float2(0,-1/Step.y):float2(-1/Step.x,0));
+            float AA=dot(A,A),Center=-dot(A,G)/AA;
+            float Width=sqrt(max(0,Center*Center+(Limit*Limit-dot(G,G))/AA));
+            Interval.x=max(Interval.x,Center-Width); Interval.y=min(Interval.y,Center+Width);
+        }
+    }
+    if(Interval.x>Interval.y) return;
+    float Delta=clamp(PostData[I].w-Current,Interval.x,Interval.y);
+    Delta=sign(Delta)*max(0,abs(Delta)-max(.00002,abs(Current)*1.1920929e-7));
+    Composed[I]=clamp(Current+Delta,PDRest(I).x,Layer[I]);
+}
+void PDPost(uint I)
+{
+    int Mode=PostPhase.x;
+    if(Mode==1) {
+        if(I>=uint(PostPhase.w)) return;
+        float4 Opening=OpeningSource[I]; WorldOpenings[I]=Opening;
+        float2 UV=(Opening.xz-GridOrigin.xz)/float2(GridX.x,GridY.z);
+        bool Hidden=any(UV<0)||any(UV>Raster.xy-1);
+        int2 G=clamp(int2(floor(UV)),int2(0,0),Raster.xy-2); float2 F=saturate(UV-G);
+        int Id=G.y*Raster.x+G.x;
+        float H=lerp(lerp(PDRest(Id).x,PDRest(Id+1).x,F.x),lerp(PDRest(Id+Raster.x).x,PDRest(Id+Raster.x+1).x,F.x),F.y);
+        Hidden=Hidden||Opening.y<=H+.0002;
+        for(int J=0;J<Counts.x&&!Hidden;J++) if(J!=int(Opening.w)) Hidden=PDContains(Poses[J],Opening.xyz);
+        if(Hidden) WorldOpenings[I].w=-1;
+        return;
+    }
+    if(I>=uint(Raster.x*Raster.y)) return;
+    int X=I%Raster.x,Y=I/Raster.x;
+    if(Mode==0) {
+        Layer[I]=Composed[I]; uint Flags=0;
+        float3 P=PDGrid(I),N0=PDVertexNormal(I,false),N1=PDVertexNormal(I,true);
+        for(int J=0;J<Counts.x&&Flags!=3;J++) {
+            if((Flags&1)==0&&PDHit(Poses[J],float3(P.x,PDRest(I).x,P.z),N0)<1e29) Flags|=1;
+            if((Flags&2)==0&&PDHit(Poses[J],float3(P.x,Composed[I],P.z),N1)<1e29) Flags|=2;
+        }
+        PostCoverage[I]=Flags; PostData[I]=float4(0,0,SmoothingSettings.x,Composed[I]); return;
+    }
+    if(Mode==2) {
+        float Best=1e20;
+        for(int J=0;J<Raster.x;J++) if((PostCoverage[Y*Raster.x+J]&1)==0) Best=min(Best,pow((J-X)*GridX.x,2));
+        PostData[I].x=Best; return;
+    }
+    if(Mode==3) {
+        float Best=1e20;
+        for(int J=0;J<Raster.y;J++) Best=min(Best,PostData[J*Raster.x+X].x+pow((J-Y)*GridY.z,2));
+        PostData[I].y=Best; return;
+    }
+    if(Mode==4) {
+        if(PDFixed(I)) return;
+        float3 P=PDGrid(I); P.y=Layer[I]; float Opening=SmoothingSettings.x;
+        for(int J=0;J<PostPhase.w;J++) if(WorldOpenings[J].w>=0) Opening=min(Opening,distance(P,WorldOpenings[J].xyz));
+        PostData[I].z=Opening;
+        float Delta=Layer[I]-PDRest(I).x,Radius=max(max(abs(GridX.x),abs(GridY.z)),Delta/ReductionSettings.x);
+        float Cut=ReductionSettings.y*smoothstep(ReductionSettings.z,ReductionSettings.w,Delta)*(1-smoothstep(0,Radius,sqrt(PostData[I].y)))*smoothstep(0,SmoothingSettings.x,Opening);
+        PostData[I].w=PDRest(I).x+Delta*(1-saturate(Cut)); return;
+    }
+    if(Mode==5) { PDFeasible(I); return; }
+    if(Mode==6) {
+        if(PDFixed(I)) return;
+        float Radius=SmoothingSettings.y,Sigma=max(.001,Radius*.5),Sum=0,Weights=0;
+        int2 Reach=int2(ceil(Radius/abs(float2(GridX.x,GridY.z))));
+        for(int DY=-Reach.y;DY<=Reach.y;DY++) for(int DX=-Reach.x;DX<=Reach.x;DX++) {
+            int2 XY=int2(X+DX,Y+DY); if(any(XY<0)||any(XY>=Raster.xy)) continue;
+            float2 Offset=float2(DX*GridX.x,DY*GridY.z); float D=dot(Offset,Offset); if(D>Radius*Radius) continue;
+            int J=XY.y*Raster.x+XY.x; float Weight=exp(-D/(2*Sigma*Sigma));
+            Sum+=Weight*max(0,Composed[J]-PDRest(J).x); Weights+=Weight;
+        }
+        float Amount=SmoothingSettings.z*smoothstep(0,min(Radius,1.5),PostData[I].z);
+        PostData[I].w=lerp(Composed[I],PDRest(I).x+Sum/max(Weights,.000001),Amount);
+    }
+}

@@ -1,6 +1,7 @@
 #include "CSCityAlleyRegion.h"
 
 #include "CSCityBuildingActor.h"
+#include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
 #include "CSCityStreetActor.h"
 #include "CSRoadNet.h"
@@ -55,6 +56,13 @@ void ACSCityAlleyRegion::Generate()
 		if (Building->GetLevel() != GetLevel()) continue;
 		const CSCity::FPolygon Plot = Building->Reservation();
 		if (Plot.Num() >= 3 && CSCity::Overlap(Plot, Region)) Reserved.Add(Plot);
+	}
+	// CityLotEdit: and the field's manual buildings (CSCityManualLot.h) over it.
+	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(World))
+	{
+		TArray<CSCity::FPolygon> Manual;
+		Field->ManualReservations(Manual);
+		for (const CSCity::FPolygon& Plot : Manual) if (CSCity::Overlap(Plot, Region)) Reserved.Add(Plot);
 	}
 	// And the ground the city streets keep.
 	for (ACSCityStreetActor* Street : TActorRange<ACSCityStreetActor>(World))

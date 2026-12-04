@@ -63,7 +63,7 @@ struct FCoverBuffers
 	 * ⚠️ 语义是**逐组件**的：藤蔓那一家在同样的 `[0]/[1]` 上放的是 SpawnTime 与弧长
 	 * （见 `CSGpuInstancedMeshComponent.h`），两家互不干扰，也**不需要**为此扩步长。
 	 *
-	 * 走并列缓冲而不是把 packed 行加宽，理由见 `FCSGpuInstanceSourceGPU::CustomData`：
+	 * 走并列缓冲而不是把 GPU 实例数据加宽，理由见 `FCSGpuInstanceSourceGPU::CustomData`：
 	 * 那个 `* 5u` 的步长散在两个 .usf 与四处 CPU 路径里，动它的代价与风险都不对等。
 	 */
 	TRefCountPtr<FRDGPooledBuffer> CustomData;

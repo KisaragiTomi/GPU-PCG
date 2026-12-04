@@ -231,12 +231,6 @@ int32 DecalPool_Pieces(const FGpuDecalItem& Item)
 }
 }
 
-int32 DecalVariant(int32 Columns)
-{
-	for (int32 Variant = 0; Variant < DecalVariants; Variant++) if (DecalFitColumnChoices[Variant] == Columns) return Variant;
-	return INDEX_NONE;
-}
-
 int32 DecalPriority(const FGpuDecalItem& Item)
 {
 	return FMath::RoundToInt32((Item.Lift - 0.018f) / 0.0003f);

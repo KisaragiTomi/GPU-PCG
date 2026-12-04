@@ -364,7 +364,7 @@ bool FCSCityGroundPropMatchTest::RunTest(const FString& Parameters)
 }
 
 // The field's prop layers (CSCityFieldActor.h): a stroke of a type paints within its radius, hard, and shows on the map at once; it leaves
-// the field's own pages, HashBox and GpuField as they were, in fresh ground as much as over painted cells, and changes the prop cells (as
+// the field's own pages, cells and GpuField as they were, in fresh ground as much as over painted cells, and changes the prop cells (as
 // read back from their copy on the GPU) only over the stroke. Density fades with softness and passing again does not build it up; a box sets dirt; the GPU copy is a page table and
 // a float4 a cell (CityEditGpu G4: a copy of their pool on the GPU, read back here), made again only when something changed; -1 takes a
 // layer off, and Erase Box and Clear take them all.
@@ -382,13 +382,16 @@ bool FCSCityPropFieldTest::RunTest(const FString& Parameters)
 	// The field's own layers painted round Here, nothing at Far.
 	const FVector2D Here(3400.0, 3400.0);
 	const FVector2D Far(30200.0, 3400.0);
-	Field->SetGapStyleInBox(Here - FVector2D(2000.0), Here + FVector2D(2000.0), ECSCityGapStyle::NightMarket);
+	Field->SetCornerStyleInBox(Here - FVector2D(2000.0), Here + FVector2D(2000.0), ECSCityCornerStyle::Chamfer);
 	const FBox2D Around(Here - FVector2D(3000.0), Here + FVector2D(3000.0));
 	const FBox2D Away(Far - FVector2D(3000.0), Far + FVector2D(3000.0));
-	const uint64 CellsHere = Field->HashBox(Around);
+	// The box is written on the GPU: NumPages counts the CPU's copy, so it is read once that copy is back.
+	Field->EnsureCpuCopy();
 	const int32 Pages = Field->NumPages;
 	const TSharedPtr<CSCity::FFacadeFieldGpu> Gpu = Field->GpuField();
-	TestTrue(TEXT("the field's layers: painted here, not far off"), CellsHere != 0 && Field->HashBox(Away) == 0 && Gpu.IsValid());
+	// The field's cells as the CPU's copy has them (GpuField, made again whenever any of its pages changes, is the rest of the probe).
+	auto Painted = [Field](const FVector2D& At) { return Field->CornerStyleAt(At) == ECSCityCornerStyle::Chamfer; };
+	TestTrue(TEXT("the field's layers: painted here, not far off"), Painted(Here) && !Painted(Far) && Gpu.IsValid());
 
 	// A type, 12 m round Here.
 	Field->BrushChannel = ECSCityFieldChannel::PropType;
@@ -404,16 +407,16 @@ bool FCSCityPropFieldTest::RunTest(const FString& Parameters)
 	Field->EnsureCpuCopy();
 	TestTrue(TEXT("type: pages of its own"), Field->NumPropPages >= 1);
 	TestEqual(TEXT("type: the field's pages as they were"), Field->NumPages, Pages);
-	TestTrue(TEXT("type: HashBox as it was"), Field->HashBox(Around) == CellsHere);
+	TestTrue(TEXT("type: the field's cells as they were"), Painted(Here) && !Painted(Far));
 	TestTrue(TEXT("type: GpuField as it was"), Field->GpuField() == Gpu);
 	const TMap<FIntPoint, FVector3f> PropsHere = GroundPropTests_SetCells(*Field, Around);
 	TestTrue(TEXT("type: set over the stroke"), PropsHere.Num() > 0);
 	TestEqual(TEXT("type: nothing set far off"), GroundPropTests_SetCells(*Field, Away).Num(), 0);
 
-	// The first stroke in fresh ground makes no page of the field's: HashBox there stays 0.
+	// The first stroke in fresh ground makes no page of the field's: nothing of the field's painted there.
 	Field->PaintDab(Far);
 	Field->EndPaintStroke();
-	TestTrue(TEXT("fresh ground: HashBox still 0"), Field->HashBox(Away) == 0);
+	TestFalse(TEXT("fresh ground: the field's cells still unpainted"), Painted(Far));
 	TestEqual(TEXT("fresh ground: the field's pages as they were"), Field->NumPages, Pages);
 	TestTrue(TEXT("fresh ground: GpuField as it was"), Field->GpuField() == Gpu);
 	TestTrue(TEXT("fresh ground: set there"), GroundPropTests_SetCells(*Field, Away).Num() > 0);
@@ -433,7 +436,7 @@ bool FCSCityPropFieldTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("density: 8 m out, two thirds"), Faded, 2.0f / 3.0f, 1.0e-4f);
 	TestEqual(TEXT("density: passing again does not build it up"), Field->PropDensityAt(Here + FVector2D(800.0, 0.0)), Faded, 1.0e-4f);
 	TestEqual(TEXT("density: at the edge, none"), Field->PropDensityAt(Here + FVector2D(1200.0, 0.0)), -1.0f);
-	TestTrue(TEXT("density: HashBox as it was"), Field->HashBox(Around) == CellsHere);
+	TestTrue(TEXT("density: the field's cells as they were"), Painted(Here) && Field->NumPages == Pages && Field->GpuField() == Gpu);
 
 	// Dirt in a box, then the copy for the GPU.
 	Field->SetPropDirtInBox(Here - FVector2D(100.0), Here + FVector2D(100.0), 2.0f);

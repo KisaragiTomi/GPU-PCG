@@ -64,11 +64,14 @@ nc_rank.py); the shapes are boxes, nothing of Night City's meshes is copied.
   L_NCFieldTest          a street of DA_NCSimple_Styles under the city's field (ACSCityFieldActor), painted a stretch at a time:
                          overhangs, round corners, cut-off corners with overhangs on one side, and nothing;
                          photographed by NCSlopeShots.py
-  /PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_Planter_W300_D150, _PlanterTree_W200   planters, rim at 100 cm (Night City's are about 103)
-  /PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_CartShop_W240, _W300   a cart and a stall, their fronts +Y; boxes, no original was found by name
-  DA_NCSimple_Ground     the ground from them (UCSCityGroundKit::Default); the ground itself a mesh in MI_NC_Paving and MI_NC_Concrete
-  L_NCBlocksHill         four blocks of roads on a hill with the ground over them, and a field saying what the free ground has in
-                         each: planters, a night market, half of each with the middle raised 3 m, nothing; photographed by NCSlopeShots.py
+  /PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_Planter_W300_D150, _PlanterTree_W200   planters, rim at 100 cm (Night City's are about 103):
+                         ground props (MakeNCGroundProps.py); the ground kit's own planter slots are retired
+  /PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_CartShop_W240, _W300   a cart and a stall, their fronts +Y; boxes, no original was found by name:
+                         ground props too
+  DA_NCSimple_Ground     the ground (UCSCityGroundKit::Default): its stairs and paving (below); the ground itself a mesh in MI_NC_Paving and
+                         MI_NC_Concrete
+  L_NCBlocksHill         four blocks of roads on a hill with the ground over them, and the field's ground prop types over each: rich (1),
+                         a snack street (4), half of each with the middle raised 3 m, nothing (0); photographed by NCSlopeShots.py
   /PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_TerraceStair_W300_D150_H75, _PathSlab_W300   stairs, paths
   L_NCTerraces           terraces of the field (CSCityGround.h): one level beside a sloping street, one turned 30 degrees, a sunk
                          octagon, one on another, one a diagonal street cuts through; paths with stairs; photographed by NCSlopeShots.py
@@ -967,8 +970,9 @@ def make_field_test(kits):
 
 
 GROUND_KIT = "DA_NCSimple_Ground"
-GROUND_SLOTS = {"planter": "Planter_W300_D150", "planter2": "PlanterTree_W200", "cart_shop": "CartShop_W240", "cart_shop2": "CartShop_W300",
-                "stair": "TerraceStair_W300_D150_H75", "path": "PathSlab_W300"}
+# The ground kit's slots: the stairs and the paths' paving (its planters and cart shops are retired: what stands on the free ground is the
+# ground props', MakeNCGroundProps.py).
+GROUND_SLOTS = {"stair": "TerraceStair_W300_D150_H75", "path": "PathSlab_W300"}
 # The ground's mesh's materials (CSCityGround.h): its tops paving, its faces where it steps concrete.
 GROUND_MATERIALS = {"top_material": "Paving", "face_material": "Concrete"}
 
@@ -1073,9 +1077,10 @@ def add_blocks_terraces(network, field):
 
 
 def make_blocks_hill(kits, ground):
-    """Four blocks of a network on a hill: the buildings along their roads, instanced ground over everything, and the city's field saying what the
-    ground left free has in each: planters; a night market; half of each with the middle raised 3 m; and nothing. The fronts stand out in all
-    but the second (the night market); plots under 10 m either way have no building (the network's default)."""
+    """Four blocks of a network on a hill: the buildings along their roads, instanced ground over everything, and the city's field saying what
+    ground props the ground left free has in each: rich (type 1); a snack street (type 4); half of each with the middle raised 3 m; and nothing
+    (type 0). The fronts stand out in all but the second (the snack street); plots under 10 m either way have no building (the network's
+    default)."""
     path = FOLDER + "/L_NCBlocksHill"
     if not new_level(path):
         return
@@ -1115,14 +1120,15 @@ def make_blocks_hill(kits, ground):
 
     def cm(x0, y0, x1, y1):
         return unreal.Vector2D(x0 * 100.0, y0 * 100.0), unreal.Vector2D(x1 * 100.0, y1 * 100.0)
-    field.set_gap_style_in_box(*cm(0.0, 0.0, 100.0, 100.0), unreal.CSCityGapStyle.PLANTER)
-    field.set_gap_style_in_box(*cm(100.0, 0.0, 200.0, 100.0), unreal.CSCityGapStyle.NIGHT_MARKET)
+    # The ground props' types (MakeNCGroundProps.py's TYPES): rich 1, snack street 4, nothing 0, as the gap styles these blocks had moved.
+    field.set_prop_type_in_box(*cm(0.0, 0.0, 100.0, 100.0), 1)
+    field.set_prop_type_in_box(*cm(100.0, 0.0, 200.0, 100.0), 4)
     field.set_corner_style_in_box(*cm(100.0, 0.0, 200.0, 100.0), unreal.CSCityCornerStyle.ROUND)
-    field.set_gap_style_in_box(*cm(0.0, 100.0, 50.0, 200.0), unreal.CSCityGapStyle.PLANTER)
-    field.set_gap_style_in_box(*cm(50.0, 100.0, 100.0, 200.0), unreal.CSCityGapStyle.NIGHT_MARKET)
+    field.set_prop_type_in_box(*cm(0.0, 100.0, 50.0, 200.0), 1)
+    field.set_prop_type_in_box(*cm(50.0, 100.0, 100.0, 200.0), 4)
     field.set_corner_style_in_box(*cm(0.0, 100.0, 100.0, 200.0), unreal.CSCityCornerStyle.CHAMFER)
     field.set_elevation_in_box(*cm(32.0, 132.0, 68.0, 168.0), 3.0)
-    field.set_gap_style_in_box(*cm(100.0, 100.0, 200.0, 200.0), unreal.CSCityGapStyle.EMPTY)
+    field.set_prop_type_in_box(*cm(100.0, 100.0, 200.0, 200.0), 0)
     field.set_overhang_in_box(*cm(100.0, 100.0, 200.0, 200.0), unreal.CSCityOverhangField.ALWAYS)
     # Most of the hill's buildings stand out over their fronts: the first and third blocks too; the second (the podium, the night
     # market) as the kit has it, for comparison.
@@ -1268,8 +1274,8 @@ PLACEMENT = {
     "RoofChamfer_W300": ("Roof", (PZ,)),
     "Soffit_W600": ("Underside", (NZ,)), "Soffit_W300": ("Underside", (NZ,)),
 }
-# The ground's pieces (the platform, its steps and DA_NCSimple_Ground's) carry no areas: what stands on the ground is the
-# ground kit's.
+# The ground's pieces (the platform, its steps, DA_NCSimple_Ground's and the ground props' planters and cart shops) carry no areas: what
+# stands on the ground is the ground kit's and its props'.
 NO_PLACEMENT = ("Platform_W300", "Stair_W300_D150_H75", "Planter_W300_D150", "PlanterTree_W200",
                 "CartShop_W240", "CartShop_W300", "TerraceStair_W300_D150_H75", "PathSlab_W300")
 

@@ -276,34 +276,6 @@ static const uint RoadFlags_UseHighwayRules = 0x10u;
 static const uint RoadFlags_DefaultIsBackward = 0x20u;
 static const uint RoadFlags_HasStreetLights = 0x40u;
 
-// MeshFlags.cs: MeshFlags
-static const uint MeshFlags_Decal = 0x1u;
-static const uint MeshFlags_StackX = 0x2u;
-static const uint MeshFlags_StackY = 0x4u;
-static const uint MeshFlags_StackZ = 0x8u;
-static const uint MeshFlags_Impostor = 0x10u;
-static const uint MeshFlags_Tiling = 0x20u;
-static const uint MeshFlags_Invert = 0x40u;
-static const uint MeshFlags_Base = 0x80u;
-static const uint MeshFlags_MinBounds = 0x100u;
-static const uint MeshFlags_Default = 0x200u;
-static const uint MeshFlags_Animated = 0x1000u;
-static const uint MeshFlags_Skeleton = 0x2000u;
-static const uint MeshFlags_Character = 0x4000u;
-static const uint MeshFlags_Prop = 0x8000u;
-
-// MeshLayer.cs: MeshLayer
-static const uint MeshLayer_Default = 0x1u;
-static const uint MeshLayer_Moving = 0x2u;
-static const uint MeshLayer_Tunnel = 0x4u;
-static const uint MeshLayer_Pipeline = 0x8u;
-static const uint MeshLayer_SubPipeline = 0x10u;
-static const uint MeshLayer_Waterway = 0x20u;
-static const uint MeshLayer_Outline = 0x40u;
-static const uint MeshLayer_Marker = 0x80u;
-static const uint MeshLayer_First = 0x1u;
-static const uint MeshLayer_Last = 0x80u;
-
 // GeometryFlags.cs: GeometryFlags
 static const uint GeometryFlags_StraightEdges = 0x1u;
 static const uint GeometryFlags_StrictNodes = 0x2u;
@@ -360,22 +332,6 @@ static const uint Layer_NetFence = 0x40000u;
 static const uint Layer_None = 0x0u;
 static const uint Layer_All = 0xFFFFFFFFu;
 
-// PlacementFlags.cs: PlacementFlags
-static const uint PlacementFlags_None = 0x0u;
-static const uint PlacementFlags_OnGround = 0x1u;
-static const uint PlacementFlags_Floating = 0x2u;
-static const uint PlacementFlags_IsUpgrade = 0x4u;
-static const uint PlacementFlags_UpgradeOnly = 0x8u;
-static const uint PlacementFlags_AllowParallel = 0x10u;
-static const uint PlacementFlags_NodeUpgrade = 0x20u;
-static const uint PlacementFlags_FlowLeft = 0x40u;
-static const uint PlacementFlags_FlowRight = 0x80u;
-static const uint PlacementFlags_UndergroundUpgrade = 0x100u;
-static const uint PlacementFlags_LinkAuxOffsets = 0x200u;
-static const uint PlacementFlags_ShoreLine = 0x400u;
-static const uint PlacementFlags_DisallowZoneOverlay = 0x800u;
-static const uint PlacementFlags_DisallowPlacementOverride = 0x1000u;
-
 // RoadTypes.cs: RoadTypes
 static const uint RoadTypes_None = 0x0u;
 static const uint RoadTypes_Car = 0x1u;
@@ -383,30 +339,6 @@ static const uint RoadTypes_Watercraft = 0x2u;
 static const uint RoadTypes_Helicopter = 0x4u;
 static const uint RoadTypes_Airplane = 0x8u;
 static const uint RoadTypes_Bicycle = 0x10u;
-
-// PlacementFlags.cs: PlacementFlags
-static const uint ObjectPlacementFlags_None = 0x0u;
-static const uint ObjectPlacementFlags_RoadSide = 0x1u;
-static const uint ObjectPlacementFlags_OnGround = 0x2u;
-static const uint ObjectPlacementFlags_OwnerSide = 0x4u;
-static const uint ObjectPlacementFlags_CanOverlap = 0x8u;
-static const uint ObjectPlacementFlags_Shoreline = 0x10u;
-static const uint ObjectPlacementFlags_Floating = 0x20u;
-static const uint ObjectPlacementFlags_Hovering = 0x40u;
-static const uint ObjectPlacementFlags_HasUndergroundElements = 0x80u;
-static const uint ObjectPlacementFlags_RoadNode = 0x100u;
-static const uint ObjectPlacementFlags_Unique = 0x200u;
-static const uint ObjectPlacementFlags_Wall = 0x400u;
-static const uint ObjectPlacementFlags_Hanging = 0x800u;
-static const uint ObjectPlacementFlags_NetObject = 0x1000u;
-static const uint ObjectPlacementFlags_RoadEdge = 0x2000u;
-static const uint ObjectPlacementFlags_Swaying = 0x4000u;
-static const uint ObjectPlacementFlags_HasProbability = 0x8000u;
-static const uint ObjectPlacementFlags_Underwater = 0x10000u;
-static const uint ObjectPlacementFlags_Waterway = 0x20000u;
-static const uint ObjectPlacementFlags_SubNetSnap = 0x40000u;
-static const uint ObjectPlacementFlags_Attached = 0x80000u;
-static const uint ObjectPlacementFlags_RequirePedestrian = 0x100000u;
 
 struct CompositionFlags
 {
@@ -450,11 +382,6 @@ struct Upgraded
 	CompositionFlags m_Flags;
 };
 
-struct Owner
-{
-	int m_Owner;
-};
-
 struct Segment
 {
 	Bezier4x3 m_Left;
@@ -478,16 +405,6 @@ struct EdgeNodeGeometry
 	float4 m_SyncVertexTargetsLeft;
 	float4 m_SyncVertexTargetsRight;
 	float m_MiddleRadius;
-};
-
-struct StartNodeGeometry
-{
-	EdgeNodeGeometry m_Geometry;
-};
-
-struct EndNodeGeometry
-{
-	EdgeNodeGeometry m_Geometry;
 };
 
 struct NodeGeometry
@@ -550,21 +467,6 @@ struct NetCompositionCarriageway
 	uint m_Flags;
 };
 
-struct NetCompositionMeshData
-{
-	uint m_DefaultLayers;
-	uint m_AvailableLayers;
-	uint m_State;
-	CompositionFlags m_Flags;
-	Bounds1 m_HeightRange;
-	float m_Width;
-	float m_MiddleOffset;
-	float m_IndexFactor;
-	float m_LodBias;
-	float m_ShadowBias;
-	int m_Hash;
-};
-
 struct NetGeometryData
 {
 	int m_AggregateType;
@@ -600,20 +502,6 @@ struct RoadData
 	int m_ZoneBlockPrefab;
 	float m_SpeedLimit;
 	uint m_Flags;
-};
-
-struct PlaceableNetData
-{
-	Bounds1 m_ElevationRange;
-	int m_UndergroundPrefab;
-	uint m_PlacementFlags;
-	CompositionFlags m_SetUpgradeFlags;
-	CompositionFlags m_UnsetUpgradeFlags;
-	uint m_DefaultConstructionCost;
-	float m_DefaultUpkeepCost;
-	float m_SnapDistance;
-	float m_MinWaterElevation;
-	int m_XPReward;
 };
 
 struct NetLaneData
@@ -786,10 +674,6 @@ inline void CSRoadFlatten(const Upgraded& V, TArray<double>& Out)
 {
 	CSRoadFlatten(V.m_Flags, Out);
 }
-inline void CSRoadFlatten(const Owner& V, TArray<double>& Out)
-{
-	CSRoadFlatten(V.m_Owner, Out);
-}
 inline void CSRoadFlatten(const Segment& V, TArray<double>& Out)
 {
 	CSRoadFlatten(V.m_Left, Out);
@@ -811,14 +695,6 @@ inline void CSRoadFlatten(const EdgeNodeGeometry& V, TArray<double>& Out)
 	CSRoadFlatten(V.m_SyncVertexTargetsLeft, Out);
 	CSRoadFlatten(V.m_SyncVertexTargetsRight, Out);
 	CSRoadFlatten(V.m_MiddleRadius, Out);
-}
-inline void CSRoadFlatten(const StartNodeGeometry& V, TArray<double>& Out)
-{
-	CSRoadFlatten(V.m_Geometry, Out);
-}
-inline void CSRoadFlatten(const EndNodeGeometry& V, TArray<double>& Out)
-{
-	CSRoadFlatten(V.m_Geometry, Out);
 }
 inline void CSRoadFlatten(const NodeGeometry& V, TArray<double>& Out)
 {
@@ -874,20 +750,6 @@ inline void CSRoadFlatten(const NetCompositionCarriageway& V, TArray<double>& Ou
 	CSRoadFlatten(V.m_Width, Out);
 	CSRoadFlatten(V.m_Flags, Out);
 }
-inline void CSRoadFlatten(const NetCompositionMeshData& V, TArray<double>& Out)
-{
-	CSRoadFlatten(V.m_DefaultLayers, Out);
-	CSRoadFlatten(V.m_AvailableLayers, Out);
-	CSRoadFlatten(V.m_State, Out);
-	CSRoadFlatten(V.m_Flags, Out);
-	CSRoadFlatten(V.m_HeightRange, Out);
-	CSRoadFlatten(V.m_Width, Out);
-	CSRoadFlatten(V.m_MiddleOffset, Out);
-	CSRoadFlatten(V.m_IndexFactor, Out);
-	CSRoadFlatten(V.m_LodBias, Out);
-	CSRoadFlatten(V.m_ShadowBias, Out);
-	CSRoadFlatten(V.m_Hash, Out);
-}
 inline void CSRoadFlatten(const NetGeometryData& V, TArray<double>& Out)
 {
 	CSRoadFlatten(V.m_AggregateType, Out);
@@ -921,19 +783,6 @@ inline void CSRoadFlatten(const RoadData& V, TArray<double>& Out)
 	CSRoadFlatten(V.m_ZoneBlockPrefab, Out);
 	CSRoadFlatten(V.m_SpeedLimit, Out);
 	CSRoadFlatten(V.m_Flags, Out);
-}
-inline void CSRoadFlatten(const PlaceableNetData& V, TArray<double>& Out)
-{
-	CSRoadFlatten(V.m_ElevationRange, Out);
-	CSRoadFlatten(V.m_UndergroundPrefab, Out);
-	CSRoadFlatten(V.m_PlacementFlags, Out);
-	CSRoadFlatten(V.m_SetUpgradeFlags, Out);
-	CSRoadFlatten(V.m_UnsetUpgradeFlags, Out);
-	CSRoadFlatten(V.m_DefaultConstructionCost, Out);
-	CSRoadFlatten(V.m_DefaultUpkeepCost, Out);
-	CSRoadFlatten(V.m_SnapDistance, Out);
-	CSRoadFlatten(V.m_MinWaterElevation, Out);
-	CSRoadFlatten(V.m_XPReward, Out);
 }
 inline void CSRoadFlatten(const NetLaneData& V, TArray<double>& Out)
 {

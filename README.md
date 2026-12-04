@@ -103,7 +103,7 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 
 - `AddStandardTriangleStreams()` 注册标准三角集（渲染基座用的 7 条 + 一条逐三角材质 id）；`FCSMeshStreamLayout` 在其上追加额外流，并声明 UV 组数（`NumTexCoordSets`，房子墙那种「UV0 贴图 + UV1 传解析场」是加宽同一条交错流而非新增一条）与 indirect arg 组数。
 - 一条流由 `(Role, SlotIndex)` 寻址，重复的 pair 会被拒绝而不是静默遮蔽。`ResizeStreamsSync` 只改已声明的 `Fixed` 流，且**尺寸精确、内容清零**——尺寸随活计数变的流是按那个计数寻址的，幸存的字节会停在不再表示原意的偏移上。`SetStreamLayoutSync` 重分配时只拷贝逐单元步长没变的流：新增的流与被加宽的流（`EnsureTexCoordSets`）一律清零，由调用方重传。
-- **布局常量只有一份**：packed 实例行的 stride、custom data 步长、LOD 上限、门框砖路 stride 与塑形物场步长都在 [`Shaders/Private/CSGpuSharedLayout.ush`](Shaders/Private/CSGpuSharedLayout.ush) 里，C++ 与 .usf 都 include 它（只含 `#define`）。改数不会报错、只会错位，所以两边不许各写一份。
+- **布局常量只有一份**：GPU 实例数据的 stride、custom data 步长、LOD 上限、门框砖路 stride 与塑形物场步长都在 [`Shaders/Private/CSGpuSharedLayout.ush`](Shaders/Private/CSGpuSharedLayout.ush) 里，C++ 与 .usf 都 include 它（只含 `#define`）。改数不会报错、只会错位，所以两边不许各写一份。
 - **容量是显式的**，这一点和 CPU 网格根本不同：buffer 定长，真实计数由 GPU 写在 `MeshCounters` 流里，CPU 侧只知道上限。
 
 #### 三条写入通道，没有第四条
@@ -189,11 +189,11 @@ GPU procedural content generation (PCG) tools for Unreal Engine 5.7: procedural 
 
 同一基座上的另一条叶子：基础网格一次性上传进 GPU 流，之后**只有逐实例数据在变**，剔除、LOD 选择与绘制在 GPU 上闭环。
 
-- 三种实例源：CPU `FTransform` 数组（`AddInstance` / `AddInstances` / `UpdateInstanceTransform` / `SetInstances` / `RemoveInstance` / `ClearInstances`）；GPU 打包实例 buffer（`FCSGpuInstanceSourceGPU`，5 × float4 / 实例，活计数在 `Counter[0]`，从不回 CPU）；GPU 点集（`FCSGpuInstancePointSourceGPU`，位置 + 法线，proxy 在每次剔除前自己拼实例行——`ACSPointBrushActor` 就是这么在不回读的前提下驱动显示的）。
+- 三种实例源：CPU `FTransform` 数组（`AddInstance` / `AddInstances` / `UpdateInstanceTransform` / `SetInstances` / `RemoveInstance` / `ClearInstances`）；GPU 实例数据 buffer（`FCSGpuInstanceSourceGPU`，5 × float4 / 实例，活计数在 `Counter[0]`，从不回 CPU）；GPU 点集（`FCSGpuInstancePointSourceGPU`，位置 + 法线，proxy 在每次剔除前自己拼 GPU 实例数据——`ACSPointBrushActor` 就是这么在不回读的前提下驱动显示的）。
 - 最多 4 级 LOD（`CS_GPU_INSTANCED_MAX_LODS`）共用一条顶点 / 索引 buffer，每级一个 indirect arg 组，由 `FCSGpuInstancedLODRange` 寻址。`bGpuFrustumCulling` / `bGpuLODSelection` / `InstancesPerCluster`（默认 64）/ `LODScreenSizeScale` / `InstanceEndCullDistance` 控制簇剔除与 LOD 切换。
 - `FCSGpuInstancedGpuLayout` 在游戏线程派生一次后整份拷进 proxy，而不是两边各推一遍：`MaxInstancesPerLod` 是可见实例 buffer 里一个 LOD 区段的**步长**，两边算出不同的数会把幸存实例压到区段之外——那是设备错误或静默垃圾，不是任何人能追溯的报错。
 - `DebugReadDrawnInstanceCountSync()` / `DebugGetDrawnAssetMismatchSync()` 是 Development-only 的验收口子，读的是 GPU 上真正被 indirect draw 消费的那份计数。
-- **Nanite 路（自动，没有开关）**：`BaseMesh` 是一张开了 Nanite 的资产（`UStaticMesh::IsNaniteEnabled()`）就自动走这条路，没开就走上面的 GPU 剔除路；`IsNaniteRenderPath()` 只报告结果。编辑器里在资产上勾 / 取消 Nanite，资产重建完（`OnPostMeshBuild`）组件会在下一次帧末更新前自己换路。同样三种实例源，但不画自己的常驻网格——挂一个渲染替身 `UCSGpuInstancedNaniteComponent`（`UStaticMeshComponent`，网格就是 `BaseMesh`），引擎在 GPU-Scene 里给它分一段只在 GPU 上的实例区间，由写入 pass 把 packed 行直接写进去（引擎接口 `FScene::UpdatePrimitiveInstancesFromCompute`，与 PCG 的 GPU 生成同一套）。剔除 / LOD / VSM 阴影 / 光追全归引擎；这台机器画不了 Nanite（`r.Nanite 0`、平台或材质不支持）时由引擎 ISM 代理画资产的回退网格，平台连 GPU-Scene 都没有才退回 GPU 剔除路；`SetBaseMeshFromGpuData` 喂的网格不是资产，永远走 GPU 剔除路。不进 Lumen card 与距离场（引擎要求 CPU 端实例数据，开着是 `check()` 崩溃）。GPU 源每帧重写一遍（生产者原地改 buffer 从不通知），代价是 VSM 每帧作废这批实例的影子缓存，可用 `ShadowCacheInvalidationBehavior = Static` 换缓存。⚠️ 顶点色 alpha 是资产自己的，`PerInstanceRandom + VertexColor.A` 那条通道字典在这条路上不成立。
+- **Nanite 路（自动，没有开关）**：`BaseMesh` 是一张开了 Nanite 的资产（`UStaticMesh::IsNaniteEnabled()`）就自动走这条路，没开就走上面的 GPU 剔除路；`IsNaniteRenderPath()` 只报告结果。编辑器里在资产上勾 / 取消 Nanite，资产重建完（`OnPostMeshBuild`）组件会在下一次帧末更新前自己换路。同样三种实例源，但不画自己的常驻网格——挂一个渲染替身 `UCSGpuInstancedNaniteComponent`（`UStaticMeshComponent`，网格就是 `BaseMesh`），引擎在 GPU-Scene 里给它分一段只在 GPU 上的实例区间，由写入 pass 把 GPU 实例数据直接写进去（引擎接口 `FScene::UpdatePrimitiveInstancesFromCompute`，与 PCG 的 GPU 生成同一套）。剔除 / LOD / VSM 阴影 / 光追全归引擎；这台机器画不了 Nanite（`r.Nanite 0`、平台或材质不支持）时由引擎 ISM 代理画资产的回退网格，平台连 GPU-Scene 都没有才退回 GPU 剔除路；`SetBaseMeshFromGpuData` 喂的网格不是资产，永远走 GPU 剔除路。不进 Lumen card 与距离场（引擎要求 CPU 端实例数据，开着是 `check()` 崩溃）。GPU 源每帧重写一遍（生产者原地改 buffer 从不通知），代价是 VSM 每帧作废这批实例的影子缓存，可用 `ShadowCacheInvalidationBehavior = Static` 换缓存。⚠️ 顶点色 alpha 是资产自己的，`PerInstanceRandom + VertexColor.A` 那条通道字典在这条路上不成立。
 - Shader：[`Shaders/Private/CSGpuInstancedMesh.usf`](Shaders/Private/CSGpuInstancedMesh.usf)（剔除 / LOD / 点云打包）、[`Shaders/Private/CSGpuInstancedNaniteWriter.usf`](Shaders/Private/CSGpuInstancedNaniteWriter.usf)（Nanite 路的 GPU-Scene 写入）。
 
 #### 谁在用
@@ -321,7 +321,7 @@ AVineContainer::GenerateVineGPU()          # 录完图即返回（"已递交"）
 | `ACSWallActor` | 样条墙（TG 的 freehand 墙，[墙化计划](Docs/TinyGlade/index.md)第 1 步）：墙 = 样条中线，逐点贴地，默认 3 m 高；墙顶压顶砖 + 隔块抬起的垛口、墙端与拐角角石、两面爬藤；拐角只按相邻两段的夹角判（转得缓就是圆滑的墙）。派生自 `ACSWallBase`，与房子共用墙的逻辑 | [`CSWallActor.h`](Source/ComputeShaderGenerator/Public/CSWallActor.h) |
 | `ACSSplineBlockActor` | 样条块排布：刚体块沿样条排列，只缩沿线步距、恰好占满样条（不是 SplineMesh 弯曲） | [`CSSplineBlockActor.h`](Source/ComputeShaderGenerator/Public/CSSplineBlockActor.h) |
 
-纯函数层（剖面 / 接缝 / 角石 / 包边 / 屋面 / 拉尺寸 / 门段）是 header-inline 的 `CSHouseProfile.h`、`CSHouseSeam.h`、`CSHouseQuoin.h`、`CSHouseTrim.h`、`CSHouseRoof.h`、`CSHouseResize.h`、`CSHouseDoorRuns.h`，以及玩家楼梯的 `CSStairs.h`，带逻辑单测。实例化产物各有一个打包 / 散布 kernel，直接写 `UCSGpuInstancedMeshComponent` 的 GPU 实例行：门框砖 `CSHouseFrame.usf`；瓦、藤蔓、摆件、承重柱砖四支按 CPU 记录打包的 kernel 在 `CSHousePack.usf`；石阶 `CSGroundStairs.usf`、地被 `CSGroundCover.usf`；岩壳则是一张 `UCSMesh`，由 `CSGroundRockShell.usf` 在常驻流上做位移、法线平均与倒角载荷。
+纯函数层（剖面 / 接缝 / 角石 / 包边 / 屋面 / 拉尺寸 / 门段）是 header-inline 的 `CSHouseProfile.h`、`CSHouseSeam.h`、`CSHouseQuoin.h`、`CSHouseTrim.h`、`CSHouseRoof.h`、`CSHouseResize.h`、`CSHouseDoorRuns.h`，以及玩家楼梯的 `CSStairs.h`，带逻辑单测。实例化产物各有一个打包 / 散布 kernel，直接写 `UCSGpuInstancedMeshComponent` 的 GPU 实例数据：门框砖 `CSHouseFrame.usf`；瓦、藤蔓、摆件、承重柱砖四支按 CPU 记录打包的 kernel 在 `CSHousePack.usf`；石阶 `CSGroundStairs.usf`、地被 `CSGroundCover.usf`；岩壳则是一张 `UCSMesh`，由 `CSGroundRockShell.usf` 在常驻流上做位移、法线平均与倒角载荷。
 
 贯穿全系统的四条约定（逐条理由见设计文档）：
 

@@ -26,7 +26,7 @@
 //   [7] SplitJitter（分层抖动幅度 cm，≤ 0 = 等分）| 本条路的总弧长（kernel 拿它把 cm 归一化）| QuoinScale（> 0 = 按相邻墙面包角）
 //       | 角石 cos(转角/2) 或拱竖向半径 ArcRise（互斥；0 = 正圆）
 //
-// packed 行布局照抄 CSGpuInstancedMesh.usf：前三行是被缩放过的基（**矩阵的行**），第 4 行是
+// GPU 实例数据布局照抄 CSGpuInstancedMesh.usf：前三行是被缩放过的基（**矩阵的行**），第 4 行是
 // 原点 + 每实例随机数，第 5 行是剔除球（必须包住变换后的基础网格，否则实例会在视锥边缘闪掉）。
 // 基的约定与已删的 `CSGroundSteps.usf` **逐字相同**，迁移前后砖的朝向因此逐块一致：
 //   +X = 面内朝外（砖的进深 FrameBrickDepth）

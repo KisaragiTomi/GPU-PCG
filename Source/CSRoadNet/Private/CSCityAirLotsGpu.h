@@ -30,8 +30,10 @@
 // Numbers: an anchor is 80 B on the GPU (5k anchors: 400 kB); a scan's scratch is 16 B a point of its anchors (Palmsland, every tile: ~0.5 M
 // points, 8 MB) and 96 B a block that came through, two grids of 64 k buckets (256 kB each) and a few items a box. Not measured yet.
 //
-// Not done: the road map (CSRoadMapGpu.h) is not read: it is written once the road meshes' round trip lands, frames after the building
-// tiles are scanned, so the blocks would see the roads as they were; the plots' stretches go up with the scan's own derive.
+// Not done: the road map (CSRoadMapGpu.h) is not read; the roads are the plots' stretches, which go up with the scan's own derive. The map is
+// written once a build's detection round trip lands (CityEditGpu C3), frames after BuildBatchBuildings lays the plots out; with
+// CSCity.LotsRoadMap 1 the scan already starts after it (CityEditGpu P8, CSCityLotsGpu.h; the user, 2026-12-03: the buildings wait for the
+// roads, no second scan after it), so a scan that reads it sees the roads as they are.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -106,10 +108,11 @@ private:
 struct FAirLotsPlan
 {
 	FAirLotSettings Settings;
-	// The frame (world cm, a whole number of 64 m pages) the GPU works in, and its building tiles (FLotsTileFrame).
+	// The frame (world cm, a whole number of 64 m pages) the GPU works in, and its building tiles (FLotsTileFrame's GpuFrame and GpuOrigin;
+	// none: every block in one tile).
 	FVector2D Origin = FVector2D::ZeroVector;
-	FVector4f TileFrame = FVector4f(0.0f, 0.0f, 1.0f, 0.0f);
-	FVector4f TileFrame2 = FVector4f(0.0f, 1.0f, 0.0f, 0.0f);
+	FVector4f TileFrame = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+	FIntVector4 TileOrigin = FIntVector4(0, 0, 0, 0);
 	// The anchors: a table's (with what to write into it first), or a run's own lines.
 	TSharedPtr<FAirAnchorsGpuData> Anchors;
 	TSharedPtr<FAirAnchorWrites> Writes;
@@ -152,6 +155,9 @@ struct FAirLotsGraphInputs
 	// The field whose cells over each block go into its tile's fingerprint.
 	const FFacadeFieldGpu* Field = nullptr;
 	FIntPoint OriginFieldCell = FIntPoint::ZeroValue;
+	// CityLotEdit: the field's manual buildings (CSCityManualLots.h), in the way as the plan's polygons are, after them; grown by GrowBy.
+	const FManualLotsGpu::FRender* Manual = nullptr;
+	double ManualGrowBy = 0.0;
 };
 
 // Render thread, in a graph: the blocks laid out. With Tiles, a block is listed only if its middle is in one of them (with its tile's index),

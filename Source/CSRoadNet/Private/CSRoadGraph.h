@@ -60,7 +60,7 @@ class FGraph
 public:
 	bool bLeftHandTraffic = false;
 
-	// World entities, 1-based (0 = Entity.Null). Nodes, edges and owners share the numbering as in ECS,
+	// World entities, 1-based (0 = Entity.Null). Nodes and edges share the numbering as in ECS,
 	// handed out in the order the specs first reach them.
 	TArray<uint32> Mask;
 	TArray<Node> NodeData;
@@ -77,12 +77,10 @@ public:
 	TArray<FRoadInstance> Roads;
 
 	// Prefab and composition tables, 1-based: PrefabRef / Composition values index them.
-	TArray<FString> PrefabNames;
 	TArray<int32> PrefabRoadIds;
 	TArray<NetGeometryData> PrefabGeometry;
 	TArray<NetData> PrefabNet;
 	TArray<RoadData> PrefabRoad;
-	TArray<PlaceableNetData> PrefabPlaceable;
 	TArray<const FComposition*> Compositions;
 
 	bool Build(FAssets& Assets, const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& SavedNodes, FString& OutError);

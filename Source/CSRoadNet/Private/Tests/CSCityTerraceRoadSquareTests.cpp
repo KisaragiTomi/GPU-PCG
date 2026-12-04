@@ -9,15 +9,16 @@
 #include "CSCityGroundKit.h"
 #include "CSCityTerrace.h"
 #include "CSCityTerraceCut.h"
+#include "CSCityTerraceGpu.h"
 #include "CSCityTerraceGpuTestUtils.h"
 #include "CSCityTerraceTiles.h"
 #include "CSCityTerraceTilesGpu.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
-#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 
 #include <random>
@@ -27,6 +28,9 @@
 // whose acute side stands off the road by a wall comes out square to the road's edge, one flush with the road keeps its angle), at right angles
 // (nothing moved), and with the cut; the GPU's stage against it, cell for cell, on those and on random fields; and a road network over a terrace,
 // the GPU's path and the CPU's alike, the squaring gone with the road and with CSCity.TerraceRoadSquare 0.
+// CityEditGpu C3: the roads that cut are road maps'. A shape's roads are straight synthetic roads (CSRoad::FRoadMapSyntheticRoad), a curved one
+// a straight one every 2 degrees; the twin reads their records made on the CPU, or the mirror of a map of their own, which the GPU's stage
+// reads.
 
 namespace
 {
@@ -40,11 +44,12 @@ struct FCSCityTerraceRoadSquareTests_Edge
 	FVector2D Out = FVector2D::ZeroVector;
 };
 
-// A field of terrace cells, the roads' quads over it, their sides and their surface's height (world cm).
+// A field of terrace cells, the roads over it (straight synthetic roads, world cm; their map's origin the world's), their sides and their
+// surface's height.
 struct FCSCityTerraceRoadSquareTests_Field
 {
 	TMap<FIntPoint, int16> Cells;
-	TArray<FGroundSurface> Quads;
+	TArray<CSRoad::FRoadMapSyntheticRoad> Roads;
 	TArray<FCSCityTerraceRoadSquareTests_Edge> Edges;
 	double RoadZ = 0.0;
 
@@ -54,22 +59,34 @@ struct FCSCityTerraceRoadSquareTests_Field
 		for (int32 Y = Y0; Y < Y1; Y++) for (int32 X = X0; X < X1; X++) Cells.Add(FIntPoint(X, Y), Level);
 	}
 
+	// A straight synthetic road from A to B, HalfWidth either side, its surface at Z (its corners A and B each HalfWidth to either side); its nodes
+	// its own. Its sides not told.
+	void Piece(const FVector2D& A, const FVector2D& B, double HalfWidth, double Z)
+	{
+		CSRoad::FRoadMapSyntheticRoad& Out = Roads.AddDefaulted_GetRef();
+		Out.Key = uint64(Roads.Num());
+		Out.StartNode = 1000000 + Out.Key * 2;
+		Out.EndNode = Out.StartNode + 1;
+		Out.Start = FVector(A, Z);
+		Out.End = FVector(B, Z);
+		Out.HalfWidth = HalfWidth;
+	}
+
 	// A flat strip of road from A to B, HalfWidth either side, its surface at Z.
 	void Road(const FVector2D& A, const FVector2D& B, double HalfWidth, double Z)
 	{
 		const FVector2D Along = (B - A).GetSafeNormal();
 		const FVector2D Side(-Along.Y, Along.X);
-		FGroundSurface& Quad = Quads.AddDefaulted_GetRef();
-		Quad.P[0] = FVector(A - Side * HalfWidth, Z);
-		Quad.P[1] = FVector(B - Side * HalfWidth, Z);
-		Quad.P[2] = FVector(B + Side * HalfWidth, Z);
-		Quad.P[3] = FVector(A + Side * HalfWidth, Z);
+		Piece(A, B, HalfWidth, Z);
 		Edges.Add({ A - Side * HalfWidth, B - Side * HalfWidth, -Side });
 		Edges.Add({ A + Side * HalfWidth, B + Side * HalfWidth, Side });
 		RoadZ = Z;
 	}
 
-	// A flat road along an arc round Centre, Radius to its middle, from angle From to To (degrees), a quad every 2 degrees.
+	// A flat road along an arc round Centre, Radius to its middle, from angle From to To (degrees): a straight road every 2 degrees (the chord of
+	// the middle from step to step), run on at either end by HalfWidth tan 1 degree along itself (a synthetic road has no junction's share, so it
+	// ends square to itself: so run on, the outer side leaves no gap between one step and the next and the inner side overlaps). Its sides the
+	// arc's chords at Radius less and more HalfWidth, from step to step.
 	void Arc(const FVector2D& Centre, double Radius, double From, double To, double HalfWidth, double Z)
 	{
 		const int32 Steps = FMath::Max(1, FMath::CeilToInt32(FMath::Abs(To - From) / 2.0));
@@ -78,13 +95,11 @@ struct FCSCityTerraceRoadSquareTests_Field
 			const double A = FMath::DegreesToRadians(From + (To - From) * double(K) / double(Steps));
 			return Centre + FVector2D(FMath::Cos(A), FMath::Sin(A)) * R;
 		};
+		const double On = HalfWidth * FMath::Tan(FMath::DegreesToRadians(1.0));
 		for (int32 K = 0; K < Steps; K++)
 		{
-			FGroundSurface& Quad = Quads.AddDefaulted_GetRef();
-			Quad.P[0] = FVector(At(K, Radius - HalfWidth), Z);
-			Quad.P[1] = FVector(At(K + 1, Radius - HalfWidth), Z);
-			Quad.P[2] = FVector(At(K + 1, Radius + HalfWidth), Z);
-			Quad.P[3] = FVector(At(K, Radius + HalfWidth), Z);
+			const FVector2D Way = (At(K + 1, Radius) - At(K, Radius)).GetSafeNormal();
+			Piece(At(K, Radius) - Way * On, At(K + 1, Radius) + Way * On, HalfWidth, Z);
 			const FVector2D Outward = ((At(K, Radius) + At(K + 1, Radius)) * 0.5 - Centre).GetSafeNormal();
 			Edges.Add({ At(K, Radius - HalfWidth), At(K + 1, Radius - HalfWidth), -Outward });
 			Edges.Add({ At(K, Radius + HalfWidth), At(K + 1, Radius + HalfWidth), Outward });
@@ -105,9 +120,28 @@ struct FCSCityTerraceRoadSquareTests_Field
 		return Out.Array();
 	}
 
+	// The roads as a run takes them: one network's, their records made on the CPU, each road's slot its index.
+	TSharedRef<const FTerraceCutRoads> CutRoads() const
+	{
+		TArray<TArray<FVector4f>> Records;
+		for (const CSRoad::FRoadMapSyntheticRoad& One : Roads) Records.Add(CSRoad::RoadMapSyntheticRecordForTest(One, FVector2D::ZeroVector));
+		const TSharedRef<FTerraceCutRoads> Out = MakeShared<FTerraceCutRoads>();
+		AddTerraceCutRoadsForTest(*Out, TEXT("A"), FVector2D::ZeroVector, CSRoad::FRoadMapSerial(1) << 32, Records);
+		return Out;
+	}
+
 	FTerraceMoved Run(uint32 Work) const
 	{
-		return CutTerracesByRoads([this](int32 X, int32 Y) { return Painted(X, Y); }, Pages(), Quads, 75.0, Work);
+		return CutTerracesByRoads([this](int32 X, int32 Y) { return Painted(X, Y); }, Pages(), *CutRoads(), 75.0, Work);
+	}
+
+	// The roads written to a road map of their own (its origin the world's), its mirror caught up (null: it did not catch up).
+	TSharedPtr<CSRoad::FRoadMapGpu> Map() const
+	{
+		const TSharedRef<CSRoad::FRoadMapGpu> Out = MakeShared<CSRoad::FRoadMapGpu>(FVector2D::ZeroVector);
+		if (Roads.Num() > 0) Out->WriteSyntheticForTest(Roads);
+		if (!Out->CatchUpMirror()) return nullptr;
+		return Out;
 	}
 
 	// The cells as Moved leaves them.
@@ -120,6 +154,31 @@ struct FCSCityTerraceRoadSquareTests_Field
 			else Out.Add(Pair.Key, Pair.Value);
 		}
 		return Out;
+	}
+};
+
+// The switches Set sets, each put back as it was.
+struct FCSCityTerraceRoadSquareTests_Switches
+{
+	TArray<TPair<IConsoleVariable*, int32>> Was;
+
+	// The switch Name set to Value (null, told as an error: no such switch).
+	IConsoleVariable* Set(FAutomationTestBase& Test, const TCHAR* Name, int32 Value)
+	{
+		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+		if (Test.TestNotNull(Name, Variable)) Keep(Variable, Value);
+		return Variable;
+	}
+
+	void Keep(IConsoleVariable* Variable, int32 Value)
+	{
+		Was.Emplace(Variable, Variable->GetInt());
+		Variable->Set(Value, ECVF_SetByCode);
+	}
+
+	~FCSCityTerraceRoadSquareTests_Switches()
+	{
+		for (int32 I = Was.Num() - 1; I >= 0; I--) Was[I].Key->Set(Was[I].Value, ECVF_SetByCode);
 	}
 };
 
@@ -281,13 +340,14 @@ bool CSCityTerraceRoadSquareTests_Plain(const TMap<FIntPoint, int16>& Cells, con
 	return true;
 }
 
-// A field's stage (Work) on the GPU at the head of a run of every tile over its pages and the ring round them, every tile read back, waited for.
-bool CSCityTerraceRoadSquareTests_Gpu(const FCSCityTerraceRoadSquareTests_Field& Field, uint32 Work, int32 TileCells, FTerraceTilesGpuResult& Out)
+// A field's stage (Work) on the GPU reading the road map Map, at the head of a run of every tile over its pages and the ring round them, every
+// tile read back, waited for.
+bool CSCityTerraceRoadSquareTests_Gpu(const FCSCityTerraceRoadSquareTests_Field& Field, const CSRoad::FRoadMapGpu& Map, uint32 Work, int32 TileCells, FTerraceTilesGpuResult& Out)
 {
 	const TArray<FIntPoint> Pages = Field.Pages();
 	FTerraceCutStageDesc Desc;
 	Desc.Pages = Pages;
-	Desc.Quads = Field.Quads;
+	Desc.Maps.Add({ Map.GetData(), Map.GetSerial(), Map.NumRoads() });
 	Desc.Work = Work;
 	Desc.TerraceStep = 75.0;
 	Desc.TileCells = TileCells;
@@ -315,17 +375,26 @@ bool CSCityTerraceRoadSquareTests_Gpu(const FCSCityTerraceRoadSquareTests_Field&
 	return true;
 }
 
-// The GPU's cells against the CPU's twin's, cell for cell, and the tiles worked out from the cut copy against the GPU's from the cells as cut
-// painted, bit for bit: how many differ (the first few told). OutMoved: the cells the CPU's moved.
+// The GPU's cells (its stage reading the field's roads from a map of their own) against the CPU's twin's over that map's mirror, cell for cell,
+// and the tiles worked out from the cut copy against the GPU's from the cells as cut painted, bit for bit: how many differ (the first few told).
+// OutMoved: the cells the CPU's moved.
 int32 CSCityTerraceRoadSquareTests_Compare(FAutomationTestBase& Test, const FString& What, const FCSCityTerraceRoadSquareTests_Field& Field, uint32 Work, int32 TileCells, int32* OutMoved = nullptr)
 {
+	const TSharedPtr<CSRoad::FRoadMapGpu> Map = Field.Map();
+	if (!Map)
+	{
+		Test.AddError(FString::Printf(TEXT("%s: the road map's mirror did not catch up"), *What));
+		return 1;
+	}
 	FTerraceTilesGpuResult Gpu;
-	if (!CSCityTerraceRoadSquareTests_Gpu(Field, Work, TileCells, Gpu) || !Gpu.bOk || !Gpu.bCut || !Gpu.Cut || !Gpu.Cut->bOk)
+	if (!CSCityTerraceRoadSquareTests_Gpu(Field, *Map, Work, TileCells, Gpu) || !Gpu.bOk || !Gpu.bCut || !Gpu.Cut || !Gpu.Cut->bOk)
 	{
 		Test.AddError(FString::Printf(TEXT("%s: the GPU's run did not come back whole (flags %u, cut flags %u)"), *What, Gpu.Flags, Gpu.Cut ? Gpu.Cut->Flags : 0u));
 		return 1;
 	}
-	const FTerraceMoved Cpu = Field.Run(Work);
+	TArray<FTerraceCutNetIn> Nets;
+	Nets.Add({ TEXT("A"), Map.Get() });
+	const FTerraceMoved Cpu = CutTerracesByRoads([&Field](int32 X, int32 Y) { return Field.Painted(X, Y); }, Field.Pages(), *MakeTerraceCutRoads(Nets, nullptr), 75.0, Work);
 	FTerraceMoved Got;
 	for (const TPair<FIntPoint, FTerraceMoved>& Pair : Gpu.Cut->Cells) Got.Append(Pair.Value);
 	if (OutMoved) *OutMoved = Cpu.Num();
@@ -428,7 +497,8 @@ bool FCSCityTerraceRoadSquareTest::RunTest(const FString& Parameters)
 
 // The GPU's stage (CSCityTerraceCut.h) against the CPU's twin, cell for cell, with squaring: City.TerraceRoadSquare's fields (squaring alone, and with
 // the cut) and random fields (levels in rectangles over the ground, straight roads at any angle and curved ones, at a level's top or off it), the
-// tiles a run works out from the cut copy against the GPU's from the cells as cut; at the network's tiles' size (144 cells) and the least (72).
+// tiles a run works out from the cut copy against the GPU's from the cells as cut; at tiles of 144 cells and of 72 (L_NCCornerTest's and the
+// ground's least while its cells were 36 m).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceRoadSquareGpuTest, "PCGPlugins.CSRoadNet.City.TerraceRoadSquareGpu",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -513,9 +583,9 @@ bool FCSCityTerraceRoadSquareGpuTest::RunTest(const FString& Parameters)
 
 // A road network over a terrace (the ground filled from its road at level 0, the terrace two steps up), a road at 30 degrees across the terrace's
 // west side, CSCity.TerraceRoadSquare on (the cut off): the terrace's acute tip at the road's north side goes to the ground's level (TerraceAt),
-// the obtuse side at its south side stays; the field's cells the CPU's twin's from the network's quads, its tiles those worked out anew, the
-// ground's copy TerraceAt; the GPU's path and the CPU's (CSCity.TerraceTilesGpu 0) the same; the road taken away (another kept far off): the tip
-// back; CSCity.TerraceRoadSquare 0: as painted.
+// the obtuse side at its south side stays; the field's cells the CPU's twin's from the network's road map (its mirror caught up; CityEditGpu
+// C3), its tiles those worked out anew, the ground's copy TerraceAt; the GPU's path and the CPU's (CSCity.TerraceTilesGpu 0) the same; the road
+// taken away (another kept far off): the tip back; CSCity.TerraceRoadSquare 0: as painted.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceRoadSquareFieldTest, "PCGPlugins.CSRoadNet.City.TerraceRoadSquareField",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -532,22 +602,11 @@ bool FCSCityTerraceRoadSquareFieldTest::RunTest(const FString& Parameters)
 		AddWarning(TEXT("no ground kit: run Scripts/NightCity/MakeNCSimpleModules.py (skipped)"));
 		return true;
 	}
-	IConsoleVariable* TilesGpu = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceTilesGpu"));
-	IConsoleVariable* RoadCut = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceRoadCut"));
-	IConsoleVariable* RoadSquare = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.TerraceRoadSquare"));
-	if (!TestNotNull(TEXT("CSCity.TerraceTilesGpu"), TilesGpu) || !TestNotNull(TEXT("CSCity.TerraceRoadCut"), RoadCut) || !TestNotNull(TEXT("CSCity.TerraceRoadSquare"), RoadSquare)) return false;
-	const int32 WasGpu = TilesGpu->GetInt();
-	const int32 WasCut = RoadCut->GetInt();
-	const int32 WasSquare = RoadSquare->GetInt();
-	TilesGpu->Set(1, ECVF_SetByCode);
-	RoadCut->Set(0, ECVF_SetByCode);
-	RoadSquare->Set(1, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		TilesGpu->Set(WasGpu, ECVF_SetByCode);
-		RoadCut->Set(WasCut, ECVF_SetByCode);
-		RoadSquare->Set(WasSquare, ECVF_SetByCode);
-	};
+	FCSCityTerraceRoadSquareTests_Switches Switches;
+	IConsoleVariable* TilesGpu = Switches.Set(*this, TEXT("CSCity.TerraceTilesGpu"), 1);
+	IConsoleVariable* RoadCut = Switches.Set(*this, TEXT("CSCity.TerraceRoadCut"), 0);
+	IConsoleVariable* RoadSquare = Switches.Set(*this, TEXT("CSCity.TerraceRoadSquare"), 1);
+	if (!TilesGpu || !RoadCut || !RoadSquare) return false;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
@@ -619,14 +678,16 @@ bool FCSCityTerraceRoadSquareFieldTest::RunTest(const FString& Parameters)
 	const FVector2D South = FVector2D(8000.0, YAt(8000.0) - Rise) + FVector2D(150.0, -150.0);
 	auto Same = [&](const TCHAR* What)
 	{
-		TArray<FGroundSurface> Quads;
-		Network->GroundCutQuads(Quads);
+		TArray<FTerraceCutNetIn> Nets;
+		if (const CSRoad::FRoadMapGpu* Map = Network->TerraceCutMap()) Nets.Add({ Network->GetPathName(), Map });
+		TestEqual(FString::Printf(TEXT("%s: the network's road map cuts"), What), Nets.Num(), 1);
+		for (const FTerraceCutNetIn& Net : Nets) Net.Map->CatchUpMirror();
 		const TFunction<int16(int32, int32)> Painted = Field->TerraceCellReader();
 		TArray<FBox2D> Boxes;
 		Field->TerracePageBoxes(Boxes);
 		TArray<FIntPoint> Pages;
 		for (const FBox2D& Box : Boxes) Pages.Add(FIntPoint(FMath::FloorToInt32(Box.Min.X / (TerracePageCells * TerraceCellCm) + 0.5), FMath::FloorToInt32(Box.Min.Y / (TerracePageCells * TerraceCellCm) + 0.5)));
-		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, Quads, double(Field->TerraceStep), ACSCityFieldActor::TerraceRoadWork());
+		const FTerraceMoved Cpu = CutTerracesByRoads([&Painted](int32 X, int32 Y) { return Painted(X, Y); }, Pages, *MakeTerraceCutRoads(Nets, nullptr), double(Field->TerraceStep), ACSCityFieldActor::TerraceRoadWork());
 		const TMap<FIntPoint, int16> Got = Field->TerraceCutCellsForTest();
 		int32 Differ = Cpu.Num() == Got.Num() ? 0 : 1;
 		for (const TPair<FIntPoint, int16>& Pair : Cpu)

@@ -1,0 +1,112 @@
+// The plots' handles (CSCityLotHandles.h has the rules): an index of every plot standing, made again when one of its sources changes, and each
+// frame's short list of those within reach, read back for the handles.
+//
+// HANDLES_PASS (set by the C++) picks the entry:
+//  0 HandleIndexPiecesCS: a thread a piece of a road network's current set (CSCityLots.usf's LotsWritePiece): a plot into the index.
+//  1 HandleIndexManualCS: a thread a slot of the field's manual table (CSCityManualLots.usf): a manual building into the index.
+//  2 HandleSelectCS: a thread a record of the index: one within reach of the camera, or of the point the view looks at, into the short list.
+//
+// A record, HANDLE_RECORD uint4: (middle x, middle y, top, half its footprint's diagonal or the reach's share), (source, address, id low, id
+// high); world cm. Sums only (atomics give the order, which the CPU sorts away).
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef HANDLES_PASS
+#define HANDLES_PASS 0
+#endif
+
+#define HANDLE_RECORD 2u
+// As CSCityLots.usf and CSCityManualLots.usf.
+#define HANDLE_PIECE_STRIDE 7u
+#define HANDLE_MANUAL_STRIDE 9u
+
+#if HANDLES_PASS == 0 || HANDLES_PASS == 1
+
+uint HandleNumItems;
+uint HandleSource;
+uint HandleGroupsX;
+uint HandleCapacity;
+float2 HandleOrigin;
+RWStructuredBuffer<uint4> HandleIndexRW;
+RWStructuredBuffer<uint> HandleCountRW;
+
+void HandleAppend(float2 Middle, float Top, float Half, uint Address, uint2 Id)
+{
+	uint Slot;
+	InterlockedAdd(HandleCountRW[0], 1u, Slot);
+	if (Slot >= HandleCapacity) return;
+	HandleIndexRW[Slot * HANDLE_RECORD] = uint4(asuint(Middle.x), asuint(Middle.y), asuint(Top), asuint(Half));
+	HandleIndexRW[Slot * HANDLE_RECORD + 1u] = uint4(HandleSource, Address, Id.x, Id.y);
+}
+
+#endif
+
+#if HANDLES_PASS == 0
+
+StructuredBuffer<uint4> HandlePieces;
+
+[numthreads(64, 1, 1)]
+void HandleIndexPiecesCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Piece = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (Piece >= HandleNumItems) return;
+	const uint At = Piece * HANDLE_PIECE_STRIDE;
+	// No corners: no plot there (a row with fewer pieces, or one the site rule left out).
+	if (HandlePieces[At + 6u].z == 0u) return;
+	const float4 R2 = asfloat(HandlePieces[At + 2u]);
+	const float4 R3 = asfloat(HandlePieces[At + 3u]);
+	const uint4 R5 = HandlePieces[At + 5u];
+	HandleAppend(R2.xy + HandleOrigin, R3.z + R3.w, 0.5 * length(R3.xy), Piece, R5.zw);
+}
+
+#elif HANDLES_PASS == 1
+
+StructuredBuffer<uint4> HandleManual;
+
+[numthreads(64, 1, 1)]
+void HandleIndexManualCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Slot = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (Slot >= HandleNumItems) return;
+	const uint At = Slot * HANDLE_MANUAL_STRIDE;
+	const uint4 R0 = HandleManual[At];
+	if (R0.z == 0u) return;
+	const float4 R1 = asfloat(HandleManual[At + 1u]);
+	const float4 R2 = asfloat(HandleManual[At + 2u]);
+	HandleAppend(R1.xy, R1.z + R1.w, 0.5 * length(R2.zw), Slot, R0.xy);
+}
+
+#elif HANDLES_PASS == 2
+
+StructuredBuffer<uint4> HandleIndex;
+StructuredBuffer<uint> HandleCount;
+uint HandleCapacity;
+uint HandleGroupsX;
+float3 HandleCamera;
+float2 HandleFocus;
+float HandleCameraReach;
+float HandleFocusReach;
+uint HandleMostOut;
+RWStructuredBuffer<uint4> HandleOutRW;
+RWStructuredBuffer<uint> HandleOutCountRW;
+
+[numthreads(64, 1, 1)]
+void HandleSelectCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Record = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (Record >= min(HandleCount[0], HandleCapacity)) return;
+	const float4 R0 = asfloat(HandleIndex[Record * HANDLE_RECORD]);
+	const uint4 R1 = HandleIndex[Record * HANDLE_RECORD + 1u];
+	// Either near enough: the camera to its top's middle, the point the view looks at to its footprint's middle.
+	const float ToCamera = length(HandleCamera - float3(R0.xy, R0.z));
+	const float ToFocus = length(HandleFocus - R0.xy);
+	if (ToCamera > HandleCameraReach && ToFocus > HandleFocusReach) return;
+	const float Key = min(ToCamera / max(HandleCameraReach, 1.0), ToFocus / max(HandleFocusReach, 1.0));
+	uint Slot;
+	InterlockedAdd(HandleOutCountRW[0], 1u, Slot);
+	if (Slot >= HandleMostOut) return;
+	HandleOutRW[Slot * HANDLE_RECORD] = uint4(asuint(R0.x), asuint(R0.y), asuint(R0.z), asuint(Key));
+	HandleOutRW[Slot * HANDLE_RECORD + 1u] = R1;
+}
+
+#endif

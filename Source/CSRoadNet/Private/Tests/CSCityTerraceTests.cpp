@@ -370,7 +370,7 @@ bool FCSCityTerraceCornerTest::RunTest(const FString& Parameters)
 // ---------------------------------------------------------------------------------------------------------------------
 namespace
 {
-// The tests' tiles: 36 m, the ground's least.
+// The tests' tiles: 72 cells (36 m), the size their cases were made for (the ground's least is 64 cells, 32 m, since its cells went to 32 m).
 constexpr int32 CSCityTerraceTests_TileCells = 72;
 
 bool CSCityTerraceTests_RowOrder(const FIntPoint& A, const FIntPoint& B)

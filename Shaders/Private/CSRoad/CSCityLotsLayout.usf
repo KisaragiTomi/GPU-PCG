@@ -73,6 +73,9 @@
 // A side's flags (LayoutSideFlags): its candidates made again; its slots changed.
 #define LAYOUT_SIDE_TOUCHED 1u
 #define LAYOUT_SIDE_CHANGED 2u
+// CityEditGpu wave 9 L8: where an anchor row's A2.z keeps the serial of the reslot that laid it out last (CSCityLotsLayoutGpu.h's
+// LotsAnchorSerialShift; its sides in bits 0-1).
+#define LAYOUT_ANCHOR_SERIAL_SHIFT 8u
 // The base tiles the rows are listed by at most (CSCityLotsLayoutGpu.h's LotsIndexRectOf keeps the rectangle to them).
 #define LAYOUT_MAX_TILE_CELLS 4194304u
 // Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
@@ -562,7 +565,7 @@ RWStructuredBuffer<uint4> LayoutSlotsRW;       // LAYOUT_SLOT_STRIDE a candidate
 RWStructuredBuffer<uint> LayoutSideFlagsRW;    // an anchor side (two an anchor): LAYOUT_SIDE_*
 uint LayoutNumAnchors;
 float4 LayoutSlotSizes;                        // Gap, the front band's depth (MinDepth), the narrowest size painted (MinWidth and Gap), SizeCap
-uint4 LayoutSlotFlags;                         // bFill, laying out again, the boxes, 0
+uint4 LayoutSlotFlags;                         // bFill, laying out again, the boxes, the reslot's serial (0: none)
 float LayoutSideReach;                         // how far from an anchor its plots and what they read lie
 
 // Where the anchor is a distance along it (its points' running length in w), the segment searched from Cursor on (moved on, never back).
@@ -655,7 +658,7 @@ void LayoutUseSlot(uint Address, uint Anchor, uint Side, uint K, float At, float
 // start); painted, the side by U, the integral of 1 / size along it (an unpainted metre the anchor's frontage): filled, N the nearest whole
 // number of U (none on an anchor shorter than its least slot and a Gap; the whole units of U where a share would leave a slot under the least
 // size), each slot an equal share of U; else one slot a whole unit of U, the rest left. The two sides each their own. Then each slot's density and facing (LayoutUseSlot); the addresses past the slots unused. Laying out
-// again, only the sides a box reaches are looked at, and what is as it was is not written.
+// again, only the sides a box reaches (or whose anchor the reslot names) are looked at, and what is as it was is not written.
 [numthreads(64, 1, 1)]
 void LayoutSlotsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
@@ -673,7 +676,9 @@ void LayoutSlotsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	const uint NumPoints = min(A2.y, LAYOUT_MAX_POINTS);
 	const bool bSide = (A2.z & (Side == 0u ? 1u : 2u)) != 0u && NumPoints >= 2u;
 	const bool bRelayout = LayoutSlotFlags.y != 0u;
-	if (bRelayout)
+	// A reslot's anchor (CityEditGpu wave 9 L8: its serial the pass's) is laid out again whatever the boxes.
+	const bool bReslot = LayoutSlotFlags.w != 0u && (A2.z >> LAYOUT_ANCHOR_SERIAL_SHIFT) == LayoutSlotFlags.w;
+	if (bRelayout && !bReslot)
 	{
 		float2 Min = float2(LAYOUT_NONE, LAYOUT_NONE);
 		float2 Max = float2(-LAYOUT_NONE, -LAYOUT_NONE);
@@ -815,8 +820,6 @@ StructuredBuffer<uint> LayoutSegmentItems;
 StructuredBuffer<uint4> LayoutReserved;        // LAYOUT_RESERVED_STRIDE a reserved plot (CSCity::PackPolygonRows)
 StructuredBuffer<uint> LayoutReservedOffsets;
 StructuredBuffer<uint> LayoutReservedItems;
-StructuredBuffer<uint> LayoutTerrainPlayable;  // the snapshot's two height maps, two R16 a uint (CSRoad::GpuTerrainMap)
-StructuredBuffer<uint> LayoutTerrainWorld;
 RWStructuredBuffer<uint4> LayoutCandidatesRW;  // LAYOUT_CANDIDATE_STRIDE a candidate address
 RWStructuredBuffer<uint> LayoutStatsRW;
 uint LayoutNumAddresses;
@@ -829,13 +832,14 @@ float4 LayoutSizes2;                           // MinSize, the farthest a road p
 uint4 LayoutFlags;                             // bFill, a plinth, the terrain, 0
 float LayoutKeptGrow;                          // what the reserved plots' boxes were binned grown by (half a Gap with bFill)
 uint2 LayoutSeed;                              // the layout's seed, mixed
-float4 LayoutTerrainPlayableOffsetSize;        // the maps' offsets and sizes (Unity metres), their sizes in samples, the heights' scale and offset
-float4 LayoutTerrainWorldOffsetSize;
-int4 LayoutTerrainDims;
-float2 LayoutTerrainHeightScaleOffset;
-float4 LayoutToUnity;                          // a point relative to the origin to the terrain's x (c, per x, per y) and z (c, then...
-float4 LayoutToUnity2;                         // ...per x, per y)
-float4 LayoutWorldZ;                           // the world z over a point at a terrain height: c, per x, per y, per metre of height
+// CityEditGpu wave 9 L8: the interior layer's region (CSCityLotsInterior.h): a candidate whose middle is off it is none. A bit a cell of
+// LayoutRegionCell (relative to the origin), RegionBox.zw cells a row from RegionBox.xy; off: every candidate stands.
+StructuredBuffer<uint> LayoutRegionBits;
+int4 LayoutRegionBox;
+float LayoutRegionInvCell;
+uint LayoutRegionOn;
+
+#include "CSCityLotsTerrain.ush"
 
 // A road's segment as LayoutLots makes it into points: as many steps as it does (worked out on the CPU), one point more on a road's last.
 struct FLayoutSegment
@@ -883,40 +887,14 @@ uint LayoutReadReserved(uint Plot, out float2 P[8])
 	return min(LayoutReserved[Plot * LAYOUT_RESERVED_STRIDE].x, 8u);
 }
 
-// The terrain (the snapshot's FSavedTerrain::Sample over its two maps, as CSRoadGeometryCommon.ush's SampleTerrainMap).
-float LayoutTexel(bool bWorld, int Width, int2 Texel)
+// Whether a point (relative to the origin) lies in the interior layer's region (always, with none).
+bool LayoutInRegion(float2 P)
 {
-	const uint Index = uint(Texel.y * Width + Texel.x);
-	const uint Word = bWorld ? LayoutTerrainWorld[Index >> 1u] : LayoutTerrainPlayable[Index >> 1u];
-	return float((Word >> ((Index & 1u) * 16u)) & 0xFFFFu);
-}
-
-float LayoutTerrainMap(bool bWorld, float2 Offset, float2 Size, int Width, int Height, float2 PointXZ)
-{
-	const float2 P = (PointXZ - Offset) / Size * float2(float(Width), float(Height)) - 0.5;
-	const int2 F = int2(clamp(floor(P), -1.0, float2(float(Width), float(Height))));
-	const int2 Edge = max(int2(Width, Height) - 1, int2(0, 0));
-	const int2 A = clamp(F, int2(0, 0), Edge);
-	const int2 B = clamp(F + 1, int2(0, 0), Edge);
-	const float2 T = saturate(P - float2(A));
-	const float Row0 = lerp(LayoutTexel(bWorld, Width, A), LayoutTexel(bWorld, Width, int2(B.x, A.y)), T.x);
-	const float Row1 = lerp(LayoutTexel(bWorld, Width, int2(A.x, B.y)), LayoutTexel(bWorld, Width, B), T.x);
-	return lerp(Row0, Row1, T.y) * LayoutTerrainHeightScaleOffset.x / 65535.0 + LayoutTerrainHeightScaleOffset.y;
-}
-
-float LayoutTerrain(float2 PointXZ)
-{
-	const float2 P = (PointXZ - LayoutTerrainPlayableOffsetSize.xy) / LayoutTerrainPlayableOffsetSize.zw * float2(LayoutTerrainDims.xy) - 0.5;
-	const bool bOutside = any(P < 0.0) || any(P >= float2(LayoutTerrainDims.xy - 1));
-	if (bOutside) return LayoutTerrainMap(true, LayoutTerrainWorldOffsetSize.xy, LayoutTerrainWorldOffsetSize.zw, LayoutTerrainDims.z, LayoutTerrainDims.w, PointXZ);
-	return LayoutTerrainMap(false, LayoutTerrainPlayableOffsetSize.xy, LayoutTerrainPlayableOffsetSize.zw, LayoutTerrainDims.x, LayoutTerrainDims.y, PointXZ);
-}
-
-// The ground's world z under a point (relative to the origin): the network's GroundAt.
-float LayoutGround(float2 P)
-{
-	const float2 PointXZ = float2(LayoutToUnity.x + LayoutToUnity.y * P.x + LayoutToUnity.z * P.y, LayoutToUnity.w + LayoutToUnity2.x * P.x + LayoutToUnity2.y * P.y);
-	return LayoutWorldZ.x + LayoutWorldZ.y * P.x + LayoutWorldZ.z * P.y + LayoutWorldZ.w * LayoutTerrain(PointXZ);
+	if (LayoutRegionOn == 0u) return true;
+	const int2 Cell = int2(clamp(floor(P * LayoutRegionInvCell), -LOTS_MAX_CELL, LOTS_MAX_CELL)) - LayoutRegionBox.xy;
+	if (any(Cell < int2(0, 0)) || any(Cell >= LayoutRegionBox.zw)) return false;
+	const uint Index = uint(Cell.y) * uint(LayoutRegionBox.z) + uint(Cell.x);
+	return ((LayoutRegionBits[Index >> 5u] >> (Index & 31u)) & 1u) != 0u;
 }
 
 // CSCity::LotRoadHeight.
@@ -1579,7 +1557,7 @@ void LayoutCandidateCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float FHS = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S1);
 	const float FHE = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S0);
 	const float Height = lerp(LayoutSizes1.z, LayoutSizes1.w, LayoutUnit(LayoutMix64(Id ^ LayoutSeed ^ uint2(2u, 0u))));
-	if (Width < LayoutSizes2.x || LotDepth < LayoutSizes2.x)
+	if (Width < LayoutSizes2.x || LotDepth < LayoutSizes2.x || !LayoutInRegion(Centre))
 	{
 		LayoutWriteNoCandidate(Address);
 		return;
@@ -1650,18 +1628,18 @@ uint LayoutChangedCapacity;
 uint LayoutNumAddresses;
 uint LayoutCandidateCapacity;
 float4 LayoutSizes0;                           // Gap, the least a filled plot's shallow side keeps, the deepest a plot can be, FillDepth
-uint4 LayoutFlags;                             // bFill, vacancy, laying out again, 0
+uint4 LayoutFlags;                             // bFill, vacancy, laying out again, the interior layer's (CityEditGpu wave 9 L8)
 float LayoutRivalGrow;                         // what the candidates' boxes were binned grown by (a Gap with bFill)
+uint LayoutRowBase;                            // the base's row of this layout's first candidate address (the network's interior layer first)
 uint LayoutSeedRaw;                            // FLotSettings::Seed, as LotVacant takes it
 uint2 LayoutVacancy;                           // a plot is left empty when its draw (53 bits) is under this
-float4 LayoutTileFrame;                        // the network's tile frame at the origin, along x (CSCityLots.usf's LotsTileFrame)
-float4 LayoutTileFrame2;                       // along y, 1 / the tile's side
+float4 LayoutTileFrame;                        // the building tiles, as CSCityLots.usf's LotsTileFrame
+int4 LayoutTileOrigin;                         // the tile the origin is in, as CSCityLots.usf's LotsTileOrigin
 
 // The building tile a point (relative to the origin) is in, as CSCityLots.usf's LotsTileOf has it.
 int2 LayoutTileOf(float2 P)
 {
-	const float2 Local = LayoutTileFrame.xy + LayoutTileFrame.zw * P.x + LayoutTileFrame2.xy * P.y;
-	return int2(clamp(floor(float2(Local.x, -Local.y) * LayoutTileFrame2.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+	return LayoutTileOrigin.xy + int2(clamp(floor((P + LayoutTileFrame.xy) * LayoutTileFrame.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
 }
 
 uint LayoutReadCorners(uint C, out float2 P[8])
@@ -1676,25 +1654,26 @@ uint LayoutReadCorners(uint C, out float2 P[8])
 	return min(LayoutCandidates[C * LAYOUT_CANDIDATE_STRIDE + 8u].y, 4u);
 }
 
-// A row and its registry written. Laying out again, one the same as it was is left as it is; one that changed is listed (past the list's room
-// it is counted only: LAYOUT_STAT_CHANGED above the room).
+// A row (the base's row of candidate address C) and its registry written. Laying out again, one the same as it was is left as it is; one that
+// changed is listed (past the list's room it is counted only: LAYOUT_STAT_CHANGED above the room).
 void LayoutPutBase(uint C, uint4 Rows[LAYOUT_BASE_STRIDE], uint4 Registry)
 {
+	const uint Row = LayoutRowBase + C;
 	if (LayoutFlags.z != 0u)
 	{
-		bool bSame = all(LayoutRegistryRW[C] == Registry);
-		[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) bSame = bSame && all(LayoutBaseRW[C * LAYOUT_BASE_STRIDE + R] == Rows[R]);
+		bool bSame = all(LayoutRegistryRW[Row] == Registry);
+		[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) bSame = bSame && all(LayoutBaseRW[Row * LAYOUT_BASE_STRIDE + R] == Rows[R]);
 		if (bSame) return;
 		uint Index;
 		InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_CHANGED], 1u, Index);
 		if (Index < LayoutChangedCapacity)
 		{
-			LayoutChangedRW[Index] = uint4(C, Registry.xyz);
-			LayoutChangedRowsRW[Index] = C;
+			LayoutChangedRW[Index] = uint4(Row, Registry.xyz);
+			LayoutChangedRowsRW[Index] = Row;
 		}
 	}
-	[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) LayoutBaseRW[C * LAYOUT_BASE_STRIDE + R] = Rows[R];
-	LayoutRegistryRW[C] = Registry;
+	[unroll] for (uint R = 0u; R < LAYOUT_BASE_STRIDE; R++) LayoutBaseRW[Row * LAYOUT_BASE_STRIDE + R] = Rows[R];
+	LayoutRegistryRW[Row] = Registry;
 }
 
 void LayoutWriteNoBase(uint C)
@@ -1856,6 +1835,12 @@ void LayoutResolveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	}
 	uint4 Rows[LAYOUT_BASE_STRIDE];
 	LayoutBaseRows(Corners, NumCorners, Lot.xy, float2(Frame.w, -Frame.z), Lot.z, Lot.w, Heights, Drops, Id, LayoutSizes0.z, Rows);
+	// The interior layer's (CityEditGpu wave 9 L8): bit 1 of its word 19, and no room to grow forward (the derive only cuts it, CSCityLotsGpu.h).
+	if (LayoutFlags.w != 0u)
+	{
+		Rows[1].w = 0u;
+		Rows[4].w |= 2u;
+	}
 	LayoutPutBase(C, Rows, uint4(1u, asuint(LayoutTileOf(Lot.xy)), 0u));
 	InterlockedAdd(LayoutStatsRW[LAYOUT_STAT_PLOTS], 1u);
 }

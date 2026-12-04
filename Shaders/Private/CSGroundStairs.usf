@@ -1,7 +1,7 @@
 // 石阶：100% GPU 决策 + 零回读（计划「石阶改造：marching squares」的 S1/S2/S3）。
 //
 // 一线程一格，从**解析高度场**直接推导等值线段，每段等值线出一级石阶，直接写
-// UCSGpuInstancedMeshComponent 的 packed 实例行。CPU 全程不知道有几级台阶 ——
+// UCSGpuInstancedMeshComponent 的 GPU 实例数据。CPU 全程不知道有几级台阶 ——
 // 不排记录、不求曲线、不回读一个字节。形状照 Tiny Glade 的 `_rocky_terrain_stairs_stairs.cs`。
 //
 // **全项目唯一的一条石阶路**：旧路（`CSGroundSteps.usf` + `ACSGroundShaperActor::BuildStepPlan`）
@@ -17,7 +17,7 @@
 // （`_rocky_terrain_stairs_stairs.cs:511-547`）。两者是两张基础网格，而一个实例组件只绑一张，
 // 所以必须两套实例源 —— TG 自己也是另一条 indirect draw。
 //
-// packed 行布局照抄 CSGpuInstancedMesh.usf（那份才是权威，与已删的 CSGroundSteps.usf 也一致）：
+// GPU 实例数据布局照抄 CSGpuInstancedMesh.usf（那份才是权威，与已删的 CSGroundSteps.usf 也一致）：
 //   前三行 = 被缩放过的基，第 4 行 = 原点 + 每实例随机数，第 5 行 = 剔除球。
 // 基的约定：+X 径向朝外（踏面进深）、+Y 沿等值线（长度轴）、+Z 世界上。
 //   为什么 +Z 是**世界上**而不是地形法线：石阶的踏面必须是水平的，贴着坡面倾斜的是岩壳不是

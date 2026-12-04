@@ -162,7 +162,7 @@ private:
  *
  * 上面那个工厂画的是剔除 pass **抄出来**的可见属性：每个可见槽 3 + 1 + 1 个 float4 加 custom data，88 字节，
  * 每级 LOD 各预留一整份容量。这个工厂画的是**源行本身**：剔除只往可见槽里写一个 4 字节的源行号，
- * 顶点着色器经它去读源实例行（CPU 源 / 点云源是常驻流里的 `SourceInstances`，packed GPU 源是生产者自己那块 buffer）。
+ * 顶点着色器经它去读源里的 GPU 实例数据（CPU 源 / 点云源是常驻流里的 `SourceInstances`，packed GPU 源是生产者自己那块 buffer）。
  * 可见缓冲从 `88 × 容量 × LOD 数` 降到 `4 × 容量 × LOD 数`，剔除每个可见实例少写 84 字节。
  *
  * 着色器不是引擎的 LocalVertexFactory.ush，而是它的一份打补丁副本
@@ -187,7 +187,7 @@ public:
 	}
 
 	/**
-	 * InRowsSRV            Buffer<float4>，源实例行（CS_GPU_INSTANCED_ROW_FLOAT4S 个 / 行）
+	 * InRowsSRV            Buffer<float4>，源里的 GPU 实例数据（每个实例 CS_GPU_INSTANCED_ROW_FLOAT4S 个 float4）
 	 * InVisibleIndicesSRV  Buffer<uint>，每个可见槽一个源行号
 	 * InCustomDataSRV      Buffer<float>，bSourceCustomData 时是生产者的逐源行 custom data，否则是一行零
 	 * Must be called before InitResource().

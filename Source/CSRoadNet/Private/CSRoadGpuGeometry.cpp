@@ -149,7 +149,6 @@ bool FGpuGeometryInput::Build(const FGraph& Graph, const FAssets& Assets, const 
 	for (const FRoadInstance& Road : Graph.Roads) EdgeList.Add(Road.Entity);
 
 	PrefabGeometry = Graph.PrefabGeometry;
-	PrefabPlaceable = Graph.PrefabPlaceable;
 
 	// m_Lane holds a lane prefab id; the shader reads NetLaneData from a dense table (0 = none).
 	TMap<int32, int32> LaneIndices;
@@ -230,7 +229,6 @@ FGpuGeometryOutput AddGeometryPasses(FRDGBuilder& GraphBuilder, const FGpuGeomet
 	Common.NodeList = GpuDetail::UploadSRV(GraphBuilder, In.NodeList, TEXT("CSRoad.NodeList"));
 	Common.EdgeList = GpuDetail::UploadSRV(GraphBuilder, In.EdgeList, TEXT("CSRoad.EdgeList"));
 	Common.PrefabGeometryData = GpuDetail::UploadSRV(GraphBuilder, In.PrefabGeometry, TEXT("CSRoad.PrefabGeometry"));
-	Common.PrefabPlaceableData = GpuDetail::UploadSRV(GraphBuilder, In.PrefabPlaceable, TEXT("CSRoad.PrefabPlaceable"));
 	Common.PrefabCompositionData = GpuDetail::UploadSRV(GraphBuilder, In.PrefabComposition, TEXT("CSRoad.PrefabComposition"));
 	Common.CompositionPieceRange = GpuDetail::UploadSRV(GraphBuilder, In.PieceRange, TEXT("CSRoad.PieceRange"));
 	Common.CompositionPieceList = GpuDetail::UploadSRV(GraphBuilder, In.PieceList, TEXT("CSRoad.PieceList"));

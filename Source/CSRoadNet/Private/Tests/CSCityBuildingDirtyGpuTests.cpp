@@ -11,7 +11,7 @@
 
 // A city building's dirty check on the GPU (CityEditGpu, wave 8 F8; CSCityBuildingPrint.h): the field painted away from it neither scans nor
 // writes it; a building style painted over it is scanned once and written once the scan is back (not before, and the write stores nothing
-// again); the same painted again, or a layer it does not read (the gap style), is scanned and not written; the overhang layer over it is
+// again); the same painted again, or a layer it does not read (the heights), is scanned and not written; the overhang layer over it is
 // written; moved, it is written where it went, and what is painted there next is weighed against what that write read.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingDirtyGpuTest, "PCGPlugins.CSRoadNet.City.BuildingDirtyGpu",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
@@ -50,7 +50,7 @@ bool FCSCityBuildingDirtyGpuTest::RunTest(const FString& Parameters)
 	Change(TEXT("painted away from it"), [&]() { Field->SetBuildingStyleInBox(FVector2D(40000.0, 40000.0), FVector2D(44000.0, 44000.0), 1); }, 0, false);
 	Change(TEXT("a style over it"), [&]() { Field->SetBuildingStyleInBox(Over().Min, Over().Max, 1); }, 1, true);
 	Change(TEXT("the same style over it"), [&]() { Field->SetBuildingStyleInBox(Over().Min, Over().Max, 1); }, 1, false);
-	Change(TEXT("the gap style over it"), [&]() { Field->SetGapStyleInBox(Over().Min, Over().Max, ECSCityGapStyle::NightMarket); }, 1, false);
+	Change(TEXT("the elevation over it"), [&]() { Field->SetElevationInBox(Over().Min, Over().Max, 2.0f); }, 1, false);
 	Change(TEXT("the overhang over it"), [&]() { Field->SetOverhangInBox(Over().Min, Over().Max, ECSCityOverhangField::Always); }, 1, true);
 
 	// Moved: written there and then, with a scan that only stores what the write read.

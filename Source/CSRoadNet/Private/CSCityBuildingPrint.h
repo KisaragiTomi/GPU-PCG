@@ -1,41 +1,58 @@
-// A city building's dirty check on the GPU (CityEditGpu, wave 8 F8, 2026-11-23; CSCityGpuDirty.h, the user's ruling of 11-18: deciding and
-// writing are the GPU's). What its facade write reads of the field, the facade cells (overhang, corner, building style) over its hull's box
-// and a cell round it, is fingerprinted on the GPU (CSCityBuildingPrint.usf's BuildingPrintCS, LotsFieldTerms as the plots' tiles take it)
-// into a table of its own, one lane, one slot:
-//  - A change of the field over it (ACSCityFieldActor::GroundChanged) scans it, and the building is written again only when the scan finds
-//    the fingerprint changed (a round of the city's writes later: nothing waits). The CPU no longer hashes the field's cells for it (HashBox).
-//  - A write it was not asked for by a scan (an edit of the building, a load, a kit's meshes in) scans it too, only to store what the write
-//    read: the next change is weighed against that. The scan's graph runs right after the write's own on the render thread, so both read the
-//    same copy of the field.
-//  - The fingerprint holds the cells the box reads, not only what is set in them: a box that moved is another fingerprint.
-//  - Where it stands among the paths and the terraces (CSCity::FootprintSite: whether it can be built, ELotSite) is still the CPU's, compared
-//    with the site of its last write: moving it to the GPU wants the paths and terraces in a GPU table of their own (the network's G2 has
-//    them only for its own tiles). Wave 9.
-// Test: City.BuildingDirtyGpu.
+// A city building's dirty check and site on the GPU (CityEditGpu, wave 8 F8, 2026-11-23; wave 9 F8, 2026-11-25; CSCityGpuDirty.h, the user's
+// ruling of 11-18: deciding and writing are the GPU's). What its facade write reads, fingerprinted on the GPU (CSCityBuildingPrint.usf's
+// BuildingPrintCS) into a table of its own, two lanes, one slot:
+//  - Lane 0: the facade cells (overhang, corner, building style) over its hull's box and a cell round it (LotsFieldTerms, as the plots'
+//    tiles take them). The fingerprint holds the cells the box reads, not only what is set in them: a box that moved is another fingerprint.
+//  - Lane 1: whether it can be built where it stands among the paths and the terraces (CSCitySiteGpu.h's rule, CSCitySite.ush), sited on
+//    the GPU against the paths near it and the field's terrace copy. Only whether: where it is built it stands where it is put, on a
+//    terrace too, so a move from the ground onto a terrace writes nothing. The site itself comes back as the scan's payload (a verdict: none,
+//    the ground, a terrace and its top) and nothing else of what the scan read: the CPU reads no terrace and no path for it.
+// Every write of the building follows a scan of it (ACSCityBuildingActor):
+//  - An edit of the building (Rebuild: its construction script, a move, an undo, a load) scans it, and it is written when the scan is back,
+//    whatever the scan found: the scan has stored what that write reads. A scan of an edit that another followed is let go: that one writes.
+//  - A change of the field, a path or a terrace over it (ACSCityFieldActor::GroundChanged) scans it, and it is written again only when the
+//    scan finds a lane changed (a round of the city's writes later: nothing waits). The CPU neither hashes the field's cells for it nor
+//    sites it.
+// The write reads the field when it is made, after the scan's graph: a change in between is a change the next scan finds.
+// Tests: City.BuildingDirtyGpu, City.BuildingSiteGpu, City.SiteGpu.
 #pragma once
 
 #include "CoreMinimal.h"
 #include "CSCityGpuDirty.h"
+#include "CSCityGround.h"
 
-class FRDGBuilder;
+class UWorld;
 
 namespace CSCity
 {
-class FFacadeFieldGpu;
-
 // The most a building's box reaches a side (cm), and how far from the frame's origin it may start: the pass's loops over its cells stop there.
 inline constexpr double BuildingPrintMaxSide = 100000.0;
 
-// What a scan of a building reads: the field's GPU copy (none: no field), and its hull's box (world cm).
-struct FBuildingPrintInputs
+// What a scan of a building came to.
+struct FBuildingPrintResult
 {
-	TSharedPtr<FFacadeFieldGpu> Field;
-	FBox2D Box = FBox2D(ForceInit);
+	// A lane changed since the scan before stored one (a first scan, or a list that could not be read back, counts as changed).
+	bool bChanged = true;
+	// The list came back.
+	bool bRead = false;
+	// Where it stands came back: with a change only (the list holds only what changed), so without one it stands as the scan before found.
+	bool bSite = false;
+	// Where it stands: whether it can be built, and the top of the terrace it is wholly on.
+	ELotSite Site = ELotSite::Ground;
+	double Top = 0.0;
 };
 
-// A building's table: one lane, one slot.
+// A building's table: two lanes, one slot.
 TSharedRef<FGpuDirtyTable> MakeBuildingPrintTable();
-// Starts a scan of the building's slot (In); Landed, if set, on the game thread once it is back: whether the fingerprint changed since the
-// last scan stored one (a first scan, or a list that could not be read back, counts as changed).
-void StartBuildingPrintScan(FGpuDirtyTable& Table, FBuildingPrintInputs&& In, TFunction<void(bool bChanged)> Landed);
+// Starts a scan of a building's slot in World: its hull (world cm, convex, counter-clockwise; past SiteMaxCorners, its box), the field's copy
+// and the paths and terraces about it as they are now. Landed on the game thread once it is back.
+void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TArray<FVector2D>& Hull, TFunction<void(const FBuildingPrintResult&)> Landed);
+// CityLotEdit: one scan of several buildings of one table (the field's manual buildings, CSCityManualLots.h), each by its key (its slot, taken
+// the first time) and hull, as StartBuildingPrintScan's; Landed gets a result each, in Keys' order. BuildingPrintMaxBatch a scan at most: past
+// that, several scans, each landing on its own.
+inline constexpr int32 BuildingPrintMaxBatch = 65535;
+void StartBuildingPrintScans(FGpuDirtyTable& Table, const UWorld* World, TConstArrayView<FIntPoint> Keys, TConstArrayView<TArray<FVector2D>> Hulls,
+	TFunction<void(TConstArrayView<FIntPoint>, TArray<FBuildingPrintResult>&&)> Landed);
+// Tests: hulls (world cm) scanned as in a scan of each, in a table of their own (a first scan: each changed), waiting for them; a result each.
+TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TArray<TArray<FVector2D>>& Hulls);
 }

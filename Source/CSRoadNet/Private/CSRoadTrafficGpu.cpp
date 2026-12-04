@@ -26,6 +26,8 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSRoadTrafficParameters, )
 	SHADER_PARAMETER(uint32, TrafficSpawnRounds)
 	SHADER_PARAMETER(uint32, TrafficNumRemap)
 	SHADER_PARAMETER(uint32, TrafficCabins)
+	SHADER_PARAMETER(uint32, TrafficSerial)
+	SHADER_PARAMETER(uint32, TrafficNumGroups)
 	SHADER_PARAMETER(float, TrafficStepSeconds)
 	SHADER_PARAMETER(float, TrafficMaxSpeed)
 	SHADER_PARAMETER(float, TrafficGap)
@@ -41,6 +43,11 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSRoadTrafficParameters, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, TrafficCurves)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, TrafficDistances)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, TrafficRemap)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint2>, TrafficLaneKeys)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint2>, TrafficLaneTags)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint2>, TrafficLaneOldKeys)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, TrafficGroups)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, TrafficGroupSlots)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FTrafficCar>, TrafficCars)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, TrafficLaneHeads)
 	SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, TrafficEntries)
@@ -76,6 +83,7 @@ CSROAD_TRAFFIC_SHADER(FCSRoadTrafficMoveCS, "TrafficMoveCS");
 CSROAD_TRAFFIC_SHADER(FCSRoadTrafficSpawnCS, "TrafficSpawnCS");
 CSROAD_TRAFFIC_SHADER(FCSRoadTrafficResetCS, "TrafficResetCS");
 CSROAD_TRAFFIC_SHADER(FCSRoadTrafficRemapCS, "TrafficRemapCS");
+CSROAD_TRAFFIC_SHADER(FCSRoadTrafficRepairCS, "TrafficRepairCS");
 CSROAD_TRAFFIC_SHADER(FCSRoadTrafficHideCS, "TrafficHideCS");
 CSROAD_TRAFFIC_SHADER(FCSRoadTrafficRenderCS, "TrafficRenderCS");
 
@@ -85,8 +93,8 @@ namespace CSRoadTraffic
 static constexpr int32 GroupSize = 64;
 static constexpr int32 NumStats = 8;
 static constexpr uint32 EntriesPerCar = uint32(MaxTails) + 1u;
-static constexpr uint32 LaneValid = 1u;
-static constexpr uint32 LaneConnector = 2u;
+static constexpr uint32 LaneValid = CSRoad::LaneFlag::Valid;
+static constexpr uint32 LaneConnector = CSRoad::LaneFlag::Connector;
 
 // The render thread's buffers of one simulation (FSimulation::Gpu). Let go on the render thread: FSimulation's destructor hands its last
 // reference to a render command.
@@ -99,6 +107,9 @@ public:
 	TRefCountPtr<FRDGPooledBuffer> Distances;
 	uint32 NumLanes = 0;
 	uint32 NumJunctions = 0;
+	// CityEditGpu C3: the lane table on the GPU the cars drive on instead of the four above (FSimulation::UseLanes), read as it is when a
+	// command runs; none: those.
+	TSharedPtr<CSRoad::FLanesGpuData, ESPMode::ThreadSafe> External;
 	// Made once, for MaxCars, by the first render command (FSimulation::EnsureBuffers) and never again: the game thread reads the four instance
 	// buffers once bBuffersReady is set, and nothing writes these members after it.
 	TRefCountPtr<FRDGPooledBuffer> Cars;
@@ -235,21 +246,47 @@ void CSRoadTraffic_AddSpawn(FRDGBuilder& GraphBuilder, FCSRoadTrafficParameters&
 	Common.TrafficSpawnRounds = 1u;
 }
 
-void CSRoadTraffic_Run(FRHICommandListImmediate& RHICmdList, FCommand& Command)
+// The lanes a command's cars drive on (render thread): a lane table's as it is now (FSimulation::UseLanes), or the simulation's own.
+struct FCSRoadTraffic_Lanes
 {
-	FGpuState& Gpu = *Command.Gpu;
-	const uint32 Capacity = FMath::Min(Command.Capacity, uint32(MaxCars));
-	if (!Gpu.Cars.IsValid() || !Gpu.Stats.IsValid() || Capacity == 0) return;
-	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_Gpu);
-	CSRoadTraffic_LandStats(Gpu);
-	const bool bLanes = Command.bLanes && Gpu.Lanes.IsValid() && Gpu.NumLanes > 0;
-	const bool bSpawns = bLanes && (Command.bReset || Command.Steps.ContainsByPredicate([](const FStep& Step) { return Step.bSpawn; }));
-	const bool bSteps = bLanes && Command.Steps.Num() > 0;
+	TRefCountPtr<FRDGPooledBuffer> Lanes;
+	TRefCountPtr<FRDGPooledBuffer> Next;
+	TRefCountPtr<FRDGPooledBuffer> Curves;
+	TRefCountPtr<FRDGPooledBuffer> Distances;
+	uint32 NumLanes = 0;
+	uint32 NumJunctions = 0;
+};
 
-	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSRoadTraffic"));
+FCSRoadTraffic_Lanes CSRoadTraffic_LanesOf(const FGpuState& Gpu)
+{
+	FCSRoadTraffic_Lanes Out;
+	if (const CSRoad::FLanesGpuData* Table = Gpu.External.Get())
+	{
+		Out.Lanes = Table->Lanes;
+		Out.Next = Table->Next;
+		Out.Curves = Table->Curves;
+		Out.Distances = Table->Distances;
+		Out.NumLanes = Table->NumLanes;
+		Out.NumJunctions = Table->NumNodes;
+		return Out;
+	}
+	Out.Lanes = Gpu.Lanes;
+	Out.Next = Gpu.Next;
+	Out.Curves = Gpu.Curves;
+	Out.Distances = Gpu.Distances;
+	Out.NumLanes = Gpu.NumLanes;
+	Out.NumJunctions = Gpu.NumJunctions;
+	return Out;
+}
+
+// What every pass of a command reads besides the lanes: its settings, and the cars', counters' and instance buffers registered in GraphBuilder
+// (the instance buffers handed back too, for their final access).
+FCSRoadTrafficParameters CSRoadTraffic_Common(FRDGBuilder& GraphBuilder, const FCommand& Command, uint32 Capacity, TArray<FRDGBufferRef, TInlineAllocator<4>>& OutRows)
+{
+	const FGpuState& Gpu = *Command.Gpu;
 	FCSRoadTrafficParameters Common;
-	Common.TrafficNumLanes = bLanes ? Gpu.NumLanes : 0u;
-	Common.TrafficNumJunctions = bLanes ? Gpu.NumJunctions : 0u;
+	Common.TrafficNumLanes = 0u;
+	Common.TrafficNumJunctions = 0u;
 	Common.TrafficCapacity = Capacity;
 	Common.TrafficTarget = FMath::Min(Command.Target, Capacity);
 	Common.TrafficStep = Command.Step;
@@ -269,37 +306,58 @@ void CSRoadTraffic_Run(FRHICommandListImmediate& RHICmdList, FCommand& Command)
 	Common.TrafficCabinOffset = FVector4f(Command.Shape.CabinOffset, 0.0f);
 	Common.TrafficCabinSphere = Command.Shape.CabinSphere;
 
-	const FRDGBufferRef Cars = GraphBuilder.RegisterExternalBuffer(Gpu.Cars);
-	const FRDGBufferRef Stats = GraphBuilder.RegisterExternalBuffer(Gpu.Stats);
 	const FRDGBufferRef BodyRows = GraphBuilder.RegisterExternalBuffer(Gpu.BodyRows);
 	const FRDGBufferRef BodyCounter = GraphBuilder.RegisterExternalBuffer(Gpu.BodyCounter);
 	const FRDGBufferRef CabinRows = GraphBuilder.RegisterExternalBuffer(Gpu.CabinRows);
 	const FRDGBufferRef CabinCounter = GraphBuilder.RegisterExternalBuffer(Gpu.CabinCounter);
-	Common.TrafficCars = GraphBuilder.CreateUAV(Cars);
-	Common.TrafficStats = GraphBuilder.CreateUAV(Stats);
+	Common.TrafficCars = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(Gpu.Cars));
+	Common.TrafficStats = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(Gpu.Stats));
 	Common.TrafficBodyRows = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(BodyRows, PF_A32B32G32R32F));
 	Common.TrafficBodyCount = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(BodyCounter, PF_R32_UINT));
 	Common.TrafficCabinRows = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(CabinRows, PF_A32B32G32R32F));
 	Common.TrafficCabinCount = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(CabinCounter, PF_R32_UINT));
+	OutRows = { BodyRows, BodyCounter, CabinRows, CabinCounter };
+	return Common;
+}
+
+void CSRoadTraffic_Run(FRHICommandListImmediate& RHICmdList, FCommand& Command)
+{
+	FGpuState& Gpu = *Command.Gpu;
+	const uint32 Capacity = FMath::Min(Command.Capacity, uint32(MaxCars));
+	if (!Gpu.Cars.IsValid() || !Gpu.Stats.IsValid() || Capacity == 0) return;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_Gpu);
+	CSRoadTraffic_LandStats(Gpu);
+	const FCSRoadTraffic_Lanes Source = CSRoadTraffic_LanesOf(Gpu);
+	const bool bLanes = Command.bLanes && Source.Lanes.IsValid() && Source.NumLanes > 0;
+	const bool bSpawns = bLanes && (Command.bReset || Command.Steps.ContainsByPredicate([](const FStep& Step) { return Step.bSpawn; }));
+	const bool bSteps = bLanes && Command.Steps.Num() > 0;
+
+	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSRoadTraffic"));
+	TArray<FRDGBufferRef, TInlineAllocator<4>> Rows;
+	FCSRoadTrafficParameters Common = CSRoadTraffic_Common(GraphBuilder, Command, Capacity, Rows);
+	const FRDGBufferRef Cars = Common.TrafficCars->GetParent();
+	const FRDGBufferRef Stats = Common.TrafficStats->GetParent();
 	if (bLanes)
 	{
-		Common.TrafficLanes = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Gpu.Lanes));
-		Common.TrafficNext = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Gpu.Next));
-		Common.TrafficCurves = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Gpu.Curves));
-		Common.TrafficDistances = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Gpu.Distances));
+		Common.TrafficNumLanes = Source.NumLanes;
+		Common.TrafficNumJunctions = Source.NumJunctions;
+		Common.TrafficLanes = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Source.Lanes));
+		Common.TrafficNext = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Source.Next));
+		Common.TrafficCurves = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Source.Curves));
+		Common.TrafficDistances = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Source.Distances));
 	}
 	// The step's scratch, made only when a step or a spawn reads it.
 	if (bSteps || bSpawns)
 	{
-		Common.TrafficLaneHeads = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Gpu.NumLanes, TEXT("CSRoadTraffic.LaneHeads"));
+		Common.TrafficLaneHeads = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Source.NumLanes, TEXT("CSRoadTraffic.LaneHeads"));
 		Common.TrafficEntries = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(FUintVector4)), Capacity * EntriesPerCar, TEXT("CSRoadTraffic.Entries"));
-		Common.TrafficHolders = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Gpu.NumJunctions, TEXT("CSRoadTraffic.Holders"));
-		Common.TrafficBids = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Gpu.NumJunctions, TEXT("CSRoadTraffic.Bids"));
+		Common.TrafficHolders = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Source.NumJunctions, TEXT("CSRoadTraffic.Holders"));
+		Common.TrafficBids = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Source.NumJunctions, TEXT("CSRoadTraffic.Bids"));
 	}
 	if (bSpawns)
 	{
 		Common.TrafficFree = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(uint32)), Capacity, TEXT("CSRoadTraffic.Free"));
-		Common.TrafficLastSpawn = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(float)), Command.bReset ? Gpu.NumLanes : 1u, TEXT("CSRoadTraffic.LastSpawn"));
+		Common.TrafficLastSpawn = CSRoadTraffic_Scratch(GraphBuilder, uint32(sizeof(float)), Command.bReset ? Source.NumLanes : 1u, TEXT("CSRoadTraffic.LastSpawn"));
 	}
 
 	if (Command.TestCars.Num() > 0)
@@ -323,7 +381,7 @@ void CSRoadTraffic_Run(FRHICommandListImmediate& RHICmdList, FCommand& Command)
 	}
 	if (bSteps)
 	{
-		const uint32 ClearThreads = FMath::Max(Gpu.NumLanes, Gpu.NumJunctions);
+		const uint32 ClearThreads = FMath::Max(Source.NumLanes, Source.NumJunctions);
 		for (const FStep& Step : Command.Steps)
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "CSRoadTraffic.Step %u", Step.Index);
@@ -344,8 +402,37 @@ void CSRoadTraffic_Run(FRHICommandListImmediate& RHICmdList, FCommand& Command)
 		Gpu.bStatsPending = true;
 	}
 	// Where the instanced components read them (their cull and GPU-Scene passes bind them as SRVs).
-	for (const FRDGBufferRef Buffer : { BodyRows, BodyCounter, CabinRows, CabinCounter }) GraphBuilder.SetBufferAccessFinal(Buffer, ERHIAccess::SRVMask);
+	for (const FRDGBufferRef Buffer : Rows) GraphBuilder.SetBufferAccessFinal(Buffer, ERHIAccess::SRVMask);
 	GraphBuilder.Execute();
+}
+
+// After a lane table's update, in its graph (FSimulation::UpdateLanes): the cars carried over to the lanes as they are now (TrafficRepairCS), then
+// drawn again (hidden when no lane is left).
+void CSRoadTraffic_Repair(FRDGBuilder& GraphBuilder, const FCommand& Command, const CSRoad::FLanesGraph& Lanes)
+{
+	const FGpuState& Gpu = *Command.Gpu;
+	const uint32 Capacity = FMath::Min(Command.Capacity, uint32(MaxCars));
+	if (!Gpu.Cars.IsValid() || !Gpu.Stats.IsValid() || !Gpu.BodyRows.IsValid() || Capacity == 0) return;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_Repair);
+	TArray<FRDGBufferRef, TInlineAllocator<4>> Rows;
+	FCSRoadTrafficParameters Common = CSRoadTraffic_Common(GraphBuilder, Command, Capacity, Rows);
+	Common.TrafficNumLanes = Lanes.NumLanes;
+	Common.TrafficNumJunctions = Lanes.NumNodes;
+	Common.TrafficLanes = GraphBuilder.CreateSRV(Lanes.Lanes);
+	Common.TrafficNext = GraphBuilder.CreateSRV(Lanes.Next);
+	Common.TrafficCurves = GraphBuilder.CreateSRV(Lanes.Curves);
+	Common.TrafficDistances = GraphBuilder.CreateSRV(Lanes.Distances);
+	Common.TrafficLaneKeys = GraphBuilder.CreateSRV(Lanes.Keys);
+	Common.TrafficLaneTags = GraphBuilder.CreateSRV(Lanes.Tags);
+	Common.TrafficLaneOldKeys = GraphBuilder.CreateSRV(Lanes.OldKeys);
+	Common.TrafficGroups = GraphBuilder.CreateSRV(Lanes.Groups);
+	Common.TrafficGroupSlots = GraphBuilder.CreateSRV(Lanes.GroupSlots);
+	Common.TrafficSerial = Lanes.Serial;
+	Common.TrafficNumGroups = Lanes.NumGroups;
+	CSRoadTraffic_Pass<FCSRoadTrafficRepairCS>(GraphBuilder, Common, CSRoadTraffic_Groups(Capacity), RDG_EVENT_NAME("CSRoadTraffic.Repair (update %u)", Lanes.Serial));
+	if (Lanes.NumLanes > 0) CSRoadTraffic_Pass<FCSRoadTrafficRenderCS>(GraphBuilder, Common, CSRoadTraffic_Groups(Capacity), RDG_EVENT_NAME("CSRoadTraffic.Render"));
+	else CSRoadTraffic_Pass<FCSRoadTrafficHideCS>(GraphBuilder, Common, CSRoadTraffic_Groups(Capacity), RDG_EVENT_NAME("CSRoadTraffic.Hide"));
+	for (const FRDGBufferRef Buffer : Rows) GraphBuilder.SetBufferAccessFinal(Buffer, ERHIAccess::SRVMask);
 }
 
 // A buffer of the GPU state read back, as bytes (blocking; tests).
@@ -398,7 +485,7 @@ void FLaneTable::Add(const FLane& Lane, TConstArrayView<CSRoad::Bezier4x3> LaneC
 	FGpuLane& Out = Lanes.AddDefaulted_GetRef();
 	Out.Length = Lane.Length;
 	Out.SpeedLimit = Lane.SpeedLimit;
-	Out.Flags = (bValid ? LaneValid : 0u) | (Lane.bConnector ? LaneConnector : 0u) | (uint32(NumCurves) << 8);
+	Out.Flags = (bValid ? LaneValid : 0u) | (Lane.bConnector ? LaneConnector : 0u) | CSRoad::LaneFlag::Live | (uint32(NumCurves) << 8);
 	if (Lane.bConnector && Lane.Junction > 0)
 	{
 		const int32* Dense = Junctions.Find(Lane.Junction);
@@ -410,6 +497,8 @@ void FLaneTable::Add(const FLane& Lane, TConstArrayView<CSRoad::Bezier4x3> LaneC
 	Out.NextCount = uint32(Lane.Next.Num());
 	for (const int32 Successor : Lane.Next) Next.Add(uint32(Successor));
 	Out.CurveFirst = uint32(Curves.Num() / 3);
+	// Packed: its table follows the lanes' before it (curves x 64 + 1 each).
+	Out.DistanceFirst = uint32(Distances.Num());
 
 	FXxHash64Builder Hash;
 	for (int32 Curve = 0; Curve < NumCurves; Curve++)
@@ -578,6 +667,8 @@ void FSimulation::UploadLanes(FLaneTable&& Table)
 		State->Distances = Keep(CSRoadTraffic_Upload(GraphBuilder, Table.Distances, TEXT("CSRoadTraffic.Distances"), true));
 		State->NumLanes = uint32(Table.Lanes.Num());
 		State->NumJunctions = uint32(Table.NumJunctions);
+		// These lanes, not a lane table's, from now on.
+		State->External.Reset();
 		GraphBuilder.Execute();
 	});
 }
@@ -590,6 +681,9 @@ void FSimulation::SetLanes(FLaneTable&& Table, bool bCarryOver)
 	// A car reaches 2.4 m off its lane and 1.6 m above it; a body mesh of another size a little more.
 	Bounds = Table.Bounds.IsValid ? Table.Bounds.ExpandBy(600.0) : FBox(ForceInit);
 	bLanes = true;
+	// From a lane table on the GPU: another index space, no car is carried over.
+	const bool bFromTable = LaneSource.IsValid();
+	LaneSource.Reset();
 	if (!bBuffersRequested)
 	{
 		// Never reset: nothing on the GPU yet, the lanes wait for the first Reset.
@@ -598,7 +692,7 @@ void FSimulation::SetLanes(FLaneTable&& Table, bool bCarryOver)
 		return;
 	}
 	Pending.Reset();
-	const bool bKeep = bCarryOver && bRunning;
+	const bool bKeep = bCarryOver && bRunning && !bFromTable;
 	UploadLanes(MoveTemp(Table));
 	FCommand Command = MakeCommand();
 	if (bKeep && OldKeys != Keys)
@@ -623,6 +717,56 @@ void FSimulation::RetireLanes()
 	FCommand Command = MakeCommand();
 	Command.bHide = true;
 	Enqueue(MoveTemp(Command));
+}
+
+void FSimulation::UseLanes(const CSRoad::FLanesGpu& Lanes)
+{
+	const TSharedPtr<CSRoad::FLanesGpuData, ESPMode::ThreadSafe>& Data = Lanes.GetData();
+	// A car reaches 2.4 m off its lane and 1.6 m above it; a body mesh of another size a little more (as SetLanes).
+	Bounds = Lanes.GetBounds().IsValid ? Lanes.GetBounds().ExpandBy(600.0) : FBox(ForceInit);
+	const bool bHad = bLanes;
+	bLanes = Lanes.NumRoads() > 0;
+	if (LaneSource == Data && LaneResets == Lanes.GetResets())
+	{
+		// The same table, emptied: nothing drives or shows (the repair has taken every car out already).
+		if (bHad && !bLanes && bBuffersRequested && bRunning)
+		{
+			FCommand Command = MakeCommand();
+			Command.bHide = true;
+			Enqueue(MoveTemp(Command));
+		}
+		return;
+	}
+	LaneSource = Data;
+	LaneResets = Lanes.GetResets();
+	Pending.Reset();
+	Keys.Reset();
+	CommandsEnqueued++;
+	ENQUEUE_RENDER_COMMAND(CSRoadTrafficUseLanes)([State = Gpu, Data](FRHICommandListImmediate&) { State->External = Data; });
+	// Another index space: the cars stay hidden until the next Reset places them afresh.
+	if (bBuffersRequested && bRunning)
+	{
+		FCommand Command = MakeCommand();
+		Command.bHide = true;
+		Enqueue(MoveTemp(Command));
+	}
+	bRunning = false;
+}
+
+bool FSimulation::UpdateLanes(CSRoad::FLanesGpu& Lanes, CSRoad::FLaneUpdate&& Update, FString& OutError)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_UpdateLanes);
+	// The cars are carried over only on the table they drive on, not reset since, and only once there are cars.
+	CSRoad::FLanesAfter Repair;
+	if (LaneSource == Lanes.GetData() && LaneResets == Lanes.GetResets() && bBuffersRequested) Repair = MakeRepair();
+	const bool bUpdated = Lanes.Update(MoveTemp(Update), OutError, MoveTemp(Repair));
+	UseLanes(Lanes);
+	return bUpdated;
+}
+
+CSRoad::FLanesAfter FSimulation::MakeRepair() const
+{
+	return [Command = MakeCommand()](FRDGBuilder& GraphBuilder, const CSRoad::FLanesGraph& Lanes) { CSRoadTraffic_Repair(GraphBuilder, Command, Lanes); };
 }
 
 void FSimulation::Reset(int32 Count, uint32 InSeed)
@@ -711,11 +855,12 @@ TArray<FVector4f> FSimulation::ReadRowsForTest(bool bCabins) const
 
 void FSimulation::ReadLanesForTest(TArray<FGpuLane>& OutLanes, TArray<uint32>& OutNext, TArray<FVector4f>& OutCurves) const
 {
-	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return State.Lanes; }, OutLanes);
-	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return State.Next; }, OutNext);
-	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return State.Curves; }, OutCurves);
-	// The buffers hold one zeroed element when empty: as many lanes as uploaded.
-	if (OutLanes.Num() > int32(Gpu->NumLanes)) OutLanes.SetNum(int32(Gpu->NumLanes));
+	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return CSRoadTraffic_LanesOf(State).Lanes; }, OutLanes);
+	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return CSRoadTraffic_LanesOf(State).Next; }, OutNext);
+	CSRoadTraffic_ReadArraySync(Gpu, [](const FGpuState& State) { return CSRoadTraffic_LanesOf(State).Curves; }, OutCurves);
+	// The buffers hold one zeroed element when empty, a lane table room to spare: as many lanes as there are (read after the flushes above).
+	const uint32 NumLanes = CSRoadTraffic_LanesOf(*Gpu).NumLanes;
+	if (OutLanes.Num() > int32(NumLanes)) OutLanes.SetNum(int32(NumLanes));
 }
 
 void FSimulation::WriteCarsForTest(TConstArrayView<FGpuCar> Cars)

@@ -89,6 +89,9 @@ struct FGpuWrite
 // Watched until it lands; counted by CSMeshWrite::MeshWritesInFlight, and CSMeshWrite::LandMeshWrites brings it on.
 void AddGpuWrite(const TSharedRef<FGpuWrite>& Write);
 
-// A slot's component after a write: made if it has modules and none yet, given the buffers that landed, or destroyed with none.
-void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool bFollowParent, const FVector& Origin, const FBox& Bounds, UStaticMesh* Mesh, uint32 Count, const FFacadeGpu::FSlot& Landed, TObjectPtr<UCSGpuInstancedMeshComponent>& Component);
+// A slot's component after a write: made if it has modules and none yet, given the buffers that landed, or destroyed with none. Following its
+// parent, with ParentAtWrite (where the parent was when the write was asked for): put where the write put it relative to the parent then, so that
+// a write landing while the parent moves on (a building dragged) keeps its place by it; else at Origin.
+void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool bFollowParent, const FVector& Origin, const FBox& Bounds, UStaticMesh* Mesh, uint32 Count, const FFacadeGpu::FSlot& Landed, TObjectPtr<UCSGpuInstancedMeshComponent>& Component,
+	const FTransform* ParentAtWrite = nullptr);
 }

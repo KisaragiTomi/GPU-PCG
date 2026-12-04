@@ -2,16 +2,18 @@
 """The ground props' assets (CSCityGroundProps.h) and their demo level.
 
 1. A UCSCityGroundPropProfile a ground mesh, /PCGPlugins/CSRoadNet/Props/Ground/DA_GroundProp_<the mesh's name without SM_>: the 44
-   ground SM_NCProp_* of MakeNCSimpleProps.py (its 18 ground PROPS and its 26 GROUND_PLACEHOLDERS) and the old ground kit's planters
-   and cart shops (SM_NC_*), from GROUND_PROPS below.
+   ground SM_NCProp_* of MakeNCSimpleProps.py (its 18 ground PROPS and its 26 GROUND_PLACEHOLDERS) and the planters and cart shops
+   the ground kit placed before its slots were retired (SM_NC_*), from GROUND_PROPS below.
 2. The set /PCGPlugins/CSRoadNet/Props/Ground/DA_NCGroundProps: the types by tag (TYPES: 0 nothing, 1 rich / greenery, 2 slum,
-   3 construction, 4 snack street) and the profiles in GROUND_PROPS' order. AutoType 0 for now: ground the field paints no type on
-   has no props.
+   3 construction, 4 snack street) and the profiles in GROUND_PROPS' order. AutoType AUTO_TYPE (1, rich) at AUTO_DENSITY (0.23): ground
+   the field paints no type on, nor a building style names one for, has a try about every 144 m2, as often as the retired planters
+   came (25% of each 6 m square; the user's ruling of 2026-11-30).
 3. The link from the default ground kit (UCSCityGroundKit::Default, /PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Ground), whose
    Props takes the set: every level of that kit has it, and places nothing until the field's prop layers are painted.
 4. The demo level /PCGPlugins/CSRoadNet/Props/Ground/L_NCGroundProps: one straight street of Night City's along X with buildings on
-   both sides, and four districts along it (DISTRICTS), one a type, each four ground tiles of 72 m, one a dirt 0..3, painted with
-   the field's SetProp*InBox on the ground within BAND_M of the street. Made again whenever this step runs.
+   both sides, and four districts along it (DISTRICTS), one a type, each four ground tiles of 64 m, one a dirt 0..3, painted with
+   the field's SetProp*InBox on the ground within BAND_M of the street, and type 0 (nothing) over the rest of the ground (CLEAR_EXTENT),
+   so that AutoType places nothing past the bands. Made again whenever this step runs.
 
 Made only where missing: an asset that is there stays as it is (the editor's edits win), but a profile the set lacks is added to its
 Props. NCGROUNDPROPS_RETAG=1 writes the table's values over the profiles, the set's types and props order and the kit's link.
@@ -79,6 +81,10 @@ TYPES = (
     (3, "Construction",  (235, 190, 40),       0.04,     1.0,     1),
     (4, "Snack street",  (225, 70, 120),       0.08,     1.0,     1),
 )
+# Where the field paints no type and no building style names one (the user's ruling of 2026-11-30): rich, at 0.23 of its 0.03 tries a
+# square metre, a try about every 144 m2, as often as the retired planters came (25% of each 6 m square of free ground).
+AUTO_TYPE = 1
+AUTO_DENSITY = 0.23
 
 # Section 8's terms, (measure, group, A, B, C, D), distances from the prop's edge (cm); the reach is added on writing (terms()).
 # A trash bin by the kerb or by a wall; a vending machine against a wall and well off the kerb. Then, in the same spirit: a drain
@@ -206,14 +212,14 @@ GROUND_PROPS = (
 # type kind, the tiles' dirts in that order. Each district's dirt runs the other way to the one before, so that the dirt never steps
 # across a district's end (the dirt is interpolated between cells, the type is not): a tile's props all come from its own
 # (type, dirt) bucket.
-TILE_M = 72.0
+TILE_M = 64.0
 DISTRICTS = ((1, "rich", (0, 1, 2, 3)), (2, "slum", (3, 2, 1, 0)), (3, "construction", (0, 1, 2, 3)), (4, "snack", (3, 2, 1, 0)))
 # The types painted to BAND_M either side of the street's middle: its 12 m half width, an 8 m forecourt, the plots and a little
-# ground behind them. Past it nothing is painted: AutoType 0, no props. The dirt a cell further (DIRT_BAND_M), so that it does not
-# fall towards the band's edge (an unpainted cell's is type 0's, clean): a rich tile's dirt 2 never shows its dirt 0..1 pieces.
+# ground behind them. Past it type 0 is painted (CLEAR_EXTENT): no props, whatever AutoType says. The dirt a cell further (DIRT_BAND_M),
+# so that it does not fall towards the band's edge (type 0's is clean): a rich tile's dirt 2 never shows its dirt 0..1 pieces.
 BAND_M = 40.0
 DIRT_BAND_M = BAND_M + 4.0
-# The street (m), 72 m past the districts at both ends; Night City's (MakeNCSimpleModules.py: Medium Road, wide sidewalks, 24 m).
+# The street (m), a tile past the districts at both ends; Night City's (MakeNCSimpleModules.py: Medium Road, wide sidewalks, 24 m).
 STREET = ((-TILE_M, 0.0, 0.0), (17.0 * TILE_M, 0.0, 0.0))
 NC_ROAD = "Medium Road"
 NC_ROAD_UPGRADE = (0, 0x20000, 0x20000)
@@ -221,8 +227,8 @@ NC_ROAD_UPGRADE = (0, 0x20000, 0x20000)
 # of the plots left empty.
 DEMO_LOTS = (("frontage", 18.0), ("gap", 4.0), ("setback", 8.0), ("min_depth", 10.0), ("max_depth", 18.0), ("min_height", 8.5),
              ("max_height", 28.5), ("vacancy", 0.25))
-# Where the old gap styles' planters and cart shops could stand (the filled ground and more), left clear: EMPTY (m).
-GAP_EXTENT = ((-200.0, -100.0), (1350.0, 100.0))
+# The filled ground and more (m), type 0 painted over it first, the bands' types over that: nothing stands past the bands.
+CLEAR_EXTENT = ((-200.0, -100.0), (1350.0, 100.0))
 
 STATE = {"failed": 0, "phase": "", "handle": None, "since": 0.0, "ticks": 0}
 
@@ -402,7 +408,8 @@ def make_set(profiles):
         if [tag for tag, *_ in TYPES] != list(range(len(TYPES))):
             raise ValueError("TYPES must list the tags 0.. in order")
         prop_set.set_editor_property("types", [type_row(*rest) for _, *rest in TYPES])
-        prop_set.set_editor_property("auto_type", 0)
+        prop_set.set_editor_property("auto_type", AUTO_TYPE)
+        prop_set.set_editor_property("auto_density", AUTO_DENSITY)
         prop_set.set_editor_property("style_types", [])
         prop_set.set_editor_property("candidate_pitch", 100.0)
         changed = True
@@ -417,8 +424,8 @@ def make_set(profiles):
     if changed:
         if not ASSETS.save_loaded_asset(prop_set, False):
             fail("could not save " + path)
-        log("{} {}: {} types, {} props, AutoType {}".format("made" if made else "updated", path, len(prop_set.get_editor_property("types")),
-                                                           len(ordered), prop_set.get_editor_property("auto_type")))
+        log("{} {}: {} types, {} props, AutoType {} at {:g}".format("made" if made else "updated", path, len(prop_set.get_editor_property("types")),
+                                                                    len(ordered), prop_set.get_editor_property("auto_type"), prop_set.get_editor_property("auto_density")))
     else:
         log("{} there, left as it is: {} props".format(path, len(listed)))
     for tag, row in enumerate(prop_set.get_editor_property("types")):
@@ -551,18 +558,18 @@ def set_network(network, road):
 
 
 def paint(field):
-    """Everything off the field; the old gap styles' planters and cart shops kept off (EMPTY); each tile's type and dirt over the
-    band. Before the ground is there, so that no stroke writes props on its own."""
+    """Everything off the field; type 0 (nothing) over CLEAR_EXTENT, so that AutoType places nothing past the bands; each tile's type and
+    dirt over the band. Before the ground is there, so that no stroke writes props on its own."""
     field.clear_field()
-    (x0, y0), (x1, y1) = GAP_EXTENT
-    field.set_gap_style_in_box(unreal.Vector2D(x0 * 100.0, y0 * 100.0), unreal.Vector2D(x1 * 100.0, y1 * 100.0), unreal.CSCityGapStyle.EMPTY)
+    (x0, y0), (x1, y1) = CLEAR_EXTENT
+    field.set_prop_type_in_box(unreal.Vector2D(x0 * 100.0, y0 * 100.0), unreal.Vector2D(x1 * 100.0, y1 * 100.0), 0)
     for _, kind, _, dirt, x in tiles():
         field.set_prop_type_in_box(*cells(x, -BAND_M, x + TILE_M, BAND_M), kind)
         field.set_prop_dirt_in_box(*cells(x, -DIRT_BAND_M, x + TILE_M, DIRT_BAND_M), float(dirt))
 
 
 def check_paint(field):
-    """The cells read back: each tile's type and dirt on both sides; nothing past the band."""
+    """The cells read back: each tile's type and dirt on both sides; type 0 (nothing) past the band."""
     wrong = []
     for _, kind, name, dirt, x in tiles():
         for y in (-BAND_M * 0.5, BAND_M * 0.5):
@@ -571,8 +578,8 @@ def check_paint(field):
             if got[0] != kind or abs(got[1] - dirt) > 1e-3:
                 wrong.append("{} d{} at ({:.0f}, {:.0f}) m: type {}, dirt {:g}".format(name, dirt, x + TILE_M * 0.5, y, got[0], got[1]))
         outside = field.prop_type_at(unreal.Vector2D((x + TILE_M * 0.5) * 100.0, (BAND_M + 6.0) * 100.0))
-        if outside != -1:
-            wrong.append("{} d{}: type {} past the band".format(name, dirt, outside))
+        if outside != 0:
+            wrong.append("{} d{}: type {} past the band, wanted 0".format(name, dirt, outside))
     if wrong:
         fail("painted cells read back wrong: " + "; ".join(wrong))
     else:
@@ -587,9 +594,9 @@ def try_fill(network, field):
         return False
     if error.startswith("Fill Ground Height Map"):
         raise RuntimeError(error)
-    if field.get_editor_property("num_terrace_pages") <= 0:
-        raise RuntimeError("the fill painted no terrace cells")
-    log("height map filled: {} terrace pages".format(field.get_editor_property("num_terrace_pages")))
+    # The levels go to the GPU (ACSCityFieldActor::FillEmptyTerraceCells, since CityEditGpu wave 4 W): the field's own copy of the pages,
+    # which num_terrace_pages counts, comes back later (the save lands it); report() checks it.
+    log("height map filled")
     return True
 
 
@@ -657,6 +664,11 @@ def settle(network):
 
 
 def report(network):
+    pages = STATE["level"][1].get_editor_property("num_terrace_pages")
+    if pages <= 0:
+        fail("the fill painted no terrace cells")
+    else:
+        log("height map: {} terrace pages".format(pages))
     counts = prop_counts(network)
     log("landed: " + stats(network))
     for _, kind, name, dirt, _ in tiles():
@@ -683,6 +695,18 @@ def end():
 
 
 def tick(delta):
+    # Not again from inside itself: a save (its revision control dialog, its thumbnails) or a build ticks the editor's UI, which calls
+    # this again before the phase it is in has moved on.
+    if STATE.get("busy"):
+        return
+    STATE["busy"] = True
+    try:
+        tick_once()
+    finally:
+        STATE["busy"] = False
+
+
+def tick_once():
     # Whatever goes wrong ends it: a callback that raises every tick never quits the editor.
     try:
         STATE["ticks"] += 1
@@ -695,6 +719,10 @@ def tick(delta):
                 finish_level(network, field, restore)
             elif time.time() - STATE["since"] > 120.0:
                 raise RuntimeError("the roads were not built after 120 s: {}".format(network.get_editor_property("last_error")))
+            elif STATE["ticks"] % 25 == 0:
+                # A headless editor ticks no actor (no realtime viewport): the rebuild the network asks for once its kits' attachment
+                # meshes are in never runs there, so it is built again from here while it waits.
+                network.rebuild()
         elif STATE["phase"] == "settle":
             if settle(network):
                 report(network)

@@ -1,0 +1,135 @@
+// Port of plane_deform_terrain_flow.glsl; Y-up metres, topology-local curvature.
+RWStructuredBuffer<float4> FlowNormals;
+RWStructuredBuffer<float4> FlowSmooth;
+RWStructuredBuffer<float4> FaceFlow;
+RWStructuredBuffer<float4> FaceInfo;
+RWStructuredBuffer<float4> TargetFlow;
+uint FlowMode;
+float4 FlowSettings;
+float3x3 PDOuter(float3 A,float3 B) { return float3x3(A.x*B,A.y*B,A.z*B); }
+float3x3 PDInverse3(float3x3 M) { return transpose(float3x3(cross(M[1],M[2]),cross(M[2],M[0]),cross(M[0],M[1])))/determinant(M); }
+bool valid_vertex(int2 xy) {
+    int r=Counts.z;
+    return all((xy>=((int2)(0))))&&all((xy<((int2)(r))))&&Terrain[xy.y*r+xy.x].z>0;
+}
+float3 PDFlowPosition(int2 xy) {
+    float2 xz=Region.xy+float2(xy)*Region.zw/float(Counts.z-1);
+    return float3(xz.x,Terrain[xy.y*Counts.z+xy.x].x,xz.y);
+}
+bool PDFlowTriangle(int id,out int2 a,out int2 b,out int2 c) {
+    int r=Counts.z;
+    if(id<0||id>=(r-1)*(r-1)*2) return false;
+    int2 xy=int2((id/2)%(r-1),(id/2)/(r-1));
+    a=xy; b=xy+int2(1,0); c=xy+int2(0,1);
+    if((id&1)!=0) { a=xy+int2(1,0); b=xy+int2(1,1); }
+    return valid_vertex(a)&&valid_vertex(b)&&valid_vertex(c);
+}
+int incident(int2 xy,int slot) {
+    int2 cell=xy+int2((slot/2)%2-1,(slot/4)-1);
+    int r=Counts.z;
+    if(any((cell<((int2)(0))))||any((cell>=((int2)(r-1))))) return -1;
+    int id=(cell.y*(r-1)+cell.x)*2+(slot%2);
+    int2 a,b,c;
+    if(!PDFlowTriangle(id,a,b,c)) return -1;
+    return (all(xy==a)||all(xy==b)||all(xy==c))?id:-1;
+}
+float3 unit(float3 v) { return v/max(length(v),1e-20); }
+float2 principal2(float a,float b,float c) {
+    float angle=.5*atan2(2*b,a-c);
+    return float2(cos(angle),sin(angle));
+}
+void PDFlow(uint DispatchId) {
+    int id=int(DispatchId),r=Counts.z,mode=FlowMode;
+    if(mode<=1) {
+        if(id>=r*r) return;
+        int2 xy=int2(id%r,id/r);
+        if(!valid_vertex(xy)) { if(mode==0) FlowNormals[id]=((float4)(0)); else FlowSmooth[id]=((float4)(0)); return; }
+        if(mode==0) {
+            float3 sum=((float3)(0)); float area=0;
+            for(int j=0;j<8;j++) {
+                int face=incident(xy,j); if(face<0) continue;
+                int2 a,b,c; PDFlowTriangle(face,a,b,c);
+                float3 cross_n=cross(PDFlowPosition(c)-PDFlowPosition(a),PDFlowPosition(b)-PDFlowPosition(a));
+                sum+=cross_n; area+=length(cross_n)*.5;
+            }
+            FlowNormals[id]=float4(unit(sum),area);
+        } else {
+            int2 offsets[6]={int2(1,0),int2(-1,0),int2(0,1),int2(0,-1),int2(1,-1),int2(-1,1)};
+            float4 base=FlowNormals[id]; float3 sum=base.xyz*base.w;
+            for(int j=0;j<6;j++) {
+                int2 other=xy+offsets[j]; if(!valid_vertex(other)) continue;
+                // Use an actual valid mesh edge; never bridge a missing triangle.
+                bool connected=false;
+                for(int k=0;k<8;k++) {
+                    int f=incident(xy,k); if(f<0) continue;
+                    int2 a,b,c; PDFlowTriangle(f,a,b,c);
+                    if(all(other==a)||all(other==b)||all(other==c)) connected=true;
+                }
+                if(!connected) continue;
+                float4 n=FlowNormals[other.y*r+other.x]; float3 delta=PDFlowPosition(other)-PDFlowPosition(xy);
+                float w=exp(-dot(delta,delta)/(2*FlowSettings.x*FlowSettings.x))*pow(max(0,dot(base.xyz,n.xyz)),4)*n.w;
+                sum+=w*n.xyz;
+            }
+            FlowSmooth[id]=float4(unit(sum),base.w);
+        }
+        return;
+    }
+    if(mode==2) {
+        if(id>=(r-1)*(r-1)*2) return;
+        FaceFlow[id]=((float4)(0)); FaceInfo[id]=((float4)(0));
+        int2 a,b,c; if(!PDFlowTriangle(id,a,b,c)) return;
+        float3 p[3]={PDFlowPosition(a),PDFlowPosition(b),PDFlowPosition(c)};
+        float3 n[3]={FlowSmooth[a.y*r+a.x].xyz,FlowSmooth[b.y*r+b.x].xyz,FlowSmooth[c.y*r+c.x].xyz};
+        float3 cross_n=cross(p[2]-p[0],p[1]-p[0]); float area=length(cross_n)*.5;
+        if(area<1e-12) return;
+        float3 u=unit(p[1]-p[0]),v=cross(unit(cross_n),u);
+        float3x3 m=(float3x3)0; float3 rhs=((float3)(0)); float energy=0;
+        float3 rows[6]; float target[6];
+        for(int j=0;j<3;j++) {
+            float3 edge=p[(j+1)%3]-p[j],dn=n[(j+1)%3]-n[j];
+            float inv=1/max(length(edge),1e-12);
+            float2 xy=float2(dot(edge,u),dot(edge,v))*inv;
+            rows[j*2]=float3(xy,0); rows[j*2+1]=float3(0,xy);
+            target[j*2]=dot(dn,u)*inv; target[j*2+1]=dot(dn,v)*inv;
+        }
+        for(int j=0;j<6;j++) { m+=PDOuter(rows[j],rows[j]); rhs+=rows[j]*target[j]; energy+=target[j]*target[j]; }
+        if(determinant(m)<1e-6) return;
+        float3 coeff=mul(PDInverse3(m),rhs);
+        float residual=0;
+        for(int j=0;j<6;j++) { float e=dot(rows[j],coeff)-target[j]; residual+=e*e; }
+        float gap=length(float2(coeff.x-coeff.z,2*coeff.y));
+        float2 eigenvalues=.5*float2(coeff.x+coeff.z+gap,coeff.x+coeff.z-gap);
+        float strong=max(abs(eigenvalues.x),abs(eigenvalues.y));
+        float weak=min(abs(eigenvalues.x),abs(eigenvalues.y));
+        float2 axis=principal2(coeff.x,coeff.y,coeff.z);
+        if(abs(eigenvalues.x)>abs(eigenvalues.y)) axis=float2(-axis.y,axis.x);
+        float reliability=clamp((strong-weak)/max(strong,1e-12),0,1)*clamp(1-residual/max(energy,1e-20),0,1);
+        FaceFlow[id]=float4(unit(u*axis.x+v*axis.y),strong);
+        FaceInfo[id]=float4(strong,area,reliability,0);
+        return;
+    }
+    if(id>=Counts.y) return;
+    float2 uv=(Points[id].xz-Region.xy)/Region.zw*float(r-1);
+    int2 cell=clamp(int2(floor(uv)),((int2)(0)),((int2)(r-2)));
+    int face=(cell.y*(r-1)+cell.x)*2+(frac(uv.x)+frac(uv.y)>1?1:0);
+    int2 a,b,c;
+    if(!PDFlowTriangle(face,a,b,c)) { TargetFlow[id]=((float4)(0)); return; }
+    float3 n=unit(Directions[id].xyz);
+    float3 u=unit(cross(abs(n.y)<.9?float3(0,1,0):float3(1,0,0),n)),v=cross(n,u);
+    float3 tensor=((float3)(0)); int2 vertices[3]={a,b,c};
+    for(int j=0;j<3;j++) {
+        float3 sum=((float3)(0)); float area=0;
+        for(int k=0;k<8;k++) {
+            int f=incident(vertices[j],k); if(f<0) continue;
+            float4 info=FaceInfo[f]; float4 d=FaceFlow[f];
+            float2 projected=float2(dot(d.xyz,u),dot(d.xyz,v));
+            float weight=info.y*info.z*clamp(d.w/FlowSettings.y,0,1);
+            sum+=weight*float3(projected.x*projected.x,projected.x*projected.y,projected.y*projected.y);
+            area+=info.y;
+        }
+        tensor+=sum/max(area,1e-12)/3.0;
+    }
+    float confidence=clamp(length(float2(tensor.x-tensor.z,2*tensor.y)),0,1);
+    float2 axis=principal2(tensor.x,tensor.y,tensor.z);
+    TargetFlow[id]=float4(unit(u*axis.x+v*axis.y),confidence);
+}

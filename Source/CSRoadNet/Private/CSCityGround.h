@@ -3,10 +3,10 @@
 // TerraceStep, or none. The CPU gives a tile the map's edges round it and the window of its cells in the field's copy of them on the GPU, the
 // roads' surfaces and outer edges, the plots and the paths;
 // the passes fill the tile with the map's levels where it has any, cut at the roads' surfaces, put walls where the levels step and where the
-// map's ground stands off a road's edge, stairs where paths cross a step (cut into the higher side, in a walled well), paving along paths, and
-// planters or cart shops on the ground left free between the buildings as the field says. The stairs are listed first; then one pass counts,
-// the counts come back without waiting, another writes: as the facades do (CSCityGpuWrite.h). The ground itself, its tops and the faces where it
-// steps, is not instances but a mesh a tile, one layer, its pieces joined at their vertices, made from the pieces the write lists once it has
+// map's ground stands off a road's edge, stairs where paths cross a step (cut into the higher side, in a walled well) and paving along paths;
+// what else stands on the ground is the ground props' (CSCityGroundProps.h), written on their own. The stairs are listed first; then one
+// pass counts, the counts come back without waiting, another writes: as the facades do (CSCityGpuWrite.h). The ground itself, its tops and
+// the faces where it steps, is not instances but a mesh a tile, one layer, its pieces joined at their vertices, made from the pieces the write lists once it has
 // landed (CSCityGround.h). Where the map has nothing there is no ground; ACSRoadNetworkActor::FillGroundHeightMap paints it once from
 // the roads.
 #pragma once
@@ -38,8 +38,14 @@
 //    half a step or more and cuts it into pieces, every piece but the largest goes to the level round it, its cells moved as squaring's are
 //    (the painted cells stay), and the ground reads them as it reads those. Where a road runs on a level (as the fill paints the ground under it)
 //    nothing is cut. This changes only which level cells read as, never a height from the road.
-//  - Instances that remain (planters, cart shops, stairs, path paving) are things on the ground; the ground itself was
-//    instanced slabs and walls up to 11-12 and that approach is abandoned (the slab/wall modules were deleted).
+//  - Instances that remain (stairs, path paving) are things on the ground; the ground itself was instanced slabs and walls up to 11-12
+//    and that approach is abandoned (the slab/wall modules were deleted). The free ground's planters and cart shops (a 6 m square at a time,
+//    by the field's gap style) are retired (the user's ruling of 2026-11-27: the ground props plan's 6b): what stands there is the ground
+//    props' (CSCityGroundProps.h), and a field saved with gap styles moves them to prop types when it registers (CSCityFieldActor.h).
+//  - The cells (the user's ruling of 2026-11-27, align on 64 m): the city's grid cells, 32 m (CSCity::GridCellCm, CSCityGrid.h; 36 m
+//    before), each the root of a quadtree that halves while more than the shader's CUT_LINES lines reach in, down to 25 cm (seven halvings);
+//    a tile GridTileCm wide (GroundTileCm), so that its cells lie on the field's 4 m cells and 64 m pages and the tiles on the city's others.
+//    A tile's cells are 16 threads each (CSCityGround_CellJobs): 1024 for a 256 m tile.
 //  - Where a tile's mesh lives is its owner's business (FGroundMeshSink, since 2026-11-12): the network keeps it as a tile of its
 //    ground mesh set (ComputeShaderGenerator's CSTiledMeshSet.h), which bakes it into a Nanite mesh once it has stood (bBakeNanite;
 //    full-precision UVs, the mesh being textured by the world) and, when GroundTileSize changes, keeps the old tiles drawn, what
@@ -48,7 +54,7 @@
 //    RDG passes must not share one parameter struct (the later AddPass clears what the first needs); a tile's mesh is not
 //    welded to its neighbour's (the seam is axis-aligned and exact, no crack seen so far).
 //  - Not done: welding across tiles; a face round the painted area's outer rim (it ends in a zero-thickness edge); cutting
-//    level boundaries along straight lines to cut triangles (the fill makes many level edges, refined to 28 cm); levelled /
+//    level boundaries along straight lines to cut triangles (the fill makes many level edges, refined to 25 cm); levelled /
 //    hollowed / self-owned zones and podiums for buildings (a podium is the building's own ground: base = curb + rise,
 //    edged by the kit's Plinth/Platform/Stair, not the field's elevation channel).
 //  - What a tile reads of the map (CityEditGpu A1, 2026-11-18): its cells are the field's copy on the GPU (ACSCityFieldActor::GpuTerraces,
@@ -87,10 +93,24 @@
 //    a side is the same list whatever order it is found in; every triangle slot taken is written. And the stairs are put in order once listed
 //    (GroundStairSortCS), since the cells' cuts take them in the list's order. City.GroundResident's one stray triangle (11-19) was the fan's:
 //    a sliver piece whose apex came round again left the last of its slots unwritten, holding whatever the buffer held before.
+//  - The roads from the road map (CityEditGpu C3, P2, 2026-11-30; CSCityGroundRoads.h; CSCity.GroundRoadMap, 0 until the switch): a tile's
+//    road surfaces and outer edges are made on the GPU from the network's road map (CSRoadMapGpu.h) when the tile is written, in the graph that
+//    counts, and kept for the one that writes (the map may change between them; too little room: counted again, twice at most). Every road
+//    whose box comes within the tile, GroundTileMargin and its half width (at most GroundRoadHalfWidthMax), 512 a tile at most (more: cut,
+//    counted, warned), its strips' quads and its outer edges' pieces at the map's own steps (RoadMapChordPoint), the roads in order of where
+//    they are, never of the map's slots. The user's rulings (2026-11-30): bridges and tunnels (ROADMAP_ELEVATED | ROADMAP_TUNNEL) do not cut
+//    the ground; the ground does not wait for the map's pending tiles: the map is the network as it is, and the ground follows it each round
+//    (its write waits only for that round's map update). Which tiles: the boxes of the map's change log (ChangesSince) round the margin and
+//    the widest half width; the fingerprint hashes the very rows the write makes (GROUND_FP_ROADS). With it on the ground's own copies of the
+//    roads (the network's ground shapes, the inputs' road sets, FGroundTile::Surfaces and Borders) are not read.
+//  - The fill (the user, 2026-11-30): it keeps the roads' 1/d^4 weighting; with CSCity.GroundRoadMap on it takes the roads from the road map's
+//    CPU mirror (CatchUpMirror; GroundFillPieces: the six driving strips the ground shapes' stretches were made of, a piece a chord along
+//    their middle at their lower side's height; bridges and tunnels left out) and needs nothing but a road map (no ground written first).
 // ---------------------------------------------------------------------------------------------------------------------
 
 #include "CoreMinimal.h"
 #include "CSCityFacade.h"
+#include "CSCityGrid.h"
 #include "CSCityGroundKit.h"
 #include "CSCityTerrace.h"
 
@@ -100,6 +120,11 @@ class UCSMesh;
 class UMaterialInterface;
 struct FCSMeshEditContext;
 
+namespace CSRoad
+{
+class FRoadMapGpuData;
+}
+
 namespace CSCity
 {
 class FTerraceFieldGpu;
@@ -107,10 +132,12 @@ class FTerraceFieldGpu;
 class FGroundInputsSnapshot;
 // CityEditGpu wave 6 G6
 class FTerraceTileCache;
+// CityEditGpu C3 (P2): CSCityGroundRoads.h
+struct FGroundRoadRoom;
 
 // What is placed as instances (the shader's SLOT_*): the ground itself is the mesh.
-enum class EGroundSlot : uint8 { Planter, Planter2, CartShop, CartShop2, Stair, Path };
-inline constexpr int32 GroundSlots = 6;
+enum class EGroundSlot : uint8 { Stair, Path };
+inline constexpr int32 GroundSlots = 2;
 // What the passes count: each slot's instances, then the mesh's faces and pieces of the tops (the shader's COUNT_EDGE_*).
 inline constexpr int32 GroundCounts = GroundSlots + 2;
 // What a height query gives where the map has no ground (GroundHeights).
@@ -133,15 +160,9 @@ struct FGroundKitShape
 	bool bHas[GroundSlots] = {};
 	FBox Bounds[GroundSlots];
 	int32 Turns[GroundSlots] = {};
-	double Reach = 6000.0;
-	double BuildingClearance = 300.0;
-	double RoadClearance = 200.0;
-	double MaxPropSlope = 0.15;
-	double AutoPlanterChance = 0.25;
-	double PlanterChance = 0.6;
-	double CartChance = 0.8;
 	double StairRise = 75.0;
 	// Only for the height map's fill (ACSRoadNetworkActor::FillGroundHeightMap).
+	double Reach = 6000.0;
 	double LevelStep = 150.0;
 	double StepSlope = 0.268;
 	double LevelSpacing = 900.0;
@@ -151,9 +172,9 @@ struct FGroundKitShape
 FGroundKitShape GroundKitShape(const UCSCityGroundKit& Kit);
 uint64 GroundKitHash(const UCSCityGroundKit& Kit);
 
-// The ground's tiles are squares of the world a whole number of its 36 m cells wide, so that its cells line up from one tile to the next however
-// the network lies: the nearest such size to a network's tiles.
-inline double GroundTileCm(double NetworkTileCm) { return FMath::Max(FMath::RoundToDouble(NetworkTileCm / 3600.0), 1.0) * 3600.0; }
+// The ground's tiles are squares of the world, its 32 m cells (the city's grid cells) times a power of two wide, so that its cells line up from one
+// tile to the next and the tiles with the city's other tiles however the network lies: the size asked for as GridTileCm takes it (CSCityGrid.h).
+inline double GroundTileCm(double NetworkTileCm) { return GridTileCm(NetworkTileCm); }
 // How far past a tile what bears on it is looked for: its cells look half a cell out, its walls and stairs a little more.
 inline constexpr double GroundTileMargin = 1500.0;
 
@@ -194,7 +215,7 @@ struct FGroundBorder
 	FVector B = FVector::ZeroVector;
 };
 
-// What stands on a rectangle of ground: planters and carts keep clear of it, and stairs are not cut into it.
+// What stands on a rectangle of ground: stairs are not cut into it, and the ground props keep their type's BuildingClearance from it.
 struct FGroundLot
 {
 	FVector2D Centre = FVector2D::ZeroVector;
@@ -203,6 +224,9 @@ struct FGroundLot
 	double HalfDepth = 0.0;
 };
 FGroundLot GroundLot(const FLot& Lot);
+// How far past a plot's radius the ground tiles that take it reach (cm; GroundLotTiles, CSCityGroundResident.h): what a plot bears on lies
+// within it. 10 m: the retired planters' 3 m clearance and 7 m, as every kit had it (the user's ruling of 2026-11-30).
+inline constexpr double GroundLotReach = 1000.0;
 
 // A straight edge of a terrace (CSCityTerrace.h), world cm: the tops on its left and right walking from A to B (bLeft, bRight: a
 // terrace there), and the directions of the edges before and after it on its outline (zero where it meets other outlines).
@@ -259,6 +283,12 @@ struct FGroundTile
 	// tile's slices of the sets instead, packed on the GPU as CSCityGround_Inputs packs those arrays. Roads are not read by the passes.
 	TSharedPtr<const FGroundInputsSnapshot> Inputs;
 	FIntPoint InputsKey = FIntPoint::ZeroValue;
+	// CityEditGpu C3 (P2): the roads from a road map (CSCityGroundRoads.h): its data, the tile's quads and pieces made from it on the GPU when the
+	// tile is written (Surfaces, Borders and the inputs' road sets then not read); RoadRoom, the room those rows start with (0: the first room);
+	// RoadRoomSink, the owner's, told how many the write found (null: told nothing).
+	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
+	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
+	TSharedPtr<FGroundRoadRoom> RoadRoomSink;
 };
 
 // The terraces' edges and the paths of a world, gathered once for the tiles of a write to take theirs from (CityEditGpu A1): every edge of
@@ -302,33 +332,21 @@ void GroundTerraceRange(const FGroundTile& Tile, double& InOutLow, double& InOut
 // where no other piece goes on from there, at the piece's height.
 void GroundSurfacesOfPieces(TConstArrayView<FGroundRoad> Pieces, TArray<FGroundSurface>& OutSurfaces, TArray<FGroundBorder>& OutBorders);
 
-// What a building on the ground is to be built on among a world's paths and terraces: the rule every one keeps (the user, 2026-11-18:
-// the batch plots, the streets' plots and the buildings placed by hand alike; the air blocks over the streets touch no ground). Ground:
-// neither, as ever. Terrace: wholly on one, its top the ground (OutTop) and what stands there stands on it. None: a path across it or
-// within LotPathClearance of it, or a terrace's side through it: not built, so that a path is never built over and a building never
-// straddles a terrace's side. The terraces as ACSCityFieldActor::TerraceAt has them (their sharp corners cut off), as the ground has them.
+// What a building on the ground is to be built on among a world's paths and terraces (the rule every one keeps; it is the GPU's,
+// CSCitySiteGpu.h): on the ground, wholly on a terrace (its top the ground), or not built (a path on or within its half width and
+// LotPathClearance of it, or a terrace's side through it).
 enum class ELotSite : uint8 { Ground, Terrace, None };
 inline constexpr double LotPathClearance = 50.0;
+// A world's paths, every ACSCityPathActor's pieces (what the sites are worked out among, on the GPU: CSCitySiteGpu.h, CSCityLotsGpu.h).
 struct FLotObstacles
 {
 	TArray<FGroundPath> Paths;
-	TWeakObjectPtr<const ACSCityFieldActor> Field;
-	bool IsEmpty() const { return Paths.Num() == 0 && !Field.IsValid(); }
 };
 FLotObstacles GroundLotObstacles(const UWorld* World);
-// A plot's: what stands in the Width by Depth rectangle on its front.
-ELotSite LotSite(const FLot& Lot, const FLotObstacles& Obstacles, double& OutTop);
-// A footprint's (a convex polygon, counter-clockwise): the terraces under its corners (a little in from them) and its middle.
-ELotSite FootprintSite(const FPolygon& Footprint, const FLotObstacles& Obstacles, double& OutTop);
-// A plot put where its site has it: false over a path or across a terrace's side (left empty); wholly on a terrace, level on its top,
-// its front taken to be there too, so that it stands with no platform or stairs of its own (the terrace's sides and a path's stairs
-// are what meet the road): with a plinth (bPlinth) seated there (SeatLot), else half a metre into it, and OutSeated true. On the
-// ground, as it was: the caller seats it on the ground as it seats any.
-bool SiteLot(FLot& Lot, const FLotObstacles& Obstacles, bool bPlinth, bool& bOutSeated);
 
 // Writes a tile with Kit: when the counts are back and the instances written, a component per slot that has any, made in Owner and attached
-// to Parent as Name, and the ground's mesh wherever Mesh puts it, in the kit's face and top materials. The field is the one in Owner's
-// world. Until then what was last written stays drawn.
+// to Parent as Name, and the ground's mesh wherever Mesh puts it, in the kit's face and top materials. Of the field it reads only the
+// terraces the tile brings. Until then what was last written stays drawn.
 void WriteGround(AActor& Owner, USceneComponent* Parent, const FString& Name, const UCSCityGroundKit& Kit, const FGroundTile& Tile, FFacadeComponents Components, FGroundMeshSink Mesh,
 	TSharedPtr<FFacadeGpu>& Gpu);
 
@@ -357,12 +375,10 @@ struct FGroundLayout
 	// and each piece of the tops by its four corners round it (a triangle's last two the same), world cm.
 	TArray<FVector> TopCorners;
 	uint32 Tops() const { return uint32(TopCorners.Num() / 4); }
-	uint32 Planters() const { return Counts[int32(EGroundSlot::Planter)] + Counts[int32(EGroundSlot::Planter2)]; }
-	uint32 Carts() const { return Counts[int32(EGroundSlot::CartShop)] + Counts[int32(EGroundSlot::CartShop2)]; }
 	uint32 Stairs() const { return Counts[int32(EGroundSlot::Stair)]; }
 	uint32 Paths() const { return Counts[int32(EGroundSlot::Path)]; }
 };
-FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr);
+FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile);
 
 // The ground's mesh as its passes make it, read back (CSCityGround.h): only for tests. Positions world cm, each vertex's normal, three
 // indices a triangle, a material slot a triangle (0 the faces, 1 the tops).
@@ -373,9 +389,9 @@ struct FGroundMeshData
 	TArray<uint32> Indices;
 	TArray<uint32> Materials;
 };
-FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr);
+FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile);
 
 // The ground's height at world points over a tile (the map's, a stair's well's floor in one; GroundNone where the map has none), the pass run
 // and waited for: for tests.
-TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile, const TArray<FVector2D>& Points, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr);
+TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile, const TArray<FVector2D>& Points);
 }

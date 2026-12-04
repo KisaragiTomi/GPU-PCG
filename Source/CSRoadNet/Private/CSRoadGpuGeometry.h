@@ -41,7 +41,6 @@ struct FGpuGeometryInput
 	TArray<int32> EdgeList;
 
 	TArray<NetGeometryData> PrefabGeometry;
-	TArray<PlaceableNetData> PrefabPlaceable;
 	TArray<NetCompositionData> PrefabComposition;
 	TArray<FGpuRange> PieceRange;
 	TArray<NetCompositionPiece> PieceList;

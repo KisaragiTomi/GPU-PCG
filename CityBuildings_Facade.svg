@@ -92,7 +92,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="sub" x="40" y="72">CSCityFacade.h / .cpp、CSCityFacade.usf。一次写入在每个套件 bank 上各跑两张图，中间只回读计数，游戏线程不等。</text>
 <text class="pt" x="40" y="114">① 谁交来楼</text>
 <rect class="n-data" x="40.0" y="126" width="273.3333333333333" height="70" rx="8"/>
-<text class="nt" x="54.0" y="152">路网的批量楼 tile</text>
+<text class="nt" x="54.0" y="152">路网的批量楼 dirty tile</text>
 <text class="cd" x="54.0" y="172">WriteBuildingTile</text>
 <text class="nd" x="54.0" y="189">楼块的楼 + 悬空体量</text>
 <rect class="n-data" x="333.3333333333333" y="126" width="273.3333333333333" height="70" rx="8"/>
@@ -184,7 +184,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <rect class="n-gpu" x="272" y="1086" width="268" height="150" rx="8"/>
 <text class="nt" x="286" y="1110">写模块实例</text>
 <text class="nd" x="286" y="1132">和计数同一套逻辑，</text>
-<text class="nd" x="286" y="1150">这次把实例行写进槽缓冲</text>
+<text class="nd" x="286" y="1150">这次把 GPU 实例数据写进槽缓冲</text>
 <text class="nd" x="286" y="1168">UAV 上限 16：一次最多 5 个槽，</text>
 <text class="nd" x="286" y="1186">37 个槽分几次 dispatch</text>
 <text class="cd" x="286" y="1224">FacadeCellCS（写入）</text>
@@ -202,7 +202,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <path class="ar-h" d="M690,1293 L700,1293 L695,1302 Z"/>
 <rect class="n-buf" x="40" y="1302" width="410" height="118" rx="8"/>
 <text class="nt" x="54" y="1326">槽缓冲（FFacadeGpu，渲染线程持有）</text>
-<text class="nd" x="54" y="1348">每个 bank 53 个槽，各一份实例行 + 计数器</text>
+<text class="nd" x="54" y="1348">每个 bank 53 个槽，各一份 GPU 实例数据 + 计数器</text>
 <text class="nd" x="54" y="1366">37 个模块槽 + 16 个附属件网格槽</text>
 <text class="nd" x="54" y="1384">空槽不建缓冲</text>
 <rect class="n-cpu" x="470" y="1302" width="430" height="118" rx="8"/>

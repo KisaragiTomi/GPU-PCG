@@ -5,6 +5,8 @@
 //  1 LotsGridCountCS, 2 LotsGridScanCS, 3 LotsGridFillCS: the stretches binned into the hashed grid (count, offsets, fill).
 //  4 LotsDeriveCS: a thread group a base plot: its obstacles, its columns, its pieces (projected, cut, shape fixed, sited), its tile.
 //  5 LotsTilePrintCS: a thread group a candidate building tile: its fingerprints (the pieces in it; the field's facade cells round them).
+//  6 LotsStreetCountCS, 7 LotsStreetFillCS (CityEditGpu wave 9 L8): the street layer's pieces as they now stand, each grown by a Gap, binned
+//    into a hashed grid of their own (the offsets by LotsGridScanCS) for the interior layer's rows, which they cut.
 // Sums, maxima and minima only, so that the order the atomics list things in never shows.
 
 #include "/Engine/Public/Platform.ush"
@@ -45,6 +47,10 @@
 #define LOTS_KIND_ROAD 0u
 #define LOTS_KIND_STREET 1u
 #define LOTS_KIND_BUILDING 2u
+// CityEditGpu wave 9 L8: a street plot's piece as it now stands, over an interior row's strip (only cuts it, as a reserved plot).
+#define LOTS_KIND_PIECE 3u
+// A street piece's entry in its grid (LotsStreetFillCS): its four corners grown by a Gap, then (its corners' count, 0, 0, 0).
+#define LOTS_STREET_STRIDE 3u
 #define LOTS_RESERVED_BUILDING 1u
 // How far a reserved plot's side may come past a piece's edge before it counts (cm): the base's plots keep half a Gap from the streets'
 // plots, which the rows are grown by, so a street's plot as the base had it lies on their backs to within a float's rounding.
@@ -84,9 +90,8 @@ uint LotsThreadOf(uint3 GroupId, uint GroupIndex)
 	return (GroupId.x + (GroupId.z * LOTS_WRAP + GroupId.y) * LOTS_WRAP) * 64u + GroupIndex;
 }
 
-#if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4
+#if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4 || LOTS_PASS == 6 || LOTS_PASS == 7
 
-StructuredBuffer<uint4> LotsSegments;          // LOTS_SEGMENT_STRIDE a slot: four corners, then (extra, flags, 0, 0)
 float LotsInvCell;                             // 1 / the grid's cell (cm)
 
 int2 LotsCellOf(float2 P)
@@ -94,12 +99,18 @@ int2 LotsCellOf(float2 P)
 	return int2(clamp(floor(P * LotsInvCell), -LOTS_MAX_CELL, LOTS_MAX_CELL));
 }
 
-// The cells a stretch is binned in: its box's, LOTS_GRID_SIDE at most each way (each of its rows' buckets once).
+// The cells an item is binned in: its box's, LOTS_GRID_SIDE at most each way (each of its rows' buckets once).
 void LotsBinnedCells(float2 Min, float2 Max, out int2 First, out int2 Last)
 {
 	First = LotsCellOf(Min);
 	Last = min(LotsCellOf(Max), First + int2(LOTS_GRID_SIDE - 1, LOTS_GRID_SIDE - 1));
 }
+
+#endif
+
+#if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4
+
+StructuredBuffer<uint4> LotsSegments;          // LOTS_SEGMENT_STRIDE a slot: four corners, then (extra, flags, 0, 0)
 
 // A slot's corners and the box round them; false for a slot with no stretch.
 bool LotsSegmentAt(uint Slot, out float2 P0, out float2 P1, out float2 P2, out float2 P3, out float2 Min, out float2 Max, out uint4 Head)
@@ -232,6 +243,122 @@ void LotsGridFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------------
+// 6-7: the street layer's pieces binned (CityEditGpu wave 9 L8): the interior layer's rows are cut by them as they now stand.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LOTS_PASS == 6 || LOTS_PASS == 7
+
+StructuredBuffer<uint4> LotsDerivedIn;         // the current set (LOTS_PIECE_STRIDE x LOTS_PIECES a row)
+uint LotsStreetFirst;                          // the street layer's first piece in it (its first row x LOTS_PIECES)
+uint LotsStreetNumEntries;                     // its pieces: its rows x LOTS_PIECES
+float LotsStreetGrow;                          // what each is grown by (a Gap: the interior's plots keep that far from it)
+
+// A convex polygon (counter-clockwise) with its edges pushed out by D, its corners mitred as CSCity::Grow does, no further than 4 D.
+void LotsGrowConvex(inout float2 P[4], uint Count, float D)
+{
+	float2 Q[4] = P;
+	for (uint I = 0u; I < Count; I++)
+	{
+		const float2 In = P[I] - P[I == 0u ? Count - 1u : I - 1u];
+		const float2 Out = P[I + 1u == Count ? 0u : I + 1u] - P[I];
+		const float LenIn = length(In);
+		const float LenOut = length(Out);
+		// The edges' outward normals (an edge turned clockwise); a degenerate edge takes its neighbour's.
+		float2 N0 = LenIn > 1.0e-3 ? float2(In.y, -In.x) / LenIn : float2(0.0, 0.0);
+		const float2 N1 = LenOut > 1.0e-3 ? float2(Out.y, -Out.x) / LenOut : N0;
+		if (LenIn <= 1.0e-3) N0 = N1;
+		Q[I] = P[I] + (N0 + N1) * (D / max(1.0 + dot(N0, N1), 0.125));
+	}
+	P = Q;
+}
+
+// Street piece E as it now stands (piece LotsStreetFirst + E of the current set), grown: its corners and their box; false for none.
+bool LotsStreetPiece(uint E, out float2 P[4], out uint Count, out float2 Min, out float2 Max)
+{
+	const uint Row = (LotsStreetFirst + E) * LOTS_PIECE_STRIDE;
+	const uint4 R0 = LotsDerivedIn[Row];
+	const uint4 R1 = LotsDerivedIn[Row + 1u];
+	Count = min(LotsDerivedIn[Row + 6u].z, 4u);
+	P[0] = asfloat(R0.xy);
+	P[1] = asfloat(R0.zw);
+	P[2] = asfloat(R1.xy);
+	P[3] = asfloat(R1.zw);
+	Min = float2(0.0, 0.0);
+	Max = float2(0.0, 0.0);
+	if (Count < 3u) return false;
+	LotsGrowConvex(P, Count, LotsStreetGrow);
+	Min = P[0];
+	Max = P[0];
+	for (uint I = 1u; I < Count; I++)
+	{
+		Min = min(Min, P[I]);
+		Max = max(Max, P[I]);
+	}
+	return true;
+}
+
+#endif
+
+#if LOTS_PASS == 6
+
+RWStructuredBuffer<uint> LotsStreetCounts;
+
+[numthreads(64, 1, 1)]
+void LotsStreetCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint E = LotsThreadOf(GroupId, GroupIndex);
+	if (E >= LotsStreetNumEntries) return;
+	float2 P[4];
+	uint Count;
+	float2 Min, Max;
+	if (!LotsStreetPiece(E, P, Count, Min, Max)) return;
+	int2 First, Last;
+	LotsBinnedCells(Min, Max, First, Last);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++) InterlockedAdd(LotsStreetCounts[LotsBucket(int2(X, Y))], 1u);
+	}
+}
+
+#endif
+
+#if LOTS_PASS == 7
+
+StructuredBuffer<uint> LotsStreetOffsets;
+RWStructuredBuffer<uint> LotsStreetCursor;
+RWStructuredBuffer<uint> LotsStreetItemsRW;
+RWStructuredBuffer<uint4> LotsStreetEntriesRW;  // LOTS_STREET_STRIDE an entry: written for every piece there is (the items name no other)
+uint LotsStreetCapacity;
+
+[numthreads(64, 1, 1)]
+void LotsStreetFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint E = LotsThreadOf(GroupId, GroupIndex);
+	if (E >= LotsStreetNumEntries) return;
+	float2 P[4];
+	uint Count;
+	float2 Min, Max;
+	if (!LotsStreetPiece(E, P, Count, Min, Max)) return;
+	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE] = uint4(asuint(P[0]), asuint(P[1]));
+	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE + 1u] = uint4(asuint(P[2]), asuint(P[3]));
+	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE + 2u] = uint4(Count, 0u, 0u, 0u);
+	int2 First, Last;
+	LotsBinnedCells(Min, Max, First, Last);
+	for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		for (int X = First.x; X <= Last.x; X++)
+		{
+			const uint Bucket = LotsBucket(int2(X, Y));
+			uint Index;
+			InterlockedAdd(LotsStreetCursor[Bucket], 1u, Index);
+			const uint At = LotsStreetOffsets[Bucket] + Index;
+			if (At < LotsStreetCapacity) LotsStreetItemsRW[At] = E;
+		}
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
 // 4: a base plot derived again.
 // ---------------------------------------------------------------------------------------------------------------------
 #if LOTS_PASS == 4
@@ -259,11 +386,22 @@ int4 LotsTerracePages;
 uint LotsTerraceOn;
 float LotsTerraceStep;
 int2 LotsOriginTerraceCell;                    // the frame's origin in terrace cells
-float4 LotsTileFrame;                          // the tile frame at the origin, and along x
-float4 LotsTileFrame2;                         // along y, 1 / the tile's side
+float4 LotsTileFrame;                          // the building tiles (FLotsTileFrame): how far into its tile the origin lies, 1 / the tile's side
+int4 LotsTileOrigin;                           // the tile the origin is in
 float4 LotsSizes;                              // least width, least depth, Gap, reach in front
 float4 LotsSizes2;                             // slant width, plinth (1), path clearance, how far in from a corner the terraces are read
 float LotsStoreyHeight;                        // the kit's storey (cm): a plot's height where the building maps give it storeys
+// CityEditGpu wave 9 L8: an interior row's (bit 1 of its base word 19, the interior layer's: CSCityLotsInterior.h): how far in front of its
+// front its columns look (it never comes forward), how many of LayoutLots' slants each way of flat its pieces' backs may take (0: rectangles).
+float4 LotsInterior;
+// The street layer's pieces as they now stand, grown by a Gap (LotsStreetFillCS), which cut an interior row's pieces; off: none (a pass of
+// street rows). Where this pass's candidates' pieces go in the list read back (another pass's candidates before them).
+StructuredBuffer<uint> LotsStreetOffsets;
+StructuredBuffer<uint> LotsStreetItems;
+StructuredBuffer<uint4> LotsStreetEntries;
+uint LotsStreetCapacity;
+uint LotsStreetOn;
+uint LotsOutBase;
 
 groupshared float2 GsV[LOTS_MAX_OBSTACLES * LOTS_MAX_VERTS];
 groupshared uint GsN[LOTS_MAX_OBSTACLES];
@@ -307,6 +445,27 @@ bool LotsInFrame(float2 P[8], uint Count, float2 O, float2 X, float2 N, float Ha
 		Max = max(Max, F[I]);
 	}
 	return Max.x >= -HalfW && Min.x <= HalfW && Max.y >= -Reach && Min.y <= Back;
+}
+
+// Street piece E's entry (LotsStreetFillCS): its corners (the rest of the eight its first), their box; its corners' count.
+uint LotsStreetEntry(uint E, out float2 P[8], out float2 Min, out float2 Max)
+{
+	const uint4 R0 = LotsStreetEntries[E * LOTS_STREET_STRIDE];
+	const uint4 R1 = LotsStreetEntries[E * LOTS_STREET_STRIDE + 1u];
+	const uint Count = min(LotsStreetEntries[E * LOTS_STREET_STRIDE + 2u].x, 4u);
+	P[0] = asfloat(R0.xy);
+	P[1] = asfloat(R0.zw);
+	P[2] = asfloat(R1.xy);
+	P[3] = asfloat(R1.zw);
+	for (uint I = 4u; I < LOTS_MAX_VERTS; I++) P[I] = P[0];
+	Min = P[0];
+	Max = P[0];
+	for (uint J = 1u; J < Count; J++)
+	{
+		Min = min(Min, P[J]);
+		Max = max(Max, P[J]);
+	}
+	return Count;
 }
 
 // An obstacle (in the plot's frame) into its list, with its kind (LOTS_KIND_*).
@@ -490,7 +649,7 @@ FLotsFit LotsNoFit()
 
 // Columns K0..K1 of a layer as a piece: its front the most of its columns' (the front layer no further forward than Grow), its back the line
 // under every limit and the base's back with the most area, at LayoutLots' slants; valid when wide and deep enough.
-FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow)
+FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow, int Slopes)
 {
 	FLotsFit Out = LotsNoFit();
 	Out.K0 = K0;
@@ -504,7 +663,7 @@ FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float Ba
 	const float Width = S1 - S0;
 	if (Width < LotsSizes.x - 0.01) return Out;
 	const float Middle = 0.5 * (S0 + S1);
-	[loop] for (int J = 0; J < LOTS_SLOPES; J++)
+	[loop] for (int J = LOTS_SLOPES / 2 - Slopes; J <= LOTS_SLOPES / 2 + Slopes; J++)
 	{
 		const float B = float(J - LOTS_SLOPES / 2) * 0.25;
 		float A = LOTS_NONE;
@@ -531,13 +690,13 @@ FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float Ba
 
 // A run's best piece, a column at a time off its ends until one fits: the end whose loss leaves the larger piece, or with none yet, the end
 // whose front holds the rest back the most.
-FLotsFit LotsBestOf(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow)
+FLotsFit LotsBestOf(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow, int Slopes)
 {
-	FLotsFit Best = LotsFitRun(Layer, K0, K1, W, BackA, BackB, Grow);
+	FLotsFit Best = LotsFitRun(Layer, K0, K1, W, BackA, BackB, Grow, Slopes);
 	[loop] while (!Best.bValid && K1 > K0)
 	{
-		const FLotsFit Left = LotsFitRun(Layer, K0 + 1u, K1, W, BackA, BackB, Grow);
-		const FLotsFit Right = LotsFitRun(Layer, K0, K1 - 1u, W, BackA, BackB, Grow);
+		const FLotsFit Left = LotsFitRun(Layer, K0 + 1u, K1, W, BackA, BackB, Grow, Slopes);
+		const FLotsFit Right = LotsFitRun(Layer, K0, K1 - 1u, W, BackA, BackB, Grow, Slopes);
 		if (Left.bValid || Right.bValid)
 		{
 			if (Left.Score >= Right.Score) return Left;
@@ -613,8 +772,8 @@ bool LotsInQuad(float2 P, float2 Q0, float2 Q1, float2 Q2, float2 Q3)
 	return (C0 >= 0.0 && C1 >= 0.0 && C2 >= 0.0 && C3 >= 0.0) || (C0 <= 0.0 && C1 <= 0.0 && C2 <= 0.0 && C3 <= 0.0);
 }
 
-// CSCity::FootprintSite of the Width by Depth rectangle: 0 not built (a path on or near it, a terrace's side through it), 1 the ground,
-// 2 wholly on a terrace (OutTop).
+// The site rule (CSCitySiteGpu.h) of the Width by Depth rectangle: 0 not built (a path on or near it, a terrace's side through it), 1 the
+// ground, 2 wholly on a terrace (OutTop).
 uint LotsSite(float2 Centre, float2 N, float Width, float Depth, out float OutTop)
 {
 	OutTop = 0.0;
@@ -695,10 +854,11 @@ uint LotsPieceStoreys(float2 Centre, float2 N, float Width, float Depth)
 	return Best;
 }
 
+// The building tile a point (relative to the origin) is in: squares of the world from its origin (CSCityGrid.h), counted from the origin's
+// tile so that the floats stay as exact as the point is near the origin.
 int2 LotsTileOf(float2 P)
 {
-	const float2 Local = LotsTileFrame.xy + LotsTileFrame.zw * P.x + LotsTileFrame2.xy * P.y;
-	return int2(clamp(floor(float2(Local.x, -Local.y) * LotsTileFrame2.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+	return LotsTileOrigin.xy + int2(clamp(floor((P + LotsTileFrame.xy) * LotsTileFrame.z), -LOTS_MAX_CELL, LOTS_MAX_CELL));
 }
 
 // A piece's rows into the current set (Lot's slot Piece) and the read-back list (the candidate's). Corners counter-clockwise; none: empty.
@@ -724,7 +884,7 @@ void LotsWritePiece(uint L, uint C, uint Piece, float2 C0, float2 C1, float2 C2,
 		Rows[6] = uint4(asuint(Tile), NumCorners, Flags);
 	}
 	const uint DerivedRow = (L * LOTS_PIECES + Piece) * LOTS_PIECE_STRIDE;
-	const uint OutRow = (C * LOTS_PIECES + Piece) * LOTS_PIECE_STRIDE;
+	const uint OutRow = ((LotsOutBase + C) * LOTS_PIECES + Piece) * LOTS_PIECE_STRIDE;
 	for (uint R = 0u; R < LOTS_PIECE_STRIDE; R++)
 	{
 		LotsDerived[DerivedRow + R] = Rows[R];
@@ -754,14 +914,21 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float BackA = asfloat(B1.y);
 	const float BackB = asfloat(B1.z);
 	const float Grow = asfloat(B1.w);
-	const float Reach = LotsSizes.w;
-	const bool bBaseMode = LotsBaseMode != 0u;
+	const uint RowFlags = LotsBase[BaseRow + 4u].w;
 	// A row with no plot (a row is a candidate's address, CSCityLotsLayoutGpu.h): no pieces.
-	if ((LotsBase[BaseRow + 4u].w & 1u) == 0u)
+	if ((RowFlags & 1u) == 0u)
 	{
 		if (Thread == 0u && LotsBaseMode != 2u) for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
 		return;
 	}
+	// The interior layer's row (CityEditGpu wave 9 L8): nothing is in its base (no road, no reserved plot: lo0 and hi0 none, its fingerprint
+	// that of nothing), so the base pass keeps nothing of it; it looks a little way in front only (it never comes forward: its Grow is 0), and
+	// its pieces' backs take LotsInterior.y slants each way of flat.
+	const bool bInterior = (RowFlags & 2u) != 0u;
+	if (bInterior && LotsBaseMode == 2u) return;
+	const float Reach = bInterior ? LotsInterior.x : LotsSizes.w;
+	const bool bBaseMode = LotsBaseMode != 0u && !bInterior;
+	const int Slopes = bInterior ? int(clamp(LotsInterior.y, 0.0, float(LOTS_SLOPES / 2))) : LOTS_SLOPES / 2;
 	if (Thread == 0u)
 	{
 		GsCount = 0u;
@@ -822,6 +989,31 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			Print += LotsMix(LotsMix4(LotsMix4(LotsStart(LOTS_SALT_ROAD), uint4(asuint(P[0]), asuint(P[1]))), uint4(asuint(P[2]), asuint(P[3]))), Head.x);
 			LotsAppend(F, 4u, asfloat(Head.x), LOTS_KIND_ROAD);
 		}
+		// An interior row's: the street layer's pieces as they now stand, each grown by a Gap (CityEditGpu wave 9 L8), each once as the roads
+		// are. They are in no base: one over the strip keeps the plot from being the base's as it is.
+		if (!bInterior || LotsStreetOn == 0u) continue;
+		const uint StreetFirst = LotsStreetOffsets[Bucket];
+		const uint StreetEnd = LotsStreetOffsets[Bucket + 1u];
+		const uint StreetLast = min(min(StreetEnd, StreetFirst + LOTS_MAX_BUCKET), LotsStreetCapacity);
+		if (StreetLast < StreetEnd) bCut = true;
+		[loop] for (uint S = StreetFirst; S < StreetLast; S++)
+		{
+			float2 P[8];
+			float2 SMin;
+			float2 SMax;
+			const uint Count = LotsStreetEntry(LotsStreetItems[S], P, SMin, SMax);
+			if (Count < 3u) continue;
+			int2 OMin;
+			int2 OMax;
+			LotsBinnedCells(SMin, SMax, OMin, OMax);
+			if (any(Cell < OMin) || any(Cell > OMax)) continue;
+			if (any(Cell != max(OMin, CellMin))) continue;
+			if (any(SMax < BoxMin) || any(SMin > BoxMax)) continue;
+			float2 F[8];
+			if (!LotsInFrame(P, Count, O, X, N, HalfW, Reach, Back, F)) continue;
+			GsHand = 1u;
+			LotsAppend(F, Count, 0.0, LOTS_KIND_PIECE);
+		}
 	}
 	// The reserved plots: a street's go into the fingerprint, as the base had them; a building's placed by hand into no base pass (the base
 	// never changes with them), and over the strip it keeps the plot from being the base's as it is.
@@ -868,7 +1060,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	bool bVerbatim = true;
 	if (!bBaseMode)
 	{
-		const uint4 Kept = LotsAux[AuxRow + 8u];
+		const uint4 Kept = bInterior ? uint4(1u, 0u, 0u, 0u) : LotsAux[AuxRow + 8u];
 		bVerbatim = (Kept.x == Printed.x && Kept.y == Printed.y && GsHand == 0u) || bOverflow || Kept.z != 0u;
 	}
 	const bool bColumns = bBaseMode ? !bOverflow : !bVerbatim;
@@ -915,10 +1107,10 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		float FrontAll = -LOTS_NONE;
 		for (uint K = 0u; K < LOTS_COLUMNS; K++)
 		{
-			const uint4 LoRow = LotsAux[AuxRow + K / 4u];
-			const uint4 HiRow = LotsAux[AuxRow + 4u + K / 4u];
-			const float Lo0 = asfloat(LoRow[K & 3u]);
-			const float Hi0 = asfloat(HiRow[K & 3u]);
+			const uint4 LoRow = bInterior ? uint4(0u, 0u, 0u, 0u) : LotsAux[AuxRow + K / 4u];
+			const uint4 HiRow = bInterior ? uint4(0u, 0u, 0u, 0u) : LotsAux[AuxRow + 4u + K / 4u];
+			const float Lo0 = bInterior ? -LOTS_NONE : asfloat(LoRow[K & 3u]);
+			const float Hi0 = bInterior ? LOTS_NONE : asfloat(HiRow[K & 3u]);
 			const float Lo = GsLo[K];
 			const float Hi = GsHi[K];
 			// The front: as far from its road as the base was from its own; none in the base: the road's whole setback; none now: nothing.
@@ -1007,7 +1199,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		uint E = K;
 		while (E + 1u < LOTS_COLUMNS && GsFrontOpen[E + 1u] != 0u) E++;
-		const FLotsFit Fit = LotsBestOf(0u, K, E, W, BackA, BackB, Grow);
+		const FLotsFit Fit = LotsBestOf(0u, K, E, W, BackA, BackB, Grow, Slopes);
 		if (Fit.bValid && NumRuns < 8u) Runs[NumRuns++] = Fit;
 		K = E + 1u;
 	}
@@ -1039,7 +1231,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		uint E = K;
 		while (E + 1u < LOTS_COLUMNS && GsBackOpen[E + 1u] != 0u) E++;
-		const FLotsFit Fit = LotsBestOf(1u, K, E, W, BackA, BackB, Grow);
+		const FLotsFit Fit = LotsBestOf(1u, K, E, W, BackA, BackB, Grow, Slopes);
 		if (Fit.bValid && (!bChosen[2] || Fit.Score > Chosen[2].Score))
 		{
 			Chosen[2] = Fit;

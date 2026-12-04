@@ -29,6 +29,12 @@ bool UCSTiledMeshSet::SetGrid(const FCSTileGrid& InGrid)
 	for (TPair<FIntPoint, FCSMeshTile>& Pair : Tiles)
 	{
 		if (Pair.Value.IsEmpty()) continue;
+		// Counted from now on as an old grid's: its budget still, no longer among the frozen of the grid as it is.
+		if (FCounted* Record = Pair.Value.Component ? Counted.Find(Pair.Value.Component.Get()) : nullptr; Record && Record->bCurrent)
+		{
+			FrozenCount -= Record->bFrozen ? 1 : 0;
+			Record->bCurrent = false;
+		}
 		FCSRetiredMeshTile& Old = Retired.AddDefaulted_GetRef();
 		Old.Bounds = Grid.BoundsOf(Pair.Key);
 		Old.Key = Pair.Key;
@@ -46,6 +52,7 @@ FCSMeshTile* UCSTiledMeshSet::Ensure(const FIntPoint& Key)
 	if (!Owner) return nullptr;
 	FCSMeshTile& Tile = Tiles.FindOrAdd(Key);
 	if (Tile.Component && IsValid(Tile.Component)) return &Tile;
+	Untrack(Tile.Component);
 	// Made at build time, never saved or copied: whoever is loaded or duplicated builds its own.
 	const FString Name = FString::Printf(TEXT("%s_%d_%d%s"), *Setup.MeshName, Key.X, Key.Y, *Setup.MeshSuffix);
 	Tile.Component = NewObject<UCSMeshRenderComponent>(Owner, MakeUniqueObjectName(Owner, UCSMeshRenderComponent::StaticClass(), FName(*Name)), RF_Transient | RF_DuplicateTransient);
@@ -55,36 +62,112 @@ FCSMeshTile* UCSTiledMeshSet::Ensure(const FIntPoint& Key)
 	Tile.Component->FrozenName = FString::Printf(TEXT("%s_%d_%d"), *Setup.NaniteName, Key.X, Key.Y);
 	Tile.Component->bFrozenFullPrecisionUVs = Setup.bFullPrecisionUVs;
 	Tile.Component->RegisterComponent();
+	Track(Tile.Component, true);
 	return &Tile;
 }
 
 void UCSTiledMeshSet::Remove(const FIntPoint& Key)
 {
 	FCSMeshTile Tile;
-	if (Tiles.RemoveAndCopyValue(Key, Tile)) Tile.Release();
+	if (!Tiles.RemoveAndCopyValue(Key, Tile)) return;
+	Untrack(Tile.Component);
+	Tile.Release();
 }
 
 void UCSTiledMeshSet::Clear()
 {
-	for (TPair<FIntPoint, FCSMeshTile>& Pair : Tiles) Pair.Value.Release();
-	for (FCSRetiredMeshTile& Old : Retired) Old.Tile.Release();
+	for (TPair<FIntPoint, FCSMeshTile>& Pair : Tiles)
+	{
+		Untrack(Pair.Value.Component);
+		Pair.Value.Release();
+	}
+	for (FCSRetiredMeshTile& Old : Retired)
+	{
+		Untrack(Old.Tile.Component);
+		Old.Tile.Release();
+	}
 	Tiles.Reset();
 	Retired.Reset();
 }
 
-int32 UCSTiledMeshSet::NumFrozen() const
+void UCSTiledMeshSet::Track(UCSMeshRenderComponent* Component, bool bCurrent)
 {
-	int32 Frozen = 0;
-	for (const TPair<FIntPoint, FCSMeshTile>& Pair : Tiles) Frozen += Pair.Value.Component && Pair.Value.Component->IsFrozen() ? 1 : 0;
-	return Frozen;
+	if (!Component || Counted.Contains(Component)) return;
+	FCounted& Record = Counted.Add(Component);
+	Record.bCurrent = bCurrent;
+	Component->OnFormChanged.AddUObject(this, &UCSTiledMeshSet::Recount);
+	Recount(Component);
 }
 
-int64 UCSTiledMeshSet::GpuBytes() const
+void UCSTiledMeshSet::Untrack(UCSMeshRenderComponent* Component)
 {
+	if (!Component) return;
+	FCounted Record;
+	if (!Counted.RemoveAndCopyValue(Component, Record)) return;
+	FrozenCount -= Record.bCurrent && Record.bFrozen ? 1 : 0;
+	HeldBytes -= Record.Bytes;
+	if (Record.bFreezing) Freezing.Remove(Component);
+	Component->OnFormChanged.RemoveAll(this);
+}
+
+void UCSTiledMeshSet::Recount(UCSMeshRenderComponent* Component)
+{
+	FCounted* Record = Component ? Counted.Find(Component) : nullptr;
+	if (!Record) return;
+	// Destroyed under the set (its actor torn down): counted no more.
+	if (!IsValid(Component) || Component->IsBeingDestroyed())
+	{
+		Untrack(Component);
+		return;
+	}
+	const bool bFrozen = Component->IsFrozen();
+	const bool bFreezing = Component->CanFreeze();
+	const int64 Bytes = Component->GetGpuBytes();
+	if (Record->bCurrent) FrozenCount += (bFrozen ? 1 : 0) - (Record->bFrozen ? 1 : 0);
+	HeldBytes += Bytes - Record->Bytes;
+	const bool bBegan = bFreezing && !Record->bFreezing;
+	if (bBegan) Freezing.Add(Component);
+	else if (!bFreezing && Record->bFreezing) Freezing.Remove(Component);
+	Record->bFrozen = bFrozen;
+	Record->bFreezing = bFreezing;
+	Record->Bytes = Bytes;
+	// Told last: what it calls sees the counts as they are.
+	if (bBegan && Setup.OnFreezing) Setup.OnFreezing();
+}
+
+void UCSTiledMeshSet::GetFreezing(TArray<UCSMeshRenderComponent*>& OutComponents) const
+{
+	for (const TObjectKey<UCSMeshRenderComponent>& Key : Freezing) if (UCSMeshRenderComponent* Component = Key.ResolveObjectPtr()) OutComponents.Add(Component);
+}
+
+bool UCSTiledMeshSet::CheckCountsForTest(FString& OutDifference) const
+{
+	int32 Frozen = 0;
 	int64 Bytes = 0;
-	for (const TPair<FIntPoint, FCSMeshTile>& Pair : Tiles) if (Pair.Value.Component) Bytes += Pair.Value.Component->GetGpuBytes();
-	for (const FCSRetiredMeshTile& Old : Retired) if (Old.Tile.Component) Bytes += Old.Tile.Component->GetGpuBytes();
-	return Bytes;
+	int32 Walked = 0;
+	int32 Untracked = 0;
+	TSet<const UCSMeshRenderComponent*> CanFreeze;
+	auto Walk = [&](const UCSMeshRenderComponent* Component, bool bCurrent)
+	{
+		// One destroyed under the set counts no more (Recount).
+		if (!IsValid(Component) || Component->IsBeingDestroyed()) return;
+		Walked++;
+		Frozen += bCurrent && Component->IsFrozen() ? 1 : 0;
+		Bytes += Component->GetGpuBytes();
+		if (Component->CanFreeze()) CanFreeze.Add(Component);
+		Untracked += Counted.Contains(Component) ? 0 : 1;
+	};
+	for (const TPair<FIntPoint, FCSMeshTile>& Pair : Tiles) Walk(Pair.Value.Component, true);
+	for (const FCSRetiredMeshTile& Old : Retired) Walk(Old.Tile.Component, false);
+	TSet<const UCSMeshRenderComponent*> Kept;
+	for (const TObjectKey<UCSMeshRenderComponent>& Key : Freezing) if (const UCSMeshRenderComponent* Component = Key.ResolveObjectPtr()) Kept.Add(Component);
+	OutDifference.Reset();
+	if (Frozen != FrozenCount) OutDifference += FString::Printf(TEXT("%d frozen, %d counted; "), Frozen, FrozenCount);
+	if (Bytes != HeldBytes) OutDifference += FString::Printf(TEXT("%lld bytes, %lld counted; "), Bytes, HeldBytes);
+	if (CanFreeze.Num() != Kept.Num() || CanFreeze.Difference(Kept).Num() > 0) OutDifference += FString::Printf(TEXT("%d can freeze, %d kept waiting (%d of them can); "), CanFreeze.Num(), Kept.Num(), CanFreeze.Intersect(Kept).Num());
+	if (Kept.Num() != Freezing.Num()) OutDifference += FString::Printf(TEXT("%d kept waiting are gone; "), Freezing.Num() - Kept.Num());
+	if (Untracked > 0 || Walked != Counted.Num()) OutDifference += FString::Printf(TEXT("%d components, %d counted, %d of those not; "), Walked, Counted.Num(), Untracked);
+	return OutDifference.IsEmpty();
 }
 
 void UCSTiledMeshSet::GetComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const
@@ -107,6 +190,7 @@ int32 UCSTiledMeshSet::ReleaseCovered()
 			return !(Tile && Tile->Component && Tile->Component->IsWriteInFlight()) && !(Setup.IsPending && Setup.IsPending(Key));
 		});
 		if (!bCovered) continue;
+		Untrack(Old.Tile.Component);
 		Old.Tile.Release();
 		Retired.RemoveAtSwap(Index);
 		Released++;

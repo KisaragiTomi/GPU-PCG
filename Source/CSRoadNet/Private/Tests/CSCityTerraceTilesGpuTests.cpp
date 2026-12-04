@@ -18,8 +18,9 @@ namespace
 {
 using namespace CSCity;
 
-// The tests' tiles (36 m, the ground's least) and how far a point may lie from the CPU's (cm): a float's rounding where the CPU works in
-// doubles moves a point by a few thousandths of a cm, an exact tie the two would decide apart (CSCityTerraceTilesGpu.h) by a cell or more.
+// The tests' tiles (72 cells, 36 m: the size their cases were made for; the ground's least is 64) and how far a point may lie from the CPU's
+// (cm): a float's rounding where the CPU works in doubles moves a point by a few thousandths of a cm, an exact tie the two would decide apart
+// (CSCityTerraceTilesGpu.h) by a cell or more.
 constexpr int32 CSCityTerraceTilesGpuTests_TileCells = 72;
 constexpr double CSCityTerraceTilesGpuTests_ToleranceCm = 0.5;
 

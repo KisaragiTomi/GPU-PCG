@@ -11,11 +11,11 @@
 //    them for a tile. The pass only moves those bits, so a tile's rows are bit for bit what the CPU's gathering packed (City.GroundResident).
 //    Rows an element packs into, constants it keeps: surfaces 4, 1 (the corners' heights); borders 2, 1 (the ends' heights); plots 2, 1
 //    (front, half width, half depth); edges 3, 2 (the ways before and after it; the tops either side); paths 2, 1 (half width).
-//  - The index is by ground tile (GroundTileCm squares of the world, a whole number of the 36 m cells; made again when that size changes):
+//  - The index is by ground tile (GroundTileCm squares of the world, 32 m cells times a power of two; made again when that size changes):
 //    each tile's entries are the elements the CPU's gathering took for it, in its order, by its own tests in double: an outline edge whose
 //    segment passes through the tile's box and GroundTileMargin round it (CSCityGround_SegmentInBox); a piece of path whose box and half
-//    width reach that box; a plot over the tiles GroundLotTiles gives (TilesAround: its middle with its radius and the kit's
-//    BuildingClearance + 7 m); a road's surface quad or outer edge whose box reaches the tile's box and GroundTileMargin plus the road's half
+//    width reach that box; a plot over the tiles GroundLotTiles gives (TilesAround: its middle with its radius and GroundLotReach, 10 m);
+//    a road's surface quad or outer edge whose box reaches the tile's box and GroundTileMargin plus the road's half
 //    width, of a road whose control points' box reaches as far (TilesAround). An entry is where its element's record is in the set's buffer
 //    (an offset, uint4s; CityEditGpu G3).
 //  - What a write takes of the CPU is a tile's slices (first entry, count) and, of the borders, the lowest and highest end over it (for its
@@ -44,7 +44,7 @@
 //    order, the ways at a crossing from the tile and the eight round it, which hold every end on its border); a building tile whose plots
 //    differ from those it was made of (compared as FGroundLot bits), the reserved blocks the same; a path whose pieces differ, looked at only
 //    when the paths' revision (PathsChanged, ACSCityPathActor::Changed) or their actors changed. Made anew (every owner put in again): another
-//    tile size; another plots' reach (the kit's clearance); the paths of another world; the edges when the field cannot say (a new cache,
+//    tile size; another plots' reach; the paths of another world; the edges when the field cannot say (a new cache,
 //    another step, the log past 64 revisions), or they were made for another field, step or terrace tile size, or with none.
 //  - Which ground tiles the network's GPU scan looks at for them (ACSRoadNetworkActor::WriteGroundTiles): the tiles whose runs an update made
 //    again (their slices are all a tile's passes read of these inputs, so these are exact); for the edges also those the changed terrace
@@ -201,7 +201,7 @@ public:
 	bool UpdatePaths(const UWorld* World, double TileCm, TSet<FIntPoint>* OutTiles = nullptr);
 	bool UpdateTerraceEdges(const ACSCityFieldActor* Field, double TileCm, TSet<FIntPoint>* OutTiles = nullptr, bool* bOutEvery = nullptr);
 	// CityEditGpu wave 6 G6: the plots by building tile as the network lists them (what stands), then the reserved blocks, with how far past a
-	// plot's radius its tiles are taken (the kit's clearance and 7 m; GroundLotTiles).
+	// plot's radius its tiles are taken (GroundLotReach; GroundLotTiles).
 	bool UpdateLots(const TMap<FIntPoint, TArray<FGroundLot>>& ByTile, TConstArrayView<FGroundLot> Reserved, double LotReach, double TileCm, TSet<FIntPoint>* OutTiles = nullptr);
 	// CityEditGpu G3: the roads, by road (at the top of this file): those not given taken out, those new or changed put in, the rest kept; every
 	// road anew with another tile size. True when the sets changed; the tiles they changed in are added to OutTiles.

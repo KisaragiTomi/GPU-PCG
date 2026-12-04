@@ -166,9 +166,9 @@ int64 FCSClothSetupData::GetGpuBytes() const
 	// 粒子域：Positions / PrevPositions / RestPositions / ParticleNormals / RestNormals 各 float4，
 	// NormalAccum int3，DeltaAccum int4（Jacobi），PinGroups uint。约束域：uint4 记录 + float λ + float RestCapture。
 	// 映射域：CornerToParticle uint + RestTangents 2 uint。三角：3 uint。见 CSClothSimRender.cpp 的分配。
-	// 带锚点时另有 AnchorParams / FieldDirs / AnchorTargets / PrevAnchorTargets 各 float4。
+	// 带锚点时另有 AnchorParams / FieldDirs / AnchorTargets / PrevAnchorTargets 各 float4，约束另有一份每帧的有效原长 float。
 	const int64 PerParticle = 5 * 16 + 12 + 16 + 4 + (HasAnchors() ? 4 * 16 : 0);
-	const int64 PerConstraint = 16 + 4 + 4;
+	const int64 PerConstraint = 16 + 4 + 4 + (HasAnchors() ? 4 : 0);
 	const int64 PerRenderVertex = 4 + 8;
 	return int64(NumParticles) * PerParticle
 		+ int64(Constraints.Num()) * PerConstraint
@@ -574,6 +574,72 @@ bool BuildFromSnapshot(const FCSGpuMeshCPUData& Snapshot, const FCSClothSetupOpt
 			{
 				OutData.AnchorSources[P] = Binding->AnchorSources[Vertex];
 				OutData.AnchorWeights[P] = Binding->AnchorWeights[Vertex];
+			}
+		}
+
+		// 剥落时块内的先后：每一块沿自己的长轴（相距最远的两点）从一端排到另一端，哪端先按块号哈希挑。三遍扫全部粒子：
+		// 质心 → 离质心最远的 A → 离 A 最远的 B；坐标 = 在 AB 上的投影，按块里的最小 / 最大值归一化。
+		{
+			OutData.PeelCoords.Init(0.0f, NumParticles);
+			TArray<int32> Root;
+			Root.SetNumUninitialized(NumParticles);
+			TMap<int32, int32> Slot;
+			for (int32 P = 0; P < NumParticles; ++P)
+			{
+				Root[P] = OutData.AnchorParams[P].W > 0.5f ? FindRoot(P) : INDEX_NONE;
+				if (Root[P] != INDEX_NONE && !Slot.Contains(Root[P])) Slot.Add(Root[P], Slot.Num());
+			}
+			const int32 NumPieces = Slot.Num();
+			TArray<FVector> Centroid;
+			TArray<int32> Count;
+			TArray<FVector> EndA, EndB;
+			TArray<double> Farthest;
+			Centroid.Init(FVector::ZeroVector, NumPieces);
+			Count.Init(0, NumPieces);
+			for (int32 P = 0; P < NumParticles; ++P)
+			{
+				if (Root[P] == INDEX_NONE) continue;
+				const int32 S = Slot[Root[P]];
+				Centroid[S] += FVector(SimPositions[P]);
+				++Count[S];
+			}
+			for (int32 S = 0; S < NumPieces; ++S) Centroid[S] /= double(FMath::Max(Count[S], 1));
+			auto FarthestFrom = [&](const TArray<FVector>& From, TArray<FVector>& OutEnd)
+			{
+				OutEnd = From;
+				Farthest.Init(-1.0, NumPieces);
+				for (int32 P = 0; P < NumParticles; ++P)
+				{
+					if (Root[P] == INDEX_NONE) continue;
+					const int32 S = Slot[Root[P]];
+					const double D = FVector::DistSquared(FVector(SimPositions[P]), From[S]);
+					if (D > Farthest[S]) { Farthest[S] = D; OutEnd[S] = FVector(SimPositions[P]); }
+				}
+			};
+			FarthestFrom(Centroid, EndA);
+			FarthestFrom(EndA, EndB);
+			TArray<double> MinT, MaxT;
+			MinT.Init(TNumericLimits<double>::Max(), NumPieces);
+			MaxT.Init(TNumericLimits<double>::Lowest(), NumPieces);
+			TArray<double> T;
+			T.Init(0.0, NumParticles);
+			for (int32 P = 0; P < NumParticles; ++P)
+			{
+				if (Root[P] == INDEX_NONE) continue;
+				const int32 S = Slot[Root[P]];
+				T[P] = FVector::DotProduct(FVector(SimPositions[P]) - EndA[S], EndB[S] - EndA[S]);
+				MinT[S] = FMath::Min(MinT[S], T[P]);
+				MaxT[S] = FMath::Max(MaxT[S], T[P]);
+			}
+			for (int32 P = 0; P < NumParticles; ++P)
+			{
+				if (Root[P] == INDEX_NONE) continue;
+				const int32 S = Slot[Root[P]];
+				const double Range = MaxT[S] - MinT[S];
+				const float Coord = Range > 1e-6 ? float((T[P] - MinT[S]) / Range) : 0.0f;
+				// 先松开哪一端：块号的另一个哈希（不和块随机数同一个值）。
+				const bool bFlip = CSCloth_PieceRandom(uint32(Root[P]) ^ 0x5BD1E995u) < 0.5f;
+				OutData.PeelCoords[P] = bFlip ? 1.0f - Coord : Coord;
 			}
 		}
 

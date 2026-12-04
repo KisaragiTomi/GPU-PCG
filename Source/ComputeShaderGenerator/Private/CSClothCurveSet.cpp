@@ -75,6 +75,37 @@ const FVector CSClothCurveSet_ForceSpeed(500.0, 3000.0, 300.0);
 const FVector2D CSClothCurveSet_GlueBreakFrames(148.0, 184.0);
 constexpr float CSClothCurveSet_RingOpenFrame = 87.0f;
 
+// RunSplit 演示的曲线（Houdini AnimetionRunSplit.hip，24 fps 1001–1098 帧，没有变速）。录像 60 fps、Houdini 1001 帧 = 第 0 帧：
+// 录像帧 = (F − 1001) × 2.5；放开（碎开开始，1015 帧）= 第 35 帧。值都是 hython 对纯 bezier 通道逐帧 evalAtFrame 的结果。
+constexpr float CSClothCurveSet_RunReleaseFrame = 35.0f;
+// 放开阈值：vellumsolver13 的 sopsolver1/attribwrangle1 那条 high 通道（1015 帧 6 → 1023 帧 0，两头斜率 −24 /s）÷ 6，逐帧取值：
+// 6 / 5.09 / 4.31 / 3.63 / 3.00 / 2.37 / 1.69 / 0.91 / 0。两头快、中间慢的 S 形。
+const FCSClothCurveSet_Key CSClothCurveSet_RunSweep[] = {
+	{35.0f, 1.0f, -0.0667f}, {55.0f, 0.0f, -0.0667f}};   // 两个键的 Hermite 与上面的逐帧取值一致到 0.001（2026-11-28 改成最少的键）
+// 拉回进度：vellumsolver14 的 sopsolver2/attribwrangle2 那条 stiffness 通道（1047 帧 0 → 1071 帧 2，先慢后快）÷ 2，逐帧取值换到录像帧。
+// 每根绳的进度 = saturate((它 − 0.5·c) / 0.5)，c = 0.28·curveu + offsetnoise（组件 ReturnTowDelay 0.5 + 条带坐标），
+// 与 Houdini 的 clamp(stiffness − curveu − offsetnoise, 0, 1) 相同。
+const FCSClothCurveSet_Key CSClothCurveSet_RunReturn[] = {
+	{115.0f, 0.0f, 0.0f}, {145.0f, 0.106f, 0.00899f}, {160.0f, 0.3245f, 0.02281f}, {170.0f, 0.73f, 0.06846f}, {175.0f, 1.0f, 0.0f}};
+	// 原来逐 7.5 帧取的 12 个值留下最少的键（fit_keys.py 的 decimate，差 < 0.006）   // 原来逐 7.5 帧取的 12 个值拟合成最少的键（fit_keys.py，差 < 0.007）
+// 停在那一层的距离（m）：offsetnoise < 0.5 的块的 restlengthtar = 1.5，return 通道在 1079 → 1080 帧（第 195–197.5 帧）打开后
+// 照 Houdini 的棘轮每帧（24 fps）收 10% + 5 cm（r ← 0.9 r − 0.05，13 帧收完）。原来一帧归零、收绳上限管快慢，第 205 帧就只剩 0.48 m
+// （参考 1083 帧的碎片球还在 0.81 m，2026-11-27 用户「这里的差别依然很大」）。
+const FCSClothCurveSet_Key CSClothCurveSet_RunNear[] = {
+	{195.0f, 1.5f, -0.08f}, {197.5f, 1.3f, -0.076f}, {225.0f, 0.0649f, -0.02385f}, {227.5f, 0.0084f, -0.01297f}, {232.5f, 0.0f, 0.0f}};
+	// 棘轮留下最少的键（差 < 0.7 cm）；第 195 帧前按首键的 1.5 m 延伸   // 棘轮拟合成最少的键（差 < 1 cm）；第 195 帧前按首键的 1.5 m 延伸
+// 旋涡：第二次烟雾（pyrosolver5，沿 CurveVel1 两条绕身体的螺旋线绕转）1035 帧起算、拉回段 1047 帧起 popcurveforce 也绕着螺旋线转：
+// 第 85 帧起 smoothstep 渐入，第 130 帧到 1，之后一直开着（Houdini 的 popcurveforce 到最后都在）。原来 return（1080 帧 = 第 197.5 帧）
+// 前后第 195 → 210 帧退掉（连同 ReturnVortexLift）：那时收绳慢，旋涡只绕、升力只往上托，停在 1.5 m 那一层的块收不回身上
+// （2026-11-20 look2：第 228 帧还悬在头顶）。收绳加快（RunSplit actor 的 ReturnReelRate 5 / ReturnReelSpeed 250）以后旋涡开着也是
+// 第 215 帧前后收齐，退掉反而让最后收回身上的那段完全不转（2026-11-24 实测：离锚点 20 cm 外的粒子第 207 帧净角速度 ≈ 0；
+// 一直开着时 300 cm/s 6.2 rad/s、600 cm/s 13.5 rad/s，参考 1082 → 1088 帧的罩子是边转边收成贴身的一团）。
+const FCSClothCurveSet_Key CSClothCurveSet_RunVortex[] = {
+	{85.0f, 0.0f, 0.0f}, {130.0f, 1.0f, 0.0f}};
+// 旋涡 600 cm/s（popcurveforce 绕转 2.4、跟随 4.2、吸入 3.6，按这边绕竖轴的单一旋涡取的量级）；不往外推、不下沉。
+// 原来 300：结束时碎片绕着身体转得不够（用户 2026-11-24「旋转变为两倍」）。
+const FVector CSClothCurveSet_RunForceSpeed(600.0, 0.0, 0.0);
+
 /**
  * 键写进曲线：横轴 = (帧 − FrameOffset) × TimeScale，值 = 值 × ValueScale + ValueOffset，斜率随之换算。三次插值、手动切线，
  * 曲线外按首尾的值延伸。
@@ -109,11 +140,13 @@ const FRichCurve* UCSClothCurveSet::FindChannel(FName Curve, int32 Channel) cons
 	static const FName RopeName(TEXT("Rope"));
 	static const FName ForcesName(TEXT("Forces"));
 	static const FName StiffnessName(TEXT("RopeStiffness"));
+	static const FName SweepName(TEXT("ReleaseSweep"));
 	static const FName PaceName(TEXT("Pace"));
 	if (Curve == RopeName) return Rope.GetRichCurveConst(Channel);
 	if (Curve == ForcesName) return Forces.GetRichCurveConst(Channel);
 	if (Channel != 0) return nullptr;
 	if (Curve == StiffnessName) return RopeStiffness.GetRichCurveConst();
+	if (Curve == SweepName) return ReleaseSweep.GetRichCurveConst();
 	if (Curve == PaceName) return Pace.GetRichCurveConst();
 	return nullptr;
 }
@@ -150,6 +183,15 @@ void UCSClothCurveSet::ResetToFallSplitDefaults()
 #endif
 }
 
+void UCSClothCurveSet::ResetToRunSplitDefaults()
+{
+	Modify();
+	CSClothRunSplitCurves::Apply(*this);
+#if WITH_EDITOR
+	PostEditChange();
+#endif
+}
+
 void CSClothFallSplitCurves::Apply(UCSClothCurveSet& Set)
 {
 	Set.FrameRate = CSClothCurveSet_Fps;
@@ -157,7 +199,9 @@ void CSClothFallSplitCurves::Apply(UCSClothCurveSet& Set)
 	Set.Rope.ExternalCurve = nullptr;
 	Set.Forces.ExternalCurve = nullptr;
 	Set.RopeStiffness.ExternalCurve = nullptr;
+	Set.ReleaseSweep.ExternalCurve = nullptr;
 	Set.Pace.ExternalCurve = nullptr;
+	Set.ReleaseSweep.GetRichCurve()->Reset();   // 全身同一刻放开
 	CSClothCurveSet_Write(Set.Rope.VectorCurves[0], CSClothCurveSet_RopeLength, 0.0f, 1.0f);
 	CSClothCurveSet_Write(Set.Rope.VectorCurves[1], CSClothCurveSet_RopeReturn, 0.0f, 1.0f);
 	CSClothCurveSet_Write(Set.Rope.VectorCurves[2], CSClothCurveSet_RopeNear, 0.0f, 1.0f);
@@ -185,10 +229,58 @@ void CSClothFallSplitCurves::Apply(UCSClothSimComponent& Component)
 	CSClothCurveSet_Write(*Component.OutwardRamp.GetRichCurve(), CSClothCurveSet_Outward, Offset, Scale);
 	CSClothCurveSet_Write(*Component.SinkRamp.GetRichCurve(), CSClothCurveSet_Sink, Offset, Scale);
 	Component.EffectSpeed.GetRichCurve()->Reset();
+	Component.ReleaseSweep.GetRichCurve()->Reset();
 	Component.bReturnVortexRealTime = true;
 	Component.ReturnVortexSpeed = float(CSClothCurveSet_ForceSpeed.X);
 	Component.OutwardSpeed = float(CSClothCurveSet_ForceSpeed.Y);
 	Component.SinkSpeed = float(CSClothCurveSet_ForceSpeed.Z);
 	Component.GlueBreakTimeRange = FVector2D((CSClothCurveSet_GlueBreakFrames.X - Offset) * Scale, (CSClothCurveSet_GlueBreakFrames.Y - Offset) * Scale);
 	Component.GlueRingOpenTime = (CSClothCurveSet_RingOpenFrame - Offset) * Scale;
+}
+
+void CSClothRunSplitCurves::Apply(UCSClothCurveSet& Set)
+{
+	Set.FrameRate = CSClothCurveSet_Fps;
+	Set.ReleaseFrame = CSClothCurveSet_RunReleaseFrame;
+	Set.Rope.ExternalCurve = nullptr;
+	Set.Forces.ExternalCurve = nullptr;
+	Set.RopeStiffness.ExternalCurve = nullptr;
+	Set.ReleaseSweep.ExternalCurve = nullptr;
+	Set.Pace.ExternalCurve = nullptr;
+	Set.Rope.VectorCurves[0].Reset();   // 绳长不放节奏：拉回段一开始就是每块自己的全长
+	CSClothCurveSet_Write(Set.Rope.VectorCurves[1], CSClothCurveSet_RunReturn, 0.0f, 1.0f);
+	CSClothCurveSet_Write(Set.Rope.VectorCurves[2], CSClothCurveSet_RunNear, 0.0f, 1.0f);
+	Set.RopeStiffness.GetRichCurve()->Reset();   // 碎开段没有绳（组件的 AnchorMaxStiffness 0）
+	CSClothCurveSet_Write(*Set.ReleaseSweep.GetRichCurve(), CSClothCurveSet_RunSweep, 0.0f, 1.0f);
+	CSClothCurveSet_Write(Set.Forces.VectorCurves[0], CSClothCurveSet_RunVortex, 0.0f, 1.0f);
+	Set.Forces.VectorCurves[1].Reset();
+	Set.Forces.VectorCurves[2].Reset();
+	Set.Pace.GetRichCurve()->Reset();
+	Set.ForceSpeed = CSClothCurveSet_RunForceSpeed;
+	Set.bVortexRealTime = true;
+}
+
+void CSClothRunSplitCurves::Apply(UCSClothSimComponent& Component)
+{
+	// 同一套键换成放开后的秒数：t = (帧 − 35) / 60，斜率 × 60；下限换成 cm。
+	constexpr float Offset = CSClothCurveSet_RunReleaseFrame;
+	constexpr float Scale = 1.0f / CSClothCurveSet_Fps;
+	Component.AnchorLengthRamp.GetRichCurve()->Reset();
+	CSClothCurveSet_Write(*Component.AnchorReturn.GetRichCurve(), CSClothCurveSet_RunReturn, Offset, Scale);
+	CSClothCurveSet_Write(*Component.AnchorNearLength.GetRichCurve(), CSClothCurveSet_RunNear, Offset, Scale, 100.0f);
+	// 组件的刚度曲线是 Houdini 的 stiffnesschange（1 = 绳完全松）：一直松着，碎开段没有绳。
+	FRichCurve* Fade = Component.AnchorStiffnessFade.GetRichCurve();
+	Fade->Reset();
+	Fade->AddKey(0.0f, 1.0f);
+	Component.AnchorReelIn.GetRichCurve()->Reset();
+	Component.AnchorReelIn.GetRichCurve()->AddKey(0.0f, 0.0f);
+	CSClothCurveSet_Write(*Component.ReleaseSweep.GetRichCurve(), CSClothCurveSet_RunSweep, Offset, Scale);
+	CSClothCurveSet_Write(*Component.ReturnVortexRamp.GetRichCurve(), CSClothCurveSet_RunVortex, Offset, Scale);
+	Component.OutwardRamp.GetRichCurve()->Reset();
+	Component.SinkRamp.GetRichCurve()->Reset();
+	Component.EffectSpeed.GetRichCurve()->Reset();
+	Component.bReturnVortexRealTime = true;
+	Component.ReturnVortexSpeed = float(CSClothCurveSet_RunForceSpeed.X);
+	Component.OutwardSpeed = float(CSClothCurveSet_RunForceSpeed.Y);
+	Component.SinkSpeed = float(CSClothCurveSet_RunForceSpeed.Z);
 }

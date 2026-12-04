@@ -120,6 +120,13 @@ protected:
 	/** The components whose meshes take part in freezing. None by default. */
 	virtual void GetFreezableComponents(TArray<UCSMeshRenderComponent*>& OutComponents) const {}
 
+	/** Those that can freeze now (CanFreeze): what the freezing ticks. By default the freezable ones that can, found by a walk; an actor
+	 *  with many (the road network's tiles) keeps them as they change (UCSTiledMeshSet::GetFreezing), so that its tick follows changes,
+	 *  not meshes. */
+	virtual void GetFreezing(TArray<UCSMeshRenderComponent*>& OutComponents) const;
+	/** Whether one can (what GetFreezing would find). */
+	virtual bool HasFreezing() const;
+
 	/** The mesh is on screen in one form or the other: its GPU mesh holds an allocation, or (freezing on) the component draws
 	 *  its bake. A mesh object without an allocation is not enough (the component freed it: an undone delete, a freeze). */
 	bool IsMeshDrawn(const UCSMeshRenderComponent* Component, const UCSMesh* Mesh) const;

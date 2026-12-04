@@ -68,7 +68,7 @@ COMPUTESHADERGENERATOR_API void BuildBricks(const TArray<FVector>& Centers, cons
 	const FTransform& World, const FParams& Params, TArray<FBrick>& OutBricks);
 
 /**
- * 录一趟打包 pass：上传记录 → 一个 dispatch 写满 packed 行 + counter。**录完直接返回，不阻塞。**
+ * 录一趟打包 pass：上传记录 → 一个 dispatch 写满 GPU 实例数据 + counter。**录完直接返回，不阻塞。**
  *
  * 前置条件是 `CSShaperSteps::ReserveCapacity` 已经把容量备好 —— 这里只用现有容量，一个字节
  * 都不分配。容量不够时**截断**而不是扩容：少砌几块砖远好过在拖动的某一帧付一次设备同步。

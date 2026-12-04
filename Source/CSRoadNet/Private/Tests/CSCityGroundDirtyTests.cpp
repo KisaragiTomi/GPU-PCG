@@ -19,6 +19,8 @@
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // CityEditGpu G3 (CSCityGpuDirty.h, CSCityGroundFingerprint.h): which ground tiles are written is the GPU's to say. After each edit the tiles
@@ -29,13 +31,12 @@ namespace
 {
 using namespace CSCity;
 
-// What a ground tile's passes read, taken apart: its inputs' rows as the GPU packs them, the terrace cells of its window, the field's gap bits
-// within GroundFieldReach of it (as its fingerprint takes them).
+// What a ground tile's passes read, taken apart: its inputs' rows as the GPU packs them and the terrace cells of its window (as its fingerprint
+// takes them; nothing else of the field).
 struct FCSCityGroundDirtyTests_Read
 {
 	TArray<FVector4f> Rows[GroundInputKinds];
 	TArray<int16> Cells;
-	TArray<uint8> Gaps;
 
 	bool Same(const FCSCityGroundDirtyTests_Read& Other) const
 	{
@@ -44,14 +45,13 @@ struct FCSCityGroundDirtyTests_Read
 			if (Rows[Kind].Num() != Other.Rows[Kind].Num()) return false;
 			if (Rows[Kind].Num() > 0 && FMemory::Memcmp(Rows[Kind].GetData(), Other.Rows[Kind].GetData(), Rows[Kind].Num() * sizeof(FVector4f)) != 0) return false;
 		}
-		return Cells == Other.Cells && Gaps == Other.Gaps;
+		return Cells == Other.Cells;
 	}
 };
 
-TMap<FIntPoint, FCSCityGroundDirtyTests_Read> CSCityGroundDirtyTests_ReadAll(const ACSRoadNetworkActor& Network, const ACSCityFieldActor& Field)
+TMap<FIntPoint, FCSCityGroundDirtyTests_Read> CSCityGroundDirtyTests_ReadAll(const ACSRoadNetworkActor& Network)
 {
 	TMap<FIntPoint, FCSCityGroundDirtyTests_Read> Out;
-	const double TileCm = double(Network.GroundTileSizeInUse) * 100.0;
 	TMap<FIntPoint, TArray<int16>> Pages;
 	bool bPages = false;
 	for (const TPair<FIntPoint, uint64>& Pair : Network.GroundHashesForTest())
@@ -76,17 +76,13 @@ TMap<FIntPoint, FCSCityGroundDirtyTests_Read> CSCityGroundDirtyTests_ReadAll(con
 				One.Cells.Add(Page ? (*Page)[(Cell.Y & 127) * 128 + (Cell.X & 127)] : TerraceNone);
 			}
 		}
-		const FVector2D Min = FVector2D(Pair.Key) * TileCm;
-		const FIntPoint First(FMath::FloorToInt32((Min.X - GroundFieldReach) / ACSCityFieldActor::CellCm), FMath::FloorToInt32((Min.Y - GroundFieldReach) / ACSCityFieldActor::CellCm));
-		const FIntPoint Last(FMath::FloorToInt32((Min.X + TileCm + GroundFieldReach) / ACSCityFieldActor::CellCm), FMath::FloorToInt32((Min.Y + TileCm + GroundFieldReach) / ACSCityFieldActor::CellCm));
-		for (int32 Y = First.Y; Y <= Last.Y; Y++) for (int32 X = First.X; X <= Last.X; X++) One.Gaps.Add(uint8((Field.FieldByteForTest(X, Y, 0) >> 5) & 3));
 	}
 	return Out;
 }
 }
 
 // On a network with two roads crossing and one on its own, the height map filled from them, a terrace and a path: after a terrace stroke, the
-// path moved, the road on its own moved, the gap style painted (by ticks, as the editor runs: nothing waits) and a bite out of a long terrace's
+// path moved, the road on its own moved, a terrace box painted (by ticks, as the editor runs: nothing waits) and a bite out of a long terrace's
 // end (CityEditGpu B4's wiring: the GPU looks only at the ground tiles the terrace tiles that came out different reach, so a tile whose inputs
 // changed and that was not looked at would show here), the tiles the GPU found changed are exactly those whose inputs changed, every tile written
 // was on its list (none decided on the CPU), and a scan went to the GPU and came back for each.
@@ -95,6 +91,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundDirtyGpuTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -157,14 +161,14 @@ bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 	// An edit, then the GPU's list against the tiles whose inputs changed. Far: a box the list's tiles are counted off.
 	auto Check = [&](const TCHAR* What, TFunctionRef<void()> Edit, const FBox2D* Near = nullptr)
 	{
-		const TMap<FIntPoint, FCSCityGroundDirtyTests_Read> Before = CSCityGroundDirtyTests_ReadAll(*Network, *Field);
+		const TMap<FIntPoint, FCSCityGroundDirtyTests_Read> Before = CSCityGroundDirtyTests_ReadAll(*Network);
 		const FGpuDirtyStats Started = GpuDirtyStatsForTest();
 		Edit();
 		const FGpuDirtyStats Done = GpuDirtyStatsForTest();
 		TestFalse(FString::Printf(TEXT("%s: no scan left on its way"), What), Network->IsGroundScanPendingForTest());
 		TestTrue(FString::Printf(TEXT("%s: a scan went to the GPU and came back"), What), Done.Scans > Started.Scans && Done.Landed - Started.Landed >= Done.Scans - Started.Scans);
 		TestEqual(FString::Printf(TEXT("%s: error"), What), Network->LastError, FString());
-		const TMap<FIntPoint, FCSCityGroundDirtyTests_Read> After = CSCityGroundDirtyTests_ReadAll(*Network, *Field);
+		const TMap<FIntPoint, FCSCityGroundDirtyTests_Read> After = CSCityGroundDirtyTests_ReadAll(*Network);
 		TSet<FIntPoint> Changed;
 		for (const TPair<FIntPoint, FCSCityGroundDirtyTests_Read>& Pair : After)
 		{
@@ -226,11 +230,11 @@ bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 	}
 	Network->FinishWrites();
 
-	// The gap style, built by ticks as the editor runs them: not one wait for the GPU on the way.
-	Check(TEXT("gap style, by ticks"), [&]()
+	// A terrace box two steps up, built by ticks as the editor runs them: not one wait for the GPU on the way.
+	Check(TEXT("a terrace box, by ticks"), [&]()
 	{
 		const int64 Before = UCSMesh::GetBlockingFlushCount();
-		Field->SetGapStyleInBox(FVector2D(1000.0, -2300.0), FVector2D(1800.0, -1500.0), ECSCityGapStyle::NightMarket);
+		Field->SetTerraceInBox(FVector2D(1000.0, -2300.0), FVector2D(1800.0, -1500.0), 150.0f);
 		Network->RequestRebuild();
 		for (int32 Frame = 0; Frame < 3000; Frame++)
 		{
@@ -241,7 +245,7 @@ bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 			if (!FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread)) FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
 			FPlatformProcess::Sleep(0.002f);
 		}
-		TestEqual(TEXT("gap style, by ticks: no waits"), UCSMesh::GetBlockingFlushCount() - Before, int64(0));
+		TestEqual(TEXT("a terrace box, by ticks: no waits"), UCSMesh::GetBlockingFlushCount() - Before, int64(0));
 		Network->FinishWrites();
 	});
 

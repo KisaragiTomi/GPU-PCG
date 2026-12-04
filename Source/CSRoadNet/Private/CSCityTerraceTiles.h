@@ -8,7 +8,7 @@
 #pragma once
 
 // Rules and numbers (what is implemented):
-//  - Tiles are squares of the world TileCells cells wide from cell 0 (the ground's tile: a whole number of 36 m, 72 cells and up).
+//  - Tiles are squares of the world TileCells cells wide from cell 0 (the ground's tile: 32 m times a power of two, 64 cells and up).
 //  - A cell all of whose eight neighbours are one other level (a speck the fill leaves) is read as that level everywhere, and listed as moved by
 //    the tile it is in, so that a speck goes whichever tiles its sides fall in. A cell side where the level changes is a step, as in
 //    VectorizeTerraces; it belongs to the cell on its greater side, and that cell's tile.
@@ -105,7 +105,7 @@ int32 TerraceTilesWorkedOnCpu();
 class FTerraceTileCache
 {
 public:
-	explicit FTerraceTileCache(int32 InTileCells = 72) : TileCells(FMath::Max(InTileCells, 16)) {}
+	explicit FTerraceTileCache(int32 InTileCells = 64) : TileCells(FMath::Max(InTileCells, 16)) {}
 
 	int32 GetTileCells() const { return TileCells; }
 	// The tiles an edit touched worked out again, with the ring round them; a tile that comes out empty is let go. OutChanged (if given): the
@@ -127,7 +127,7 @@ public:
 	void Reset() { Tiles.Reset(); }
 
 private:
-	int32 TileCells = 72;
+	int32 TileCells = 64;
 	TMap<FIntPoint, FTerraceTile> Tiles;
 
 	void Work(TFunctionRef<int16(int32, int32)> CellAt, TArray<FIntPoint> Keys, const FTerraceVectorSettings& Settings, TArray<FIntPoint>* OutChanged);

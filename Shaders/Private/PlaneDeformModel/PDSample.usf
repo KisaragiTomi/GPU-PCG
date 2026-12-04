@@ -1,0 +1,250 @@
+// Anchor sampling of one window on RDG (ds_model.rollout): legal voxels (interior, tile core, lift range, edge mask),
+// logits heat / temperature, then k picks without replacement in proportion to softmax(logits): the k largest
+// Gumbel-perturbed logits (exponential race, as torch.multinomial without replacement), in descending order.
+// Also the edge mask of the whole tile (ds_rule_guidance.Guidance.edge_mask) for every grid column and class.
+#include "PDCommon.ush"
+
+#define CLASSES 10
+#define TOPK 64
+#define SORT 1024
+#define NEG_INF asfloat(0xff800000u)
+
+int3 Crop;
+int3 Lo;
+float3 Origin;              // world grid origin (m)
+float Voxel;
+int2 GridSize;              // world grid columns
+int Margin;                 // interior margin (voxels)
+float4 Region;              // tile core box: x0, y0, x1, y1 (tile metres, half open)
+float2 LiftRange;           // anchor height above the column terrain (m)
+uint UseCoverageColumns;
+StructuredBuffer<uint> CoverageColumns;
+float InverseTemperature;
+uint Seed;
+uint InputCount;            // top-k round: candidates in the input list
+uint MaxPicks;              // budget * candidates per pick
+float Extent;               // tile window side (m); the vertex field covers [-E/2, E/2]^2
+int Resolution;             // vertices per side
+
+Buffer<float> Heat;                         // [10, X, Y, Z] logits
+StructuredBuffer<float4> Columns0;          // per world column: height, normal
+StructuredBuffer<uint> EdgeMask;            // [class][column] 1 = allowed
+RWStructuredBuffer<float> Keys;             // [10 * voxels] Gumbel keys (-inf when illegal)
+RWStructuredBuffer<uint> Stats;             // 0 legal count, 1 max logit (ordered uint)
+RWStructuredBuffer<float> PartialSums;      // per group: sum exp(logit - max)
+StructuredBuffer<float2> TopIn;             // (key, asfloat(index)) of the previous round; round 0 reads Keys
+RWStructuredBuffer<float2> TopOut;
+RWStructuredBuffer<uint> Picks;             // [TOPK]: class * voxels + voxel
+RWStructuredBuffer<float> PickLogProb;
+RWStructuredBuffer<uint> PickCount;
+
+// Edge mask inputs (per class: contact-relative collision box centre / half extent in UE local metres, reach) and the
+// 39 grid deflections turned into each class's asset frame: Turn[class * 39 + k] rows 0..2 as float4.
+StructuredBuffer<float4> EdgeBox;           // [class * 2]: centre (w: reach), half
+StructuredBuffer<float4> EdgeTurn;          // [(class * 39 + k) * 3 + row]
+StructuredBuffer<float> Field;              // tile vertex field, row v = E/2 - y, column u = x + E/2
+RWStructuredBuffer<uint> EdgeOut;           // [class][column]
+
+uint Voxels() { return uint(Crop.x*Crop.y*Crop.z); }
+
+uint PcgHash(uint V)
+{
+	const uint State = V*747796405u+2891336453u;
+	const uint Word = ((State >> ((State >> 28u)+4u)) ^ State)*277803737u;
+	return (Word >> 22u) ^ Word;
+}
+
+uint Ordered(float F)
+{
+	const uint U = asuint(F);
+	return (U & 0x80000000u) != 0 ? ~U : (U | 0x80000000u);
+}
+
+float Unordered(uint U) { return asfloat((U & 0x80000000u) != 0 ? (U & 0x7fffffffu) : ~U); }
+
+bool Legal(uint E)
+{
+	const uint N = Voxels(), V = E%N, Class = E/N;
+	const int3 P = int3(int(V)/(Crop.y*Crop.z), (int(V)/Crop.z)%Crop.y, int(V)%Crop.z);
+	if (any(P.xy < Margin) || any(P.xy >= Crop.xy-Margin)) return false;
+	const float2 Center = Origin.xy+(float2(Lo.xy+P.xy)+.5f)*Voxel;
+	if (Center.x < Region.x || Center.x >= Region.z || Center.y < Region.y || Center.y >= Region.w) return false;
+	const int2 Column = clamp(Lo.xy+P.xy, 0, GridSize-1);
+	if (UseCoverageColumns && CoverageColumns[Column.x*GridSize.y+Column.y] == 0) return false;
+	const float Lift = Origin.z+(float(Lo.z+P.z)+.5f)*Voxel-Columns0[Column.x*GridSize.y+Column.y].x;
+	if (Lift < LiftRange.x || Lift > LiftRange.y) return false;
+	return EdgeMask[Class*uint(GridSize.x*GridSize.y)+uint(Column.x*GridSize.y+Column.y)] != 0;
+}
+
+groupshared uint SharedCount;
+groupshared uint SharedMax;
+groupshared float SharedSum[256];
+
+[numthreads(256, 1, 1)]
+void KeysCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID, uint3 Id : SV_DispatchThreadID)
+{
+	if (Thread.x == 0) { SharedCount = 0; SharedMax = 0; }
+	GroupMemoryBarrierWithGroupSync();
+	const uint E = Id.x;
+	float Key = NEG_INF;
+	if (E < CLASSES*Voxels() && Legal(E))
+	{
+		const float Logit = Heat[E]*InverseTemperature;
+		const float U = (float(PcgHash(E+PcgHash(Seed)) >> 8)+.5f)*(1.f/16777216.f);
+		Key = Logit-log(-log(U));
+		InterlockedAdd(SharedCount, 1);
+		InterlockedMax(SharedMax, Ordered(Logit));
+	}
+	if (E < CLASSES*Voxels()) Keys[E] = Key;
+	GroupMemoryBarrierWithGroupSync();
+	if (Thread.x == 0)
+	{
+		InterlockedAdd(Stats[0], SharedCount);
+		if (SharedCount) InterlockedMax(Stats[1], SharedMax);
+	}
+}
+
+// Per group: sum of exp(logit - max) over its legal elements (log-sum-exp of the legal logits).
+[numthreads(256, 1, 1)]
+void SumCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID, uint3 Id : SV_DispatchThreadID)
+{
+	const uint E = Id.x;
+	float Value = 0;
+	if (E < CLASSES*Voxels() && Keys[E] > -1e30f) Value = exp(Heat[E]*InverseTemperature-Unordered(Stats[1]));
+	SharedSum[Thread.x] = Value;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint S = 128; S > 0; S >>= 1)
+	{
+		if (Thread.x < S) SharedSum[Thread.x] += SharedSum[Thread.x+S];
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Thread.x == 0) PartialSums[Group.x] = SharedSum[0];
+}
+
+groupshared float SortKey[SORT];
+groupshared uint SortIndex[SORT];
+
+// One round of the top-k: each group sorts SORT entries (descending) and keeps the first TOPK.
+[numthreads(SORT, 1, 1)]
+void TopKCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint I = Group.x*SORT+Thread.x;
+	float Key = NEG_INF;
+	uint Index = 0xffffffffu;
+	if (InputCount == 0xffffffffu)
+	{
+		if (I < CLASSES*Voxels()) { Key = Keys[I]; Index = I; }
+	}
+	else if (I < InputCount)
+	{
+		Key = TopIn[I].x;
+		Index = asuint(TopIn[I].y);
+	}
+	SortKey[Thread.x] = Key;
+	SortIndex[Thread.x] = Index;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Size = 2; Size <= SORT; Size <<= 1)
+		for (uint Stride = Size >> 1; Stride > 0; Stride >>= 1)
+		{
+			const uint J = Thread.x ^ Stride;
+			if (J > Thread.x)
+			{
+				const bool Descending = (Thread.x & Size) == 0;
+				const float A = SortKey[Thread.x], B = SortKey[J];
+				// Descending blocks put the larger key first; ties keep the lower index first.
+				const bool Swap = Descending ? (A < B || (A == B && SortIndex[Thread.x] > SortIndex[J])) : (A > B || (A == B && SortIndex[Thread.x] < SortIndex[J]));
+				if (Swap)
+				{
+					SortKey[Thread.x] = B;
+					SortKey[J] = A;
+					const uint T = SortIndex[Thread.x];
+					SortIndex[Thread.x] = SortIndex[J];
+					SortIndex[J] = T;
+				}
+			}
+			GroupMemoryBarrierWithGroupSync();
+		}
+	if (Thread.x < TOPK) TopOut[Group.x*TOPK+Thread.x] = float2(SortKey[Thread.x], asfloat(SortIndex[Thread.x]));
+}
+
+// The first min(MaxPicks, legal) entries of the last round, with log softmax probabilities.
+[numthreads(TOPK, 1, 1)]
+void FinalizeCS(uint3 Thread : SV_GroupThreadID)
+{
+	const uint K = min(min(MaxPicks, Stats[0]), TOPK);
+	if (Thread.x == 0) PickCount[0] = K;
+	if (Thread.x >= K) return;
+	// log-sum-exp over the groups' partial sums (InputCount = number of partial sums).
+	float Sum = 0;
+	for (uint G = 0; G < InputCount; ++G) Sum += PartialSums[G];
+	const float Lse = Unordered(Stats[1])+log(max(Sum, 1e-30f));
+	const uint Index = asuint(TopIn[Thread.x].y);
+	Picks[Thread.x] = Index;
+	PickLogProb[Thread.x] = Heat[Index]*InverseTemperature-Lse;
+}
+
+// ------------------------------------------------------------------ edge mask (whole tile, every column and class)
+
+float2 StableXY(float2 XY)
+{
+	const float2 UV = float2(XY.x+Extent*.5f, Extent*.5f-XY.y);
+	const float2 Cell = clamp(floor(UV), 0, Resolution-2);
+	const float U = UV.x-Cell.x, V = UV.y-Cell.y;
+	const bool FirstHalf = U+V <= 1;
+	float3 W = FirstHalf ? float3(1-U-V, U, V) : float3(1-U, 1-V, U+V-1);
+	W = max(W, .002f);
+	W /= W.x+W.y+W.z;
+	const float2 Fraction = FirstHalf ? W.yz : 1-W.xy;
+	const float2 P = Cell+Fraction;
+	return float2(P.x-Extent*.5f, Extent*.5f-P.y);
+}
+
+float3 GroundNormal(float2 XY)
+{
+	const float2 UV = float2(XY.x+Extent*.5f, Extent*.5f-XY.y);
+	const float2 Cell = clamp(floor(UV), 0, Resolution-2);
+	const float2 F = UV-Cell;
+	const int X = int(Cell.x), Z = int(Cell.y);
+	const float A = Field[Z*Resolution+X], B = Field[Z*Resolution+X+1], C = Field[(Z+1)*Resolution+X], D = Field[(Z+1)*Resolution+X+1];
+	const bool FirstHalf = F.x+F.y <= 1;
+	const float Dx = FirstHalf ? B-A : D-C, Dz = FirstHalf ? C-A : D-B;
+	return normalize(float3(-Dx, Dz, 1));
+}
+
+[numthreads(64, 1, 1)]
+void EdgeMaskCS(uint3 Id : SV_DispatchThreadID, uint3 Group : SV_GroupID)
+{
+	const uint Columns = uint(GridSize.x*GridSize.y), Column = Id.x, Class = Group.y;
+	if (Column >= Columns) return;
+	const int I = int(Column)/GridSize.y, J = int(Column)%GridSize.y;
+	const float X = Origin.x+(I+.5f)*Voxel, Y = Origin.y+(J+.5f)*Voxel, Bound = Extent*.5f;
+	const float Room = min(Bound-abs(X), Bound-abs(Y));
+	uint Allowed = Room > 0 ? 1u : 0u;
+	const float4 Centre = EdgeBox[2*Class], Half = EdgeBox[2*Class+1];
+	if (Allowed != 0 && Room < Centre.w+Voxel/3+.01f)
+	{
+		Allowed = 0;
+		for (int Sub = 0; Sub < 9 && Allowed == 0; ++Sub)
+		{
+			const float2 Offset = float2(Sub/3-1, Sub%3-1)*(Voxel/3);
+			const float2 Contact = StableXY(float2(X, Y)+Offset);
+			if (any(abs(Contact) > Bound)) continue;
+			const float3 N = GroundNormal(clamp(Contact, -Bound, Bound));
+			float3 T = cross(float3(0, 0, 1), N);
+			T = length(T) < 1e-12f ? float3(-1, 0, 0) : normalize(T);
+			const float3 U = cross(N, T);
+			// Rows x and y of the slope frame (columns T, U, N).
+			const float3 Row0 = float3(T.x, U.x, N.x), Row1 = float3(T.y, U.y, N.y);
+			for (int K = 0; K < 39 && Allowed == 0; ++K)
+			{
+				const uint Base = (Class*39+K)*3;
+				const float3x3 Turn = float3x3(EdgeTurn[Base].xyz, EdgeTurn[Base+1].xyz, EdgeTurn[Base+2].xyz);
+				const float3 R0 = mul(Row0, Turn), R1 = mul(Row1, Turn);
+				const float2 Point = Contact+float2(dot(R0, Centre.xyz), dot(R1, Centre.xyz));
+				const float2 Ext = float2(dot(abs(R0), Half.xyz), dot(abs(R1), Half.xyz));
+				if (all(Point-Ext >= -Bound) && all(Point+Ext <= Bound)) Allowed = 1;
+			}
+		}
+	}
+	EdgeOut[Class*Columns+Column] = Allowed;
+}

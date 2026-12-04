@@ -1,5 +1,6 @@
 #include "CSClothBandSplit.h"
 
+#include "Algo/BinarySearch.h"
 #include "Async/ParallelFor.h"
 #include "Distance/DistPoint3Triangle3.h"
 #include "DynamicMesh/DynamicMesh3.h"
@@ -146,6 +147,110 @@ int32 CSClothSplit_FindRoot(TArray<int32>& Parent, int32 X)
 	return X;
 }
 
+/** 焊接后的源网格：渲染顶点 → 节点（UV 缝两侧是同一个节点），以及剔除了退化三角的节点三角（记着来自哪个源三角）。 */
+struct FCSClothSplitWeld
+{
+	TArray<uint32> VertexToNode;
+	TArray<int32> NodeSource;
+	TArray<FVector3f> NodePos;
+	TArray<FIntVector> Triangles;
+	TArray<int32> TriangleSource;
+};
+
+/** 两种切法共用的第一步。源网格无效或全退化时写日志、返回 false。 */
+bool CSClothSplit_Weld(const FCSGpuMeshCPUData& Source, FCSClothSplitWeld& Out)
+{
+	if (Source.AttrLayout != FCSGpuMeshCPUData::EAttrLayout::PerVertex || !Source.IsValid())
+	{
+		UE_LOG(LogCSCloth, Warning, TEXT("[CSClothSplit] Refused: the source must be a valid per-vertex triangle mesh."));
+		return false;
+	}
+	CSClothSetup::WeldPositions(Source.Positions, 0.01f, nullptr, Out.VertexToNode, Out.NodeSource);
+	const int32 NumNodes = Out.NodeSource.Num();
+	Out.NodePos.SetNumUninitialized(NumNodes);
+	for (int32 Node = 0; Node < NumNodes; ++Node) Out.NodePos[Node] = Source.Positions[Out.NodeSource[Node]];
+
+	const int32 NumSourceTriangles = Source.Indices.Num() / 3;
+	Out.Triangles.Reset(NumSourceTriangles);
+	Out.TriangleSource.Reset(NumSourceTriangles);
+	for (int32 Tri = 0; Tri < NumSourceTriangles; ++Tri)
+	{
+		const int32 A = int32(Out.VertexToNode[Source.Indices[Tri * 3 + 0]]);
+		const int32 B = int32(Out.VertexToNode[Source.Indices[Tri * 3 + 1]]);
+		const int32 C = int32(Out.VertexToNode[Source.Indices[Tri * 3 + 2]]);
+		if (A == B || B == C || A == C) continue;
+		Out.Triangles.Add(FIntVector(A, B, C));
+		Out.TriangleSource.Add(Tri);
+	}
+	if (Out.Triangles.IsEmpty())
+	{
+		UE_LOG(LogCSCloth, Warning, TEXT("[CSClothSplit] Refused: every triangle is degenerate after welding."));
+		return false;
+	}
+	return true;
+}
+
+/**
+ * 背面：同一批位置、法线取反、副切线符号跟着翻（UV 没变，世界里的副切线不动），绕序反过来；绑定原样复制，
+ * setup 把它焊到正面的同一批粒子上，并按「同一组粒子的重复三角」把它从约束与法线累加里剔掉。
+ */
+void CSClothSplit_AppendBackFaces(FCSClothBandSplitResult& Result)
+{
+	FCSGpuMeshCPUData& Mesh = Result.Mesh;
+	FCSClothVertexBinding& Binding = Result.Binding;
+	const int32 Front = Mesh.Positions.Num();
+	const bool bColors = Mesh.Colors.Num() == Front;
+	for (int32 Vertex = 0; Vertex < Front; ++Vertex)
+	{
+		// 先拷成局部值：TArray::Add 不收来自自身的引用（扩容会把它搬走）。
+		const FVector3f Position = Mesh.Positions[Vertex];
+		const FVector3f Normal = Mesh.Normals[Vertex];
+		const FVector3f Tangent = Mesh.Tangents[Vertex];
+		const float Sign = Mesh.BinormalSigns[Vertex];
+		Mesh.Positions.Add(Position);
+		Mesh.Normals.Add(-Normal);
+		Mesh.Tangents.Add(Tangent);
+		Mesh.BinormalSigns.Add(-Sign);
+		for (int32 Channel = 0; Channel < Mesh.NumTexCoordChannels; ++Channel)
+		{
+			const FVector2f UV = Mesh.TexCoordChannels[Channel][Vertex];
+			Mesh.TexCoordChannels[Channel].Add(UV);
+		}
+		if (bColors)
+		{
+			const FVector4f Color = Mesh.Colors[Vertex];
+			Mesh.Colors.Add(Color);
+		}
+		const uint32 WeldKey = Binding.WeldKeys[Vertex];
+		const FIntVector AnchorSource = Binding.AnchorSources[Vertex];
+		const FVector3f AnchorWeight = Binding.AnchorWeights[Vertex];
+		const FVector4f AnchorParams = Binding.AnchorParams[Vertex];
+		const FVector3f SwirlDir = Binding.SwirlDirs[Vertex];
+		const float StripCoord = Binding.StripCoords[Vertex];
+		const float Distance = Result.Distance[Vertex];
+		const int32 Piece = Result.PieceIds[Vertex];
+		Binding.WeldKeys.Add(WeldKey);
+		Binding.AnchorSources.Add(AnchorSource);
+		Binding.AnchorWeights.Add(AnchorWeight);
+		Binding.AnchorParams.Add(AnchorParams);
+		Binding.SwirlDirs.Add(SwirlDir);
+		Binding.StripCoords.Add(StripCoord);
+		Result.Distance.Add(Distance);
+		Result.PieceIds.Add(Piece);
+	}
+	const int32 FrontIndices = Mesh.Indices.Num();
+	const uint32 Offset = uint32(Front);
+	for (int32 Index = 0; Index < FrontIndices; Index += 3)
+	{
+		const uint32 A = Mesh.Indices[Index + 0] + Offset;
+		const uint32 B = Mesh.Indices[Index + 1] + Offset;
+		const uint32 C = Mesh.Indices[Index + 2] + Offset;
+		Mesh.Indices.Append({ A, C, B });
+		const int32 Slot = Mesh.TriangleMaterialSlots[Index / 3];
+		Mesh.TriangleMaterialSlots.Add(Slot);
+	}
+}
+
 /** 三角面上线性插值的标量场在面内的梯度：g·E1 = F1 − F0、g·E2 = F2 − F0。退化三角返回零。 */
 FVector3f CSClothSplit_TriangleGradient(const FVector3f& P0, const FVector3f& P1, const FVector3f& P2, float F0, float F1, float F2)
 {
@@ -160,6 +265,393 @@ FVector3f CSClothSplit_TriangleGradient(const FVector3f& P0, const FVector3f& P1
 	const float D2 = F2 - F0;
 	return E1 * ((D1 * C - D2 * B) / Det) + E2 * ((D2 * A - D1 * B) / Det);
 }
+
+/**
+ * 起伏斜面切大块（ECSClothSplitMode::Shatter）。Houdini AnimetionRunSplit：scatter24（表面每 m² 20 个点、松弛）→ copytopoints5 把
+ * 10 m 见方的 grid6 放到每个点上（斜面，再绕跑动方向随机转）→ mountain3（起伏 0.14 m）→ boolean2 shatter → attribtransfer8 把碎块号
+ * 传回原三角 → primitivesplit12 沿块号拆点。这里三角按重心落在每个切面（沿法线按 Perlin 起伏）的哪一侧定一个位串，位串相同、
+ * 共边的三角是一块；每块是一片独立的布（焊接键 = 块号）。
+ *
+ * 绑定：AnchorParams = (放开顺序 [0, 1]（1 最先）, 这一块的随机数（挑绳长）, 1, 0)；StripCoords = 1 + c（拉回的先后，见
+ * ShatterReturnCoordScale）；SwirlDirs 为零；没有胶。Distance 存块内沿表面离拉回起点的距离（cm）。
+ */
+bool CSClothSplit_Shatter(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Settings, FCSClothBandSplitResult& OutResult)
+{
+	FCSClothSplitWeld Weld;
+	if (!CSClothSplit_Weld(Source, Weld)) return false;
+	const int32 NumVertices = Source.Positions.Num();
+	const int32 NumSourceTriangles = Source.Indices.Num() / 3;
+	const TArray<FVector3f>& NodePos = Weld.NodePos;
+	const TArray<FIntVector>& Triangles = Weld.Triangles;
+	const int32 NumNodes = NodePos.Num();
+	const int32 NumTriangles = Triangles.Num();
+	FRandomStream Random(Settings.Seed);
+
+	// --- 1. 切面：表面按面积撒点（每个点试 8 个候选、取离已有点最远的那个，近似 Houdini 撒点后的松弛）；法线从主方向偏开
+	// ShatterTilt，再绕主方向随机转一圈；每个切面一份噪声相位。
+	TArray<float> TriangleArea;
+	TArray<float> CumulativeArea;
+	TriangleArea.SetNumUninitialized(NumTriangles);
+	CumulativeArea.SetNumUninitialized(NumTriangles);
+	double TotalArea = 0.0;
+	for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+	{
+		const FIntVector& T = Triangles[Tri];
+		TriangleArea[Tri] = 0.5f * FVector3f::CrossProduct(NodePos[T.Y] - NodePos[T.X], NodePos[T.Z] - NodePos[T.X]).Size();
+		TotalArea += double(TriangleArea[Tri]);
+		CumulativeArea[Tri] = float(TotalArea);
+	}
+	const int32 NumPlanes = FMath::Clamp(FMath::RoundToInt32(double(FMath::Max(Settings.ShatterPlaneDensity, 0.0f)) * TotalArea * 1e-4), 1, 256);
+	auto SamplePoint = [&]()
+	{
+		const float Pick = Random.FRand() * float(TotalArea);
+		const int32 Tri = FMath::Clamp(int32(Algo::LowerBound(CumulativeArea, Pick)), 0, NumTriangles - 1);
+		float U = Random.FRand();
+		float V = Random.FRand();
+		if (U + V > 1.0f)
+		{
+			U = 1.0f - U;
+			V = 1.0f - V;
+		}
+		const FIntVector& T = Triangles[Tri];
+		return NodePos[T.X] + (NodePos[T.Y] - NodePos[T.X]) * U + (NodePos[T.Z] - NodePos[T.X]) * V;
+	};
+	const FVector3f Axis(Settings.ShatterAxis.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector));
+	FVector3f AxisU;
+	FVector3f AxisV;
+	Axis.FindBestAxisVectors(AxisU, AxisV);
+	const float Tilt = FMath::DegreesToRadians(FMath::Clamp(Settings.ShatterTilt, 0.0f, 90.0f));
+	TArray<FVector3f> PlanePoints;
+	TArray<FVector3f> PlaneNormals;
+	TArray<FVector> PlanePhases;
+	for (int32 Plane = 0; Plane < NumPlanes; ++Plane)
+	{
+		FVector3f Best = SamplePoint();
+		float BestGap = -1.0f;
+		for (int32 Candidate = 0; Candidate < 8 && PlanePoints.Num() > 0; ++Candidate)
+		{
+			const FVector3f Point = Candidate == 0 ? Best : SamplePoint();
+			float Gap = TNumericLimits<float>::Max();
+			for (const FVector3f& Other : PlanePoints) Gap = FMath::Min(Gap, FVector3f::DistSquared(Point, Other));
+			if (Gap > BestGap)
+			{
+				BestGap = Gap;
+				Best = Point;
+			}
+		}
+		const float Phi = Random.FRand() * 2.0f * UE_PI;
+		PlanePoints.Add(Best);
+		PlaneNormals.Add((Axis * FMath::Cos(Tilt) + (AxisU * FMath::Cos(Phi) + AxisV * FMath::Sin(Phi)) * FMath::Sin(Tilt)).GetSafeNormal());
+		PlanePhases.Add(FVector(Random.FRandRange(0.0f, 97.0f), Random.FRandRange(0.0f, 97.0f), Random.FRandRange(0.0f, 97.0f)));
+	}
+
+	// --- 2. 每个三角的位串：重心在每个切面的哪一侧。起伏按重心在切面上的投影点取（mountain 推的是网格自己的点）。
+	const int32 Words = (NumPlanes + 63) / 64;
+	TArray<uint64> Bits;
+	Bits.SetNumZeroed(NumTriangles * Words);
+	const float Amplitude = FMath::Max(Settings.ShatterNoiseAmplitude, 0.0f);
+	const float InvSize = 1.0f / FMath::Max(Settings.ShatterNoiseSize, 1.0f);
+	ParallelFor(TEXT("CSClothSplit.ShatterSides"), NumTriangles, 1024, [&](int32 Tri)
+	{
+		const FIntVector& T = Triangles[Tri];
+		const FVector3f Center = (NodePos[T.X] + NodePos[T.Y] + NodePos[T.Z]) / 3.0f;
+		for (int32 Plane = 0; Plane < NumPlanes; ++Plane)
+		{
+			const float Height = (Center - PlanePoints[Plane]) | PlaneNormals[Plane];
+			const FVector3f OnPlane = Center - PlaneNormals[Plane] * Height;
+			const float Bump = Amplitude > 0.0f ? Amplitude * FMath::PerlinNoise3D(FVector(OnPlane) * InvSize + PlanePhases[Plane]) : 0.0f;
+			if (Height > Bump) Bits[Tri * Words + Plane / 64] |= uint64(1) << (Plane % 64);
+		}
+	});
+
+	// --- 3. 块：位串相同、共边的三角并成一块。不同部件（衣服、头发……）之间不共边，自然分开。
+	struct FSharedEdge
+	{
+		int32 A;
+		int32 B;
+		float Length;
+	};
+	TArray<FSharedEdge> SharedEdges;
+	SharedEdges.Reserve(NumTriangles * 3 / 2);
+	TArray<int32> Parent;
+	Parent.SetNumUninitialized(NumTriangles);
+	for (int32 Tri = 0; Tri < NumTriangles; ++Tri) Parent[Tri] = Tri;
+	{
+		TMap<uint64, int32> EdgeFirst;
+		EdgeFirst.Reserve(NumTriangles * 2);
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			const int32 Corners[3] = { Triangles[Tri].X, Triangles[Tri].Y, Triangles[Tri].Z };
+			for (int32 Side = 0; Side < 3; ++Side)
+			{
+				const int32 From = Corners[Side];
+				const int32 To = Corners[(Side + 1) % 3];
+				const uint64 Key = CSClothSplit_EdgeKey(From, To);
+				const int32* Other = EdgeFirst.Find(Key);
+				if (!Other)
+				{
+					EdgeFirst.Add(Key, Tri);
+					continue;
+				}
+				SharedEdges.Add(FSharedEdge{ *Other, Tri, FVector3f::Dist(NodePos[From], NodePos[To]) });
+				bool bSame = true;
+				for (int32 Word = 0; Word < Words && bSame; ++Word) bSame = Bits[Tri * Words + Word] == Bits[*Other * Words + Word];
+				if (bSame) Parent[CSClothSplit_FindRoot(Parent, Tri)] = CSClothSplit_FindRoot(Parent, *Other);
+			}
+		}
+	}
+
+	// --- 3b. 碎屑并进邻块（ShatterMinPieceArea）：两个切面挨得比三角还近时，夹在中间的三角只共顶点、按共边碎成单三角的块。
+	// 每轮按面积从小到大，把小块并进与它共边最长的邻块（这一轮里邻块已被并走就跟到它的根上）；重算面积与边界，直到没有可并的。
+	int32 NumMerged = 0;
+	const double MinPieceArea = FMath::Max(double(Settings.ShatterMinPieceArea), 0.0);
+	if (MinPieceArea > 0.0)
+	{
+		TArray<double> RootArea;
+		TMap<uint64, float> Boundary;
+		TMap<int32, TPair<int32, float>> BestNeighbor;   // 小块的根 → (共边最长的邻块的根, 共边长度)
+		for (int32 Round = 0; Round < 16; ++Round)
+		{
+			RootArea.Init(0.0, NumTriangles);
+			for (int32 Tri = 0; Tri < NumTriangles; ++Tri) RootArea[CSClothSplit_FindRoot(Parent, Tri)] += double(TriangleArea[Tri]);
+			Boundary.Reset();
+			for (const FSharedEdge& Edge : SharedEdges)
+			{
+				const int32 A = CSClothSplit_FindRoot(Parent, Edge.A);
+				const int32 B = CSClothSplit_FindRoot(Parent, Edge.B);
+				if (A != B) Boundary.FindOrAdd(CSClothSplit_EdgeKey(A, B), 0.0f) += Edge.Length;
+			}
+			BestNeighbor.Reset();
+			auto Offer = [&](int32 Small, int32 Neighbor, float Length)
+			{
+				if (RootArea[Small] >= MinPieceArea) return;
+				TPair<int32, float>* Best = BestNeighbor.Find(Small);
+				if (!Best) BestNeighbor.Add(Small, TPair<int32, float>(Neighbor, Length));
+				else if (Length > Best->Value) *Best = TPair<int32, float>(Neighbor, Length);
+			};
+			for (const TPair<uint64, float>& Pair : Boundary)
+			{
+				const int32 A = int32(Pair.Key >> 32);
+				const int32 B = int32(Pair.Key & 0xffffffffull);
+				Offer(A, B, Pair.Value);
+				Offer(B, A, Pair.Value);
+			}
+			if (BestNeighbor.IsEmpty()) break;
+			TArray<int32> Smalls;
+			BestNeighbor.GenerateKeyArray(Smalls);
+			Smalls.Sort([&RootArea](int32 A, int32 B) { return RootArea[A] < RootArea[B]; });
+			int32 MergedThisRound = 0;
+			for (const int32 Small : Smalls)
+			{
+				const int32 From = CSClothSplit_FindRoot(Parent, Small);
+				const int32 Into = CSClothSplit_FindRoot(Parent, BestNeighbor[Small].Key);
+				if (From == Into) continue;
+				Parent[From] = Into;
+				++MergedThisRound;
+			}
+			NumMerged += MergedThisRound;
+			if (MergedThisRound == 0) break;
+		}
+	}
+	TArray<int32> TriPiece;
+	TriPiece.SetNumUninitialized(NumTriangles);
+	int32 NumPieces = 0;
+	{
+		TMap<int32, int32> PieceOfRoot;
+		for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+		{
+			const int32 Root = CSClothSplit_FindRoot(Parent, Tri);
+			if (const int32* Found = PieceOfRoot.Find(Root))
+			{
+				TriPiece[Tri] = *Found;
+			}
+			else
+			{
+				TriPiece[Tri] = NumPieces;
+				PieceOfRoot.Add(Root, NumPieces++);
+			}
+		}
+	}
+
+	// --- 4. 单元 = (节点, 块)：切口上的节点按两侧的块各出一个，同一个面的三个单元相连。
+	TMap<uint64, int32> UnitOf;
+	UnitOf.Reserve(NumNodes + NumNodes / 4);
+	TArray<int32> UnitNode;
+	TArray<int32> UnitPiece;
+	TArray<FIntVector> UnitTriangles;
+	UnitTriangles.SetNumUninitialized(NumTriangles);
+	for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+	{
+		const int32 Corners[3] = { Triangles[Tri].X, Triangles[Tri].Y, Triangles[Tri].Z };
+		int32 Units[3];
+		for (int32 K = 0; K < 3; ++K)
+		{
+			const uint64 Key = (uint64(uint32(Corners[K])) << 32) | uint64(uint32(TriPiece[Tri]));
+			if (const int32* Found = UnitOf.Find(Key))
+			{
+				Units[K] = *Found;
+			}
+			else
+			{
+				Units[K] = UnitNode.Add(Corners[K]);
+				UnitPiece.Add(TriPiece[Tri]);
+				UnitOf.Add(Key, Units[K]);
+			}
+		}
+		UnitTriangles[Tri] = FIntVector(Units[0], Units[1], Units[2]);
+	}
+	const int32 NumUnits = UnitNode.Num();
+
+	// --- 5. 每块的随机数：挑绳长、放开顺序的错开、拉回的错开（Houdini restlengthnoise / highnoise / offsetnoise 都是每块一个）。
+	TArray<float> PieceRope;
+	TArray<float> PieceNoise;
+	TArray<float> PieceOffset;
+	PieceRope.SetNumUninitialized(NumPieces);
+	PieceNoise.SetNumUninitialized(NumPieces);
+	PieceOffset.SetNumUninitialized(NumPieces);
+	for (int32 Piece = 0; Piece < NumPieces; ++Piece)
+	{
+		PieceRope[Piece] = Random.GetFraction();
+		PieceNoise[Piece] = (Random.GetFraction() - 0.5f) * FMath::Max(Settings.ShatterPieceNoise, 0.0f);
+		PieceOffset[Piece] = Random.GetFraction() * FMath::Clamp(Settings.ShatterReturnOffset, 0.0f, 1.0f);
+	}
+
+	// --- 6. 放开顺序（Houdini FitValue20 → attribwrangle58 → FitValue35）：high = 5·(1 − 全身高度) + 块内高度 + 块噪声，再反过来归一 ——
+	// 头先、脚后，同一块里块底先于块顶。UE 是 Z 朝上。
+	float MinZ = TNumericLimits<float>::Max();
+	float MaxZ = -TNumericLimits<float>::Max();
+	for (const FVector3f& P : NodePos)
+	{
+		MinZ = FMath::Min(MinZ, P.Z);
+		MaxZ = FMath::Max(MaxZ, P.Z);
+	}
+	TArray<FVector2f> PieceZ;   // (最低, 最高)
+	PieceZ.Init(FVector2f(TNumericLimits<float>::Max(), -TNumericLimits<float>::Max()), NumPieces);
+	for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+	{
+		FVector2f& Range = PieceZ[UnitPiece[Unit]];
+		const float Z = NodePos[UnitNode[Unit]].Z;
+		Range = FVector2f(FMath::Min(Range.X, Z), FMath::Max(Range.Y, Z));
+	}
+	TArray<float> UnitRelease;
+	UnitRelease.SetNumUninitialized(NumUnits);
+	float MinHigh = TNumericLimits<float>::Max();
+	float MaxHigh = -TNumericLimits<float>::Max();
+	for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+	{
+		const float Z = NodePos[UnitNode[Unit]].Z;
+		const FVector2f& Range = PieceZ[UnitPiece[Unit]];
+		const float Body = MaxZ > MinZ ? (Z - MinZ) / (MaxZ - MinZ) : 0.0f;
+		const float InPiece = Range.Y > Range.X ? (Z - Range.X) / (Range.Y - Range.X) : 0.0f;
+		const float High = 5.0f * (1.0f - Body) + InPiece + PieceNoise[UnitPiece[Unit]];
+		UnitRelease[Unit] = High;
+		MinHigh = FMath::Min(MinHigh, High);
+		MaxHigh = FMath::Max(MaxHigh, High);
+	}
+	for (float& Value : UnitRelease) Value = MaxHigh > MinHigh ? 1.0f - (Value - MinHigh) / (MaxHigh - MinHigh) : 1.0f;
+
+	// --- 7. 拉回的先后（Houdini attribwrangle67/68 → distancealonggeometry8 → FitValue36 → ×0.28，再加 offsetnoise）：每块从离身体竖轴
+	// 最近的那个单元起，沿块内的边走测地距离、按这一块的最大值归一。Houdini 是在 1047 帧飞出去的碎片上、离那一刻身体质心最近的点起，
+	// 这里在 rest 姿态上取，离身体近的那头先被拽。
+	FVector2f AxisXY = FVector2f::ZeroVector;
+	for (const FVector3f& P : NodePos) AxisXY += FVector2f(P.X, P.Y);
+	AxisXY /= float(FMath::Max(NumNodes, 1));
+	TArray<int32> PieceStart;
+	PieceStart.Init(INDEX_NONE, NumPieces);
+	for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+	{
+		int32& Start = PieceStart[UnitPiece[Unit]];
+		const FVector3f& P = NodePos[UnitNode[Unit]];
+		if (Start == INDEX_NONE || FVector2f::DistSquared(FVector2f(P.X, P.Y), AxisXY)
+			< FVector2f::DistSquared(FVector2f(NodePos[UnitNode[Start]].X, NodePos[UnitNode[Start]].Y), AxisXY))
+		{
+			Start = Unit;
+		}
+	}
+	FCSClothSplitGraph UnitGraph;
+	UnitGraph.Build(NumUnits, UnitTriangles,
+		[&NodePos, &UnitNode](int32 A, int32 B) { return FVector3f::Dist(NodePos[UnitNode[A]], NodePos[UnitNode[B]]); });
+	TArray<float> Along;
+	Along.Init(CSClothSplit_Unreached, NumUnits);
+	{
+		TArray<int32> Visited;
+		CSClothSplit_Dijkstra(UnitGraph, PieceStart, CSClothSplit_Unreached, Along, nullptr, Visited);
+	}
+	TArray<float> PieceLongest;
+	PieceLongest.Init(0.0f, NumPieces);
+	for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+	{
+		if (Along[Unit] == CSClothSplit_Unreached) Along[Unit] = 0.0f;
+		PieceLongest[UnitPiece[Unit]] = FMath::Max(PieceLongest[UnitPiece[Unit]], Along[Unit]);
+	}
+	const float CoordScale = FMath::Clamp(Settings.ShatterReturnCoordScale, 0.0f, 1.0f);
+	TArray<float> UnitReturn;
+	UnitReturn.SetNumUninitialized(NumUnits);
+	for (int32 Unit = 0; Unit < NumUnits; ++Unit)
+	{
+		const float Longest = PieceLongest[UnitPiece[Unit]];
+		const float CurveU = Longest > 1e-4f ? Along[Unit] / Longest : 0.0f;
+		UnitReturn[Unit] = FMath::Clamp(CoordScale * CurveU + PieceOffset[UnitPiece[Unit]], 0.0f, 1.0f);
+	}
+
+	// --- 8. 输出：顶点键 = (源渲染顶点, 块)。同一块里的 UV 缝副本照旧分开（setup 按位置 + 焊接键焊回一个粒子），切口两侧焊接键不同。
+	FCSGpuMeshCPUData& Mesh = OutResult.Mesh;
+	Mesh.Reset();
+	Mesh.NumTexCoordChannels = FMath::Clamp(Source.NumTexCoordChannels, 1, FCSGpuMeshCPUData::MaxTexCoordChannels);
+	Mesh.Materials = Source.Materials;
+	Mesh.SourceSpace = Source.SourceSpace;
+	Mesh.AttrLayout = FCSGpuMeshCPUData::EAttrLayout::PerVertex;
+	const bool bNormals = Source.Normals.Num() == NumVertices;
+	const bool bTangents = Source.Tangents.Num() == NumVertices;
+	const bool bSigns = Source.BinormalSigns.Num() == NumVertices;
+	const bool bColors = Source.Colors.Num() == NumVertices;
+	const bool bSlots = Source.TriangleMaterialSlots.Num() == NumSourceTriangles;
+	FCSClothVertexBinding& Binding = OutResult.Binding;
+	TMap<uint64, int32> OutputOf;
+	OutputOf.Reserve(NumVertices + NumVertices / 4);
+	auto Emit = [&](int32 SourceVertex, int32 Unit)
+	{
+		const int32 Piece = UnitPiece[Unit];
+		const uint64 Key = (uint64(uint32(SourceVertex)) << 32) | uint64(uint32(Piece));
+		if (const int32* Found = OutputOf.Find(Key)) return *Found;
+		const int32 Node = UnitNode[Unit];
+		const int32 Index = Mesh.Positions.Add(NodePos[Node]);
+		Mesh.Normals.Add(bNormals ? Source.Normals[SourceVertex] : FVector3f::UnitZ());
+		Mesh.Tangents.Add(bTangents ? Source.Tangents[SourceVertex] : FVector3f(1.0f, 0.0f, 0.0f));
+		Mesh.BinormalSigns.Add(bSigns ? Source.BinormalSigns[SourceVertex] : 1.0f);
+		for (int32 Channel = 0; Channel < Mesh.NumTexCoordChannels; ++Channel)
+		{
+			const TArray<FVector2f>& UVs = Source.TexCoordChannels[Channel];
+			Mesh.TexCoordChannels[Channel].Add(UVs.IsValidIndex(SourceVertex) ? UVs[SourceVertex] : FVector2f::ZeroVector);
+		}
+		if (bColors) Mesh.Colors.Add(Source.Colors[SourceVertex]);
+		Binding.WeldKeys.Add(uint32(Piece));
+		Binding.AnchorSources.Add(FIntVector(SourceVertex, INDEX_NONE, INDEX_NONE));
+		Binding.AnchorWeights.Add(FVector3f(1.0f, 0.0f, 0.0f));
+		Binding.AnchorParams.Add(FVector4f(UnitRelease[Unit], PieceRope[Piece], 1.0f, 0.0f));
+		Binding.SwirlDirs.Add(FVector3f::ZeroVector);
+		Binding.StripCoords.Add(1.0f + UnitReturn[Unit]);
+		OutResult.Distance.Add(Along[Unit]);
+		OutResult.PieceIds.Add(Piece);
+		OutputOf.Add(Key, Index);
+		return Index;
+	};
+	Mesh.Indices.Reserve(NumTriangles * 3 * (Settings.bDoubleSided ? 2 : 1));
+	for (int32 Tri = 0; Tri < NumTriangles; ++Tri)
+	{
+		const int32 SourceTri = Weld.TriangleSource[Tri];
+		const int32 Units[3] = { UnitTriangles[Tri].X, UnitTriangles[Tri].Y, UnitTriangles[Tri].Z };
+		for (int32 K = 0; K < 3; ++K) Mesh.Indices.Add(uint32(Emit(int32(Source.Indices[SourceTri * 3 + K]), Units[K])));
+		Mesh.TriangleMaterialSlots.Add(bSlots ? Source.TriangleMaterialSlots[SourceTri] : 0);
+	}
+	if (Settings.bDoubleSided) CSClothSplit_AppendBackFaces(OutResult);
+
+	OutResult.NumBands = NumPlanes;
+	OutResult.NumPieces = NumPieces;
+	UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] Shatter: %d source vertices, %.2f m2 -> %d planes, %d pieces (%d slivers under %.0f cm2 merged), %d output vertices."),
+		NumVertices, TotalArea * 1e-4, NumPlanes, NumPieces, NumMerged, MinPieceArea, Mesh.Positions.Num());
+	return true;
+}
 }
 
 namespace CSClothBandSplit
@@ -168,42 +660,19 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 	FCSClothBandSplitResult& OutResult)
 {
 	OutResult = FCSClothBandSplitResult();
-	if (Source.AttrLayout != FCSGpuMeshCPUData::EAttrLayout::PerVertex || !Source.IsValid())
-	{
-		UE_LOG(LogCSCloth, Warning, TEXT("[CSClothSplit] Refused: the source must be a valid per-vertex triangle mesh."));
-		return false;
-	}
-	const int32 NumVertices = Source.Positions.Num();
-	const int32 NumSourceTriangles = Source.Indices.Num() / 3;
+	if (Settings.Mode == ECSClothSplitMode::Shatter) return CSClothSplit_Shatter(Source, Settings, OutResult);
 
 	// --- 1. 焊接：渲染顶点 → 节点。UV 缝两侧是同一个节点，测地距离才连得过去。
-	TArray<uint32> VertexToNode;
-	TArray<int32> NodeSource;
-	CSClothSetup::WeldPositions(Source.Positions, 0.01f, nullptr, VertexToNode, NodeSource);
-	const int32 NumNodes = NodeSource.Num();
-	TArray<FVector3f> NodePos;
-	NodePos.SetNumUninitialized(NumNodes);
-	for (int32 Node = 0; Node < NumNodes; ++Node) NodePos[Node] = Source.Positions[NodeSource[Node]];
-
 	// --- 2. 节点三角（剔除焊接后退化的），记着来自哪个源三角
-	TArray<FIntVector> Triangles;
-	TArray<int32> TriangleSource;
-	Triangles.Reserve(NumSourceTriangles);
-	TriangleSource.Reserve(NumSourceTriangles);
-	for (int32 Tri = 0; Tri < NumSourceTriangles; ++Tri)
-	{
-		const int32 A = int32(VertexToNode[Source.Indices[Tri * 3 + 0]]);
-		const int32 B = int32(VertexToNode[Source.Indices[Tri * 3 + 1]]);
-		const int32 C = int32(VertexToNode[Source.Indices[Tri * 3 + 2]]);
-		if (A == B || B == C || A == C) continue;
-		Triangles.Add(FIntVector(A, B, C));
-		TriangleSource.Add(Tri);
-	}
-	if (Triangles.IsEmpty())
-	{
-		UE_LOG(LogCSCloth, Warning, TEXT("[CSClothSplit] Refused: every triangle is degenerate after welding."));
-		return false;
-	}
+	FCSClothSplitWeld Weld;
+	if (!CSClothSplit_Weld(Source, Weld)) return false;
+	const int32 NumVertices = Source.Positions.Num();
+	const int32 NumSourceTriangles = Source.Indices.Num() / 3;
+	const TArray<uint32>& VertexToNode = Weld.VertexToNode;
+	const int32 NumNodes = Weld.NodeSource.Num();
+	const TArray<FVector3f>& NodePos = Weld.NodePos;
+	const TArray<FIntVector>& Triangles = Weld.Triangles;
+	const TArray<int32>& TriangleSource = Weld.TriangleSource;
 	const int32 NumTriangles = Triangles.Num();
 
 	TArray<FVector3f> NodeNormal;
@@ -1128,61 +1597,7 @@ bool Split(const FCSGpuMeshCPUData& Source, const FCSClothBandSplitSettings& Set
 		}
 	}
 
-	// 背面：同一批位置、法线取反、副切线符号跟着翻（UV 没变，世界里的副切线不动），绕序反过来；绑定原样复制，
-	// setup 把它焊到正面的同一批粒子上，并按「同一组粒子的重复三角」把它从约束与法线累加里剔掉。
-	if (Settings.bDoubleSided)
-	{
-		const int32 Front = Mesh.Positions.Num();
-		for (int32 Vertex = 0; Vertex < Front; ++Vertex)
-		{
-			// 先拷成局部值：TArray::Add 不收来自自身的引用（扩容会把它搬走）。
-			const FVector3f Position = Mesh.Positions[Vertex];
-			const FVector3f Normal = Mesh.Normals[Vertex];
-			const FVector3f Tangent = Mesh.Tangents[Vertex];
-			const float Sign = Mesh.BinormalSigns[Vertex];
-			Mesh.Positions.Add(Position);
-			Mesh.Normals.Add(-Normal);
-			Mesh.Tangents.Add(Tangent);
-			Mesh.BinormalSigns.Add(-Sign);
-			for (int32 Channel = 0; Channel < Mesh.NumTexCoordChannels; ++Channel)
-			{
-				const FVector2f UV = Mesh.TexCoordChannels[Channel][Vertex];
-				Mesh.TexCoordChannels[Channel].Add(UV);
-			}
-			if (bColors)
-			{
-				const FVector4f Color = Mesh.Colors[Vertex];
-				Mesh.Colors.Add(Color);
-			}
-			const uint32 WeldKey = Binding.WeldKeys[Vertex];
-			const FIntVector AnchorSource = Binding.AnchorSources[Vertex];
-			const FVector3f AnchorWeight = Binding.AnchorWeights[Vertex];
-			const FVector4f AnchorParams = Binding.AnchorParams[Vertex];
-			const FVector3f SwirlDir = Binding.SwirlDirs[Vertex];
-			const float StripCoord = Binding.StripCoords[Vertex];
-			const float Distance = OutResult.Distance[Vertex];
-			const int32 Piece = OutResult.PieceIds[Vertex];
-			Binding.WeldKeys.Add(WeldKey);
-			Binding.AnchorSources.Add(AnchorSource);
-			Binding.AnchorWeights.Add(AnchorWeight);
-			Binding.AnchorParams.Add(AnchorParams);
-			Binding.SwirlDirs.Add(SwirlDir);
-			Binding.StripCoords.Add(StripCoord);
-			OutResult.Distance.Add(Distance);
-			OutResult.PieceIds.Add(Piece);
-		}
-		const int32 FrontIndices = Mesh.Indices.Num();
-		const uint32 Offset = uint32(Front);
-		for (int32 Index = 0; Index < FrontIndices; Index += 3)
-		{
-			const uint32 A = Mesh.Indices[Index + 0] + Offset;
-			const uint32 B = Mesh.Indices[Index + 1] + Offset;
-			const uint32 C = Mesh.Indices[Index + 2] + Offset;
-			Mesh.Indices.Append({ A, C, B });
-			const int32 Slot = Mesh.TriangleMaterialSlots[Index / 3];
-			Mesh.TriangleMaterialSlots.Add(Slot);
-		}
-	}
+	if (Settings.bDoubleSided) CSClothSplit_AppendBackFaces(OutResult);
 
 	OutResult.NumBands = MaxBand - MinBand + 1;
 	OutResult.NumPieces = Settings.bSplitHalves ? TSet<int32>(OutResult.PieceIds).Num() : PieceFirstUnit.Num();

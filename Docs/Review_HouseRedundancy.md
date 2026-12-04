@@ -97,7 +97,7 @@
 | B5 台地边、小路、路外缘、楼块进全局 buffer 和格索引 | C13（批量楼那一半）、C15 | 三种口径的保留地收集 | 计划会话 |
 | B6 楼数据只传一次，包围盒在计数 pass 里原子累计 | A22、C28 | 每个 bank 的包围盒循环（按 `Block.Height` 算，高度图上了 GPU 之后会不准）；`WriteBuildingTile` 里重算 tile 尺寸和风格 kit | 「重构」会话 |
 | C2 悬空体量上 GPU | A24、C16（悬空体量部分） | `CSCityAir_*` 的 CPU 工具；`AirLotId` 的导出 | 11-23 已做 |
-| C7 每个路网每个槽一个组件，以及 4.2 分块网格 | C06、C12 | 手抄的建筑 tile 退役逻辑（`FCSCityRetiredTile` / `OldBuildingTiles`）；手放楼、楼带、网络 tile 三套立面输出 | 房屋会话 |
+| C7 每个路网每个槽一个组件，以及 4.2 分块网格 | C06、C12 | 手抄的楼 dirty tile 退役逻辑（`FCSCityRetiredTile` / `OldBuildingTiles`）；手放楼、楼带、路网的楼 dirty tile 三套立面输出 | 房屋会话 |
 
 ### 3.2 GPU 上去重
 
@@ -140,7 +140,7 @@
 | A06 | duplicate | 盒子按四分之一圈转（立面、地面、附属物集三处） | 写了三份 | **CPU**：放进公共头 | high | |
 | A10 | stale | `CSCityAttachmentProfile.h` 开头 | 注释说别的楼按整盒避让，实际已按体量 | **CPU**：改注释 | high | |
 | A14 | duplicate | `CSCityFacade.cpp` 的槽号逆映射（`CSCityFacade_ByOrigin` 等） | 正映射 11-18 起已用 `FacadeCornerSlot`，逆映射仍是内联的 | **CPU**：加一个逆映射函数 | medium | 🟡 部分 |
-| A15 | alias（仅测试） | `CSCityFacade.h` 的 `MassFacade` | 只是转发，而且每次都把全部实例行回读一遍 | **CPU**：测试直接用 `LayoutFacade(...).Massing` | high | |
+| A15 | alias（仅测试） | `CSCityFacade.h` 的 `MassFacade` | 只是转发，而且每次都把全部 GPU 实例数据回读一遍 | **CPU**：测试直接用 `LayoutFacade(...).Massing` | high | |
 | A19 | duplicate | `CSCityFacade.cpp` 的 Mass / Count / Modules shader 类与宏 `CSCITY_FACADE_ATTACH_SHADER` | 三个类的样板是手写的，宏没用上 | **GPU 去重**：把宏改成通用版 | high | |
 | A22 | redundant-logic | `CSCityFacade.cpp` 的 `WriteFacade` 包围盒循环 | 每个 bank 都重做一遍输入准备；按 `Block.Height` 算，高度图上了 GPU 之后会不准 | **迁移：B6**（「重构」会话） | medium | |
 | A23 | duplicate | `CSCityAttachmentProfile.cpp` 对 `CSCityPlacementProfile.cpp` 的 `ValidateData` 开头 | 身份、版本、SHA-256 校验写了两份 | **CPU**：提一个小函数 | medium | |
@@ -204,7 +204,7 @@
 | E02 | duplicate | `CSCityPipeTests.cpp` 对 `CSCityFacadeAttachTests.cpp` | 读附属物 DA 的函数逐字相同 | 提供 `NCPiece()`、`NCKitWithAttachments(...)` | high | |
 | E05 | duplicate | 建网的开场 9 处、楼带设置 3 份 | — | `RequireLibrary`、`NewNetwork`、`SpawnStreet` | high | |
 | E07 | duplicate | `CSCityGarageTests.cpp` | 抄了产线的 `ToUnreal` 和 Bezier 采样 | 导出一个 inline 的 `CSRoad::ToUnreal` | high | |
-| E10 | 漂移风险 | `CSCityStreetTests.cpp` | 手工按 `I * 5` 解析实例行 | 加 `InstanceRows()` | high | |
+| E10 | 漂移风险 | `CSCityStreetTests.cpp` | 手工按 `I * 5` 解析 GPU 实例数据 | 加 `InstanceRows()` | high | |
 | E11 | 漂移风险 | `CSCityPipeTests.cpp` | 管件包围盒照抄脚本 | 改读真实的 `SM_NCPipe_*` | medium | |
 | E14 | duplicate（零碎） | 两份 `Sorted` 等六组 | — | 并入 `CSCityTestUtils.h` | medium | |
 | E19 | duplicate | NightCity / CS2Road 的 `*Shots.py` | SceneCapture 截图流程整套复制 | 抽出 `ue_shots.py` | high | |

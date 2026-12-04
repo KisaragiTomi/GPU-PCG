@@ -186,7 +186,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif}
 <text x="1212.0" y="194.0" class="s">没动</text>
 <rect x="1192" y="206" width="14" height="14" class="tng"/>
 <text x="1212.0" y="218.0" class="s">不是地面</text>
-<text x="956.0" y="278.0" class="n">L_NCCornerTest 的 58 个地面 tile（11-18、11-19 实测都是 39 个）</text>
+<text x="956.0" y="278.0" class="n">L_NCCornerTest 的 58 个地面 data（11-18、11-19 实测都是 39 个）</text>
 <rect x="956.0" y="316.0" width="196.0" height="46.0" rx="5" class="pipe"/>
 <text x="966.0" y="336.0" class="bt">收笔：这一帧 8.6–10.4 ms</text>
 <text x="966.0" y="354.0" class="s">格子从 GPU 读回 CPU</text>

@@ -165,7 +165,7 @@ bool FCSRoadSubgraphTilesTest::RunTest(const FString& Parameters)
 	const TArray<FRoadSpec>& Specs = Network.Roads;
 	const FSavedTerrain* Terrain = Network.Terrain.IsValid() ? &Network.Terrain : nullptr;
 	FTileNetwork Tiles;
-	Tiles.Build(Specs, Network.Nodes, 256.0);
+	Tiles.Build(Specs, Network.Nodes, FTileFrame(FTransform::Identity, 25600.0));
 
 	// What a snapshot road comes out as.
 	struct FOutput

@@ -103,13 +103,24 @@ int32 ACSGpuMeshActor::GetFrozenMeshCount() const
 	return Frozen;
 }
 
-bool ACSGpuMeshActor::WantsFreezeTick() const
+void ACSGpuMeshActor::GetFreezing(TArray<UCSMeshRenderComponent*>& OutComponents) const
 {
-	if (!bBakeNanite) return false;
+	TArray<UCSMeshRenderComponent*> Components;
+	GetFreezableComponents(Components);
+	for (UCSMeshRenderComponent* Component : Components) if (Component && Component->CanFreeze()) OutComponents.Add(Component);
+}
+
+bool ACSGpuMeshActor::HasFreezing() const
+{
 	TArray<UCSMeshRenderComponent*> Components;
 	GetFreezableComponents(Components);
 	for (const UCSMeshRenderComponent* Component : Components) if (Component && Component->CanFreeze()) return true;
 	return false;
+}
+
+bool ACSGpuMeshActor::WantsFreezeTick() const
+{
+	return bBakeNanite && HasFreezing();
 }
 
 void ACSGpuMeshActor::WakeForFreeze()
@@ -122,7 +133,8 @@ bool ACSGpuMeshActor::TickFreeze()
 #if WITH_EDITOR
 	if (!bBakeNanite) return false;
 	TArray<UCSMeshRenderComponent*> Components;
-	GetFreezableComponents(Components);
+	GetFreezing(Components);
+	// Asked again: what an actor keeps of them may lag a mesh's own change of mind (an edit of a bound mesh in place, seen as it lands).
 	Components.RemoveAll([](const UCSMeshRenderComponent* Component) { return !Component || !Component->CanFreeze(); });
 	if (Components.Num() == 0) return false;
 	// Nothing bakes while a mouse button is held (an edit dragged, a slider, the camera flown): a drag rewrites its meshes again

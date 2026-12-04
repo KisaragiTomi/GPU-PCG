@@ -30,7 +30,6 @@ void CalculateCompositionData(NetCompositionData& CompositionData, TArray<NetCom
 // Carriageways may be null (the original passes an uncreated buffer from InitializeNetDefaultsJob).
 void AddCompositionLanes(int32 Entity, NetCompositionData& CompositionData, TArray<NetCompositionPiece>& Pieces, TArray<NetCompositionLane>& NetLanes,
 	TArray<NetCompositionCarriageway>* Carriageways, const TLookup<NetLaneData>& LaneData, const TBufferLookup<NetPieceLane>& PieceLanes);
-float2 CalculateRoundaboutSize(const NetCompositionData& CompositionData, const TArray<NetCompositionPiece>& Pieces);
 CompositionFlags GetElevationFlags(const Elevation& StartElevation, const Elevation& MiddleElevation, const Elevation& EndElevation, const NetGeometryData& PrefabGeometryData);
 }
 

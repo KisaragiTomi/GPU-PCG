@@ -331,7 +331,7 @@ int32 CSCityFieldBoxTests_ListsDiffer(FAutomationTestBase& Test, const FString& 
 }
 }
 
-// Each box tool writes on the GPU (a pass a layer) what its CPU loop wrote before: the 4 m field's five (over painted pages and fresh ones,
+// Each box tool writes on the GPU (a pass a layer) what its CPU loop wrote before: the 4 m field's four (over painted pages and fresh ones,
 // across pages, a box's corner on a cell's side, writing 0), the terraces' (set and cleared, cells by their middles), the props' three, and
 // Erase Box, all at once. The CPU's copy follows, the copies on the GPU are the CPU's, and emptied pages go.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFieldBoxGpuTest, "PCGPlugins.CSRoadNet.City.FieldBoxGpu",
@@ -360,15 +360,16 @@ bool FCSCityFieldBoxGpuTest::RunTest(const FString& Parameters)
 	};
 	const FBox Boxes[] = {
 		// Fresh ground, across four pages.
-		{ FVector2D(-3000.0, -3000.0), FVector2D(3000.0, 3000.0), 0, 3 << 5, uint8(uint8(ECSCityGapStyle::Planter) << 5) },
+		{ FVector2D(-3000.0, -3000.0), FVector2D(3000.0, 3000.0), 0, 7 << 2, uint8(uint8(ECSCityCornerStyle::Chamfer) << 2) },
 		// Over it, another layer's bits; a corner on a cell's side (6400: the next page's first cell counts).
 		{ FVector2D(-1000.0, 1200.0), FVector2D(6400.0, 2000.0), 0, 3, uint8(ECSCityOverhangField::Always) },
+		// The same layer's, another value.
 		{ FVector2D(-2200.0, -2200.0), FVector2D(-1000.0, -1000.0), 0, 7 << 2, uint8(uint8(ECSCityCornerStyle::Round) << 2) },
 		// The heights and the styles, layers of their own.
 		{ FVector2D(500.0, 500.0), FVector2D(1700.0, 1300.0), 2, 0xFF, uint8(int8(-5)) },
 		{ FVector2D(-2500.0, 300.0), FVector2D(-900.0, 2100.0), 1, 0xFF, 7 },
 		// 0 over painted cells and over fresh ground (no page made).
-		{ FVector2D(-400.0, -400.0), FVector2D(400.0, 400.0), 0, 3 << 5, 0 },
+		{ FVector2D(-400.0, -400.0), FVector2D(400.0, 400.0), 0, 7 << 2, 0 },
 		{ FVector2D(9000.0, 9000.0), FVector2D(9800.0, 9800.0), 1, 0xFF, 0 },
 	};
 	for (const FBox& Box : Boxes)
@@ -379,8 +380,7 @@ bool FCSCityFieldBoxGpuTest::RunTest(const FString& Parameters)
 		case 2: Field->SetElevationInBox(Box.Min, Box.Max, float(int8(Box.Value)) * 0.5f); break;
 		default:
 			if (Box.Mask == 3) Field->SetOverhangInBox(Box.Min, Box.Max, ECSCityOverhangField(Box.Value));
-			else if (Box.Mask == (7 << 2)) Field->SetCornerStyleInBox(Box.Min, Box.Max, ECSCityCornerStyle(Box.Value >> 2));
-			else Field->SetGapStyleInBox(Box.Min, Box.Max, ECSCityGapStyle(Box.Value >> 5));
+			else Field->SetCornerStyleInBox(Box.Min, Box.Max, ECSCityCornerStyle(Box.Value >> 2));
 			break;
 		}
 		Want.Box(Box.Min, Box.Max, Box.Layer, Box.Mask, Box.Value);

@@ -1,0 +1,899 @@
+{
+ "format": {
+  "magic": "PDM1",
+  "version": 1,
+  "entry_bytes": 96,
+  "dtypes": {
+   "float32": 0,
+   "int32": 1,
+   "uint8": 2
+  }
+ },
+ "sources": {
+  "checkpoint": "D:\\MyProject\\AITest\\DataSet\\AutoregressiveSceneGen\\runs\\mixed-rock-central-3000-20261127\\training\\direct\\final.pt",
+  "checkpoint_sha256": "d5731d71f753b169883ef1171903afdf56a2f31eb377b68094e23f470bbc0b74",
+  "critic": "D:\\MyProject\\AITest\\DataSet\\AutoregressiveSceneGen\\runs\\multiscale-retrain-20261023\\critic\\critic-set.pt",
+  "critic_sha256": "23dc3610f9ac5d79d46b2998d8ca993c6f50013128a40faf5970b8844a48efe0",
+  "protocol": "D:\\MyProject\\AITest\\DataSet\\AutoregressiveSceneGen\\runs\\horizontal-edgemask-20261102\\protocol.json"
+ },
+ "onnx": {
+  "precision": "fp16",
+  "dtypes": {
+   "x": "float32",
+   "condition": "float32",
+   "count": "float32",
+   "more": "float32",
+   "heat": "float32",
+   "e1": "float16",
+   "e2": "float16",
+   "e3": "float16",
+   "mid": "float16",
+   "features": "float16"
+  },
+  "encoder": {
+   "file": "policy_encoder.onnx",
+   "sha256": "93961a32dc9c3f5e7628841ab84adad2e9ca19798fec888d0255c7e82647dbdd",
+   "opset": 17,
+   "inputs": {
+    "x": [
+     1,
+     28,
+     128,
+     128,
+     64
+    ],
+    "condition": [
+     1,
+     2
+    ]
+   },
+   "outputs": {
+    "count": [
+     1
+    ],
+    "more": [
+     1
+    ],
+    "e1": [
+     1,
+     32,
+     128,
+     128,
+     64
+    ],
+    "e2": [
+     1,
+     64,
+     64,
+     64,
+     32
+    ],
+    "e3": [
+     1,
+     128,
+     32,
+     32,
+     16
+    ],
+    "mid": [
+     1,
+     256,
+     16,
+     16,
+     8
+    ]
+   },
+   "condition": "[1, log1p(cap_m)/ln 9]",
+   "ops": [
+    "Add",
+    "AveragePool",
+    "Cast",
+    "Constant",
+    "Conv",
+    "Div",
+    "Gather",
+    "Gemm",
+    "InstanceNormalization",
+    "Mul",
+    "ReduceMean",
+    "Reshape",
+    "Shape",
+    "Sigmoid",
+    "Slice",
+    "Squeeze",
+    "Unsqueeze"
+   ]
+  },
+  "decoder": {
+   "file": "policy_decoder.onnx",
+   "sha256": "d66e7a6e2c9dfe62e3933c8b615a4b7dda309f833479cfa56c111fb84624ddbf",
+   "opset": 17,
+   "inputs": {
+    "e1": [
+     1,
+     32,
+     128,
+     128,
+     64
+    ],
+    "e2": [
+     1,
+     64,
+     64,
+     64,
+     32
+    ],
+    "e3": [
+     1,
+     128,
+     32,
+     32,
+     16
+    ],
+    "mid": [
+     1,
+     256,
+     16,
+     16,
+     8
+    ]
+   },
+   "outputs": {
+    "heat": [
+     1,
+     10,
+     128,
+     128,
+     64
+    ],
+    "features": [
+     1,
+     48,
+     128,
+     128,
+     64
+    ]
+   },
+   "ops": [
+    "Add",
+    "Cast",
+    "Concat",
+    "Constant",
+    "Conv",
+    "InstanceNormalization",
+    "Mul",
+    "Reshape",
+    "Resize",
+    "Shape",
+    "Sigmoid",
+    "Slice"
+   ]
+  }
+ },
+ "constants": {
+  "voxel": 2.0,
+  "crop": [
+   128,
+   128,
+   64
+  ],
+  "margin": 8,
+  "height_scale": 32.0,
+  "altitude_scale": 500.0,
+  "classes": 10,
+  "members": [
+   [
+    5
+   ],
+   [
+    3
+   ],
+   [
+    8
+   ],
+   [
+    9
+   ],
+   [
+    1
+   ],
+   [
+    2
+   ],
+   [
+    4
+   ],
+   [
+    7
+   ],
+   [
+    0
+   ],
+   [
+    6
+   ]
+  ],
+  "lift_range": [
+   -29.645139483028828,
+   3.4945945909284624
+  ],
+  "decode": {
+   "rounds": 64,
+   "per_crop": 8,
+   "rule_candidates": 8,
+   "more_threshold": 0.0,
+   "rule_repair": true,
+   "rule_edge_mask": true,
+   "batch": 1,
+   "fraction": 0.5,
+   "min_remaining": 0.5,
+   "temperature": 0.7,
+   "count_mode": "current",
+   "clone_distance": 0.1,
+   "clone_angle": 20.0,
+   "rule_prior_weight": 0.25,
+   "rule_gain_weight": 1.0,
+   "rule_redundancy_weight": 1.0,
+   "rule_min_new_area": 1.0,
+   "rule_max_mean_deformation_m": 3.0,
+   "repair_order": "critic",
+   "repair_prune": 0.1,
+   "deferred_repairs": [
+    "horizontal_distance"
+   ]
+  },
+  "critic_score_scale": 2.2947440147399902,
+  "pose_widths": [
+   512,
+   72,
+   16,
+   16,
+   3,
+   3,
+   1
+  ],
+  "pose_keys": [
+   "up",
+   "twist",
+   "scale",
+   "scale_res",
+   "aniso",
+   "offset",
+   "variant"
+  ]
+ },
+ "arrays": [
+  {
+   "name": "policy/member_count",
+   "dtype": "int32",
+   "shape": [
+    10
+   ]
+  },
+  {
+   "name": "policy/distance_condition.0.weight",
+   "dtype": "float32",
+   "shape": [
+    32,
+    2
+   ]
+  },
+  {
+   "name": "policy/distance_condition.0.bias",
+   "dtype": "float32",
+   "shape": [
+    32
+   ]
+  },
+  {
+   "name": "policy/distance_condition.2.weight",
+   "dtype": "float32",
+   "shape": [
+    64,
+    32
+   ]
+  },
+  {
+   "name": "policy/distance_condition.2.bias",
+   "dtype": "float32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "policy/more.weight",
+   "dtype": "float32",
+   "shape": [
+    1,
+    256
+   ]
+  },
+  {
+   "name": "policy/more.bias",
+   "dtype": "float32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "policy/count.0.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  {
+   "name": "policy/count.0.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "policy/count.2.weight",
+   "dtype": "float32",
+   "shape": [
+    1,
+    128
+   ]
+  },
+  {
+   "name": "policy/count.2.bias",
+   "dtype": "float32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "policy/class_embedding.weight",
+   "dtype": "float32",
+   "shape": [
+    10,
+    16
+   ]
+  },
+  {
+   "name": "policy/pose.0.weight",
+   "dtype": "float32",
+   "shape": [
+    384,
+    73
+   ]
+  },
+  {
+   "name": "policy/pose.0.bias",
+   "dtype": "float32",
+   "shape": [
+    384
+   ]
+  },
+  {
+   "name": "policy/pose.3.weight",
+   "dtype": "float32",
+   "shape": [
+    384,
+    384
+   ]
+  },
+  {
+   "name": "policy/pose.3.bias",
+   "dtype": "float32",
+   "shape": [
+    384
+   ]
+  },
+  {
+   "name": "policy/pose.6.weight",
+   "dtype": "float32",
+   "shape": [
+    623,
+    384
+   ]
+  },
+  {
+   "name": "policy/pose.6.bias",
+   "dtype": "float32",
+   "shape": [
+    623
+   ]
+  },
+  {
+   "name": "policy/contact_head.net.0.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    402
+   ]
+  },
+  {
+   "name": "policy/contact_head.net.0.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "policy/contact_head.net.2.weight",
+   "dtype": "float32",
+   "shape": [
+    3,
+    128
+   ]
+  },
+  {
+   "name": "policy/contact_head.net.2.bias",
+   "dtype": "float32",
+   "shape": [
+    3
+   ]
+  },
+  {
+   "name": "asset/surface_points",
+   "dtype": "float32",
+   "shape": [
+    37426,
+    3
+   ]
+  },
+  {
+   "name": "asset/surface_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "asset/flow_points",
+   "dtype": "float32",
+   "shape": [
+    17750,
+    4
+   ]
+  },
+  {
+   "name": "asset/flow_directions",
+   "dtype": "float32",
+   "shape": [
+    17750,
+    4
+   ]
+  },
+  {
+   "name": "asset/flow_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "asset/contacts",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "asset/frames",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3,
+    3
+   ]
+  },
+  {
+   "name": "asset/bmin",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "asset/bmax",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "asset/class_of_geo",
+   "dtype": "int32",
+   "shape": [
+    10
+   ]
+  },
+  {
+   "name": "asset/members",
+   "dtype": "int32",
+   "shape": [
+    10
+   ]
+  },
+  {
+   "name": "rules/bvh_box",
+   "dtype": "float32",
+   "shape": [
+    61430,
+    6
+   ]
+  },
+  {
+   "name": "rules/bvh_link",
+   "dtype": "int32",
+   "shape": [
+    61430,
+    4
+   ]
+  },
+  {
+   "name": "rules/bvh_tri",
+   "dtype": "float32",
+   "shape": [
+    88612,
+    9
+   ]
+  },
+  {
+   "name": "rules/node_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "rules/tri_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "rules/col_lo",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "rules/col_hi",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "rules/samples",
+   "dtype": "float32",
+   "shape": [
+    9370,
+    3
+   ]
+  },
+  {
+   "name": "rules/sample_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "rules/plane_points",
+   "dtype": "float32",
+   "shape": [
+    45124,
+    4
+   ]
+  },
+  {
+   "name": "rules/plane_tris",
+   "dtype": "int32",
+   "shape": [
+    87608,
+    3
+   ]
+  },
+  {
+   "name": "rules/plane_point_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "rules/plane_tri_ptr",
+   "dtype": "int32",
+   "shape": [
+    11
+   ]
+  },
+  {
+   "name": "rules/plane_lo",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "rules/plane_hi",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "rules/frames",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3,
+    3
+   ]
+  },
+  {
+   "name": "rules/contacts",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "critic_geo/plane_points",
+   "dtype": "float32",
+   "shape": [
+    10,
+    512,
+    4
+   ]
+  },
+  {
+   "name": "critic_geo/plane_normals",
+   "dtype": "float32",
+   "shape": [
+    10,
+    512,
+    3
+   ]
+  },
+  {
+   "name": "critic_geo/plane_q",
+   "dtype": "float32",
+   "shape": [
+    10,
+    512,
+    3
+   ]
+  },
+  {
+   "name": "critic_geo/plane_contacts",
+   "dtype": "float32",
+   "shape": [
+    10,
+    3
+   ]
+  },
+  {
+   "name": "critic_geo/body_points",
+   "dtype": "float32",
+   "shape": [
+    10,
+    256,
+    3
+   ]
+  },
+  {
+   "name": "critic_geo/body_q",
+   "dtype": "float32",
+   "shape": [
+    10,
+    256,
+    3
+   ]
+  },
+  {
+   "name": "critic/point.0.weight",
+   "dtype": "float32",
+   "shape": [
+    64,
+    7
+   ]
+  },
+  {
+   "name": "critic/point.0.bias",
+   "dtype": "float32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "critic/point.2.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    64
+   ]
+  },
+  {
+   "name": "critic/point.2.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/point.4.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  {
+   "name": "critic/point.4.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/body.0.weight",
+   "dtype": "float32",
+   "shape": [
+    64,
+    8
+   ]
+  },
+  {
+   "name": "critic/body.0.bias",
+   "dtype": "float32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "critic/body.2.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    64
+   ]
+  },
+  {
+   "name": "critic/body.2.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/body.4.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    128
+   ]
+  },
+  {
+   "name": "critic/body.4.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/embedding.weight",
+   "dtype": "float32",
+   "shape": [
+    10,
+    8
+   ]
+  },
+  {
+   "name": "critic/head.0.weight",
+   "dtype": "float32",
+   "shape": [
+    256,
+    277
+   ]
+  },
+  {
+   "name": "critic/head.0.bias",
+   "dtype": "float32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "critic/head.2.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  {
+   "name": "critic/head.2.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/head.4.weight",
+   "dtype": "float32",
+   "shape": [
+    4,
+    128
+   ]
+  },
+  {
+   "name": "critic/head.4.bias",
+   "dtype": "float32",
+   "shape": [
+    4
+   ]
+  },
+  {
+   "name": "critic/set_head.0.weight",
+   "dtype": "float32",
+   "shape": [
+    256,
+    533
+   ]
+  },
+  {
+   "name": "critic/set_head.0.bias",
+   "dtype": "float32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "critic/set_head.2.weight",
+   "dtype": "float32",
+   "shape": [
+    128,
+    256
+   ]
+  },
+  {
+   "name": "critic/set_head.2.bias",
+   "dtype": "float32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "critic/set_head.4.weight",
+   "dtype": "float32",
+   "shape": [
+    3,
+    128
+   ]
+  },
+  {
+   "name": "critic/set_head.4.bias",
+   "dtype": "float32",
+   "shape": [
+    3
+   ]
+  }
+ ],
+ "checks": {
+  "split_vs_forward": {
+   "count": 0.0,
+   "more": 0.0,
+   "heat": 0.0,
+   "features": 0.0
+  },
+  "onnxruntime_cpu": null
+ }
+}

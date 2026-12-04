@@ -7,15 +7,31 @@
 //    and Vacancy too, the building tile size, the network's transform, the snapshot's terrain, the prefab data, whether the kit has a plinth),
 //    and with the details panel's Rebuild button (ACSRoadNetworkActor::RebuildAndRelayout; the user's choice of 2026-11-23): the roads there
 //    then are the base's from then on. A build (Rebuild() in C++ and Python, every edit) leaves it as it is: a road drawn since has no plots of
-//    its own until the button lays the base out again; one of the base's taken away, its plots come forward as below.
+//    its own until the street layer is laid out again (below) or the button lays the base out again; one of the base's taken away, its plots
+//    come forward as below.
 //  - Its rows are the layout's candidate addresses (an anchor side's slot each, NumRows of them: room for the slots the building maps' sizes
-//    can make), each its plot's or none, fixed for this FLotsGpu (BaseSerial, unique to it): nothing grows while roads are dragged or maps
-//    painted. Vacant plots are none.
-//  - Where the building maps change (the field's boxes), it is laid out there again on the GPU (Relayout; CityEditGpu wave 8 L8): from the
-//    inputs it was laid out from and the maps as they are now, the anchor sides within reach of the boxes, every candidate giving way again;
-//    the rows that come out otherwise are written in place, their columns kept again among the roads and the streets' reserved plots as they
-//    were when it was laid out (R0: their copy), and listed back (LandLayout moves them between base tiles). Laying out all of it again would
-//    give the same rows. The rows, BaseSerial and the current set's room stay as they are; the rows changed are derived again after it.
+//    can make, and for anchors to come), each its plot's or none, fixed for this FLotsGpu (BaseSerial, unique to it): nothing grows while
+//    roads are dragged or maps painted. Vacant plots are none.
+//  - CityEditGpu wave 9 L8, the street layer laid out again in part (Reslot; the user's ruling of 2026-11-25: the roads that changed, both
+//    sides): once a road edit settles, the street layer is packed afresh from the roads as they are now. The anchors that came (a road drawn,
+//    moved or reshaped) are given rows and addresses of their own (free ones, else room left past those laid out) and slots, those that went
+//    have their rows emptied (free from the reslot after). Every other side within reach of what changed since the street layer was last
+//    packed (a road or a street's reserved plot that came or went, an anchor that came or went) keeps its rows and slots and has its
+//    candidates laid out again among the roads as they are now: only its plots near the change take other shapes, and every row that can
+//    change is then laid out among the roads its columns are kept among (R0, below; a candidate laid out among roads that changed since would
+//    keep its columns among the new ones and stand over them uncut). Every candidate gives way again and only the rows that come out
+//    otherwise are written. Farther anchors keep their candidates as they were. An anchor's plots keep their ids (LotId of its line, slot and
+//    side): one moved has the same ids for the same slots. With no room left, the network lays the base out afresh.
+//  - CityEditGpu wave 9 L8 (CSCityLotsInterior.h): with the interior layer, its rows come first, laid out on their own along a direction field
+//    over the region round the roads (no road is in it); the derive only cuts its plots (FLotsGpuSettings' Interior*), never projects them.
+//    The street layer's pieces cut them too, a Gap round each, as they stand once the same derive has done its street rows (those go first;
+//    their pieces binned in a grid of their own between the two). A build derives again the interior rows round the street rows it derives
+//    (ACSRoadNetworkActor's interior ring), so that every interior plot is cut by the street plots as they now stand.
+//  - Where the building maps change (the field's boxes), it is laid out there again on the GPU (Reslot too; CityEditGpu wave 8 L8): from the
+//    inputs it was laid out from last (the last reslot's packing, else the base's) and the maps as they are now, the anchor sides within reach
+//    of the boxes, every candidate giving way again; the rows that come out otherwise are written in place, their columns kept again among the
+//    roads and the streets' reserved plots as they were when the street layer was packed (R0: their copy), and listed back (LandLayout moves
+//    them between base tiles). The rows, BaseSerial and the current set's room stay as they are; the rows changed are derived again after it.
 //  - Its Place is the terrain's only (the snapshot's ground, the plinth's seat). Paths and terraces are not in it: the GPU sites every plot
 //    against them as they are now (below), so a path or terrace taken away gives the plots back.
 //  - It stays on the GPU as it is, with, for each plot, what its columns met in the base (lo0, hi0) and a fingerprint of the obstacles round
@@ -54,15 +70,17 @@
 //    At most two from the front (the larger keeps the base plot's id, two at least a Gap apart) and one from behind the obstacle that cut
 //    it (its front at that road's kerb and setback, facing it as the plot did). Narrower or shallower than the least size: left out.
 //  - Unchanged in effect (front shift 0, nothing cut or closed): the base plot exactly, bit for bit. So a road taken away gives the base back.
-//  - Site (CSCity::SiteLot's rule, on the GPU, every plot written): a path within LotPathClearance of the Width by Depth rectangle, or a
-//    terrace's side through it, leaves it out; wholly on one terrace, it stands on its top (with a plinth seated level on it).
+//  - Site (the rule every building on the ground keeps, CSCitySiteGpu.h; on the GPU, every plot written): a path within LotPathClearance of the
+//    Width by Depth rectangle, or a terrace's side through it, leaves it out; wholly on one terrace, it stands on its top (with a plinth seated
+//    level on it).
 //  - Storeys (CityEditGpu wave 8 L8; the field's building maps, CSCityFieldBuildingMaps.h): every piece written, the base's as it is too, takes
 //    its height from the storeys painted under it: of the 4 m cells whose middles lie in its Width by Depth rectangle, the count painted most
 //    often (the smaller of two as often; the user's choice of 2026-11-23), times the kit's storey (LotsStoreyHeight; a style kit of another
 //    storey rounds it to its own); none painted there: the height drawn for it. Only the height changes, so only the plot lane of the tiles
 //    under a stroke changes and they are written again, their plots where they were (nothing else is laid out). A storey of another size
 //    derives every base plot again.
-//  - Tile: the building tile its middle is in, worked out on the GPU from the network's frame (tiles of BuildingTileCm).
+//  - Tile: the building tile its middle is in, worked out on the GPU from the network's frame (FLotsTileFrame: squares of the world,
+//    BuildingTileCm wide).
 //  - Its pieces go into the current set (LotPieces a base plot) and, for the CPU, into a compact list of the plots asked for, read back
 //    with the city's GPU writes (CSCityGpuWrite.h): nothing waits.
 //
@@ -76,10 +94,17 @@
 //
 // What the CPU still does per edit: keeps the roads' input keys and boxes (FCSRoadBuildingInputs, as before), samples the roads that came,
 // packs their stretches (48 B each), turns the boxes of what changed into candidate tiles, lists the base plots in them, and starts the
-// derive and the scan. When both have landed (in order): the plots that came back replace what it held of those base plots, the tiles the
-// scan listed are written from them (their CPU plots, LotState->TileLots, thrown away and made again: the interaction data), a batch at
-// most, nearest the camera first, each with the air blocks the scan listed for it (CityEditGpu C2), and the ground written once no tile is
-// left. It hashes nothing, compares nothing and lays nothing out.
+// derive and the scan. With CSCity.LotsRoadMap 1 (CityEditGpu P8; the user, 2026-12-03: the buildings wait for the roads, no second scan
+// after the map), a build that may change the roads starts them once its road map is written (CSRoadMapGpu.h: a build in tiles' batch
+// stage, a whole build's replace, the splines making no road): what starts meanwhile (a new base's derive of every plot, a relayout's
+// rows) is held and merged, the rows and tiles each once, and goes as one derive and one scan with the latest build's inputs. A build
+// that fails before its map leaves them held for the next one that writes it; a new base drops them (its own derive covers every plot).
+// While they wait no reslot starts (it keeps the roads as R0) and the ground is not written (it follows the plots). A whole build that
+// changes no road does not wait; a build in tiles that changes none comes to its batch stage at once. When both have landed (in order):
+// the plots that came back replace what it held of those base plots, the tiles the scan listed are written from them (their CPU plots,
+// LotState->TileLots, thrown away and made again: the interaction data), a batch at most, nearest the camera first, each with the air blocks
+// the scan listed for it (CityEditGpu C2), and the ground written once no tile is left. It hashes nothing, compares nothing and lays
+// nothing out.
 //
 // Numbers (Palmsland: ~23 k plots, ~6.2 k roads): a row (a candidate address; more rows than plots: room for the maps' slots) 128 B of base,
 // 144 B of its columns, 3 x 112 B of the current set, and what a relayout reads (CSCityLotsLayoutGpu.h) 48 B of slot, 144 B of candidate and
@@ -87,7 +112,8 @@
 // stretch, twice (R0); the layout's inputs and their grids besides. A road drag derives the few hundred plots within reach (a thread group
 // each, 16 of its threads a column each), reads back about 336 B a plot asked for, and scans the tiles round them; a map stroke lays out again
 // the sides within reach and reads back 16 B a row that changed. Not measured yet (Palmsland's total is to be measured on the machine);
-// nothing in it waits.
+// nothing in it blocks. With CSCity.LotsRoadMap 1 an edit's derive and scan start once its road map is written (above): in tiles 1 to 3
+// frames after the edit (its detection's round trip), in a whole build once its geometry is back, at once when no road changed.
 //
 // Limits and pitfalls:
 //  - At most LotsMaxObstacles obstacles over a plot's strip: past it, the plot stays as the base has it (counted, FLotsDerived::Overflows,
@@ -105,6 +131,7 @@
 #include "CSCityGpuDirty.h"
 #include "CSCityLayout.h"
 #include "CSCityLotsLayoutGpu.h"
+#include "CSCityManualLots.h"
 
 class FRDGBuilder;
 
@@ -149,20 +176,48 @@ struct FLotsGpuSettings
 	// The width LayoutLots weighs a slanted back by (Frontage - Gap).
 	double SlantWidth = 1400.0;
 	bool bPlinth = false;
+	// CityEditGpu wave 9 L8, an interior row's (CSCityLotsInterior.h): how far in front of its front its columns look (it never comes forward),
+	// and the steepest its pieces' backs may slant (LayoutLots' slants are a quarter apart, 1.5 at most; 0: rectangles). The widest a street
+	// plot can be along its road (the frontage, or the building maps' widest size): the street pieces that cut the interior's are binned with
+	// room for it.
+	double InteriorReach = 500.0;
+	double InteriorSlant = 0.0;
+	double Widest = 2400.0;
 };
 
-// Where the network's building tiles are: a world point to its tile, as ACSRoadNetworkActor's TileOf has it.
+// Where the network's building tiles are: squares of the world from its origin, TileCm wide (CSCityGrid.h), a world point's tile
+// floor(World / TileCm), as ACSRoadNetworkActor's TileOf has it.
 struct FLotsTileFrame
 {
-	// World cm; a whole number of 64 m pages.
+	// World cm; a whole number of 64 m pages: what the GPU passes work relative to.
 	FVector2D Origin = FVector2D::ZeroVector;
-	// The network's tile frame (cm) at Origin + (x, y): L0 + Lx x + Ly y.
-	FVector2D L0 = FVector2D::ZeroVector;
-	FVector2D Lx = FVector2D(1.0, 0.0);
-	FVector2D Ly = FVector2D(0.0, 1.0);
 	double TileCm = 25600.0;
+	// The tile Origin is in, and how far into it Origin lies (cm, each in [0, TileCm)): a point P relative to Origin is in tile
+	// OriginTile + floor((P + OriginInTile) / TileCm), worked out in floats as exactly as P is small, however far Origin is from the world's.
+	FIntPoint OriginTile = FIntPoint::ZeroValue;
+	FVector2D OriginInTile = FVector2D::ZeroVector;
 	// How many tiles from its base plot's tile a piece can land.
 	int32 Radius = 1;
+
+	// Origin and TileCm, and the tile Origin is in from them.
+	void Place(const FVector2D& InOrigin, double InTileCm)
+	{
+		Origin = InOrigin;
+		TileCm = FMath::Max(InTileCm, 1.0);
+		OriginTile = TileOf(Origin);
+		OriginInTile = Origin - FVector2D(OriginTile) * TileCm;
+	}
+	FIntPoint TileOf(const FVector2D& World) const { return FIntPoint(FMath::FloorToInt32(World.X / TileCm), FMath::FloorToInt32(World.Y / TileCm)); }
+	// A tile's square of the world.
+	FBox2D TileBox(const FIntPoint& Tile) const
+	{
+		const FVector2D Min = FVector2D(Tile) * TileCm;
+		return FBox2D(Min, Min + FVector2D(TileCm));
+	}
+	// What the GPU passes take of it (the shaders' LotsTileFrame and LotsTileOrigin, LayoutTileFrame and LayoutTileOrigin, AirTileFrame and
+	// AirTileOrigin): OriginInTile and 1 / TileCm, and OriginTile.
+	FVector4f GpuFrame() const { return FVector4f(float(OriginInTile.X), float(OriginInTile.Y), float(1.0 / FMath::Max(TileCm, 1.0)), 0.0f); }
+	FIntVector4 GpuOrigin() const { return FIntVector4(OriginTile.X, OriginTile.Y, 0, 0); }
 };
 
 // A plot as the GPU gave it back, and the building tile it is in (the GPU's word).
@@ -175,7 +230,7 @@ struct FLotPiece
 };
 
 // A new base back from the GPU (FLotsGpu::LayOut, Relist): the rows with a plot, each with its base tile (the GPU's word), and what the layout
-// counted. Or part of it laid out again (FLotsGpu::Relayout, bPartial): the rows that came to have a plot or another one (Rows) and those left
+// counted. Or part of it laid out again (FLotsGpu::Reslot, bPartial): the rows that came to have a plot or another one (Rows) and those left
 // with none (Gone); bOverflow: more changed than its list had room for (LandLayout takes none of it, FLotsGpu::Relist reads every row back).
 struct FLotsLaidOut
 {
@@ -223,10 +278,11 @@ struct FLotsPrintInputs
 	uint64 LotsSeed = 0;
 	uint64 FieldSeed = 0;
 	// What the air blocks' passes take of the plots besides (CSCityAirLotsGpu.h): the frame, the settings, the reserved plots as the derives
-	// keep from them (packed).
+	// keep from them (packed), and the field's manual buildings after them (CityLotEdit: read on the GPU, CSCityManualLots.h).
 	FLotsTileFrame Frame;
 	FLotsGpuSettings Settings;
 	TArray<FUintVector4> Reserved;
+	TSharedPtr<FManualLotsGpu::FRender, ESPMode::ThreadSafe> Manual;
 };
 
 // A road's line (world cm) as the plots' obstacles take it (PutRoad): stretches as long as it keeps within 2 cm of straight, each a box as
@@ -240,6 +296,9 @@ void ForEachRoadStretch(TConstArrayView<FVector> Points, double HalfWidth, doubl
 bool PackPolygonRows(const FPolygon& Polygon, double GrowBy, const FVector2D& Origin, TArray<FUintVector4>& Out, FVector2D& OutRelMin, FVector2D& OutRelMax, uint32 Kind = 0);
 // The cells (LotsGridCellCm) a box relative to the origin takes, a bound: one more each way than its cells.
 int32 LotsGridCells(const FVector2D& RelMin, const FVector2D& RelMax);
+// CSCity.LotsRoadMap (CityEditGpu P8; 0 until the main session makes it the default): an edit's derive and scan wait for its road map (above,
+// what the CPU does per edit). Read as each build starts.
+bool LotsRoadMapOn();
 
 // One network's plots on the GPU (above). Game thread, but for what its commands do on the render thread.
 class FLotsGpu
@@ -252,15 +311,29 @@ public:
 	// first, which its base pass keeps each plot's columns among) and the building maps Maps (null: none painted): Inputs.NumAddresses rows,
 	// each a plot or none, the rows by tile within TileRect (the base tiles the anchors' inputs reach, inclusive; a plot past it is listed under
 	// the nearest edge tile). Once, right after this is made. Landed (game thread) gets each row's base tile; LandLayout then takes them in.
-	void LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const FIntRect& TileRect, const TSharedPtr<FBuildingMapsGpu>& Maps, TFunction<void(FLotsLaidOut&&)> Landed);
-	// Laid out again where the building maps changed (at the top of this file): the anchor sides within reach of WorldBoxes (64 at most; more:
-	// their union), from the inputs LayOut had and Maps as they are now. Room for RelayoutBound's rows changed. False, nothing started: no base
-	// landed yet, or no rows. Landed (game thread) gets the rows that changed; LandLayout takes them in.
-	bool Relayout(TConstArrayView<FBox2D> WorldBoxes, const TSharedPtr<FBuildingMapsGpu>& Maps, TFunction<void(FLotsLaidOut&&)> Landed);
+	// CityEditGpu wave 9 L8: with Interior (PackInteriorLayout, CSCityLotsInterior.h), the interior layer's rows come first (its NumAddresses of
+	// them: NumInteriorRows) and the street layer's after them, each laid out on its own into the one base.
+	void LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const TSharedPtr<FLotsLayoutInputs>& Interior, const FIntRect& TileRect, const TSharedPtr<FBuildingMapsGpu>& Maps,
+		TFunction<void(FLotsLaidOut&&)> Landed);
+	// CityEditGpu wave 9 L8: the street layer as LayOut's Inputs was packed (PackLotsLayout's OutPlaces): each anchor's input key, line and place
+	// in the order they were packed, PackedAddresses of the addresses they took (Inputs.NumAddresses has room past them for anchors to come), and
+	// what they were packed with. What Reslot lays out again from. Right after LayOut.
+	void SetStreetTable(TConstArrayView<uint64> Keys, TConstArrayView<FRoadLine> Lines, TConstArrayView<FLotsAnchorPlace> Places, uint32 PackedAddresses, const FLotSettings& LotSettings,
+		double Vacancy, const FLotsLayoutPlace& Place, double SlotRoom, double SizeCap);
+	// Laid out again in part (at the top of this file): CityEditGpu wave 9 L8, the anchors Came (their input keys and lines, a line a reference)
+	// at rows and addresses of their own, those Gone (by key) emptied; where the building maps changed, the anchor sides within reach of
+	// WorldBoxes (64 at most; more: their union) of both layers, from Maps as they are now. With Roads and Reserved (the streets' reserved plots:
+	// what is there now; needed with Came or Gone), the street layer packed afresh, every street side within reach of what changed since it was
+	// last packed laid out again too (R0 from then on); without, laid out from what it was laid out from last. Room for the rows that can
+	// change. False, nothing started: no base landed yet, or nothing to lay out; bNoRoom: no room for Came (the caller lays the base out
+	// afresh). Landed (game thread) gets the rows that changed; LandLayout takes them in.
+	bool Reslot(TConstArrayView<uint64> CameKeys, TConstArrayView<FRoadLine> CameLines, TConstArrayView<uint64> Gone, const TArray<FRoadLine>* Roads, const TArray<FPolygon>* Reserved,
+		TConstArrayView<FBox2D> WorldBoxes, const TSharedPtr<FBuildingMapsGpu>& Maps, TFunction<void(FLotsLaidOut&&)> Landed, bool& bNoRoom);
 	// The most rows a relayout over WorldBoxes can change: those of every anchor whose box, grown by three side reaches, meets one (its own
 	// sides' and those that give way to them or they to).
 	int32 RelayoutBound(TConstArrayView<FBox2D> WorldBoxes) const;
-	// Every row's columns kept again among R0 and the whole registry read back (a relayout whose list ran out of room): lands as a layout.
+	// Every street row's columns kept again among R0 and the reserved plots the street layer was packed with, and the whole registry read back
+	// (a relayout whose list ran out of room): lands as a layout.
 	void Relist(TFunction<void(FLotsLaidOut&&)> Landed);
 	// A layout's rows replace what was held; part of it laid out again moves the rows that changed between base tiles. False: nothing taken in
 	// (another base's, not read, or a relayout's list overflowed: Relist).
@@ -269,9 +342,11 @@ public:
 	bool BaseTileOf(int32 Row, FIntPoint& Out) const;
 	// A number of this FLotsGpu's alone, never 0 and never another's (a process-wide count): a new base is a new FLotsGpu.
 	uint32 BaseSerial() const { return Serial; }
-	// The rows (a candidate address each, fixed with the base: the current set has room for them) and those with a plot (once landed).
+	// The rows (a candidate address each, fixed with the base: the current set has room for them) and those with a plot (once landed); the
+	// interior layer's rows, the first of them (CityEditGpu wave 9 L8).
 	int32 NumRows() const { return Rows; }
 	int32 NumBaseLots() const { return NumLots; }
+	int32 NumInteriorRows() const { return InteriorRows; }
 	// The rows with a plot of a base tile, every one of them, and every base tile with plots (once landed).
 	void BaseLotsIn(const FIntPoint& Tile, TArray<int32>& Out) const;
 	TArray<int32> BaseLots() const;
@@ -280,27 +355,37 @@ public:
 	const FBox2D& BaseWorldBounds() const { return BaseBounds; }
 	// The current set, to be read on the render thread (FLotsCurrentSet::Get).
 	FLotsCurrentSet CurrentSet() const;
+	// CityLotEdit: a count of the passes that may have written the current set (a layout, a reslot, a relist, a derive), each counted when it is
+	// started: whoever reads the current set on the GPU after a change reads it again (the plots' handles, CSCityLotHandles.h).
+	uint32 CurrentSerial() const { return CurrentWrites; }
 
 	// The obstacles: a road (its input key; its centre line, world cm; its spline, which the air blocks along it look past) put, or put again,
-	// or taken away; the reserved plots (each of its kind) and the paths, all of them, each derive.
+	// or taken away; the reserved plots (each of its kind) and the paths, all of them, each derive. Each road and street's reserved plot that
+	// came or went is what changed round it for the next reslot (Reslot).
 	void PutRoad(uint64 Key, TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group);
 	void RemoveRoad(uint64 Key);
 	bool HasRoad(uint64 Key) const { return RoadSlots.Contains(Key); }
 	void SetReserved(TConstArrayView<FPolygon> Plots, TConstArrayView<ELotsReserved> Kinds);
 	void SetPaths(TConstArrayView<FGroundPath> Paths);
+	// CityLotEdit: the field's manual buildings (CSCityManualLots.h; null: none), which every derive and the air blocks' passes read on the GPU as
+	// reserved plots of buildings placed by hand, after those SetReserved packed (a pass turns the table's slots into their rows, grown by half a
+	// Gap as PackPolygonRows grows the CPU's): nothing the CPU packs or hashes for them. What changed comes as the boxes the field tells
+	// (ACSCityFieldActor::ManualLotsChanged, a FieldChanged's).
+	void SetManual(const TSharedPtr<FManualLotsGpu>& InManual) { Manual = InManual; }
 
 	// Derives the base plots Lots (rows) again (bBase: with the base pass, which also keeps each plot's columns and fingerprint; LayOut's
 	// keeps them), sited on Terraces (TerraceStep cm a level), their heights from the storeys BuildingMaps give them (StoreyHeight cm a storey;
-	// null: none painted). What changed of the obstacles goes up first. Landed (game thread) gets what came back; with no plots it is called
-	// before this returns.
+	// null: none painted). What changed of the obstacles goes up first. The street layer's rows first, then the interior layer's (cut by the
+	// street pieces as they then stand); what comes back lists them in that order. Landed (game thread) gets what came back; with no plots it is
+	// called before this returns.
 	void Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerraceFieldGpu>& Terraces, double TerraceStep, const TSharedPtr<FBuildingMapsGpu>& BuildingMaps,
 		double StoreyHeight, TFunction<void(FLotsDerived&&)> Landed);
 
 	// A scan's inputs (the tiles' pass, AddLotsPrintPass).
 	FLotsPrintInputs PrintInputs(const TSharedPtr<FFacadeFieldGpu>& Field, uint64 LotsSeed, uint64 FieldSeed) const;
 
-	// Tests: the base as the GPU holds it, read back (waits for the GPU): its plots by id.
-	TArray<FLot> ReadBaseForTest() const;
+	// Tests: the base as the GPU holds it, read back (waits for the GPU): the plots of its first RowsToRead rows (all of them by default), by id.
+	TArray<FLot> ReadBaseForTest(int32 RowsToRead = MAX_int32) const;
 
 	const FLotsTileFrame& GetFrame() const { return Frame; }
 	const FLotsGpuSettings& GetSettings() const { return Settings; }
@@ -313,29 +398,62 @@ private:
 	const TSharedRef<FFacadeGpu> InFlight;
 	const uint32 Serial;
 	inline static uint32 LastSerial = 0;
+	uint32 CurrentWrites = 0;
 	int32 Rows = 0;
+	int32 InteriorRows = 0;
 	int32 NumLots = 0;
 	// The rows with a plot by base tile, each row's (MIN_int32 both ways: none); the world's box round where their pieces can be.
 	TMap<FIntPoint, TArray<int32>> ByTile;
 	TArray<FIntPoint> RowTiles;
 	FBox2D BaseBounds = FBox2D(ForceInit);
 	void GrowBaseBounds(const FIntPoint& Tile);
-	// What the base was laid out from, for laying parts of it out again: the inputs, the tiles its rows are listed by, the reserved plots then
-	// (packed, as the base pass keeps the columns among them); whether its rows landed.
+	// What the base was laid out from last, for laying parts of it out again: the inputs (the street layer's and the interior layer's), the
+	// tiles its rows are listed by, the reserved plots the street layer was last packed with (packed, as the base pass keeps the columns among
+	// them, as R0 the roads); whether its rows landed.
 	TSharedPtr<FLotsLayoutInputs> LayoutInputs;
+	TSharedPtr<FLotsLayoutInputs> InteriorInputs;
 	FIntVector4 IndexRect = FIntVector4(0, 0, 1, 1);
 	TArray<FUintVector4> BaseReserved;
 	int32 NumBaseReserved = 0;
 	bool bLanded = false;
+	// CityEditGpu wave 9 L8: the street layer's table (Reslot): each anchor by its input key (a line a reference: its line and place), the anchor
+	// table's rows and the addresses free (first, count), the rows the last reslot emptied (free from the next), the rows in the table, the
+	// addresses past those given, the addresses there are; what it is packed with; the last reslot's serial.
+	struct FStreetAnchor
+	{
+		FRoadLine Line;
+		FLotsAnchorPlace Place;
+	};
+	TMap<uint64, TArray<FStreetAnchor>> StreetAnchors;
+	TArray<int32> FreeStreetRows;
+	TArray<FUintVector2> FreeStreetAddresses;
+	TArray<FLotsAnchorPlace> EmptiedStreet;
+	int32 NumStreetRows = 0;
+	uint32 StreetAddressHigh = 0;
+	uint32 StreetRoom = 0;
+	FLotSettings StreetSettings;
+	double StreetVacancy = 0.0;
+	FLotsLayoutPlace StreetPlace;
+	double StreetSlotRoom = 0.0;
+	double StreetSizeCap = 0.0;
+	uint32 ReslotSerial = 0;
+	// CityEditGpu wave 9 L8: what changed since the street layer was last packed (world boxes; past 64, the box round them all), for the next
+	// reslot to lay out again round: each road put or taken away (each road's box by input key) and each street's reserved plot that came or
+	// went (the streets' as last set: each one's corners' hash, sorted, and box).
+	TArray<FBox2D> ChangedSincePack;
+	TMap<uint64, FBox2D> RoadBoxes;
+	TArray<TPair<uint64, FBox2D>> StreetReserved;
+	void NoteChanged(const FBox2D& Box);
 	// The stretches' slots by road, those let go, past the highest given, and the grid cells each slot's box takes (a bound).
 	TMap<uint64, TArray<int32>> RoadSlots;
 	TArray<int32> FreeSlots;
 	int32 HighWater = 0;
 	TArray<int32> SlotCells;
 	int64 Cells = 0;
-	// The reserved plots and the paths as the derives take them (packed).
+	// The reserved plots and the paths as the derives take them (packed); the field's manual buildings (SetManual).
 	TArray<FUintVector4> ReservedRows;
 	int32 NumReserved = 0;
+	TSharedPtr<FManualLotsGpu> Manual;
 	TArray<FUintVector4> PathRows;
 	int32 NumPaths = 0;
 	// What goes up with the next derive (CSCityLotsGpu.cpp).

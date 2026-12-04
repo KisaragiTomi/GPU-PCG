@@ -89,6 +89,30 @@ public:
 	TArray<uint8> GlueEarly;
 };
 
+class ACSClothSplitActor;
+
+/**
+ * 演示 actor 定动画时间的那一半（ACSClothSplitActor::DriveHeldPose 停住 / 起身的时刻），排在 Body 自己的 tick 之前：
+ * Body 自己那次（工作线程上的）求值就是这一刻的姿势，actor 的 tick 里不必再在游戏线程上同步重求一遍（r.CSCloth.PreDrivePose）。
+ */
+USTRUCT()
+struct FCSClothSplitPoseTickFunction : public FTickFunction
+{
+	GENERATED_BODY()
+
+	ACSClothSplitActor* Target = nullptr;
+
+	virtual void ExecuteTick(float DeltaTime, ELevelTick TickType, ENamedThreads::Type CurrentThread, const FGraphEventRef& MyCompletionGraphEvent) override;
+	virtual FString DiagnosticMessage() override;
+	virtual FName DiagnosticContext(bool bDetailed) override;
+};
+
+template <>
+struct TStructOpsTypeTraits<FCSClothSplitPoseTickFunction> : public TStructOpsTypeTraitsBase2<FCSClothSplitPoseTickFunction>
+{
+	enum { WithCopy = false };
+};
+
 namespace CSClothSkinning
 {
 /**
@@ -141,6 +165,17 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split", meta = (ClampMin = "0.0"))
 	float PlayRate = 1.0f;
+
+	/** 动画循环播（RunSplit 的原地跑步）。关着时播到末尾停住。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split")
+	bool bLoopAnimation = false;
+
+	/**
+	 * 锚点在 GPU 上蒙皮（2026-11-19）：setup 时把 LOD 0 的 rest 顶点与骨骼权重交给布料组件一次，之后每帧只交骨骼矩阵（几 KB）。
+	 * 关掉走原来的路：每帧在 CPU 上蒙皮 4.6 万个 LOD 0 顶点、布料组件收成锚点再上传 0.5 MB（游戏线程约多 1 ms）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split")
+	bool bGpuAnchorSkinning = true;
 
 	/** > 0：每隔这么多秒 Replay() 一次（编辑器里反复看效果）。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split", meta = (ClampMin = "0.0", Units = "s"))
@@ -207,6 +242,21 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split")
 	TObjectPtr<UStaticMesh> BakedSplit;
 
+	/**
+	 * 合并碎片（只对 BakedSplit 的 Shatter 碎片，读进来时做）：这个比例的块（按带锚点的块数）沿各自的长轴串起来，最多 PieceMergeChain 块
+	 * 一条 —— 同一个焊接键（切口焊上，连成一片布）、同一个块随机数（绳长、收回快慢、晚到按一块算）。0 = 不合并（烘焙结果原样用）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Merge", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float PieceMergeFraction = 0.0f;
+
+	/** 一条长布最多串几块，见 PieceMergeFraction。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Merge", meta = (ClampMin = "2", UIMax = "12"))
+	int32 PieceMergeChain = 4;
+
+	/** 挑哪些块起头的随机种子，见 PieceMergeFraction。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth Split|Merge")
+	int32 PieceMergeSeed = 1;
+
 #if WITH_EDITORONLY_DATA
 	/** BakeSplit 的资产路径；为空 = /Game/ClothSplit/SM_<骨骼网格名>_Split。 */
 	UPROPERTY(EditAnywhere, Category = "CS Cloth Split")
@@ -251,8 +301,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "CS Cloth Split")
 	int32 GetNumBands() const { return NumBands; }
 
+	/** 上次读烘焙碎片时并进长布的块数与并成的条数（PieceMergeFraction）。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth Split|Merge")
+	int32 GetNumMergedPieces() const { return NumMergedPieces; }
+
+	UFUNCTION(BlueprintPure, Category = "CS Cloth Split|Merge")
+	int32 GetNumMergedChains() const { return NumMergedChains; }
+
 	UFUNCTION(BlueprintPure, Category = "CS Cloth Split")
 	UCSMesh* GetClothMesh() const { return ClothMesh; }
+
+	/** 有多少帧的姿势直接用了 Body 自己那次求值、没在 tick 里重求（r.CSCloth.PreDrivePose；测试用它确认这条路走到了）。 */
+	int32 GetReusedPoseCount() const { return NumReusedPoses; }
 
 	//~ AActor interface
 	virtual void OnConstruction(const FTransform& Transform) override;
@@ -260,10 +320,18 @@ public:
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual bool ShouldTickIfViewportsOnly() const override { return true; }
+	virtual void RegisterActorTickFunctions(bool bRegister) override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 	virtual void PostEditUndo() override;
 #endif
+
+protected:
+	/** 锚点（Body 的蒙皮位置）换到世界用的变换：默认就是 Body 的组件变换。子类可以让锚点在世界里另外挪（RunSplit 往前跑）。 */
+	virtual FTransform GetAnchorTransform() const;
+
+	/** 自上次 Restart / Replay 以来的秒数。 */
+	double GetTimeSinceRestart() const { return TimeSinceRestart; }
 
 private:
 	/** 没有 GPU 的场合（cook / commandlet / -NullRHI）不建：本插件的全局 shader 在那里不存在。 */
@@ -278,11 +346,27 @@ private:
 	/** 当前姿态的世界空间快照（位置、蒙皮后的切线基、UV、顶点色、按材质分段的三角）。 */
 	bool CaptureBody(FCSGpuMeshCPUData& OutSnapshot);
 
-	/** 把本帧的蒙皮位置交给布料组件当锚点源。 */
+	/** 把本帧的锚点源交给布料组件：GPU 蒙皮时只交骨骼矩阵，否则交 CPU 蒙皮好的位置。 */
 	void PushAnchors();
 
-	/** bHoldPoseUntilReturn：放开以后由本 actor 定动画时间（停住 / 按收回进度站起来），当场求一次骨骼。 */
+	/** bGpuAnchorSkinning：把 LOD 0 的 rest 顶点与骨骼权重交给布料组件（setup 之后一次）。没有 CPU 数据时返回 false。 */
+	bool SendAnchorSkinning();
+
+	/**
+	 * bHoldPoseUntilReturn：放开以后由本 actor 定动画时间（停住 / 按收回进度站起来），当场求一次骨骼。这一帧 Body 自己 tick 之前
+	 * 已经定好同一个时刻（PreDriveHeldPose）、Body 也已在这一刻求过值时，不再重求。
+	 */
 	void DriveHeldPose();
+
+	/**
+	 * 这一帧 DriveHeldPose 要把动画停在哪一刻（读的是上一帧末的放开状态）。false = 这一帧不定：放开前没设 HoldPoseTime 时 Body 自己播；
+	 * bAllowCapture = false 时，放开后头一帧要记 Body 自己播到的时刻（ReleaseAnimTime），那要等 Body 这一帧 tick 完才知道，也返回 false。
+	 */
+	bool ComputeHeldPoseTime(bool bAllowCapture, float& OutTime);
+
+	friend struct FCSClothSplitPoseTickFunction;
+	/** PoseTickFunction（Body 的 tick 之前）：把这一帧的动画时间先交给 Body，由它自己那次 tick 求出姿势。 */
+	void PreDriveHeldPose();
 
 	/** 现场切：抓 Body 快照 → 重网格（RemeshEdgeLength > 0）→ 切分 → primuv 绑回 LOD 0。网格在世界空间。 */
 	bool BuildSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVertexBinding& OutBinding);
@@ -305,6 +389,16 @@ private:
 	float ReleaseAnimTime = -1.0f;
 	int32 NumPieces = 0;
 	int32 NumBands = 0;
+	int32 NumMergedPieces = 0;
+	int32 NumMergedChains = 0;
 	TArray<FMatrix44f> CachedRefToLocals;
 	TArray<FVector3f> SkinnedPositions;
+
+	/** TG_PrePhysics，排在 Body 之前（Body 依赖它，见 PostRegisterAllComponents）。 */
+	FCSClothSplitPoseTickFunction PoseTickFunction;
+	/** PreDriveHeldPose 定时间的那一帧（GFrameCounter，没定为 MAX）、那一刻、那时 Body 的骨骼版本号（之后变了 = Body 这一帧求过值）。 */
+	uint64 PreDrivenFrame = MAX_uint64;
+	float PreDrivenTime = 0.0f;
+	uint32 PreDrivenRevision = 0;
+	int32 NumReusedPoses = 0;
 };

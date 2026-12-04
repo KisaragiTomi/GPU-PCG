@@ -5,12 +5,16 @@
 #include "CSCityGpuWrite.h"
 #include "CSCityGround.h"
 #include "CSCityGroundResident.h"
+#include "CSCityGroundRoads.h"
 #include "CSCityTerraceGpu.h"
+#include "CSRoadMapGpu.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "ShaderParameterStruct.h"
+
+#include <atomic>
 
 // A ground tile's fingerprints (CSCityGroundFingerprint.h): a thread group a candidate.
 class FCSCityGroundFingerprintCS : public FGlobalShader
@@ -39,7 +43,6 @@ public:
 		SHADER_PARAMETER(FIntVector4, FpTerracePages)
 		SHADER_PARAMETER(uint32, FpTerraceOn)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FpFieldTable)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FpFieldPages)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FpFieldStyles)
 		SHADER_PARAMETER(FIntVector4, FpFieldBox)
 		SHADER_PARAMETER(uint32, FpFieldOn)
@@ -50,13 +53,14 @@ public:
 		SHADER_PARAMETER(uint32, FpPropOn)
 		SHADER_PARAMETER(int32, FpTileCm)
 		SHADER_PARAMETER(int32, FpWindowMargin)
-		SHADER_PARAMETER(int32, FpFieldReach)
 		SHADER_PARAMETER(int32, FpPropReach)
 		SHADER_PARAMETER(FUintVector4, FpSeeds)
 		SHADER_PARAMETER(uint32, FpNumCandidates)
 		SHADER_PARAMETER(uint32, FpGroupsX)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FpFingerprints)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, FpPayloads)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FpRoadPrints)
+		SHADER_PARAMETER(uint32, FpRoadsOn)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -89,7 +93,9 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	const FGroundInputSet* Sets[GroundInputKinds] = {};
 	for (int32 Kind = 0; Kind < GroundInputKinds; Kind++)
 	{
-		const FGroundInputSet* Set = In.Inputs ? In.Inputs->Set(EGroundInput(Kind)) : nullptr;
+		// CityEditGpu C3 (P2): with the road map the roads are its rows (FpRoadPrints below), not the sets'.
+		const bool bRoads = In.bRoadMap && (EGroundInput(Kind) == EGroundInput::Surfaces || EGroundInput(Kind) == EGroundInput::Borders);
+		const FGroundInputSet* Set = In.Inputs && !bRoads ? In.Inputs->Set(EGroundInput(Kind)) : nullptr;
 		if (Set && Set->Gpu->Data.IsValid() && Set->Gpu->Entries.IsValid())
 		{
 			Sets[Kind] = Set;
@@ -133,7 +139,6 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	Params->FpTerraceOn = In.Terraces ? 1u : 0u;
 	const FFieldBinding Field = BindField(GraphBuilder, In.Field.Get());
 	Params->FpFieldTable = Field.Table;
-	Params->FpFieldPages = Field.Pages;
 	Params->FpFieldStyles = Field.Styles;
 	Params->FpFieldBox = Field.Box;
 	Params->FpFieldOn = Field.On;
@@ -145,7 +150,6 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	Params->FpPropOn = Props.On;
 	Params->FpTileCm = FMath::RoundToInt32(In.TileCm);
 	Params->FpWindowMargin = FMath::RoundToInt32(GroundTileMargin);
-	Params->FpFieldReach = FMath::CeilToInt32(GroundFieldReach);
 	Params->FpPropReach = FMath::CeilToInt32(In.PropReach);
 	Params->FpSeeds = FUintVector4(uint32(In.GroundSeed), uint32(In.GroundSeed >> 32), uint32(In.PropSeed), uint32(In.PropSeed >> 32));
 	Params->FpNumCandidates = uint32(Count);
@@ -154,6 +158,24 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	Params->FpGroupsX = uint32(GroupsX);
 	Params->FpFingerprints = Buffers.Fingerprints;
 	Params->FpPayloads = Buffers.Payloads;
+	// CityEditGpu C3 (P2): each candidate's road rows as its write makes them from the map (where it sits in the map's frame, as
+	// FGroundGpuInputs::MakeRoadRows has it), hashed in a pass before; a scan's number, for tiles with more roads than their rows take.
+	if (In.bRoadMap)
+	{
+		const FVector2D MapOrigin = In.RoadMap ? In.RoadMap->Origin : FVector2D::ZeroVector;
+		TArray<FVector4f> Tiles;
+		Tiles.SetNumUninitialized(Count);
+		for (int32 C = 0; C < Count; C++) Tiles[C] = GroundRoadTile(GroundTileMiddle(Candidates[C].Key, In.TileCm), In.TileCm, MapOrigin);
+		static std::atomic<uint32> Scans { 0u };
+		Params->FpRoadPrints = GraphBuilder.CreateSRV(AddGroundRoadHashPass(GraphBuilder, In.RoadMap.Get(), Tiles, Scans.fetch_add(1u, std::memory_order_relaxed) + 1u));
+		Params->FpRoadsOn = 1u;
+	}
+	else
+	{
+		static const TArray<uint32> NoPrints = { 0u, 0u, 0u, 0u };
+		Params->FpRoadPrints = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, NoPrints, TEXT("CSCityGroundFingerprint.NoRoadPrints"), false, true).SRV;
+		Params->FpRoadsOn = 0u;
+	}
 	TShaderMapRef<FCSCityGroundFingerprintCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityGround.Fingerprint (%d tiles)", Count), Shader, Params, FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
 }

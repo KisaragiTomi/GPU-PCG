@@ -12,7 +12,8 @@
 //
 // TrafficRenderCS writes each car's body and cabin rows (CSGpuSharedLayout.ush: five float4 a row) from its lane's curve and arc-length
 // table; an empty slot writes a hidden row (.w of the origin row < 0). TrafficHideCS hides them all, TrafficResetCS empties every slot,
-// TrafficRemapCS carries the cars over to rebuilt lanes (a lane whose geometry did not change keeps its cars).
+// TrafficRemapCS carries the cars over to rebuilt lanes (a lane whose geometry did not change keeps its cars), TrafficRepairCS does the same
+// after an update of a lane table on the GPU (CSRoadLanesGpu.h), group by group, in that update's graph.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
@@ -32,6 +33,11 @@
 #define TRAFFIC_CURVE_STEPS 64
 #define TRAFFIC_LANE_VALID 1u
 #define TRAFFIC_LANE_CONNECTOR 2u
+// The slot holds a lane (CSRoad::LaneFlag::Live); a lane table's empty slots have no flags.
+#define TRAFFIC_LANE_LIVE 4u
+// Successors a lane table's slot holds, and the most slots of one group a repair looks through (CSRoadLanesGpu.h).
+#define TRAFFIC_SUCCESSORS 16u
+#define TRAFFIC_GROUP_SLOTS 1024u
 // Signals: each approach of a junction with traffic lights gets 8 s of green, then 2 s of all red (30 steps a second).
 #define TRAFFIC_STEPS_PER_PHASE 300u
 #define TRAFFIC_GREEN_STEPS 240u
@@ -45,17 +51,21 @@
 #define TRAFFIC_STAT_SPAWNED 4
 #define TRAFFIC_STATS 8
 
-// CSRoadTraffic::FGpuLane.
+// CSRoad::FGpuLane (CSRoadLanesGpu.h, CSRoadLanes.usf FLaneRecord).
 struct FTrafficLane
 {
 	float Length;           // m
 	float SpeedLimit;       // m/s
 	uint Flags;             // TRAFFIC_LANE_*, curves << 8
-	uint Junction;          // the junction's dense index + 1; 0: none
+	uint Junction;          // the junction's index + 1 (a lane table's node slot, a CPU table's dense index); 0: none
 	uint Signal;            // the approach's group | the junction's groups << 16; group 0xFFFF: no signal
 	uint NextFirst;         // its successors in TrafficNext
 	uint NextCount;
-	uint CurveFirst;        // its first curve (three float4 each in TrafficCurves); its distances start at CurveFirst * 64 + the lane's index
+	uint CurveFirst;        // its first curve (three float4 each in TrafficCurves)
+	uint DistanceFirst;     // its arc-length table's first entry in TrafficDistances
+	uint StartNode;         // a lane table's: the node slots where it starts and ends, the edge lane a connector leaves (not read here)
+	uint EndNode;
+	uint Source;
 };
 
 // CSRoadTraffic::FGpuCar.
@@ -83,6 +93,8 @@ uint TrafficSignals;
 uint TrafficSpawnRounds;    // 1: a step's spawn at the lanes' starts; more: a reset's rounds further and further along
 uint TrafficNumRemap;
 uint TrafficCabins;         // write the cabins (the default look); else hide them
+uint TrafficSerial;         // a repair: the lane table's update it follows
+uint TrafficNumGroups;      // a repair: the groups that update wrote or removed
 float TrafficStepSeconds;
 float TrafficMaxSpeed;      // m/s
 float TrafficGap;           // m
@@ -99,6 +111,11 @@ StructuredBuffer<uint> TrafficNext;
 StructuredBuffer<float4> TrafficCurves;
 StructuredBuffer<float> TrafficDistances;
 StructuredBuffer<uint> TrafficRemap;            // the old lane's new index; TRAFFIC_NONE: changed or gone
+StructuredBuffer<uint2> TrafficLaneKeys;        // a lane table's: each slot's content key now
+StructuredBuffer<uint2> TrafficLaneTags;        // the update and group that last rewrote or let go each slot
+StructuredBuffer<uint2> TrafficLaneOldKeys;     // the content key a slot had then
+StructuredBuffer<uint4> TrafficGroups;          // a group of the update: its first new slot in TrafficGroupSlots, how many, removed
+StructuredBuffer<uint> TrafficGroupSlots;
 RWStructuredBuffer<FTrafficCar> TrafficCars;
 RWStructuredBuffer<uint> TrafficLaneHeads;      // a lane's first occupant in TrafficEntries
 RWStructuredBuffer<uint4> TrafficEntries;       // an occupant: next, the car's slot, its front (float bits), 0
@@ -545,15 +562,77 @@ void TrafficRemapCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	TrafficCars[Slot] = Car;
 }
 
+// A lane of a lane table after one of its updates (CSRoadLanesGpu.h): a slot the update did not rewrite or let go is the same lane; one it did
+// is now the one slot of its group (a road's edge lanes, a node's connectors) holding a lane with the content key it had, or none.
+uint TrafficRepairLane(int Old)
+{
+	if (Old < 0 || uint(Old) >= TrafficNumLanes) return TRAFFIC_NONE;
+	const uint2 Tag = TrafficLaneTags[uint(Old)];
+	if (Tag.x != TrafficSerial) return uint(Old);
+	if (Tag.y >= TrafficNumGroups) return TRAFFIC_NONE;
+	const uint4 Group = TrafficGroups[Tag.y];
+	if (Group.z != 0u) return TRAFFIC_NONE;
+	const uint2 Key = TrafficLaneOldKeys[uint(Old)];
+	uint Found = TRAFFIC_NONE;
+	uint Matches = 0u;
+	[loop] for (uint I = 0u; I < min(Group.y, TRAFFIC_GROUP_SLOTS); I++)
+	{
+		const uint Lane = TrafficGroupSlots[Group.x + I];
+		if (Lane >= TrafficNumLanes || (TrafficLanes[Lane].Flags & TRAFFIC_LANE_LIVE) == 0u) continue;
+		const uint2 Now = TrafficLaneKeys[Lane];
+		if (Now.x != Key.x || Now.y != Key.y) continue;
+		Found = Lane;
+		Matches++;
+	}
+	return Matches == 1u ? Found : TRAFFIC_NONE;
+}
+
+// A car after an update of the lane table it drives on, as TrafficRemapCS carries cars over to rebuilt lanes: on its lane's slot now, or gone
+// when its lane changed or went; its next lane kept while it is still one of the lane's successors (its end node may have been rewritten
+// even where its lane was not), else chosen again; its tails on lanes that are still there, the others dropped.
+[numthreads(TRAFFIC_GROUP, 1, 1)]
+void TrafficRepairCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Slot = DispatchThreadId.x;
+	if (Slot >= TrafficCapacity) return;
+	FTrafficCar Car = TrafficCars[Slot];
+	if (Car.Id == TRAFFIC_NONE) return;
+	const uint Lane = TrafficRepairLane(Car.Lane);
+	if (Lane == TRAFFIC_NONE || !TrafficValid(int(Lane)))
+	{
+		TrafficCars[Slot] = TrafficEmptyCar();
+		InterlockedAdd(TrafficStats[TRAFFIC_STAT_ALIVE], 0xFFFFFFFFu);
+		return;
+	}
+	Car.Lane = int(Lane);
+	const uint Next = TrafficRepairLane(Car.Next);
+	const FTrafficLane Here = TrafficLanes[Lane];
+	bool bKept = false;
+	[loop] for (uint I = 0u; I < min(Here.NextCount, TRAFFIC_SUCCESSORS) && Next != TRAFFIC_NONE; I++) bKept = bKept || TrafficNext[Here.NextFirst + I] == Next;
+	Car.Next = bKept ? int(Next) : TrafficChoose(Lane, Car.Id);
+	uint Kept = 0u;
+	[unroll] for (uint Tail = 0u; Tail < TRAFFIC_TAILS; Tail++)
+	{
+		if (Tail >= Car.TailCount) continue;
+		const uint TailLane = TrafficRepairLane(Car.TailLane[Tail]);
+		if (TailLane == TRAFFIC_NONE) continue;
+		Car.TailLane[Kept] = int(TailLane);
+		Car.TailTravel[Kept] = Car.TailTravel[Tail];
+		Kept++;
+	}
+	Car.TailCount = Kept;
+	TrafficCars[Slot] = Car;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // Instances
 // ---------------------------------------------------------------------------------------------------------------------------------------
 
 // FRoadLane::Sample: the position and unit tangent at an arc length, by the lane's distance table (.NET Array.BinarySearch).
-void TrafficSample(uint LaneIndex, FTrafficLane Lane, float Distance, out float3 Position, out float3 Tangent)
+void TrafficSample(FTrafficLane Lane, float Distance, out float3 Position, out float3 Tangent)
 {
 	const uint Curves = (Lane.Flags >> 8u) & 0xFFu;
-	const uint First = Lane.CurveFirst * TRAFFIC_CURVE_STEPS + LaneIndex;
+	const uint First = Lane.DistanceFirst;
 	const int Count = int(Curves * TRAFFIC_CURVE_STEPS + 1u);
 	Distance = U_clamp(Distance, 0.0f, Lane.Length);
 	int Lo = 0;
@@ -628,7 +707,7 @@ void TrafficRenderCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	}
 	float3 Position;
 	float3 Tangent;
-	TrafficSample(uint(Car.Lane), TrafficLanes[uint(Car.Lane)], Car.Distance, Position, Tangent);
+	TrafficSample(TrafficLanes[uint(Car.Lane)], Car.Distance, Position, Tangent);
 	// Unity metres to UE centimetres: (x, -z, y) * 100.
 	const float3 P = float3(Position.x, -Position.z, Position.y) * 100.0f;
 	const float3 Forward = float3(Tangent.x, -Tangent.z, Tangent.y);

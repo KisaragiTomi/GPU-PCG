@@ -20,7 +20,7 @@
 
 立面附属件的可放置区域已经是三角形 + 类别 + 面积累计（`AttachTris`、`AttachRegions`，`CSCityFacadeAttach.cpp`），地面照搬这套，抽样代码可以共用。
 
-## 2. 数据：每个地面 tile 一份三角形 buffer
+## 2. 数据：每个地面 data 一份三角形 buffer
 
 每个三角形约 64 字节：
 
@@ -34,7 +34,7 @@ Width          float       此处人行道宽度（路缘到墙），三条带�
 AreaUpTo       float       同一 Zone 内的面积累计，按面积抽样用
 ```
 
-一个地面 tile（`GroundTileCm`，36 m 的整数倍）大约几百到一千多个三角形，几十 KB。默认在该 tile 的附属物写入时生成、用完即丢；开调试视图时才为看到的 tile 常驻一份。全城常驻会到几十 MB，没有必要。
+一个地面 data（`GroundTileCm`，32 m × 2^k）大约几百到一千多个三角形，几十 KB。默认在该 tile 的附属物写入时生成、用完即丢；开调试视图时才为看到的 tile 常驻一份。全城常驻会到几十 MB，没有必要。
 
 ### 2.1 区域（Zone）
 
@@ -84,7 +84,7 @@ AreaUpTo       float       同一 Zone 内的面积累计，按面积抽样用
 
 ## 5. 怎么生成（GPU）
 
-CPU 只收集该 tile 的输入（地面 tile 现在已经在收集同类东西：`FGroundTile` 的 `Borders`、`Lots`、`TerraceEdges`、`Paths`），其余都在 GPU 上：
+CPU 只收集该 tile 的输入（地面 data 现在已经在收集同类东西：`FGroundTile` 的 `Borders`、`Lots`、`TerraceEdges`、`Paths`），其余都在 GPU 上：
 
 1. **输入**
    - 路的外缘曲线：`ACSRoadNetworkActor::UpdateGroundShapes` 从 CS2 几何取的 `Edges[].m_Left/m_Right` 和路口外缘曲线，每条带上这一侧的人行道宽度和高度；高架路的桥面也收。

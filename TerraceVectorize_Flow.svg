@@ -110,7 +110,7 @@
 <text x="32" y="606" class="s">· 不局部：③ 贪心分段、② 环起点、④ 整组主方向，都看整条链 / 整组线。涂一小笔，远处最多约 150 m 的边会变，实测一笔重写 39 个 tile</text>
 <text x="32" y="630" class="s">· 整图、单线程、CPU：每笔收笔时算一次，65–72 ms；G1 后格子在 GPU 上写，这一步要等读回</text>
 <text x="32" y="660" class="t">B4：</text>
-<text x="70" y="660" class="s">链在 tile 边界和交汇点断开 → 只重算脏 tile（加一圈冗余），跟路面 / 地面 tile 同批</text>
+<text x="70" y="660" class="s">链在 tile 边界和交汇点断开 → 只重算脏 tile（加一圈冗余），跟路面 tile / 地面 data 同批</text>
 <text x="70" y="684" class="s">GPU 版：逐格并行找台阶边 → 指针倍增排链 → 一个线程组拟合一条链 → 尖角逐角并行切</text>
 <text x="70" y="708" class="s">CPU 版保留作逐链对拍基准（City.TerraceVector、City.TerraceCorners）</text>
 </svg>

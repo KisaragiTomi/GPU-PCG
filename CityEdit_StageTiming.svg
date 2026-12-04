@@ -268,7 +268,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 </g>
 <text class="ax" x="902.8" y="1146" text-anchor="middle">16.7 ms（60 fps 一帧）</text>
 <text class="ax" x="1057.0" y="1146" text-anchor="middle">33.3 ms（30 fps）</text>
-<text class="foot" x="40" y="1170">· 地面要重写的 tile：涂一笔从 39 个降到 3–5 个（11-18 → 11-20）；拖路每轮扫的地面 tile 从 45 个降到 17–19 个（11-21 → 11-22）。</text>
+<text class="foot" x="40" y="1170">· 要重写的地面 data：涂一笔从 39 个降到 3–5 个（11-18 → 11-20）；拖路每轮扫的地面 data 从 45 个降到 17–19 个（11-21 → 11-22）。</text>
 <text class="foot" x="40" y="1192">· 11-19 那次拖路时机器上还跑着另一个工程的批量导入，没改的代码也慢 25–30%，所以拖路第一列偏高；GPU 那几行不受影响。</text>
 <text class="foot" x="40" y="1214">· 收笔到出地面网格反而慢了：原来在收笔那一两帧里同步做完（那一帧 33 ms，拖笔时每帧 63 ms）；现在读回 → 判脏 → 写 → 落地分几帧流水，每帧都在 30 fps 预算内，但要 5–6 帧。</text>
 <text class="foot" x="40" y="1236">· 台地轮廓 11-22 起默认在 GPU 上算（CSCity.TerraceTilesGpu 1），CPU 版留作对照和兜底。数据：Saved/CityEditGpu_Wave3–6/Measure/，计划第 5 节。</text>

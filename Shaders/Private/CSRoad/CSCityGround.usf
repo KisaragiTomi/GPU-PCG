@@ -1,16 +1,15 @@
 // The city's ground, a tile at a time (CSCityGround.h): the user's height map and nothing else (CSCityGround.h). The map is the field's
 // 0.5 m cells, each an absolute height (a whole number of TerraceStep; none where nothing is painted), its edges turned into straight lines
 // (CSCityTerrace.h). GroundStairCS: a thread per piece of path; it finds where the ground jumps along it and lists a stair there, and where the
-// stair is cut into the higher side, its well. GroundCellCS: CELL_JOBS threads per 36 m of the tile, 16 that fill its square with the map's levels,
-// cut where the roads' surfaces are (as their meshes lie), and one per 6 m square of it that looks for free ground for planters and cart shops
-// (CSCityGround.h). GroundEdgeCS: a thread per edge of the
+// stair is cut into the higher side, its well. GroundCellCS: CELL_JOBS threads per 32 m of the tile (the city's grid cell, CSCityGrid.h), that
+// fill its square with the map's levels, cut where the roads' surfaces are (as their meshes lie). GroundEdgeCS: a thread per edge of the
 // map's levels, per piece of the roads' outer edges, per piece of path and per listed stair; it stands walls where the levels step and where
 // the map's ground stands off a road's edge, paving along paths, the stairs and their wells' walls. All but the first run twice with the same
 // logic: GROUND_PASS_COUNT only counts what each slot gets (the CPU reads that back and sizes the buffers), GROUND_PASS_WRITE writes them; the
 // stairs are listed again before each. GroundQueryCS (GROUND_PASS_QUERY) gives the height at points.
 //
 // The ground's inputs and the queries on them, GroundAt above all (the map's height at a point and how far it is from the roads,
-// the plots and the levels' edges), are in CSCityGroundQuery.ush; the passes' own inputs, the slots and the gap styles are here.
+// the plots and the levels' edges), are in CSCityGroundQuery.ush; the passes' own inputs and the slots are here.
 //
 // The roads come in as their surfaces as their meshes lie and those surfaces' outer edges (CSCityGround.h): the ground is cut where they
 // are, and where the map's ground stands off a road's edge a wall closes the step. Nothing else of them bears on the ground.
@@ -31,29 +30,17 @@
 #define GROUND_PASS_STAIRS 4
 #define GROUND_PASS_MESH 5
 
-// As CSCity::EGroundSlot and ECSCityGapStyle: what is placed as instances (the ground itself is the mesh).
-#define GROUND_SLOTS 6
-#define SLOT_PLANTER 0u
-#define SLOT_PLANTER2 1u
-#define SLOT_CART 2u
-#define SLOT_CART2 3u
-#define SLOT_STAIR 4u
-#define SLOT_PATH 5u
-#define GAP_AUTO 0u
-#define GAP_PLANTER 1u
-#define GAP_MARKET 2u
-#define GAP_EMPTY 3u
+// As CSCity::EGroundSlot: what is placed as instances (the ground itself is the mesh).
+#define GROUND_SLOTS 2
+#define SLOT_STAIR 0u
+#define SLOT_PATH 1u
 
-// The cells: 36 m, split in four while more than CUT_LINES lines reach into one (GroundCellCS), down to 28 cm.
-#define CELL_SIZE 3600.0
-#define TERRACE_MIN_CELL 28.125
-// Free ground is looked at for a planter or a cart in squares this wide, so many to a cell's side.
-#define PROP_SQUARE 600.0
-#define PROP_SQUARES 6u
-// A cell's threads (GroundCellCS, CSCityGround.h): CELL_ROOTS for its top, one a quarter of a quarter of it, then one per square of its
-// free ground. As the C++'s CSCityGround_CellJobs.
-#define CELL_ROOTS 16u
-#define CELL_JOBS (CELL_ROOTS + PROP_SQUARES * PROP_SQUARES)
+// The cells: 32 m (as CSCity::GridCellCm), split in four while more than CUT_LINES lines reach into one (GroundCellCS), down to 25 cm (seven
+// halvings).
+#define CELL_SIZE 3200.0
+#define TERRACE_MIN_CELL 25.0
+// A cell's threads (GroundCellCS, CSCityGround.h): one a quarter of a quarter of its top. As the C++'s CSCityGround_CellJobs.
+#define CELL_JOBS 16u
 // A cell's top is cut along at most this many lines (GroundEmitCuts); with more reaching into it, it is split, down to TERRACE_MIN_CELL. A
 // convex piece of a square cut by that many lines has at most CUT_VERTS corners.
 #define CUT_LINES 4u
@@ -63,6 +50,8 @@
 #define OUTLINE_WALL_STEP 50.0
 #define OUTLINE_SIDE 5.0
 #define OUTLINE_WALL_MIN 1.0
+// The most samples along one piece (a piece is cut to the tile: 4 km of edge at 50 cm).
+#define OUTLINE_WALL_STEPS_MAX 8192u
 // A jump in height this big from one sample to the next along a path is a step: a stair goes there.
 #define STEP_FIND 30.0
 // How far past the tile a stair is still listed: its well may reach in.
@@ -89,32 +78,16 @@ uint GroundNumThreads;
 uint GroundNumEdgeThreads;
 float4 GroundSlotMin[GROUND_SLOTS];            // the slot's module box once turned: min, .w quarter turns
 float4 GroundSlotSize[GROUND_SLOTS];           // its size, .w 1 when the slot has a mesh
-float GroundReach;
-float GroundBuildingClearance;
-float GroundRoadClearance;
-float GroundMaxPropSlope;
-float GroundAutoPlanterChance;
-float GroundPlanterChance;
-float GroundCartChance;
 float GroundStairRise;
 
 #if GROUND_PASS == GROUND_PASS_COUNT
 RWStructuredBuffer<uint> GroundCounts;
 #elif GROUND_PASS == GROUND_PASS_WRITE
-uint4 GroundCapacityA;                         // the slots' room: 0 to 3
-uint4 GroundCapacityB;                         // 4 and 5 (.xy)
+uint4 GroundCapacity;                          // the slots' room: the stairs' (.x), the paving's (.y)
 RWBuffer<float4> GroundRows0;
 RWBuffer<float4> GroundRows1;
-RWBuffer<float4> GroundRows2;
-RWBuffer<float4> GroundRows3;
-RWBuffer<float4> GroundRows4;
-RWBuffer<float4> GroundRows5;
 RWBuffer<uint> GroundCounter0;
 RWBuffer<uint> GroundCounter1;
-RWBuffer<uint> GroundCounter2;
-RWBuffer<uint> GroundCounter3;
-RWBuffer<uint> GroundCounter4;
-RWBuffer<uint> GroundCounter5;
 RWStructuredBuffer<float4> GroundEdges;        // the mesh's pieces: faces from the start, tops from GroundEdgeWallCap (GroundEdgeFace, GroundEdgeSurface)
 RWStructuredBuffer<uint> GroundEdgeCounter;    // faces, tops written
 uint GroundEdgeWallCap;
@@ -152,41 +125,6 @@ uint GroundNumQuery;
 bool GroundHas(uint Slot)
 {
 	return GroundSlotSize[Slot].w > 0.5;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// The field.
-// ---------------------------------------------------------------------------------------------------------------------
-
-// The gap style at a point: the one on at least half of the four cells round it, else Auto.
-uint GroundGapStyle(float2 P)
-{
-	if (GroundFieldOn == 0u) return GAP_AUTO;
-	const float2 World = (GroundOrigin.xy + P) / FIELD_CELL - 0.5;
-	const int X = int(floor(World.x));
-	const int Y = int(floor(World.y));
-	uint Votes = 0u;
-	for (int B = 0; B < 2; B++)
-	{
-		for (int A = 0; A < 2; A++)
-		{
-			const int Index = GroundFieldIndex(X + A, Y + B);
-			const uint Style = Index < 0 ? GAP_AUTO : (GroundFieldByte(Index) >> 5) & 3u;
-			Votes += 1u << (Style * 8u);
-		}
-	}
-	uint Best = GAP_AUTO;
-	uint Most = 1u;
-	for (uint Style = 1u; Style < 4u; Style++)
-	{
-		const uint Count = (Votes >> (Style * 8u)) & 255u;
-		if (Count > Most)
-		{
-			Most = Count;
-			Best = Style;
-		}
-	}
-	return Best;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -246,12 +184,8 @@ void GroundEmit(uint Slot, float3 Point, float3 X, float3 Y, float3 Z, float3 An
 	const float4 Row2 = float4(Axis[2], 0.0);
 	const float4 Row3 = float4(Origin, GroundUnit(Key ^ (Slot * 0x1000193u)));
 	const float4 Row4 = float4(Centre, Radius);
-	if (Slot == 0u) GROUND_APPEND(0, GroundCapacityA.x)
-	else if (Slot == 1u) GROUND_APPEND(1, GroundCapacityA.y)
-	else if (Slot == 2u) GROUND_APPEND(2, GroundCapacityA.z)
-	else if (Slot == 3u) GROUND_APPEND(3, GroundCapacityA.w)
-	else if (Slot == 4u) GROUND_APPEND(4, GroundCapacityB.x)
-	else GROUND_APPEND(5, GroundCapacityB.y)
+	if (Slot == 0u) GROUND_APPEND(0, GroundCapacity.x)
+	else GROUND_APPEND(1, GroundCapacity.y)
 #endif
 }
 
@@ -427,7 +361,8 @@ FGroundCuts GroundCutsIn(float2 Min, float Size)
 	}
 	const float2 Lo = Min - 0.5;
 	const float2 Hi = Min + Size + 0.5;
-	for (uint E = 0u; E < GroundNumBorders; E++) GroundAddCut(Cuts, GroundBorders[E * 2u].xy, GroundBorders[E * 2u + 1u].xy, Lo, Hi);
+	const uint NumBorders = GroundNumBorders();
+	for (uint E = 0u; E < NumBorders; E++) GroundAddCut(Cuts, GroundBorders[E * 2u].xy, GroundBorders[E * 2u + 1u].xy, Lo, Hi);
 	for (uint E = 0u; E < GroundNumTerraceEdges; E++)
 	{
 		const float4 AB = GroundTerraceEdges[E * 3u];
@@ -536,41 +471,6 @@ void GroundEmitCuts(float2 Min, float Size, FGroundCuts Cuts)
 	}
 }
 
-// What stands on a 6 m square of free ground, if it is free: well away from anything standing, from the roads and from paths, near level.
-void GroundProp(float2 Min, uint Key)
-{
-	const float2 Jitter = float2(GroundUnit(Key ^ 0x11u), GroundUnit(Key ^ 0x22u)) * 200.0;
-	const float2 P = Min + 200.0 + Jitter;
-	// A tile's last cell may reach past it (a tile is a whole number of cells but in a test): the next tile has it.
-	if (!GroundInTile(P)) return;
-	const FGroundPoint G = GroundAt(P, true);
-	if (!G.bGround || G.PlotDist < GroundBuildingClearance || G.RoadDist < GroundRoadClearance || G.RoadDist > GroundReach) return;
-	if (GroundNumPaths > 0u && GroundPathDist(P) < 150.0) return;
-	float Lowest = G.Height;
-	float Highest = G.Height;
-	// A loop, not four copies of GroundAt: the shader's size is what the driver takes its time over the first time it is used.
-	[loop] for (uint I = 0u; I < 4u; I++)
-	{
-		const float2 Round = float2(float(I & 1u) * 2.0 - 1.0, float(I >> 1u) * 2.0 - 1.0) * 200.0;
-		const float Height = GroundAt(P + Round, true).Height;
-		Lowest = min(Lowest, Height);
-		Highest = max(Highest, Height);
-	}
-	if (Highest - Lowest > GroundMaxPropSlope * 400.0) return;
-	const uint Style = GroundGapStyle(P);
-	if (Style == GAP_EMPTY) return;
-	const float Chance = Style == GAP_MARKET ? GroundCartChance : Style == GAP_PLANTER ? GroundPlanterChance : GroundAutoPlanterChance;
-	if (GroundUnit(Key ^ 0x33u) >= Chance) return;
-	const bool bSecond = GroundUnit(Key ^ 0x44u) < 0.5;
-	uint Slot;
-	if (Style == GAP_MARKET) Slot = (bSecond && GroundHas(SLOT_CART2)) || !GroundHas(SLOT_CART) ? SLOT_CART2 : SLOT_CART;
-	else Slot = (bSecond && GroundHas(SLOT_PLANTER2)) || !GroundHas(SLOT_PLANTER) ? SLOT_PLANTER2 : SLOT_PLANTER;
-	// Its front towards the road, its long side along it.
-	const float3 Y = float3(G.ToRoad, 0.0);
-	const float3 X = float3(G.ToRoad.y, -G.ToRoad.x, 0.0);
-	GroundEmit(Slot, float3(P, G.Height), X, Y, float3(0.0, 0.0, 1.0), float3(0.5, 0.5, 0.0), Key);
-}
-
 // Whether a square of a cell's top is split in four rather than cut along its lines (GroundEmitCuts): more than CUT_LINES lines reach into it,
 // and it is not yet down to TERRACE_MIN_CELL.
 bool GroundSplits(FGroundCuts Cuts, float Size)
@@ -578,10 +478,10 @@ bool GroundSplits(FGroundCuts Cuts, float Size)
 	return Cuts.bMore && Size > TERRACE_MIN_CELL * 1.5;
 }
 
-// The cells, CELL_JOBS threads each (CSCityGround.h): a thread to each quarter of a quarter of its top, then one to each 6 m square of
-// its free ground. A cell's top is a 36 m square, else four of half that, on down to TERRACE_MIN_CELL while more than CUT_LINES lines reach into
-// one; each cut along the lines that do. Every thread of the top decides the cell and its quarter as the others do; the first under one that is
-// not split draws it, and below a quarter of a quarter a thread goes on alone. One thread used to do a whole cell, its top and then 36 squares.
+// The cells, CELL_JOBS threads each (CSCityGround.h): a thread to each quarter of a quarter of its top. A cell's top is a 32 m square, else
+// four of half that, on down to TERRACE_MIN_CELL while more than CUT_LINES lines reach into one; each cut along the lines that do. Every thread
+// of a cell decides the cell and its quarter as the others do; the first under one that is not split draws it, and below a quarter of a quarter
+// a thread goes on alone.
 [numthreads(64, 1, 1)]
 void GroundCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
@@ -591,17 +491,6 @@ void GroundCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const uint Cell = Thread % Cells;
 	const uint Job = Thread / Cells;
 	const float2 Min = GroundTile.xy + float2(float(Cell % GroundNumX), float(Cell / GroundNumX)) * CELL_SIZE;
-	if (Job >= CELL_ROOTS)
-	{
-		// Free ground: every 6 m, each square looked at once, from the world's grid. What makes a cell's random: where it is in the world,
-		// whichever tile it falls in.
-		const int WorldX = int(floor((GroundOrigin.x + Min.x) / CELL_SIZE + 0.5));
-		const int WorldY = int(floor((GroundOrigin.y + Min.y) / CELL_SIZE + 0.5));
-		const uint Key = GroundHash(uint(WorldX) * 0x1000193u + uint(WorldY));
-		const uint B = Job - CELL_ROOTS;
-		GroundProp(Min + float2(float(B % PROP_SQUARES), float(B / PROP_SQUARES)) * PROP_SQUARE, GroundHash(Key + B * 0x20001u + 7u));
-		return;
-	}
 	// This thread's quarter of a quarter of the cell; a stack rather than recursion, one place GroundCutsIn and GroundEmitCuts are called from.
 	const uint2 Sub = uint2(Job % 4u, Job / 4u);
 	float3 Stack[24];
@@ -670,7 +559,8 @@ void GroundTerraceSide(uint E)
 	float Cross[8];
 	uint NumCross = 0u;
 	for (uint K = 0u; K < 8u; K++) Cross[K] = TB;
-	for (uint B = 0u; B < GroundNumBorders && NumCross < 8u; B++)
+	const uint NumBorders = GroundNumBorders();
+	for (uint B = 0u; B < NumBorders && NumCross < 8u; B++)
 	{
 		const float2 C = GroundBorders[B * 2u].xy;
 		const float2 F = GroundBorders[B * 2u + 1u].xy - C;
@@ -787,7 +677,8 @@ void GroundOutlineWall(uint E)
 	const float3 A = GroundBorders[E * 2u].xyz;
 	const float3 B = GroundBorders[E * 2u + 1u].xyz;
 	const float Length = length(B.xy - A.xy);
-	if (Length < 1.0) return;
+	// Not a number, or under a centimetre: nothing (the steps below come from it).
+	if (!(Length >= 1.0) || !(Length < 1.0e8)) return;
 	// The piece clipped to the tile (Liang-Barsky).
 	const float2 D = B.xy - A.xy;
 	float TA = 0.0;
@@ -811,7 +702,7 @@ void GroundOutlineWall(uint E)
 	const float2 Mid = A.xy + D * (0.5 * (TA + TB));
 	float2 Off = float2(-Dir.y, Dir.x);
 	if (GroundRoadDist(Mid + Off * 10.0) < GroundRoadDist(Mid - Off * 10.0)) Off = -Off;
-	const uint Steps = max(1u, uint(ceil((TB - TA) * Length / OUTLINE_WALL_STEP)));
+	const uint Steps = clamp(uint(ceil(clamp((TB - TA) * Length / OUTLINE_WALL_STEP, 0.0, float(OUTLINE_WALL_STEPS_MAX)))), 1u, OUTLINE_WALL_STEPS_MAX);
 	bool bRun = false;
 	float RunStart = TA;
 	float RunHeight = 0.0;
@@ -1007,12 +898,15 @@ void GroundEdgeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 	Thread -= GroundNumTerraceEdges;
-	if (Thread < GroundNumBorders)
+	// CityEditGpu C3 (P2): as many pieces as there are (the GPU's count); the dispatch has room for as many as the rows hold, the rest of its
+	// threads past the stairs' below.
+	const uint NumBorders = GroundNumBorders();
+	if (Thread < NumBorders)
 	{
 		GroundOutlineWall(Thread);
 		return;
 	}
-	Thread -= GroundNumBorders;
+	Thread -= NumBorders;
 	if (Thread < GroundNumPaths)
 	{
 		GroundPathPiece(Thread);

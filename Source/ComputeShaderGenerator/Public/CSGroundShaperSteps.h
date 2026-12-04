@@ -13,11 +13,11 @@ class AActor;
  *
  * 文件名与命名空间是历史遗留：这里原本是塑形物石阶（`ACSGroundShaperActor::RebuildSteps`）
  * 的 GPU 散布 —— CPU 解等高线与铺装、`RDG_SmoothSpline` 求值 B 样条、`CSGroundSteps.usf`
- * 逐记录组装实例行。**那条路已随 2026-08-30「裁决一」整条删除**（石阶现在只有地面自己那条
+ * 逐记录组装 GPU 实例数据。**那条路已随 2026-08-30「裁决一」整条删除**（石阶现在只有地面自己那条
  * `CSGroundStairs.usf`，门框砖走 `CSHouseFrame.usf` 的解析推导）。
  *
  * 剩下的是四条 GPU 实例路（门框砖 / 藤枝 / 藤叶 / 摆件）都在用的三样东西：
- *   · `FPaletteBuffers` —— 一个 palette 条目的 packed 实例行 + counter + 基础网格尺寸；
+ *   · `FPaletteBuffers` —— 一个 palette 条目的 GPU 实例数据 + counter + 基础网格尺寸；
  *   · `ReserveCapacity` —— 注册期一次付清的定容预留（交互期因此永远走不到扩容那次阻塞）；
  *   · `ReleaseOnRenderThread` —— 在渲染命令里放掉这份引用（顺序上的讲究，不是安全要求，见它的注释）。
  *

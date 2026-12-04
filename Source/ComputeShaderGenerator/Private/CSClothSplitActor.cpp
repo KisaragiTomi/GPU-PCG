@@ -2,6 +2,7 @@
 
 #include "CSClothCurveSet.h"
 #include "CSClothSimComponent.h"
+#include "CSClothSimRender.h"     // STAT_CSCloth_* / CSV 类 CSCloth
 #include "CSGpuMeshTypes.h"
 #include "CSMesh.h"
 #include "CSMeshOps.h"
@@ -9,11 +10,13 @@
 #include "CSStaticMeshAssetSink.h"
 
 #include "Animation/AnimationAsset.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Async/ParallelFor.h"
 #include "BoneWeights.h"          // UE::AnimationCore::InvMaxRawBoneWeightFloat
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
-#include "CoreGlobals.h"          // IsRunningCommandlet
+#include "CoreGlobals.h"          // IsRunningCommandlet / GFrameCounter
+#include "Engine/Engine.h"        // GEngine（暂停时视口上的提示）
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -27,6 +30,506 @@
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
 #include "UObject/UnrealType.h"   // FPropertyChangedEvent
+
+namespace
+{
+// Unity/jumbo 构建共享 TU：file-local 名字一律带 CSClothSplit_ 前缀。
+TAutoConsoleVariable<int32> CVarCSClothSplitPreDrivePose(
+	TEXT("r.CSCloth.PreDrivePose"),
+	1,
+	TEXT("1 = 演示 actor 停住 / 起身的动画时间在 Body 自己 tick 之前定好，Body 那次求值就是要的姿势，actor 的 tick 里不再同步重求")
+	TEXT("（游戏线程每帧省一次骨骼求值）；0 = 照旧在 actor 的 tick 里重求（对照用）。两边姿势逐位相同。"),
+	ECVF_Default);
+
+// ---------------------------------------------------------------- 暂停 / 单步（CSCloth.Pause、CSCloth.Step、CSCloth.PauseAt）
+// 演示在编辑器视口里一直播，没有 PIE 的暂停键。同一引擎帧里第一次问 CSClothPause::Advance 时定下这一帧走不走，之后的 actor、
+// 布料组件拿同一个答案（布料组件排在 actor 之后 tick）。状态只在内存里。
+struct FCSClothSplitPauseState
+{
+	bool bPaused = false;
+	int32 PendingSteps = 0;              // 暂停中还要往前走几帧（每帧 1/60 s）
+	int32 PauseAtFrame = -1;             // ≥ 0：时间轴走到这一帧（60 fps，重播后）就停；等着的时候每帧固定走 1/60 s
+	bool bReplayRequested = false;       // CSCloth.PauseAt：下一帧所有 ACSClothSplitActor 从头重播
+	uint64 DecidedFrame = MAX_uint64;    // 这一帧的答案是哪一帧定的（GFrameCounter）
+	bool bAdvance = true;
+	bool bFixedStep = false;
+	bool bReplayFrame = false;
+	double LastTime = -1.0;              // 最近一次报上来的时间轴（秒），日志与视口提示用
+	TWeakObjectPtr<const UObject> LastOwner;
+};
+
+FCSClothSplitPauseState& CSClothSplit_PauseState()
+{
+	static FCSClothSplitPauseState State;
+	return State;
+}
+
+constexpr float CSClothSplit_PauseStepSeconds = 1.0f / 60.0f;
+constexpr uint64 CSClothSplit_PauseMessageKey = 0x43534C4F5448ull;   // "CSLOTH"：视口提示按它原地替换
+
+FString CSClothSplit_PauseWhere()
+{
+	const FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+	if (State.LastTime < 0.0) return FString();
+	const UObject* Owner = State.LastOwner.Get();
+	return FString::Printf(TEXT("%s 第 %d 帧（%.3f s，Houdini %.1f）"), Owner ? *Owner->GetName() : TEXT(""),
+		int32(FMath::RoundToDouble(State.LastTime * 60.0)), State.LastTime, 1001.0 + State.LastTime * 24.0);
+}
+
+FAutoConsoleCommand CSClothSplit_PauseCommand(
+	TEXT("CSCloth.Pause"),
+	TEXT("暂停 / 继续所有 CS Cloth 的模拟：布、流体、ACSClothSplitActor 的时间轴与 Body 的动画一起停，视口照常画、镜头能动。")
+	TEXT("不带参数 = 切换，1 = 暂停，0 = 继续。"),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+		State.bPaused = Args.Num() > 0 ? FCString::Atoi(*Args[0]) != 0 : !State.bPaused;
+		State.PendingSteps = 0;
+		State.PauseAtFrame = -1;
+		State.bReplayRequested = false;
+		UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] %s %s"), State.bPaused ? TEXT("暂停") : TEXT("继续"), *CSClothSplit_PauseWhere());
+	}));
+
+FAutoConsoleCommand CSClothSplit_StepCommand(
+	TEXT("CSCloth.Step"),
+	TEXT("暂停并往前走 N 帧（默认 1；每帧固定 1/60 s，同录像），走完停住。"),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+		const int32 Frames = Args.Num() > 0 ? FMath::Max(FCString::Atoi(*Args[0]), 1) : 1;
+		State.bPaused = true;
+		State.PauseAtFrame = -1;
+		State.bReplayRequested = false;
+		State.PendingSteps += Frames;
+		UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] 往前走 %d 帧，从 %s"), Frames, *CSClothSplit_PauseWhere());
+	}));
+
+FAutoConsoleCommand CSClothSplit_PauseAtCommand(
+	TEXT("CSCloth.PauseAt"),
+	TEXT("所有 ACSClothSplitActor 从头重播，每帧固定走 1/60 s（同录像），走到第 N 帧（60 fps，重播后；Houdini 帧 = 1001 + N / 2.5）停住。")
+	TEXT("N 要小于循环长度 × 60（RunSplit 270）。-1 取消。"),
+	FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+	{
+		FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+		if (Args.Num() == 0)
+		{
+			UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] 用法：CSCloth.PauseAt <帧>（60 fps，重播后），-1 取消"));
+			return;
+		}
+		const int32 Frame = FCString::Atoi(*Args[0]);
+		State.PendingSteps = 0;
+		if (Frame < 0)
+		{
+			State.PauseAtFrame = -1;
+			State.bReplayRequested = false;
+			UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] 取消「停在某一帧」"));
+			return;
+		}
+		State.PauseAtFrame = Frame;
+		State.bReplayRequested = true;
+		State.bPaused = false;
+		UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] 从头重播，停在第 %d 帧（%.3f s，Houdini %.1f）"), Frame, Frame / 60.0, 1001.0 + Frame / 2.5);
+	}));
+
+/** 暂停系统在管时间时 Body 的动画不自己走：外部控制 tick、不放行更新（ShouldTickAnimation 返回 false），骨骼照样按当前时间刷新。
+ *  不用 bPauseAnims：编辑器 world 里 bUpdateAnimationInEditor 的 Body 在 ShouldTickPose 里绕过它，照样按引擎的 dt 播（2026-11-27 实测：
+ *  停在第 120 帧以后 Body 的动画时间 1.5 s 里从 3.99 走到 4.6）。交还时只放开这里接管的那些。 */
+void CSClothSplit_HoldBodyClock(USkeletalMeshComponent* Body, bool bHold)
+{
+	static TSet<TWeakObjectPtr<USkeletalMeshComponent>> Held;
+	if (!Body) return;
+	if (bHold)
+	{
+		if (!Body->IsUsingExternalTickRateControl())
+		{
+			Body->EnableExternalTickRateControl(true);
+			Body->EnableExternalUpdate(false);
+			Held.Add(Body);
+		}
+	}
+	else if (Held.Remove(Body) > 0)
+	{
+		Body->EnableExternalTickRateControl(false);
+	}
+}
+
+/** 暂停系统在管时间时 Body 的动画由 actor 推：单节点动画往前走 Seconds × 播放速度（循环的绕回，不循环的夹在两头），当场求骨骼。
+ *  停住 / 起身那条路（DriveHeldPose）随后照样按自己的时间设，播放速度是 0 时这里不动。 */
+void CSClothSplit_StepBodyAnimation(USkeletalMeshComponent* Body, float Seconds)
+{
+	UAnimSingleNodeInstance* Single = Body ? Body->GetSingleNodeInstance() : nullptr;
+	if (!Single || Single->GetPlayRate() == 0.0f) return;
+	const float Length = Single->GetLength();
+	float Time = Single->GetCurrentTime() + Seconds * Single->GetPlayRate();
+	if (Single->IsLooping() && Length > 0.0f)
+	{
+		Time = FMath::Fmod(Time, Length);
+		if (Time < 0.0f) Time += Length;
+	}
+	else
+	{
+		Time = FMath::Clamp(Time, 0.0f, FMath::Max(Length, 0.0f));
+	}
+	Single->SetPosition(Time, false);
+	Body->TickAnimation(0.0f, false);
+	Body->RefreshBoneTransforms();
+}
+
+/** CSClothSplit_MergePieces 的结果（日志与测试用）。长度是沿长轴的跨度（cm）。 */
+struct FCSClothSplit_MergeStats
+{
+	int32 PiecesBefore = 0;
+	int32 PiecesMerged = 0;
+	int32 Chains = 0;
+	double MergedAreaFraction = 0.0;
+	double MeanChainLength = 0.0;
+	double MeanPieceLength = 0.0;
+};
+
+/**
+ * 把一部分碎片沿各自的长轴串成长的大块（ACSClothSplitActor::PieceMergeFraction）：从随机挑的一块起，两头轮流接上与它共切口、
+ * 大致顺着整条走向（夹角 < 70°）的邻块，最多 MaxChain 块一条，串够 MergeFraction（按带锚点的块数）为止。
+ * 串在一起的块：同一个焊接键 —— 切口两侧位置相同的顶点 setup 时焊成一个粒子，几块连成一片布（块随机数 setup 按连通块算，收回快慢、
+ * 晚到与停层自然按一块算）；绳长的随机数（AnchorParams.y）换成代表块的；拉回的先后（StripCoords 的 c）按块的整体错开换成代表块的，
+ * 块内的先后不动。
+ * 只认焊接键 = 块号的绑定（Shatter 碎片）；两头都在一条里的胶对去掉。Mesh 只读位置与三角。
+ */
+FCSClothSplit_MergeStats CSClothSplit_MergePieces(const FCSGpuMeshCPUData& Mesh, FCSClothVertexBinding& Binding, float MergeFraction,
+	int32 MaxChain, int32 Seed)
+{
+	FCSClothSplit_MergeStats Stats;
+	const int32 NumVertices = Mesh.Positions.Num();
+	if (NumVertices == 0 || Binding.WeldKeys.Num() != NumVertices || Binding.AnchorParams.Num() != NumVertices) return Stats;
+
+	// 块：焊接键 → 块下标。
+	TMap<uint32, int32> PieceOfKey;
+	TArray<int32> PieceOfVertex;
+	TArray<uint32> PieceKey;
+	PieceOfVertex.SetNumUninitialized(NumVertices);
+	for (int32 V = 0; V < NumVertices; ++V)
+	{
+		const uint32 Key = Binding.WeldKeys[V];
+		const int32* Found = PieceOfKey.Find(Key);
+		PieceOfVertex[V] = Found ? *Found : PieceOfKey.Add(Key, PieceKey.Add(Key));
+	}
+	const int32 NumPieces = PieceKey.Num();
+	Stats.PiecesBefore = NumPieces;
+	if (NumPieces < 2 || MaxChain < 2 || !(MergeFraction > 0.0f)) return Stats;
+
+	// 每块：代表顶点、带不带锚点（有锚点源；AnchorParams.w 这时还是 0，setup 才按焊好的连通块填 1 + 块随机数）、重心、协方差（长轴）、面积。
+	TArray<int32> FirstVertex;
+	TArray<int32> Count;
+	TArray<FVector> Center;
+	TArray<bool> bAnchored;
+	FirstVertex.Init(INDEX_NONE, NumPieces);
+	Count.SetNumZeroed(NumPieces);
+	Center.SetNumZeroed(NumPieces);
+	const bool bSources = Binding.AnchorSources.Num() == NumVertices;
+	bAnchored.Init(!bSources, NumPieces);
+	for (int32 V = 0; V < NumVertices; ++V)
+	{
+		const int32 P = PieceOfVertex[V];
+		if (FirstVertex[P] == INDEX_NONE) FirstVertex[P] = V;
+		++Count[P];
+		Center[P] += FVector(Mesh.Positions[V]);
+		if (bSources && Binding.AnchorSources[V].X != INDEX_NONE) bAnchored[P] = true;
+	}
+	for (int32 P = 0; P < NumPieces; ++P) Center[P] /= double(FMath::Max(Count[P], 1));
+	TArray<double> Cov;
+	Cov.SetNumZeroed(NumPieces * 6);
+	for (int32 V = 0; V < NumVertices; ++V)
+	{
+		const int32 P = PieceOfVertex[V];
+		const FVector D = FVector(Mesh.Positions[V]) - Center[P];
+		double* C = &Cov[P * 6];
+		C[0] += D.X * D.X; C[1] += D.X * D.Y; C[2] += D.X * D.Z; C[3] += D.Y * D.Y; C[4] += D.Y * D.Z; C[5] += D.Z * D.Z;
+	}
+	TArray<FVector> Axis;
+	Axis.SetNumUninitialized(NumPieces);
+	for (int32 P = 0; P < NumPieces; ++P)
+	{
+		// 幂迭代取最大特征向量。
+		const double* C = &Cov[P * 6];
+		FVector A = FVector(1.0, 0.618, 0.382).GetSafeNormal();
+		for (int32 Iteration = 0; Iteration < 16; ++Iteration)
+		{
+			const FVector Next(C[0] * A.X + C[1] * A.Y + C[2] * A.Z, C[1] * A.X + C[3] * A.Y + C[4] * A.Z, C[2] * A.X + C[4] * A.Y + C[5] * A.Z);
+			if (Next.SizeSquared() < 1e-12) break;
+			A = Next.GetSafeNormal();
+		}
+		Axis[P] = A;
+	}
+	TArray<double> Area;
+	Area.SetNumZeroed(NumPieces);
+	for (int32 I = 0; I + 2 < Mesh.Indices.Num(); I += 3)
+	{
+		const uint32 I0 = Mesh.Indices[I], I1 = Mesh.Indices[I + 1], I2 = Mesh.Indices[I + 2];
+		if (I0 >= uint32(NumVertices) || I1 >= uint32(NumVertices) || I2 >= uint32(NumVertices)) continue;
+		const FVector A(Mesh.Positions[I0]), B(Mesh.Positions[I1]), C(Mesh.Positions[I2]);
+		Area[PieceOfVertex[I0]] += 0.5 * FVector::CrossProduct(B - A, C - A).Size();
+	}
+
+	// 邻块：位置（0.01 cm 格）相同、块不同的顶点 —— 切口两侧各一份，数值逐位相同。共用的顶点数近似切口长度。
+	TArray<TMap<int32, int32>> Neighbors;
+	Neighbors.SetNum(NumPieces);
+	{
+		TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> PiecesAt;
+		PiecesAt.Reserve(NumVertices);
+		for (int32 V = 0; V < NumVertices; ++V)
+		{
+			const FVector3f& X = Mesh.Positions[V];
+			const FIntVector Cell(FMath::RoundToInt(X.X * 100.0f), FMath::RoundToInt(X.Y * 100.0f), FMath::RoundToInt(X.Z * 100.0f));
+			TArray<int32, TInlineAllocator<4>>& Here = PiecesAt.FindOrAdd(Cell);
+			const int32 P = PieceOfVertex[V];
+			if (Here.Contains(P)) continue;
+			for (const int32 Q : Here)
+			{
+				++Neighbors[P].FindOrAdd(Q);
+				++Neighbors[Q].FindOrAdd(P);
+			}
+			Here.Add(P);
+		}
+	}
+
+	// 串：随机的起点，两头轮流往外接邻块，每次挑接上以后整条两端离得最远的那块 —— 串出来是长条，不是一团。
+	// （Shatter 的块是切面之间的一片，邻块多半在块的长轴的垂直方向上，按「顺着长轴」挑几乎挑不到，2026-11-30 实测 272 块一块都没串上。）
+	// 串够 MergeFraction 的布（按面积）为止：按块数串 40% 时串上的多是大块，面积占了六成（2026-11-30 实测）。
+	TArray<int32> Order;
+	double AnchoredArea = 0.0;
+	for (int32 P = 0; P < NumPieces; ++P)
+	{
+		if (!bAnchored[P]) continue;
+		Order.Add(P);
+		AnchoredArea += Area[P];
+	}
+	FRandomStream Random(Seed);
+	for (int32 I = Order.Num() - 1; I > 0; --I) Order.Swap(I, Random.RandRange(0, I));
+	const double TargetArea = double(FMath::Clamp(MergeFraction, 0.0f, 1.0f)) * AnchoredArea;
+	double MergedArea = 0.0;
+	constexpr int32 MinShared = 2;
+	TArray<int32> ChainOf;
+	ChainOf.Init(INDEX_NONE, NumPieces);
+	TArray<TArray<int32>> Chains;
+	for (const int32 Start : Order)
+	{
+		if (MergedArea >= TargetArea) break;
+		if (ChainOf[Start] != INDEX_NONE) continue;
+		TArray<int32> Chain = { Start };
+		bool bGrow[2] = { true, true };
+		while (Chain.Num() < MaxChain && (bGrow[0] || bGrow[1]))
+		{
+			for (int32 Side = 0; Side < 2 && Chain.Num() < MaxChain; ++Side)
+			{
+				if (!bGrow[Side]) continue;
+				const int32 End = Side == 0 ? Chain.Last() : Chain[0];
+				const int32 Other = Side == 0 ? Chain[0] : Chain.Last();
+				const double Reach = FVector::Dist(Center[End], Center[Other]);
+				int32 Best = INDEX_NONE;
+				double BestScore = Reach;
+				for (const TPair<int32, int32>& Neighbor : Neighbors[End])
+				{
+					const int32 Q = Neighbor.Key;
+					if (Neighbor.Value < MinShared || ChainOf[Q] != INDEX_NONE || !bAnchored[Q] || Chain.Contains(Q)) continue;
+					// 一块的时候还没有走向：接共用切口最长的那块（分数按切口长度，只要接得上就行）。
+					const double Score = Chain.Num() == 1 ? Reach + double(Neighbor.Value) : FVector::Dist(Center[Q], Center[Other]);
+					if (Score > BestScore)
+					{
+						BestScore = Score;
+						Best = Q;
+					}
+				}
+				if (Best == INDEX_NONE)
+				{
+					bGrow[Side] = false;
+					continue;
+				}
+				if (Side == 0) Chain.Add(Best);
+				else Chain.Insert(Best, 0);
+			}
+		}
+		if (Chain.Num() < 2) continue;
+		for (const int32 P : Chain)
+		{
+			ChainOf[P] = Chains.Num();
+			MergedArea += Area[P];
+		}
+		Stats.PiecesMerged += Chain.Num();
+		Chains.Add(MoveTemp(Chain));
+	}
+	Stats.Chains = Chains.Num();
+	if (Chains.Num() == 0)
+	{
+		int32 Links = 0;
+		for (const TMap<int32, int32>& Map : Neighbors) Links += Map.Num();
+		UE_LOG(LogCSCloth, Warning, TEXT("[CSClothSplit] merge found no chain: %d pieces, %d neighbour links (shared-vertex pairs across cuts)."), NumPieces, Links / 2);
+		return Stats;
+	}
+
+	// 每块拉回先后的整体错开（Shatter：c = 块内坐标 × 系数 + 每块的 offsetnoise，块内坐标从 0 起）= 块内 c 的最小值。
+	const bool bStrip = Binding.StripCoords.Num() == NumVertices;
+	TArray<float> StripOffset;
+	if (bStrip)
+	{
+		StripOffset.Init(TNumericLimits<float>::Max(), NumPieces);
+		for (int32 V = 0; V < NumVertices; ++V)
+		{
+			const float S = FMath::Abs(Binding.StripCoords[V]);
+			if (S >= 1.0f) StripOffset[PieceOfVertex[V]] = FMath::Min(StripOffset[PieceOfVertex[V]], S - 1.0f);
+		}
+	}
+
+	// 改写：焊接键、块随机数、拉回先后。顺带量每条沿走向的跨度。
+	TArray<FVector> ChainAxis;
+	TArray<FVector2D> ChainRange;
+	ChainAxis.SetNumUninitialized(Chains.Num());
+	ChainRange.Init(FVector2D(TNumericLimits<double>::Max(), TNumericLimits<double>::Lowest()), Chains.Num());
+	for (int32 C = 0; C < Chains.Num(); ++C)
+	{
+		const FVector Span = Center[Chains[C].Last()] - Center[Chains[C][0]];
+		ChainAxis[C] = Span.SizeSquared() > 1.0 ? Span.GetSafeNormal() : Axis[Chains[C][0]];
+	}
+	for (int32 V = 0; V < NumVertices; ++V)
+	{
+		const int32 P = PieceOfVertex[V];
+		const int32 C = ChainOf[P];
+		if (C == INDEX_NONE) continue;
+		const int32 Lead = Chains[C][0];
+		const FVector4f& LeadParams = Binding.AnchorParams[FirstVertex[Lead]];
+		Binding.WeldKeys[V] = PieceKey[Lead];
+		// 绳长的随机数（Shatter：每块一个）换成代表块的；块随机数（w）setup 按焊好的连通块自己算，一条长布自然只有一个。
+		Binding.AnchorParams[V].Y = LeadParams.Y;
+		if (bStrip)
+		{
+			float& S = Binding.StripCoords[V];
+			if (FMath::Abs(S) >= 1.0f && StripOffset[P] < TNumericLimits<float>::Max() && StripOffset[Lead] < TNumericLimits<float>::Max())
+			{
+				const float Coord = FMath::Max(FMath::Abs(S) - 1.0f - StripOffset[P] + StripOffset[Lead], 0.0f);
+				S = (S < 0.0f ? -1.0f : 1.0f) * (1.0f + Coord);
+			}
+		}
+		const double Along = FVector::DotProduct(FVector(Mesh.Positions[V]), ChainAxis[C]);
+		ChainRange[C].X = FMath::Min(ChainRange[C].X, Along);
+		ChainRange[C].Y = FMath::Max(ChainRange[C].Y, Along);
+	}
+	if (Binding.GluePairs.Num() > 0)
+	{
+		const bool bEarly = Binding.GlueEarly.Num() == Binding.GluePairs.Num();
+		for (int32 G = Binding.GluePairs.Num() - 1; G >= 0; --G)
+		{
+			const FIntPoint Pair = Binding.GluePairs[G];
+			if (!Binding.WeldKeys.IsValidIndex(Pair.X) || !Binding.WeldKeys.IsValidIndex(Pair.Y)) continue;
+			if (Binding.WeldKeys[Pair.X] != Binding.WeldKeys[Pair.Y]) continue;
+			Binding.GluePairs.RemoveAtSwap(G);
+			if (bEarly) Binding.GlueEarly.RemoveAtSwap(G);
+		}
+	}
+
+	// 统计：并进去的面积占带锚点的布多少、每条与没并的块各自沿长轴的平均跨度。
+	Stats.MergedAreaFraction = AnchoredArea > 0.0 ? MergedArea / AnchoredArea : 0.0;
+	for (const FVector2D& Range : ChainRange) Stats.MeanChainLength += (Range.Y - Range.X) / double(ChainRange.Num());
+	TArray<FVector2D> PieceRange;
+	PieceRange.Init(FVector2D(TNumericLimits<double>::Max(), TNumericLimits<double>::Lowest()), NumPieces);
+	for (int32 V = 0; V < NumVertices; ++V)
+	{
+		const int32 P = PieceOfVertex[V];
+		if (ChainOf[P] != INDEX_NONE || !bAnchored[P]) continue;
+		const double Along = FVector::DotProduct(FVector(Mesh.Positions[V]), Axis[P]);
+		PieceRange[P].X = FMath::Min(PieceRange[P].X, Along);
+		PieceRange[P].Y = FMath::Max(PieceRange[P].Y, Along);
+	}
+	int32 Unmerged = 0;
+	for (int32 P = 0; P < NumPieces; ++P)
+	{
+		if (ChainOf[P] != INDEX_NONE || !bAnchored[P] || PieceRange[P].Y < PieceRange[P].X) continue;
+		Stats.MeanPieceLength += PieceRange[P].Y - PieceRange[P].X;
+		++Unmerged;
+	}
+	Stats.MeanPieceLength /= double(FMath::Max(Unmerged, 1));
+	return Stats;
+}
+}
+
+bool CSClothPause::Advance(float& InOutDeltaSeconds)
+{
+	FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+	if (State.DecidedFrame != GFrameCounter)
+	{
+		State.DecidedFrame = GFrameCounter;
+		State.bReplayFrame = State.bReplayRequested;
+		State.bReplayRequested = false;
+		State.bFixedStep = State.bPaused || State.PauseAtFrame >= 0;
+		if (State.bReplayFrame)
+		{
+			State.bAdvance = false;
+		}
+		else if (State.bPaused)
+		{
+			State.bAdvance = State.PendingSteps > 0;
+			if (State.bAdvance) --State.PendingSteps;
+		}
+		else
+		{
+			State.bAdvance = true;
+		}
+	}
+	if (State.bAdvance && State.bFixedStep) InOutDeltaSeconds = CSClothSplit_PauseStepSeconds;
+	return State.bAdvance;
+}
+
+bool CSClothPause::IsEngaged()
+{
+	const FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+	return State.bPaused || State.PauseAtFrame >= 0;
+}
+
+bool CSClothPause::IsReplayFrame()
+{
+	const FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+	return State.DecidedFrame == GFrameCounter && State.bReplayFrame;
+}
+
+void CSClothPause::NotifyTimeline(const UObject* Owner, double Before, double After)
+{
+	FCSClothSplitPauseState& State = CSClothSplit_PauseState();
+	State.LastTime = After;
+	State.LastOwner = Owner;
+	if (State.PauseAtFrame >= 0)
+	{
+		// 固定 1/60 s 的步长下时间轴正好落在帧上；按半帧判越过，不怕累加的舍入。
+		const double Target = (double(State.PauseAtFrame) - 0.5) / 60.0;
+		if (Before < Target && After >= Target)
+		{
+			State.bPaused = true;
+			State.PauseAtFrame = -1;
+			State.PendingSteps = 0;
+			UE_LOG(LogCSCloth, Display, TEXT("[CSClothPause] 停在 %s"), *CSClothSplit_PauseWhere());
+		}
+	}
+	if (State.bPaused && GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(CSClothSplit_PauseMessageKey, 0.25f, FColor(255, 200, 80),
+			FString::Printf(TEXT("CSCloth 暂停 · %s · CSCloth.Pause 继续 · CSCloth.Step 单步"), *CSClothSplit_PauseWhere()));
+	}
+}
+
+void FCSClothSplitPoseTickFunction::ExecuteTick(float DeltaTime, ELevelTick TickType, ENamedThreads::Type CurrentThread,
+	const FGraphEventRef& MyCompletionGraphEvent)
+{
+	// 同 FActorTickFunction：只在编辑器视口里 tick 时，看 actor 要不要在那里 tick。
+	if (!IsValid(Target) || Target->IsUnreachable()) return;
+	if (TickType == LEVELTICK_ViewportsOnly && !Target->ShouldTickIfViewportsOnly()) return;
+	Target->PreDriveHeldPose();
+}
+
+FString FCSClothSplitPoseTickFunction::DiagnosticMessage()
+{
+	return Target ? Target->GetFullName() + TEXT("[PreDriveHeldPose]") : FString(TEXT("<null>[PreDriveHeldPose]"));
+}
+
+FName FCSClothSplitPoseTickFunction::DiagnosticContext(bool bDetailed)
+{
+	return Target ? Target->GetClass()->GetFName() : NAME_None;
+}
 
 void CSClothSkinning::ComputeSkinnedPositions(const FSkeletalMeshLODRenderData& LODData, const FSkinWeightVertexBuffer& Weights,
 	TConstArrayView<FMatrix44f> RefToLocals, TArray<FVector3f>& OutPositions)
@@ -64,6 +567,10 @@ ACSClothSplitActor::ACSClothSplitActor()
 	PrimaryActorTick.bStartWithTickEnabled = true;
 	// 物理之后：Body 本帧的姿态已经求完；布料组件排在本 actor 之后解算（依赖见 PostRegisterAllComponents）。
 	PrimaryActorTick.TickGroup = TG_PostPhysics;
+	// 定动画时间的那一半排在 Body 之前（骨骼网格组件默认也在物理之前 tick）。
+	PoseTickFunction.bCanEverTick = true;
+	PoseTickFunction.bStartWithTickEnabled = true;
+	PoseTickFunction.TickGroup = TG_PrePhysics;
 
 	USceneComponent* Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	SetRootComponent(Root);
@@ -128,6 +635,9 @@ ACSClothSplitActor::ACSClothSplitActor()
 	// 前被旋涡换掉）与近约束段的旋流（NearSwirlSpeed）关掉。
 	ClothComponent->SwirlSpeed = 0.0f;
 	ClothComponent->NearSwirlSpeed = 0.0f;
+	// 同一回（2026-11-19）实测没有作用的两项也关掉：噪声风（popwind）在 FieldDrag 300 下让粒子位置变不到 0.2 cm（中位，p90 0.6）；
+	// 放开时的甩速（ReleaseVelocityScale）乘的是锚点速度，而角色放开时停在蹲姿上、锚点不动，开关它逐帧结果完全相同。
+	ClothComponent->ReleaseVelocityScale = 0.0f;
 	// 胀缩渐入：效果时钟烘进曲线以后按实际时间 0.31 s 走完（原先是效果时间 0.3 s）。
 	ClothComponent->ClothRestScaleRampTime = 0.31f;
 	// 只用起身那一段（用户 2026-11-12「我在 Houdini 中这个效果只在起身的时候有做，用那个时间开始播放动画，并且在 100 帧后
@@ -139,7 +649,7 @@ ACSClothSplitActor::ACSClothSplitActor()
 	StandUpSeconds = 1.8f * 3.0f;
 	ClothComponent->Damping = 0.1f;                         // 风速为 0 时 vellum 的 winddrag 0.1 就是线性阻尼
 	ClothComponent->bUseTethers = false;
-	ClothComponent->WindTurbulence = 205.0f;                // popwind amp 2.05 m/s
+	ClothComponent->WindTurbulence = 0.0f;                  // popwind amp 2.05 m/s：关掉（见上，FieldDrag 300 下没有作用）
 	ClothComponent->WindTurbulenceScale = 467.0f;           // swirlsize 4.67 m
 	ClothComponent->WindTurbulenceSpeed = 1.0f;             // pulselength 1 s
 	ClothComponent->WindNormalDrag = 0.17f;                 // airresist 0.17：POP 风是各向同性的
@@ -162,7 +672,7 @@ void ACSClothSplitActor::PoseBodyAtStart()
 #endif
 	if (Animation)
 	{
-		Body->PlayAnimation(Animation, false);
+		Body->PlayAnimation(Animation, bLoopAnimation);
 		Body->SetPlayRate(PlayRate);
 		Body->SetPosition(StartTime, false);
 	}
@@ -255,11 +765,66 @@ bool ACSClothSplitActor::CaptureBody(FCSGpuMeshCPUData& OutSnapshot)
 	return OutSnapshot.IsValid();
 }
 
+FTransform ACSClothSplitActor::GetAnchorTransform() const
+{
+	return Body ? Body->GetComponentTransform() : GetActorTransform();
+}
+
 void ACSClothSplitActor::PushAnchors()
 {
+	CSV_SCOPED_TIMING_STAT(CSCloth, SplitPushAnchors);
 	if (!ClothComponent || !ClothComponent->HasAnchors()) return;
+	if (bGpuAnchorSkinning && ClothComponent->HasAnchorSkinning() && Body)
+	{
+		Body->CacheRefToLocalMatrices(CachedRefToLocals);
+		ClothComponent->SetAnchorBones(CachedRefToLocals, GetAnchorTransform());
+		return;
+	}
 	if (!ComputeBodyPositions(SkinnedPositions)) return;
-	ClothComponent->SetAnchorSourcePositions(SkinnedPositions, Body->GetComponentTransform());
+	ClothComponent->SetAnchorSourcePositions(SkinnedPositions, GetAnchorTransform());
+}
+
+bool ACSClothSplitActor::SendAnchorSkinning()
+{
+	FSkeletalMeshRenderData* RenderData = Body ? Body->GetSkeletalMeshRenderData() : nullptr;
+	if (!RenderData || !RenderData->LODRenderData.IsValidIndex(0)) return false;
+	FSkeletalMeshLODRenderData& LODData = RenderData->LODRenderData[0];
+	const FSkinWeightVertexBuffer* Weights = Body->GetSkinWeightBuffer(0);
+	const FPositionVertexBuffer& RefPositions = LODData.StaticVertexBuffers.PositionVertexBuffer;
+	if (!Weights || !Weights->GetNeedsCPUAccess() || !RefPositions.GetVertexData()) return false;
+	// 同 CSClothSkinning::ComputeSkinnedPositions 读的那几样：rest 位置、每个影响的骨骼（按所在段的 BoneMap 换成网格骨骼号）与原始权重。
+	const int32 NumVertices = int32(LODData.GetNumVertices());
+	const int32 MaxInfluences = Weights->GetMaxBoneInfluences();
+	if (NumVertices <= 0 || MaxInfluences <= 0) return false;
+	TArray<FVector3f> Positions;
+	Positions.SetNumZeroed(NumVertices);
+	// rest 顶点法线：剥落前布沿身体的法线往外鼓（UCSClothSimComponent::PeelPuffDistance）要它。切线数据不在 CPU 上时不交（不鼓）。
+	const FStaticMeshVertexBuffer& RefTangents = LODData.StaticVertexBuffers.StaticMeshVertexBuffer;
+	const bool bNormals = RefTangents.GetTangentData() != nullptr && int32(RefTangents.GetNumVertices()) >= NumVertices;
+	TArray<FVector3f> Normals;
+	if (bNormals) Normals.SetNumZeroed(NumVertices);
+	TArray<uint32> Influences;
+	Influences.SetNumZeroed(NumVertices * MaxInfluences);
+	for (const FSkelMeshRenderSection& Section : LODData.RenderSections)
+	{
+		for (uint32 Index = 0; Index < Section.NumVertices; ++Index)
+		{
+			const uint32 Vertex = Section.BaseVertexIndex + Index;
+			if (Vertex >= uint32(NumVertices)) break;
+			Positions[Vertex] = RefPositions.VertexPosition(Vertex);
+			if (bNormals) Normals[Vertex] = FVector3f(RefTangents.VertexTangentZ(Vertex));
+			for (int32 Influence = 0; Influence < MaxInfluences; ++Influence)
+			{
+				const uint16 RawWeight = Weights->GetBoneWeight(Vertex, uint32(Influence));
+				if (RawWeight == 0) continue;
+				const int32 BoneMapIndex = int32(Weights->GetBoneIndex(Vertex, uint32(Influence)));
+				if (!Section.BoneMap.IsValidIndex(BoneMapIndex)) continue;
+				Influences[int32(Vertex) * MaxInfluences + Influence] = uint32(Section.BoneMap[BoneMapIndex]) | (uint32(RawWeight) << 16);
+			}
+		}
+	}
+	ClothComponent->SetAnchorSkinning(MoveTemp(Positions), MoveTemp(Influences), MaxInfluences, MoveTemp(Normals));
+	return true;
 }
 
 void ACSClothSplitActor::Restart()
@@ -306,7 +871,8 @@ void ACSClothSplitActor::Restart()
 
 	ClothComponent->SetVertexBinding(Binding);
 	ClothComponent->SetTargetMesh(ClothMesh);
-	if (!ClothComponent->SetupFromMeshSync()) return;
+	if (!ClothComponent->SetupFromMesh(&Mesh)) return;
+	if (!bGpuAnchorSkinning || !SendAnchorSkinning()) ClothComponent->ClearAnchorSkinning();
 	PushAnchors();
 	Body->SetVisibility(false);
 }
@@ -317,6 +883,9 @@ bool ACSClothSplitActor::BuildSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVertexBi
 	if (!CaptureBody(Snapshot)) return false;
 	TArray<FVector> Seeds;
 	for (const FVector& Point : Split.SeedPoints) Seeds.Add(GetActorTransform().TransformPosition(Point));
+	// 起点与切面主方向写在本 actor 的局部空间里，快照在世界空间。
+	FCSClothBandSplitSettings Settings = Split;
+	Settings.ShatterAxis = GetActorTransform().TransformVectorNoScale(Split.ShatterAxis);
 
 	// Houdini：remesh2 → CharSplit 链 → attribwrangle18 的 xyzdist 绑回冻结的角色。不重网格时切的就是 LOD 0，
 	// 锚点本来就是它的渲染顶点，不必再绑。
@@ -324,7 +893,7 @@ bool ACSClothSplitActor::BuildSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVertexBi
 	FCSGpuMeshCPUData Remeshed;
 	if (bRemesh && !CSClothBandSplit::Remesh(Snapshot, RemeshEdgeLength, Remeshed)) return false;
 	FCSClothBandSplitResult Result;
-	if (!CSClothBandSplit::Split(bRemesh ? Remeshed : Snapshot, Split, Seeds, Result)) return false;
+	if (!CSClothBandSplit::Split(bRemesh ? Remeshed : Snapshot, Settings, Seeds, Result)) return false;
 	if (bRemesh && !CSClothBandSplit::BindToSurface(Snapshot, Result.Mesh, Result.Binding)) return false;
 	NumPieces = Result.NumPieces;
 	NumBands = Result.NumBands;
@@ -445,6 +1014,18 @@ bool ACSClothSplitActor::LoadBakedSplit(FCSGpuMeshCPUData& OutMesh, FCSClothVert
 	OutMesh.AttrLayout = FCSGpuMeshCPUData::EAttrLayout::PerVertex;
 	NumBands = Data->NumBands;
 	NumPieces = Data->NumPieces;
+	NumMergedPieces = 0;
+	NumMergedChains = 0;
+	if (PieceMergeFraction > 0.0f && PieceMergeChain >= 2)
+	{
+		// 一部分碎片串成长的大块（只改绑定：焊接键、块随机数、拉回先后），网格本身不动。
+		const FCSClothSplit_MergeStats Merge = CSClothSplit_MergePieces(OutMesh, OutBinding, PieceMergeFraction, PieceMergeChain, PieceMergeSeed);
+		NumMergedPieces = Merge.PiecesMerged;
+		NumMergedChains = Merge.Chains;
+		NumPieces = Merge.PiecesBefore - Merge.PiecesMerged + Merge.Chains;
+		UE_LOG(LogCSCloth, Log, TEXT("[CSClothSplit] %s: merged %d of %d pieces into %d long pieces (%.0f%% of the cloth area); mean length %.0f cm vs %.0f cm for single pieces."),
+			*GetName(), Merge.PiecesMerged, Merge.PiecesBefore, Merge.Chains, Merge.MergedAreaFraction * 100.0, Merge.MeanChainLength, Merge.MeanPieceLength);
+	}
 	return OutMesh.IsValid();
 }
 
@@ -476,9 +1057,32 @@ void ACSClothSplitActor::OnConstruction(const FTransform& Transform)
 void ACSClothSplitActor::PostRegisterAllComponents()
 {
 	Super::PostRegisterAllComponents();
-	// 每帧：Body 求完姿态 → 本 actor 把蒙皮位置交给布料 → 布料解算。会跑多次，AddPrerequisite 去重。
-	if (Body) AddTickPrerequisiteComponent(Body);
+	// 每帧：定动画时间（PoseTickFunction）→ Body 求完姿态 → 本 actor 把蒙皮位置交给布料 → 布料解算。会跑多次，AddPrerequisite 去重。
+	if (Body)
+	{
+		Body->PrimaryComponentTick.AddPrerequisite(this, PoseTickFunction);
+		AddTickPrerequisiteComponent(Body);
+	}
 	if (ClothComponent) ClothComponent->AddTickPrerequisiteActor(this);
+}
+
+void ACSClothSplitActor::RegisterActorTickFunctions(bool bRegister)
+{
+	Super::RegisterActorTickFunctions(bRegister);
+	// 同 AActor 登记 PrimaryActorTick 的写法。
+	if (bRegister)
+	{
+		if (PoseTickFunction.bCanEverTick)
+		{
+			PoseTickFunction.Target = this;
+			PoseTickFunction.SetTickFunctionEnable(PoseTickFunction.bStartWithTickEnabled || PoseTickFunction.IsTickFunctionEnabled());
+			PoseTickFunction.RegisterTickFunction(GetLevel());
+		}
+	}
+	else if (PoseTickFunction.IsTickFunctionRegistered())
+	{
+		PoseTickFunction.UnRegisterTickFunction();
+	}
 }
 
 void ACSClothSplitActor::BeginPlay()
@@ -490,42 +1094,106 @@ void ACSClothSplitActor::BeginPlay()
 
 void ACSClothSplitActor::Tick(float DeltaSeconds)
 {
+	SCOPE_CYCLE_COUNTER(STAT_CSCloth_SplitActorTick);
+	CSV_SCOPED_TIMING_STAT(CSCloth, SplitActorTick);
 	Super::Tick(DeltaSeconds);
 	if (!ClothMesh || bRebuildPending)
 	{
 		Restart();
 		return;
 	}
-	TimeSinceRestart += DeltaSeconds;
+	// 暂停 / 单步（CSCloth.Pause、CSCloth.Step、CSCloth.PauseAt）：暂停时时间轴不走、锚点不推，Body 的动画也停（外部控制 tick）；
+	// 单步与「停在第 N 帧」那段每帧固定走 1/60 s，Body 的动画由这里按同一步长推。布料组件在本 actor 之后 tick、拿同一个答案。
+	float Step = DeltaSeconds;
+	const bool bAdvance = CSClothPause::Advance(Step);
+	const bool bEngaged = CSClothPause::IsEngaged();
+	CSClothSplit_HoldBodyClock(Body, bEngaged);
+	if (CSClothPause::IsReplayFrame())
+	{
+		Replay();
+		CSClothPause::NotifyTimeline(this, 0.0, 0.0);
+		return;
+	}
+	if (!bAdvance)
+	{
+		CSClothPause::NotifyTimeline(this, TimeSinceRestart, TimeSinceRestart);
+		return;
+	}
+	// 时间轴按布料同样的上限走（UCSClothSimComponent::MaxDeltaTime，布料一帧最多模拟这么久）：编辑器卡一下、从后台切回来、窗口
+	// 最小化时一帧几百毫秒，不夹的话锚点的平移（RunSplit 的跑动、起跳、前倾）、换原身体、重播都按整段时间往前走，布料只走 1/30 s，
+	// 两边从此错开 —— 人一下子往前跳一截，碎片跟不上，换原身体时碎片还散在外面（2026-11-24 实测：编辑器最小化时每 tick 0.333 s，
+	// RunSplit 的跑者一 tick 跳 108 cm，一轮 4.5 s 里布料只模拟了 0.45 s、连放开都没到就重播）。Body 的动画仍按引擎的 dt 播，
+	// 卡顿那一帧差的只是跑步动作的相位。
+	const float MaxStep = ClothComponent ? FMath::Max(ClothComponent->MaxDeltaTime, 0.001f) : Step;
+	const float Advanced = FMath::Min(Step, MaxStep);
+	const double Before = TimeSinceRestart;
+	TimeSinceRestart += Advanced;
+	CSClothPause::NotifyTimeline(this, Before, TimeSinceRestart);
 	if (LoopPeriod > 0.0f && TimeSinceRestart >= double(LoopPeriod))
 	{
 		Replay();
 		return;
 	}
+	if (bEngaged) CSClothSplit_StepBodyAnimation(Body, Advanced);
 	DriveHeldPose();
 	PushAnchors();
 }
 
+void ACSClothSplitActor::PreDriveHeldPose()
+{
+	PreDrivenFrame = MAX_uint64;
+	// 这一帧 Tick 要重建的话由它当场摆姿势，这里不碰。
+	if (!ClothMesh || bRebuildPending || !CSClothRender::SavingsOn(CVarCSClothSplitPreDrivePose.GetValueOnGameThread())) return;
+	float Time = 0.0f;
+	if (!ComputeHeldPoseTime(/*bAllowCapture*/ false, Time)) return;
+	// 只交时间、不求值：Body 自己接下来那次 tick（播放速度 0，时间不动）就在这一刻求出姿势。
+	Body->SetPlayRate(0.0f);
+	Body->SetPosition(Time, false);
+	PreDrivenFrame = GFrameCounter;
+	PreDrivenTime = Time;
+	PreDrivenRevision = Body->GetBoneTransformRevisionNumber();
+}
+
 void ACSClothSplitActor::DriveHeldPose()
 {
-	if (!bHoldPoseUntilReturn || !Animation || !Body || !ClothComponent) return;
-	auto SetAnimTime = [this](float Time)
+	CSV_SCOPED_TIMING_STAT(CSCloth, SplitDrivePose);
+	float Time = 0.0f;
+	if (!ComputeHeldPoseTime(/*bAllowCapture*/ true, Time)) return;
+	// Body 这一帧已经在同一刻求过姿势：PreDriveHeldPose 在它 tick 之前交了同一个时间，之后它的骨骼版本号变了（版本号每帧只在头一次
+	// 求值时前进），时间与播放速度也没被别人动过。不满足就照旧当场重求，结果一样。
+	const bool bAlreadyPosed = PreDrivenFrame == GFrameCounter && PreDrivenTime == Time
+		&& Body->GetPosition() == Time && Body->GetPlayRate() == 0.0f
+		&& Body->GetBoneTransformRevisionNumber() != PreDrivenRevision && !Body->IsRunningParallelEvaluation();
+	PreDrivenFrame = MAX_uint64;
+	if (bAlreadyPosed)
 	{
-		Body->SetPlayRate(0.0f);
-		Body->SetPosition(Time, false);
-		// 当场求骨骼（不给 tick 函数 = 同步求值），PushAnchors 拿到的就是这一帧的姿势。
-		Body->TickAnimation(0.0f, false);
-		Body->RefreshBoneTransforms();
-	};
+		++NumReusedPoses;
+		return;
+	}
+	Body->SetPlayRate(0.0f);
+	Body->SetPosition(Time, false);
+	// 当场求骨骼（不给 tick 函数 = 同步求值），PushAnchors 拿到的就是这一帧的姿势。
+	Body->TickAnimation(0.0f, false);
+	Body->RefreshBoneTransforms();
+}
+
+bool ACSClothSplitActor::ComputeHeldPoseTime(bool bAllowCapture, float& OutTime)
+{
+	if (!bHoldPoseUntilReturn || !Animation || !Body || !ClothComponent) return false;
 	if (!ClothComponent->IsReleased())
 	{
 		ReleaseAnimTime = -1.0f;
 		// 只用起身那一段：放开之前就停在开始起身的那一刻。否则放开那一帧之前 Body 自己按 PlayRate 播。
-		if (bStartOnHoldPose && HoldPoseTime >= 0.0f) SetAnimTime(HoldPoseTime);
-		return;
+		if (!(bStartOnHoldPose && HoldPoseTime >= 0.0f)) return false;
+		OutTime = HoldPoseTime;
+		return true;
 	}
 	// 放开之后动画时间由这里定：先接着播到停住的那一刻，再站起来。
-	if (ReleaseAnimTime < 0.0f) ReleaseAnimTime = Body->GetPosition();
+	if (ReleaseAnimTime < 0.0f)
+	{
+		if (!bAllowCapture) return false;
+		ReleaseAnimTime = Body->GetPosition();
+	}
 	const float Since = ClothComponent->GetTimeSinceRelease();
 	const float Hold = FMath::Max(HoldPoseTime >= 0.0f ? HoldPoseTime : ReleaseAnimTime, ReleaseAnimTime);
 	const float End = FMath::Max(StandUpEndTime >= 0.0f ? StandUpEndTime : Animation->GetPlayLength(), Hold);
@@ -559,7 +1227,8 @@ void ACSClothSplitActor::DriveHeldPose()
 		const float Return = FMath::Clamp(ReturnCurve->Eval(CurveTime(Since), 0.0f), 0.0f, 1.0f);
 		if (Return > 0.0f) Target = FMath::Lerp(Hold, End, Return);
 	}
-	SetAnimTime(Target);
+	OutTime = Target;
+	return true;
 }
 
 #if WITH_EDITOR

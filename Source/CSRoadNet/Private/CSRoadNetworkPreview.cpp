@@ -1,7 +1,8 @@
 #include "CSRoadNetworkActor.h"
 
-#include "CSRoadBridgePlacement.h"
+#include "CSRoadBridgePiers.h"
 #include "CSRoadCurves.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNet.h"
 #include "CSRoadNetworkContent.h"
 #include "CSRoadNetworkFile.h"
@@ -22,8 +23,6 @@ static TAutoConsoleVariable<int32> CVarCSRoadTrafficLog(TEXT("CSRoad.Traffic.Log
 
 namespace
 {
-FVector CSRoadPreview_Position(CSRoadBridge::FPoint P) { return FVector(P.X, -P.Z, P.Y) * 100.0; }
-
 // CityEditGpu C4: a traffic component, made the first time on the network itself (CSRoadNetworkActor.h, TrafficBodies): drawn in the network's
 // space, never saved, copied, selected or outlined, out of navigation, Lumen and distance fields (GPU-only instances must stay out of the last two).
 UCSGpuInstancedMeshComponent* CSRoadPreview_TrafficComponent(ACSRoadNetworkActor& Network, TObjectPtr<UCSGpuInstancedMeshComponent>& Slot, const TCHAR* Name)
@@ -76,25 +75,19 @@ void CSRoadPreview_TrafficSource(UCSGpuInstancedMeshComponent& Component, UStati
 		StandIn->MarkRenderStateDirty();
 	}
 }
-
-void CSRoadPreview_Instances(UInstancedStaticMeshComponent* Component, const TArray<FTransform>& Transforms)
-{
-	if (!Component) return;
-	if (Component->GetInstanceCount() != Transforms.Num())
-	{
-		Component->ClearInstances();
-		if (!Transforms.IsEmpty()) Component->AddInstances(Transforms, false, false, false);
-	}
-	else if (!Transforms.IsEmpty()) Component->BatchUpdateInstancesTransforms(0, Transforms, false, true, true);
-}
 }
 
 void ACSRoadNetworkActor::ClearPreview()
 {
 	// CityEditGpu C4: the traffic's lanes retired, its cars kept for the next preview to carry over (CSRoadTrafficGpu.h); none drives or shows
-	// until then.
-	if (Preview) Preview->Traffic.RetireLanes();
-	NumTrafficVehicles = NumTrafficLanes = UnsupportedTrafficRoundabouts = 0;
+	// until then. CityEditGpu C3 P5: on the lane table on the GPU (CSRoad.LanesGpu 1) it drives on, its counts kept (CSRoadNetworkPreview.h).
+	if (!CSRoad::UseGpuLanes())
+	{
+		if (Preview) Preview->Traffic.RetireLanes();
+		NumTrafficVehicles = NumTrafficLanes = UnsupportedTrafficRoundabouts = 0;
+	}
+	// CityEditGpu C3 P6: the piers that follow the road map stay standing (CSRoadNetworkPreview.h; TickBridgePiers lays them out).
+	if (CSRoadBridgePiers::IslandsOn()) return;
 	NumBridgePiers = SkippedBridgePiers = 0;
 	if (!Content) return;
 	if (UInstancedStaticMeshComponent* Component = Content->BridgePiers.Get()) Component->ClearInstances();
@@ -139,6 +132,38 @@ void ACSRoadNetworkActor::TickPreview(float DeltaSeconds)
 	{
 		// CityEditGpu C4: nothing here looks at a car. The steps due are counted and handed to the render thread (CSRoadTrafficGpu.h).
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_Tick);
+		// CityEditGpu C3 P5 (CSRoadNetworkPreview.h): CSRoad.LanesGpu switched off, the lane table let go and the traffic back on the preview's
+		// CPU lanes once the preview is made again; on, a table not written since written whole the same way. The table's counts as they land,
+		// asked for until they are its last update's.
+		if (Preview)
+		{
+			const bool bLanesGpu = CSRoad::UseGpuLanes();
+			if (bLanesGpu != Preview->bLanesGpu)
+			{
+				Preview->bLanesGpu = bLanesGpu;
+				if (!bLanesGpu)
+				{
+					Preview->Lanes.Reset();
+					Preview->Traffic.RetireLanes();
+					NumTrafficLanes = UnsupportedTrafficRoundabouts = 0;
+				}
+				if (!bLanesGpu || Preview->Lanes.NeedsReplaceAll()) bPreviewStale = true;
+			}
+			CSRoad::FLanesStats LaneStats;
+			const bool bLanded = bLanesGpu && Preview->Lanes.GetStats(LaneStats);
+			if (bLanded)
+			{
+				NumTrafficLanes = LaneStats.Driveable;
+				UnsupportedTrafficRoundabouts = Preview->Lanes.NumUnsupportedRoundabouts();
+				if (LaneStats.Serial != Preview->LoggedLaneSerial && CVarCSRoadTrafficLog.GetValueOnGameThread() != 0)
+				{
+					Preview->LoggedLaneSerial = LaneStats.Serial;
+					UE_LOG(LogCSRoadNet, Log, TEXT("%s: traffic lanes on the GPU, update %u: %d lanes (%d connectors, %d of them joining segments end to start), %d driveable, %d dead ends, %d junctions with signals"),
+						*GetName(), LaneStats.Serial, LaneStats.Lanes, LaneStats.Connectors, LaneStats.Joins, LaneStats.Driveable, LaneStats.DeadEnds, LaneStats.SignalNodes);
+				}
+			}
+			if (bLanesGpu && Preview->Lanes.GetSerial() > 0 && (!bLanded || LaneStats.Serial != Preview->Lanes.GetSerial())) Preview->Lanes.RequestStats();
+		}
 		// The buffers the first start asked for are made: the components get them now (CSRoadTrafficGpu.h; nothing waited for them).
 		if (Preview && Preview->Traffic.PollBuffers())
 		{
@@ -207,22 +232,11 @@ bool ACSRoadNetworkActor::TrafficStatsForTest(int32& OutAlive, int32& OutComplet
 	return true;
 }
 
-void ACSRoadNetworkActor::BuildPreview(const CSRoad::FGraph& Graph, const CSRoad::FRoadLanes& Lanes, const CSRoad::FGpuGeometryResult& Geometry, const CSRoad::FSavedTerrain* Terrain)
+// The traffic's lanes from the preview's CPU lanes (CSRoad.LanesGpu 0): its lane table uploaded, the cars carried over where their lanes did
+// not change (CSRoadTrafficGpu.h).
+void ACSRoadNetworkActor::PreviewTraffic(const CSRoad::FGraph& Graph, const CSRoad::FRoadLanes& Lanes)
 {
 	using namespace CSRoad;
-	PreviewBuilds++;
-	MadePreviewSignature = PreviewSignature(Terrain);
-	// The ground under the roads, as the whole network's are now: the terrain's layer, and the network's own ground. The roads' shapes
-	// for the ground only while the network makes ground (CSRoadNetworkPreview.h): off, none are taken and none kept.
-	if (bBuildGround)
-	{
-		GroundShapeUpdates++;
-		UpdateGroundShapes(Graph, Geometry);
-	}
-	else GroundShapes.Reset();
-	UpdateTerrain(bShapeTerrain ? MakeTerrainFootprint(Graph, Geometry, Terrain, GetActorTransform(), TerrainMargin, TerrainShoulder).ToSharedPtr() : nullptr);
-	// CityEditGpu C4: the traffic's lanes go to the GPU (CSRoadTrafficGpu.h); the preview, and with it the cars, stays from one preview to the next.
-	if (!Preview) Preview = MakeUnique<FCSRoadNetworkPreview>();
 	UnsupportedTrafficRoundabouts = Lanes.UnsupportedRoundaboutNodes;
 	TMap<int32, TArray<int32>> SignalApproaches;
 	for (const FRoadLane& Lane : Lanes.Lanes)
@@ -294,65 +308,80 @@ void ACSRoadNetworkActor::BuildPreview(const CSRoad::FGraph& Graph, const CSRoad
 	Preview->Traffic.SetLanes(MoveTemp(Table), bSameSettings);
 	if (Preview->Traffic.IsRunning()) RenderTraffic();
 	else if (bShowTraffic) ResetTraffic();
-	UInstancedStaticMeshComponent* BridgePiers = Content ? Content->BridgePiers.Get() : nullptr;
-	if (!bBuildBridgePiers || !BridgePiers) return;
+}
 
+// CityEditGpu C3 P5 (CSRoadNetworkPreview.h): the lane table on the GPU updated, the cars on it carried over in the update's graph. The roads
+// gone are taken by the table's own keys (the road map keeps its own the same way). An edit's update it refuses leaves it out of step: the
+// preview, once edits settle, writes it whole (TickPreviewJob); a whole one it refuses, the next build of everything does. A build that waits
+// (Rebuild) lands the table's counts there and then, as it waits for the rest; else they land a frame or two later (TickPreview).
+void ACSRoadNetworkActor::UpdateTrafficLanes(CSRoad::FLaneUpdate&& Update, bool bWait)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoadTraffic_UpdateTrafficLanes);
+	if (!Preview) Preview = MakeUnique<FCSRoadNetworkPreview>();
+	FCSRoadNetworkPreview& Window = *Preview;
+	const bool bWhole = Update.bReplaceAll;
+	if (Update.Network && !bWhole) Update.Remove = CSRoad::LanesGone(*Update.Network, Window.Lanes);
+	FString Error;
+	const bool bUpdated = Window.Traffic.UpdateLanes(Window.Lanes, MoveTemp(Update), Error);
+	if (!bUpdated) UE_LOG(LogCSRoadNet, Warning, TEXT("%s: traffic lanes: %s"), *GetName(), *Error);
+	if (!bWhole && Window.Lanes.NeedsReplaceAll()) bPreviewStale = true;
+	if (!bUpdated) return;
+	// Its counts; the components' bounds may have grown with the lanes.
+	if (bWait) NumTrafficLanes = Window.Lanes.LandStatsNow().Driveable;
+	else Window.Lanes.RequestStats();
+	UnsupportedTrafficRoundabouts = Window.Lanes.NumUnsupportedRoundabouts();
+	if (Window.Traffic.IsRunning()) RenderTraffic();
+}
+
+void ACSRoadNetworkActor::BuildPreview(const CSRoad::FGraph& Graph, const CSRoad::FRoadLanes& Lanes, const CSRoad::FGpuGeometryResult& Geometry, const CSRoad::FSavedTerrain* Terrain)
+{
+	using namespace CSRoad;
+	PreviewBuilds++;
+	MadePreviewSignature = PreviewSignature(Terrain);
+	// The ground under the roads, as the whole network's are now: the terrain's layer, and the network's own ground. The roads' shapes
+	// for the ground only while the network makes ground (CSRoadNetworkPreview.h): off, none are taken and none kept.
+	if (bBuildGround)
+	{
+		GroundShapeUpdates++;
+		UpdateGroundShapes(Graph, Geometry);
+	}
+	else GroundShapes.Reset();
+	// CityEditGpu C3 P4: with CSRoad.TerrainRoadMap 1 the terrain layer follows the road map every tick instead (TickTerrain).
+	if (!CSRoad::TerrainLayerReadsRoadMap()) UpdateTerrain(bShapeTerrain ? MakeTerrainFootprint(Graph, Geometry, Terrain, GetActorTransform(), TerrainMargin, TerrainShoulder).ToSharedPtr() : nullptr);
+	// CityEditGpu C4: the traffic's lanes go to the GPU (CSRoadTrafficGpu.h); the preview, and with it the cars, stays from one preview to the next.
+	if (!Preview) Preview = MakeUnique<FCSRoadNetworkPreview>();
+	// CityEditGpu C3 P5: with CSRoad.LanesGpu 1 the cars drive on the lane table on the GPU, which the builds keep up to date (UpdateTrafficLanes).
+	if (!CSRoad::UseGpuLanes()) PreviewTraffic(Graph, Lanes);
+	UInstancedStaticMeshComponent* BridgePiers = Content ? Content->BridgePiers.Get() : nullptr;
+	// CityEditGpu C3 P6: with CSRoad.BridgeIslands 1 the piers follow the road map (TickBridgePiers).
+	if (CSRoadBridgePiers::IslandsOn() || !bBuildBridgePiers || !BridgePiers) return;
+
+	// The whole network's piers at once from the build's geometry, in its order (CSRoadBridgePiers.h has the decks, the ground and the
+	// instances; CityEditGpu C3 P6 lays them out island by island from the road map instead, CSRoad.BridgeIslands).
 	std::vector<CSRoadBridge::FDeck> Decks;
 	Decks.reserve(Graph.Roads.Num());
-	for (const FRoadInstance& Road : Graph.Roads)
-	{
-		CSRoadBridge::FDeck Deck;
-		const NetCompositionData& Composition = Road.EdgeComposition->Data;
-		Deck.Width = Composition.m_Width;
-		Deck.Bottom = FMath::Min(-0.35f, Composition.m_HeightRange.min);
-		Deck.bElevated = (Composition.m_Flags.m_General & (CompositionFlags_General_Elevated | CompositionFlags_General_Tunnel)) == CompositionFlags_General_Elevated;
-		const EdgeGeometry& Edge = Geometry.Edges[Road.Entity];
-		for (const Segment* Part : {&Edge.m_Start, &Edge.m_End})
-		{
-			const Bezier4x3 Center = MathUtils::Lerp(Part->m_Left, Part->m_Right, 0.5f);
-			for (int32 I = 0; I <= 64; ++I)
-			{
-				const float3 Point = MathUtils::Position(Center, I / 64.0f);
-				Deck.Points.push_back({Point.x, Point.y, Point.z});
-			}
-		}
-		Decks.push_back(MoveTemp(Deck));
-	}
-	const FTransform ActorTransform = GetActorTransform();
-	auto GroundAt = [&](CSRoadBridge::FPoint Point)
-	{
-		float Ground = Terrain ? Terrain->Sample(float3(Point.X, Point.Y, Point.Z)) : 0;
-		if (!bTraceBridgeGround || !GetWorld()) return Ground;
-		const FVector Start = ActorTransform.TransformPosition(CSRoadPreview_Position(Point) - FVector(0, 0, 50));
-		const FVector End = ActorTransform.TransformPosition(FVector(Point.X * 100, -Point.Z * 100, Ground * 100 - 10000));
-		FCollisionQueryParams Query(SCENE_QUERY_STAT(CSRoadBridgeGround), true, this);
-		Query.AddIgnoredActor(Content);
-		FHitResult Hit;
-		if (GetWorld()->LineTraceSingleByObjectType(Hit, Start, End, FCollisionObjectQueryParams(ECC_WorldStatic), Query)) Ground = float(ActorTransform.InverseTransformPosition(Hit.ImpactPoint).Z * 0.01);
-		return Ground;
-	};
-	CSRoadBridge::FSettings Settings;
-	Settings.Spacing = BridgePierSpacing;
-	Settings.MinHeight = BridgePierMinHeight;
-	const float ColumnWidth = FMath::Clamp(BridgePierWidth, 0.5f, 5.0f);
-	Settings.Footprint = ColumnWidth * 2;
+	for (const FRoadInstance& Road : Graph.Roads) Decks.push_back(CSRoadBridgePiers::Deck(Road, Geometry.Edges[Road.Entity]));
+	CSRoadBridgePiers::FGround GroundAt;
+	GroundAt.World = GetWorld();
+	GroundAt.NetworkToWorld = GetActorTransform();
+	GroundAt.Terrain = Terrain;
+	GroundAt.bTrace = bTraceBridgeGround;
+	GroundAt.Network = this;
+	GroundAt.Content = Content;
+	const CSRoadBridge::FSettings Settings = CSRoadBridgePiers::Settings(BridgePierSpacing, BridgePierMinHeight, BridgePierWidth);
+	const float ColumnWidth = CSRoadBridgePiers::ColumnWidth(BridgePierWidth);
 	int Skipped = 0;
 	const std::vector<CSRoadBridge::FPier> Piers = CSRoadBridge::Build(Decks, Settings, GroundAt, Skipped);
 	TArray<FTransform> Instances;
+	Instances.Reserve(int32(Piers.size()) * 3);
 	for (const CSRoadBridge::FPier& Pier : Piers)
 	{
-		const FVector Top = CSRoadPreview_Position(Pier.Top);
-		const float Height = Pier.Top.Y - Pier.Ground;
-		const FQuat Rotation = FRotator(0, FMath::RadiansToDegrees(FMath::Atan2(-Pier.Direction.Z, Pier.Direction.X)), 0).Quaternion();
-		const float CapHeight = 0.7f;
-		const float ColumnHeight = Height - CapHeight;
-		Instances.Emplace(Rotation, FVector(Top.X, Top.Y, (Pier.Ground + ColumnHeight * 0.5f) * 100), FVector(ColumnWidth, ColumnWidth, ColumnHeight));
-		Instances.Emplace(Rotation, Top - FVector(0, 0, CapHeight * 50), FVector(ColumnWidth * 1.4f, FMath::Max(ColumnWidth, Pier.Width * 0.8f), CapHeight));
-		// The footing is embedded 0.35 m, with 0.15 m visible above the sampled ground.
-		Instances.Emplace(Rotation, FVector(Top.X, Top.Y, Pier.Ground * 100 - 10), FVector(Settings.Footprint, Settings.Footprint, 0.5));
+		FTransform Parts[3];
+		CSRoadBridgePiers::Instances(Pier, ColumnWidth, Settings.Footprint, Parts);
+		Instances.Append(Parts, 3);
 	}
 	BridgePiers->SetMaterial(0, BridgePierMaterial);
-	CSRoadPreview_Instances(BridgePiers, Instances);
+	CSRoadBridgePiers::WriteAll(*BridgePiers, Instances);
 	NumBridgePiers = static_cast<int32>(Piers.size());
 	SkippedBridgePiers = Skipped;
 	int32 Elevated = 0;
@@ -363,7 +392,8 @@ void ACSRoadNetworkActor::BuildPreview(const CSRoad::FGraph& Graph, const CSRoad
 uint64 ACSRoadNetworkActor::PreviewSignature(const CSRoad::FSavedTerrain* Terrain) const
 {
 	// What BuildPreview reads besides the roads (CSRoadNetworkPreview.h): the ground and terrain settings, the piers', and the terrain it is
-	// made on (a snapshot's, one object as long as its file is unchanged). The traffic settings are not here: TickPreview follows them.
+	// made on (a snapshot's, one object as long as its file is unchanged). The traffic settings are not here: TickPreview follows them; nor,
+	// with CSRoad.BridgeIslands 1, the piers' (TickBridgePiers follows them; the switch itself is here, as whether they are).
 	FXxHash64Builder Hash;
 	auto Add = [&Hash](const auto& Value) { Hash.Update(&Value, sizeof(Value)); };
 	Add(bBuildGround);
@@ -372,13 +402,125 @@ uint64 ACSRoadNetworkActor::PreviewSignature(const CSRoad::FSavedTerrain* Terrai
 	Add(TerrainHeightOffset);
 	Add(TerrainMargin);
 	Add(TerrainShoulder);
-	Add(bBuildBridgePiers);
-	Add(BridgePierSpacing);
-	Add(BridgePierMinHeight);
-	Add(BridgePierWidth);
-	Add(bTraceBridgeGround);
-	const UMaterialInterface* PierMaterial = BridgePierMaterial.Get();
-	Add(PierMaterial);
+	const bool bIslands = CSRoadBridgePiers::IslandsOn();
+	Add(bIslands);
+	if (!bIslands)
+	{
+		Add(bBuildBridgePiers);
+		Add(BridgePierSpacing);
+		Add(BridgePierMinHeight);
+		Add(BridgePierWidth);
+		Add(bTraceBridgeGround);
+		const UMaterialInterface* PierMaterial = BridgePierMaterial.Get();
+		Add(PierMaterial);
+	}
 	Add(Terrain);
 	return Hash.Finalize().Hash;
+}
+
+namespace
+{
+// CityEditGpu C3 P6: what the piers that follow the road map are laid out with (CSRoadBridgePiers.h), as BuildPreview lays them out: the
+// network's transform and pier settings, the ground (Terrain: the snapshot's the preview is made on; the world but for the network and its
+// content), its content's piers. The mirror is the caller's.
+CSRoadBridgePiers::FPiers::FInputs CSRoadPreview_PierInputs(const ACSRoadNetworkActor& Network, ACSRoadNetworkContent& Content, const CSRoad::FSavedTerrain* Terrain)
+{
+	CSRoadBridgePiers::FPiers::FInputs In;
+	In.NetworkToWorld = Network.GetActorTransform();
+	In.Spacing = Network.BridgePierSpacing;
+	In.MinHeight = Network.BridgePierMinHeight;
+	In.PierWidth = Network.BridgePierWidth;
+	In.World = Network.GetWorld();
+	In.Terrain = Terrain;
+	In.bTrace = Network.bTraceBridgeGround;
+	In.Network = &Network;
+	In.Content = &Content;
+	In.Component = Content.BridgePiers.Get();
+	return In;
+}
+}
+
+void ACSRoadNetworkActor::TickBridgePiers()
+{
+	// CSRoad.BridgeIslands 0: the whole network's preview lays them out (BuildPreview); what the islands held is let go, so that switched on
+	// again they start whole.
+	if (!CSRoadBridgePiers::IslandsOn())
+	{
+		if (Preview && Preview->Piers.IsValid()) Preview->Piers.Reset(nullptr);
+		return;
+	}
+	UInstancedStaticMeshComponent* Component = Content ? Content->BridgePiers.Get() : nullptr;
+	if (!Component) return;
+	if (!Preview) Preview = MakeUnique<FCSRoadNetworkPreview>();
+	FCSRoadNetworkPreview& State = *Preview;
+	if (!bBuildBridgePiers)
+	{
+		// Turned off: they go (turned on again, they are laid out whole).
+		if (State.Piers.IsValid() || Component->GetInstanceCount() > 0) State.Piers.Reset(Component);
+		NumBridgePiers = SkippedBridgePiers = 0;
+		return;
+	}
+	// The material at once (set only when it is another).
+	Component->SetMaterial(0, BridgePierMaterial);
+	// Edits settled: no build on or asked for, none for 0.3 s (as the preview waits, TickWork); a map written at least once.
+	if (TileJob || WholeJob || IsUpdatePending() || FPlatformTime::Seconds() - LastBuildSeconds <= 0.3 || !RoadMap || RoadMap->NumUpdates() == 0) return;
+	const CSRoad::FSavedTerrain* Terrain = PreviewTerrain && PreviewTerrain->Terrain.IsValid() ? &PreviewTerrain->Terrain : nullptr;
+	CSRoadBridgePiers::FPiers::FInputs In = CSRoadPreview_PierInputs(*this, *Content, Terrain);
+	// The ground the terrain layer changed (CSRoadTerrainLayer.h), traced again where it is under them; taken only while they stand on some (an
+	// elevated road held), else left for whatever else asks.
+	if (bTraceBridgeGround && State.Piers.IsValid() && State.Piers.GetLayout().GetStats().Elevated > 0)
+	{
+		TArray<FBox2D> Changed;
+		bool bAll = false;
+		if (TakeTerrainGroundChanges(Changed, bAll))
+		{
+			if (bAll) State.Piers.ForgetGround();
+			else for (const FBox2D& Box : Changed) State.Piers.ForgetGround(Box);
+		}
+	}
+	const CSRoad::FRoadMapSerial MapSerial = RoadMap->GetSerial();
+	bool bWhole = State.bPiersWhole || !State.Piers.IsValid();
+	if (!bWhole && State.Piers.IsUpToDate(In, MapSerial)) return;
+	// The mirror behind the map: a later tick (readbacks land as they come back).
+	if (!RoadMap->IsMirrorAt(MapSerial)) return;
+	// The map replaced or emptied since they were laid out (or its log no longer reaching back that far): every road again.
+	if (!bWhole && State.Piers.GetSerial() != MapSerial) bWhole = RoadMap->ChangesSince(State.Piers.GetSerial()).bAll;
+	In.Mirror = CSRoadBridgePiers::ViewOf(RoadMap->GetMirror());
+	if (bWhole || !State.Piers.Apply(In)) State.Piers.Rebuild(In);
+	State.bPiersWhole = false;
+	NumBridgePiers = State.Piers.NumPiers();
+	SkippedBridgePiers = State.Piers.NumSkipped();
+}
+
+void ACSRoadNetworkActor::RegroundBridgePiers()
+{
+	// CSRoad.BridgeIslands 0: the whole network's preview traces every pier's ground (BuildPreview): building in tiles, made again once edits
+	// settle; else a whole build makes it.
+	if (!CSRoadBridgePiers::IslandsOn())
+	{
+		if (bLocalUpdate) bPreviewStale = true;
+		else RequestRebuild();
+		return;
+	}
+	UInstancedStaticMeshComponent* Component = Content ? Content->BridgePiers.Get() : nullptr;
+	if (!bBuildBridgePiers || !Component || !RoadMap || !RoadMap->CatchUpMirror()) return;
+	if (!Preview) Preview = MakeUnique<FCSRoadNetworkPreview>();
+	FCSRoadNetworkPreview& State = *Preview;
+	const CSRoad::FSavedTerrain* Terrain = PreviewTerrain && PreviewTerrain->Terrain.IsValid() ? &PreviewTerrain->Terrain : nullptr;
+	CSRoadBridgePiers::FPiers::FInputs In = CSRoadPreview_PierInputs(*this, *Content, Terrain);
+	In.Mirror = CSRoadBridgePiers::ViewOf(RoadMap->GetMirror());
+	// Every pier's ground traced again now, every road laid out again from the map as it is.
+	State.Piers.ForgetGround();
+	State.Piers.Rebuild(In);
+	State.bPiersWhole = false;
+	NumBridgePiers = State.Piers.NumPiers();
+	SkippedBridgePiers = State.Piers.NumSkipped();
+}
+
+bool ACSRoadNetworkActor::IsBridgePiersPending() const
+{
+	if (!CSRoadBridgePiers::IslandsOn() || !bBuildBridgePiers || !Content || !Content->BridgePiers || !RoadMap || RoadMap->NumUpdates() == 0) return false;
+	if (!Preview || Preview->bPiersWhole || !Preview->Piers.IsValid()) return true;
+	const CSRoad::FSavedTerrain* Terrain = PreviewTerrain && PreviewTerrain->Terrain.IsValid() ? &PreviewTerrain->Terrain : nullptr;
+	return !Preview->Piers.IsUpToDate(CSRoadPreview_PierInputs(*this, *Content, Terrain), RoadMap->GetSerial());
 }

@@ -5,6 +5,8 @@
 #include "CSClothActor.h"
 #include "CSClothBandSplit.h"
 #include "CSClothCurveSet.h"
+#include "CSClothForceCurves.h"
+#include "CSClothRunSplitActor.h"
 #include "CSClothSim.h"
 #include "CSClothSimComponent.h"
 #include "CSClothSplitActor.h"
@@ -15,19 +17,24 @@
 #include "CSMeshRenderComponent.h"
 
 #include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Animation/AnimSequence.h"
+#include "CoreGlobals.h"          // GFrameCounter
 #include "Engine/DirectionalLight.h"
 #include "Engine/SceneCapture2D.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "UObject/StrongObjectPtr.h"
 #include "StaticMeshResources.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "ImageCore.h"
 #include "ImageUtils.h"
 #include "Misc/Paths.h"
@@ -1696,6 +1703,7 @@ bool FCSClothCurveSetTest::RunTest(const FString& Parameters)
 					Curves->Forces.GetRichCurve(Channel)->Reset();
 				}
 				Curves->RopeStiffness.GetRichCurve()->Reset();
+				Curves->ReleaseSweep.GetRichCurve()->Reset();
 				Curves->Pace.GetRichCurve()->Reset();
 				Curves->ForceSpeed = FVector::ZeroVector;
 				Curves->SetChannelKeys(TEXT("Rope"), 0, {FVector(30.0, 0.0, 1.0 / 60.0), FVector(90.0, 1.0, 1.0 / 60.0)});
@@ -1752,6 +1760,83 @@ bool FCSClothCurveSetTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("The component's own curve: half the rope after 0.5 s (%.2f cm, want 10)"), OwnHalf), FMath::Abs(OwnHalf - 10.0) < 1.5);
 	TestTrue(FString::Printf(TEXT("The curve set on the frame axis gives the same (%.3f vs %.3f cm)"), SetHalf, OwnHalf), FMath::Abs(SetHalf - OwnHalf) < 0.05);
 	TestTrue(FString::Printf(TEXT("Editing the asset takes effect while running (%.2f cm, want 5)"), SetEdited), FMath::Abs(SetEdited - 5.0) < 1.0);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// GPU 蒙皮锚点（SetAnchorSkinning + SetAnchorBones）：锚点在 GPU 上按骨骼矩阵蒙皮
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothGpuAnchorSkinningTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.GpuAnchorSkinning",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothGpuAnchorSkinningTest::RunTest(const FString& Parameters)
+{
+	// 网格当「骨骼网格」：每个粒子的锚点源就是它自己那个顶点（权重 1）。X < 0 的顶点只挂骨骼 0，其余骨骼 0 / 1 各一半；骨骼 0 往上
+	// 30 cm，骨骼 1 往上 30 cm 再往 +X 10 cm。放开前布硬跟着锚点走，几帧以后左半边应在 rest + (0, 0, 30)，右半边在 rest + (5, 0, 30)。
+	// 只交骨骼矩阵、不交源位置：蒙皮没走通时锚点停在 rest，布不动。
+	FCSGpuMeshCPUData Grid;
+	CSClothSetup::BuildGridSnapshot(FVector2D(100.0, 100.0), FIntPoint(20, 20), FTransform(FVector(0.0, 0.0, 200.0)), false, Grid);
+	const int32 NumVertices = Grid.Positions.Num();
+	FCSClothVertexBinding Binding;
+	Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), NumVertices);
+	Binding.SwirlDirs.Init(FVector3f(1.0f, 0.0f, 0.0f), NumVertices);
+	Binding.AnchorWeights.Init(FVector3f(1.0f, 0.0f, 0.0f), NumVertices);
+	Binding.AnchorSources.SetNumUninitialized(NumVertices);
+	TArray<uint32> Influences;
+	Influences.SetNumZeroed(NumVertices * 2);
+	for (int32 Vertex = 0; Vertex < NumVertices; ++Vertex)
+	{
+		Binding.AnchorSources[Vertex] = FIntVector(Vertex, INDEX_NONE, INDEX_NONE);
+		if (Grid.Positions[Vertex].X < 0.0f)
+		{
+			Influences[Vertex * 2] = 0u | (65535u << 16);
+		}
+		else
+		{
+			Influences[Vertex * 2] = 0u | (32768u << 16);
+			Influences[Vertex * 2 + 1] = 1u | (32767u << 16);
+		}
+	}
+
+	CSClothTest::FRig Rig;
+	if (!CSClothTest::MakeRig(*this, Grid, [&Binding](UCSClothSimComponent& Cloth)
+	{
+		Cloth.SetVertexBinding(Binding);
+		Cloth.Gravity = FVector::ZeroVector;
+		Cloth.ReleaseDelay = 100.0f;   // 整个用例都在放开前
+	}, Rig)) return false;
+	Rig.Cloth->SetAnchorSkinning(TArray<FVector3f>(Grid.Positions), MoveTemp(Influences), 2);
+	TestTrue(TEXT("Skinning data accepted"), Rig.Cloth->HasAnchorSkinning());
+
+	const TArray<FMatrix44f> Bones = { FMatrix44f(FTranslationMatrix(FVector(0.0, 0.0, 30.0))), FMatrix44f(FTranslationMatrix(FVector(10.0, 0.0, 30.0))) };
+	for (int32 Frame = 0; Frame < 3; ++Frame)
+	{
+		Rig.Cloth->SetAnchorBones(Bones, FTransform::Identity);
+		Rig.Cloth->StepSimulation(CSClothTest::FrameDt);
+	}
+
+	FCSClothSetupData Reference;
+	FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+	Options.Binding = &Binding;
+	if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+	TArray<FVector4f> Particles;
+	if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+	double MaxError = 0.0;
+	int32 Left = 0, Right = 0;
+	for (int32 P = 0; P < Particles.Num(); ++P)
+	{
+		const FVector3f Rest(Reference.RestPositions[P]);
+		const FVector3f Expected = Rest + (Rest.X < 0.0f ? FVector3f(0.0f, 0.0f, 30.0f) : FVector3f(5.0f, 0.0f, 30.0f));
+		MaxError = FMath::Max(MaxError, double(FVector3f::Dist(FVector3f(Particles[P]), Expected)));
+		(Rest.X < 0.0f ? Left : Right)++;
+	}
+	AddInfo(FString::Printf(TEXT("GPU-skinned anchors, %d particles on bone 0 only, %d on bones 0/1 half and half: max error %.4f cm"), Left, Right, MaxError));
+	TestTrue(TEXT("Both halves are covered"), Left > 0 && Right > 0);
+	TestTrue(FString::Printf(TEXT("The cloth follows the GPU-skinned anchors (max error %.4f cm)"), MaxError), MaxError < 0.01);
+	TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
 	return true;
 }
 
@@ -2996,6 +3081,1360 @@ bool FCSClothBakedSplitTest::RunTest(const FString& Parameters)
 	for (const FVector4f& P : Particles) Released += FVector(P.X, P.Y, P.Z);
 	TestTrue(FString::Printf(TEXT("The strips leave the body (extent %.0f -> %.0f cm)"), Following.GetExtent().Size(), Released.GetExtent().Size()),
 		Released.GetExtent().Size() > Following.GetExtent().Size() * 1.1);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// AnimetionRunSplit（CSClothRunSplitActor.h）：起伏斜面切大块、逐粒子放开、收绳上限、只让一部分块停在那一层、跑动尾流、
+// 场的扰动、旋涡升力、收回段跟着身体走，以及 actor 本身（往前跑 + 起跳的锚点、地面的暖光）
+// -----------------------------------------------------------------------------
+
+namespace CSClothTest
+{
+/** 竖直的圆筒（底在 z = 0，约 Cell 一格），首尾两列重合 —— 切分时焊成闭合的一圈。 */
+FCSGpuMeshCPUData VerticalTube(double Radius, double Height, double Cell)
+{
+	FCSGpuMeshCPUData Tube;
+	const int32 Around = FMath::Max(8, FMath::RoundToInt32(2.0 * UE_DOUBLE_PI * Radius / Cell));
+	const int32 Up = FMath::Max(2, FMath::RoundToInt32(Height / Cell));
+	CSClothSetup::BuildGridSnapshot(FVector2D(2.0 * UE_DOUBLE_PI * Radius, Height), FIntPoint(Around, Up), FTransform::Identity, false, Tube);
+	float MinX = TNumericLimits<float>::Max();
+	float MaxX = TNumericLimits<float>::Lowest();
+	float MinY = TNumericLimits<float>::Max();
+	for (const FVector3f& P : Tube.Positions)
+	{
+		MinX = FMath::Min(MinX, P.X);
+		MaxX = FMath::Max(MaxX, P.X);
+		MinY = FMath::Min(MinY, P.Y);
+	}
+	for (int32 V = 0; V < Tube.Positions.Num(); ++V)
+	{
+		const FVector3f Flat = Tube.Positions[V];
+		const float Angle = 2.0f * UE_PI * (Flat.X - MinX) / (MaxX - MinX);
+		Tube.Positions[V] = FVector3f(float(Radius) * FMath::Cos(Angle), float(Radius) * FMath::Sin(Angle), Flat.Y - MinY);
+		if (Tube.Normals.IsValidIndex(V)) Tube.Normals[V] = FVector3f(FMath::Cos(Angle), FMath::Sin(Angle), 0.0f);
+	}
+	return Tube;
+}
+
+/** 把 Add 拼进 Into（顶点不共享）：一张由几块互不相连的布组成的网格。 */
+void AppendSnapshot(FCSGpuMeshCPUData& Into, const FCSGpuMeshCPUData& Add)
+{
+	const uint32 Base = uint32(Into.Positions.Num());
+	Into.Positions.Append(Add.Positions);
+	Into.Normals.Append(Add.Normals);
+	Into.Tangents.Append(Add.Tangents);
+	Into.BinormalSigns.Append(Add.BinormalSigns);
+	Into.Colors.Append(Add.Colors);
+	Into.NumTexCoordChannels = Add.NumTexCoordChannels;
+	for (int32 Channel = 0; Channel < FCSGpuMeshCPUData::MaxTexCoordChannels; ++Channel) Into.TexCoordChannels[Channel].Append(Add.TexCoordChannels[Channel]);
+	for (const uint32 Index : Add.Indices) Into.Indices.Add(Base + Index);
+	Into.TriangleMaterialSlots.Append(Add.TriangleMaterialSlots);
+	if (Into.Materials.IsEmpty()) Into.Materials = Add.Materials;
+	Into.SourceSpace = Add.SourceSpace;
+	Into.AttrLayout = Add.AttrLayout;
+}
+
+/** 每个粒子到自己 rest 位置的距离（cm）。 */
+TArray<double> DistancesToRest(const FCSClothSetupData& Reference, const TArray<FVector4f>& Particles, const FVector3f& Offset = FVector3f::ZeroVector)
+{
+	TArray<double> Out;
+	Out.SetNumUninitialized(Particles.Num());
+	for (int32 P = 0; P < Particles.Num(); ++P)
+	{
+		Out[P] = FVector3f::Dist(FVector3f(Particles[P]), FVector3f(Reference.RestPositions[P]) + Offset);
+	}
+	return Out;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothShatterSplitTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.Shatter",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCSClothShatterSplitTest::RunTest(const FString& Parameters)
+{
+	// 半径 20 cm、高 100 cm、约 2 cm 一格的竖直圆筒（表面 1.26 m²）：每 m² 20 个切面 ⇒ 约 25 个，主方向 +X、偏 25°、起伏 14 cm。
+	const FCSGpuMeshCPUData Tube = CSClothTest::VerticalTube(20.0, 100.0, 2.0);
+	FCSClothBandSplitSettings Settings;
+	Settings.Mode = ECSClothSplitMode::Shatter;
+	FCSClothBandSplitResult Result;
+	if (!TestTrue(TEXT("Shatter split"), CSClothBandSplit::Split(Tube, Settings, {}, Result))) return false;
+	const FCSGpuMeshCPUData& Mesh = Result.Mesh;
+	const FCSClothVertexBinding& Binding = Result.Binding;
+	const int32 NumOut = Mesh.Positions.Num();
+	TestTrue(FString::Printf(TEXT("About 25 planes (%d)"), Result.NumBands), Result.NumBands >= 20 && Result.NumBands <= 30);
+	TestTrue(FString::Printf(TEXT("The tube falls into many pieces (%d)"), Result.NumPieces), Result.NumPieces >= 10);
+	TestEqual(TEXT("Double-sided: twice the triangles"), Mesh.Indices.Num(), Tube.Indices.Num() * 2);
+	if (!TestTrue(TEXT("Binding arrays are per output vertex"), Binding.WeldKeys.Num() == NumOut && Binding.AnchorParams.Num() == NumOut
+		&& Binding.StripCoords.Num() == NumOut && Binding.SwirlDirs.Num() == NumOut && Binding.AnchorSources.Num() == NumOut
+		&& Result.PieceIds.Num() == NumOut)) return false;
+	TestTrue(TEXT("No glue"), Binding.GluePairs.IsEmpty());
+
+	int32 Mixed = 0;
+	for (int32 I = 0; I + 2 < Mesh.Indices.Num(); I += 3)
+	{
+		const uint32 Key = Binding.WeldKeys[Mesh.Indices[I]];
+		if (Binding.WeldKeys[Mesh.Indices[I + 1]] != Key || Binding.WeldKeys[Mesh.Indices[I + 2]] != Key) ++Mixed;
+	}
+	TestEqual(TEXT("Every triangle lies in a single piece"), Mixed, 0);
+	// 没有碎屑：每一块（正面那一半三角）都不小于 ShatterMinPieceArea —— 圆筒是一整片，没有可以原样留着的孤立部件。
+	auto SmallestPiece = [](const FCSClothBandSplitResult& Split, int32 FrontIndices)
+	{
+		TMap<int32, double> Area;
+		for (int32 I = 0; I + 2 < FrontIndices; I += 3)
+		{
+			const FVector3f& A = Split.Mesh.Positions[Split.Mesh.Indices[I]];
+			const FVector3f& B = Split.Mesh.Positions[Split.Mesh.Indices[I + 1]];
+			const FVector3f& C = Split.Mesh.Positions[Split.Mesh.Indices[I + 2]];
+			Area.FindOrAdd(Split.PieceIds[Split.Mesh.Indices[I]], 0.0) += 0.5 * double(FVector3f::CrossProduct(B - A, C - A).Size());
+		}
+		double Smallest = TNumericLimits<double>::Max();
+		for (const TPair<int32, double>& Piece : Area) Smallest = FMath::Min(Smallest, Piece.Value);
+		return Smallest;
+	};
+	const double Smallest = SmallestPiece(Result, Tube.Indices.Num());
+	TestTrue(FString::Printf(TEXT("No slivers: the smallest piece is %.1f cm2 (limit %.0f)"), Smallest, Settings.ShatterMinPieceArea),
+		Smallest >= Settings.ShatterMinPieceArea);
+	TArray<uint32> Map;
+	TArray<int32> Sources;
+	CSClothSetup::WeldPositions(Mesh.Positions, 0.01f, nullptr, Map, Sources);
+	const int32 Unkeyed = Sources.Num();
+	CSClothSetup::WeldPositions(Mesh.Positions, 0.01f, &Binding.WeldKeys, Map, Sources);
+	TestTrue(FString::Printf(TEXT("The cuts stay open (%d keyed > %d unkeyed)"), Sources.Num(), Unkeyed), Sources.Num() > Unkeyed);
+
+	// 放开顺序在 [0, 1]、头先脚后；每块一个绳长随机数；拉回坐标 1 + c，c 在块内的跨度不超过 ShatterReturnCoordScale。
+	double Top = 0.0;
+	double Bottom = 0.0;
+	int32 TopCount = 0;
+	int32 BottomCount = 0;
+	int32 BadRange = 0;
+	int32 BadRope = 0;
+	TMap<int32, FVector2f> CoordRange;
+	TMap<int32, float> PieceRope;
+	for (int32 V = 0; V < NumOut; ++V)
+	{
+		const FVector4f& Params = Binding.AnchorParams[V];
+		if (Params.X < 0.0f || Params.X > 1.0f || Params.Z != 1.0f) ++BadRange;
+		const float Z = Mesh.Positions[V].Z;
+		if (Z > 90.0f)
+		{
+			Top += Params.X;
+			++TopCount;
+		}
+		if (Z < 10.0f)
+		{
+			Bottom += Params.X;
+			++BottomCount;
+		}
+		const float C = Binding.StripCoords[V] - 1.0f;
+		if (C < -1e-4f || C > 1.0f + 1e-4f) ++BadRange;
+		FVector2f& Range = CoordRange.FindOrAdd(Result.PieceIds[V], FVector2f(2.0f, -1.0f));
+		Range = FVector2f(FMath::Min(Range.X, C), FMath::Max(Range.Y, C));
+		if (const float* Rope = PieceRope.Find(Result.PieceIds[V]))
+		{
+			if (*Rope != Params.Y) ++BadRope;
+		}
+		else
+		{
+			PieceRope.Add(Result.PieceIds[V], Params.Y);
+		}
+	}
+	TestEqual(TEXT("Release order and return coordinates are in range"), BadRange, 0);
+	TestEqual(TEXT("One rope length per piece"), BadRope, 0);
+	const double TopMean = TopCount ? Top / TopCount : 0.0;
+	const double BottomMean = BottomCount ? Bottom / BottomCount : 1.0;
+	TestTrue(FString::Printf(TEXT("The head goes first (release order: top %.3f, bottom %.3f)"), TopMean, BottomMean), TopMean > BottomMean + 0.5);
+	int32 WideSpan = 0;
+	for (const TPair<int32, FVector2f>& Range : CoordRange) WideSpan += (Range.Value.Y - Range.Value.X > Settings.ShatterReturnCoordScale + 1e-3f) ? 1 : 0;
+	TestEqual(TEXT("Within a piece the return coordinate spans at most ShatterReturnCoordScale"), WideSpan, 0);
+
+	// 切面全水平（主方向 Z、不偏、不起伏）：圆筒被切成一圈圈的环，块数不多于切面数 + 1，每一圈的高度跨度小于整个圆筒。
+	Settings.ShatterAxis = FVector::UpVector;
+	Settings.ShatterTilt = 0.0f;
+	Settings.ShatterNoiseAmplitude = 0.0f;
+	FCSClothBandSplitResult Rings;
+	if (!TestTrue(TEXT("Shatter split with level planes"), CSClothBandSplit::Split(Tube, Settings, {}, Rings))) return false;
+	TMap<int32, FVector2f> RingZ;
+	for (int32 V = 0; V < Rings.Mesh.Positions.Num(); ++V)
+	{
+		FVector2f& Range = RingZ.FindOrAdd(Rings.PieceIds[V], FVector2f(1e9f, -1e9f));
+		Range = FVector2f(FMath::Min(Range.X, Rings.Mesh.Positions[V].Z), FMath::Max(Range.Y, Rings.Mesh.Positions[V].Z));
+	}
+	float Tallest = 0.0f;
+	for (const TPair<int32, FVector2f>& Range : RingZ) Tallest = FMath::Max(Tallest, Range.Value.Y - Range.Value.X);
+	TestTrue(FString::Printf(TEXT("Level planes cut rings: %d pieces for %d planes"), Rings.NumPieces, Rings.NumBands),
+		Rings.NumPieces >= 2 && Rings.NumPieces <= Rings.NumBands + 1);
+	TestTrue(FString::Printf(TEXT("No ring spans the whole tube (tallest %.1f cm)"), Tallest), Tallest < 80.0f);
+	const double SmallestRing = SmallestPiece(Rings, Tube.Indices.Num());
+	TestTrue(FString::Printf(TEXT("No slivers between close level planes: the smallest ring is %.1f cm2"), SmallestRing),
+		SmallestRing >= Settings.ShatterMinPieceArea);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothReleaseSweepTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.ReleaseSweep",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothReleaseSweepTest::RunTest(const FString& Parameters)
+{
+	// 水平的一块布（100 cm、5 cm 一格、离地 200 cm），放开顺序 = x 从 −50 到 +50 归一。阈值定在 0.5：右半边放开、受重力往下掉，
+	// 左半边贴在锚点上不动（运动学：布的约束只挪放开的那边）；再把阈值降到 0，左半边也掉下来。没有绳、没有场。
+	FCSGpuMeshCPUData Grid;
+	CSClothSetup::BuildGridSnapshot(FVector2D(100.0, 100.0), FIntPoint(20, 20), FTransform(FVector(0.0, 0.0, 200.0)), false, Grid);
+	FCSClothVertexBinding Binding;
+	Binding.AnchorParams.SetNumUninitialized(Grid.Positions.Num());
+	for (int32 V = 0; V < Grid.Positions.Num(); ++V) Binding.AnchorParams[V] = FVector4f((Grid.Positions[V].X + 50.0f) / 100.0f, 0.5f, 1.0f, 0.0f);
+	CSClothTest::FRig Rig;
+	if (!CSClothTest::MakeRig(*this, Grid, [&Binding](UCSClothSimComponent& Cloth)
+	{
+		Cloth.SetVertexBinding(Binding);
+		Cloth.Gravity = FVector(0.0, 0.0, -980.0);
+		Cloth.FieldDrag = 0.0f;
+		Cloth.ReleaseDelay = 0.1f;
+		Cloth.ReleaseVelocityScale = 1.0f;
+		Cloth.AnchorMaxStiffness = 0.0f;
+		Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+		CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+		CSClothTest::SetConstantCurve(Cloth.ReleaseSweep, 0.5f);
+	}, Rig)) return false;
+	FCSClothSetupData Reference;
+	FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+	Options.Binding = &Binding;
+	if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+
+	CSClothTest::Step(Rig, 36);   // 放开（第 6 帧）后 0.5 s
+	TestTrue(TEXT("Released"), Rig.Cloth->IsReleased());
+	TArray<FVector4f> Particles;
+	if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+	TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+	TArray<double> Moved = CSClothTest::DistancesToRest(Reference, Particles);
+	double WaitingWorst = 0.0;
+	double FreeMean = 0.0;
+	int32 FreeCount = 0;
+	for (int32 P = 0; P < Particles.Num(); ++P)
+	{
+		const float Order = Reference.AnchorParams[P].X;
+		if (Order < 0.45f) WaitingWorst = FMath::Max(WaitingWorst, Moved[P]);
+		if (Order > 0.55f)
+		{
+			FreeMean += Moved[P];
+			++FreeCount;
+		}
+	}
+	FreeMean /= FMath::Max(FreeCount, 1);
+	AddInfo(FString::Printf(TEXT("Threshold 0.5: the waiting half moved at most %.4f cm, the released half %.1f cm on average"), WaitingWorst, FreeMean));
+	TestTrue(FString::Printf(TEXT("Particles below the threshold stay on their anchors (worst %.4f cm)"), WaitingWorst), WaitingWorst < 0.01);
+	TestTrue(FString::Printf(TEXT("Particles above it are free and fall (mean %.1f cm)"), FreeMean), FreeMean > 10.0);
+
+	CSClothTest::SetConstantCurve(Rig.Cloth->ReleaseSweep, 0.0f);
+	CSClothTest::Step(Rig, 30);
+	if (!TestTrue(TEXT("Particle readback after the sweep"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+	Moved = CSClothTest::DistancesToRest(Reference, Particles);
+	double LateMean = 0.0;
+	int32 LateCount = 0;
+	for (int32 P = 0; P < Particles.Num(); ++P)
+	{
+		if (Reference.AnchorParams[P].X >= 0.45f) continue;
+		LateMean += Moved[P];
+		++LateCount;
+	}
+	LateMean /= FMath::Max(LateCount, 1);
+	TestTrue(FString::Printf(TEXT("Lowering the threshold to 0 releases the rest (mean %.1f cm)"), LateMean), LateMean > 5.0);
+	TestFalse(TEXT("Not halted"), Rig.Cloth->IsHalted());
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothReturnReelLimitTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.ReturnReelLimit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothReturnReelLimitTest::RunTest(const FString& Parameters)
+{
+	// 一块布放开后没有绳；宿主（锚点跟着它刚体走）一下挪开 200 cm，布留在原地。然后收回：进度 1、绳长 0、收回刚度极硬。不限收绳时布
+	// 一两帧就被拽回锚点；限成每秒 2.53 × 差 + 120 cm/s（Houdini 每帧 10% + 5 cm）时 0.25 s 后还剩 (200 + 47.4)·e^(−2.53·0.25) − 47.4 ≈ 84 cm。
+	auto Run = [this](bool bLimit, double& OutStart, double& OutAfter)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(50.0, 50.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 200.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.AnchorReturnStiffness = 1.0e6f;
+			Cloth.AnchorStrengthVariation = 1.0f;
+			Cloth.AnchorReturnSpeedVariation = 1.0f;
+			Cloth.AnchorRestLengthRange = FVector2D(0.0, 0.0);
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.ReturnEase = ECSClothReturnEase::Linear;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReelIn, 0.0f);
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 10);
+		Rig.Host->SetActorLocation(FVector(200.0, 0.0, 0.0));
+		CSClothTest::Step(Rig, 2);
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback before the return"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		const FVector3f Offset(200.0f, 0.0f, 0.0f);
+		auto Mean = [](const TArray<double>& Values) { double Sum = 0.0; for (const double Value : Values) Sum += Value; return Values.Num() ? Sum / Values.Num() : 0.0; };
+		OutStart = Mean(CSClothTest::DistancesToRest(Reference, Particles, Offset));
+		Rig.Cloth->ReturnReelRate = bLimit ? 2.53f : 0.0f;
+		Rig.Cloth->ReturnReelSpeed = bLimit ? 120.0f : 0.0f;
+		CSClothTest::SetConstantCurve(Rig.Cloth->AnchorReturn, 1.0f);
+		CSClothTest::Step(Rig, 15);
+		if (!TestTrue(TEXT("Particle readback after 0.25 s of return"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		OutAfter = Mean(CSClothTest::DistancesToRest(Reference, Particles, Offset));
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		TestFalse(TEXT("Not halted"), Rig.Cloth->IsHalted());
+		return true;
+	};
+	double FreeStart = 0.0, FreeAfter = 0.0, LimitStart = 0.0, LimitAfter = 0.0;
+	if (!Run(false, FreeStart, FreeAfter) || !Run(true, LimitStart, LimitAfter)) return false;
+	AddInfo(FString::Printf(TEXT("200 cm from the anchors, rope reeled to 0: %.1f -> %.1f cm in 0.25 s unlimited, %.1f -> %.1f cm with the reel limit"),
+		FreeStart, FreeAfter, LimitStart, LimitAfter));
+	TestTrue(FString::Printf(TEXT("The cloth starts 200 cm away (%.1f / %.1f cm)"), FreeStart, LimitStart),
+		FMath::Abs(FreeStart - 200.0) < 2.0 && FMath::Abs(LimitStart - 200.0) < 2.0);
+	TestTrue(FString::Printf(TEXT("Unlimited, the hard rope snaps it home (%.2f cm)"), FreeAfter), FreeAfter < 5.0);
+	TestTrue(FString::Printf(TEXT("With the reel limit it comes in at 10%% + 5 cm per 24 fps frame (%.1f cm, want ~84)"), LimitAfter),
+		LimitAfter > 72.0 && LimitAfter < 96.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothNearFractionTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.NearFraction",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothNearFractionTest::RunTest(const FString& Parameters)
+{
+	// 24 块互不相连的小布（每块 10 cm 见方），setup 给每块一个随机数。放开、宿主挪开 100 cm 以后收回到底（绳全长 50 cm、下限 30 cm、
+	// 极硬）：AnchorNearFraction 0.5 时随机数 < 0.5 的块停在离锚点 30 cm 的那一层，其余的收回锚点；1 时全部停在 30 cm。
+	FCSGpuMeshCPUData Pieces;
+	for (int32 K = 0; K < 24; ++K)
+	{
+		FCSGpuMeshCPUData Square;
+		CSClothSetup::BuildGridSnapshot(FVector2D(10.0, 10.0), FIntPoint(2, 2), FTransform(FVector(20.0 * K - 230.0, 0.0, 200.0)), false, Square);
+		CSClothTest::AppendSnapshot(Pieces, Square);
+	}
+	auto Run = [this, &Pieces](float Fraction, int32& OutHover, int32& OutHome, int32& OutOther)
+	{
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Pieces.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Pieces, [&Binding, Fraction](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.AnchorReturnStiffness = 1.0e6f;
+			Cloth.AnchorStrengthVariation = 1.0f;
+			Cloth.AnchorReturnSpeedVariation = 1.0f;
+			Cloth.AnchorRestLengthRange = FVector2D(50.0, 50.0);
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.ReturnEase = ECSClothReturnEase::Linear;
+			Cloth.AnchorNearPush = 1.0f;
+			Cloth.AnchorNearFraction = Fraction;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReelIn, 0.0f);
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+			CSClothTest::SetConstantCurve(Cloth.AnchorNearLength, 30.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Pieces, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 10);
+		Rig.Host->SetActorLocation(FVector(0.0, 100.0, 0.0));
+		CSClothTest::Step(Rig, 2);
+		CSClothTest::SetConstantCurve(Rig.Cloth->AnchorReturn, 1.0f);
+		CSClothTest::Step(Rig, 60);
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback after the return"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		const TArray<double> Distance = CSClothTest::DistancesToRest(Reference, Particles, FVector3f(0.0f, 100.0f, 0.0f));
+		// 每块的粒子共用 AnchorParams.w = 1 + 这一块的随机数：按它分块取平均距离。
+		TMap<float, FVector2d> PieceSum;
+		for (int32 P = 0; P < Particles.Num(); ++P) PieceSum.FindOrAdd(Reference.AnchorParams[P].W, FVector2d::ZeroVector) += FVector2d(Distance[P], 1.0);
+		OutHover = OutHome = OutOther = 0;
+		for (const TPair<float, FVector2d>& Piece : PieceSum)
+		{
+			const double Mean = Piece.Value.X / FMath::Max(Piece.Value.Y, 1.0);
+			if (FMath::Abs(Mean - 30.0) < 3.0) ++OutHover;
+			else if (Mean < 3.0) ++OutHome;
+			else ++OutOther;
+		}
+		return true;
+	};
+	int32 HalfHover = 0, HalfHome = 0, HalfOther = 0, AllHover = 0, AllHome = 0, AllOther = 0;
+	if (!Run(0.5f, HalfHover, HalfHome, HalfOther) || !Run(1.0f, AllHover, AllHome, AllOther)) return false;
+	AddInfo(FString::Printf(TEXT("24 pieces: fraction 0.5 -> %d at 30 cm, %d home, %d elsewhere; fraction 1 -> %d at 30 cm, %d home, %d elsewhere"),
+		HalfHover, HalfHome, HalfOther, AllHover, AllHome, AllOther));
+	TestEqual(TEXT("Every piece ends either on the layer or home"), HalfOther + AllOther, 0);
+	TestTrue(FString::Printf(TEXT("With fraction 0.5 some pieces stop on the layer and the rest come home (%d / %d)"), HalfHover, HalfHome),
+		HalfHover >= 4 && HalfHome >= 4);
+	TestEqual(TEXT("With fraction 1 every piece stops on the layer"), AllHover, 24);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothWakeFieldTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.WakeField",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothWakeFieldTest::RunTest(const FString& Parameters)
+{
+	// 放开以后宿主（锚点跟着它刚体走）以 200 cm/s 沿 +X 走 0.5 s。布没有绳、放开时没有初速度，场只有跑动尾流（半径 50 cm、不衰减、
+	// FieldDrag 300）：布在身体走过的路上，被带着往 +X 走，但落在身体后面 —— 起步前那几帧静止的轨迹点也在平均里，身体速度又是
+	// 平滑过的，所以只要求挪了 30 cm 以上、不超过身体走的 100 cm。尾流关掉时布停在原地。
+	auto Run = [this](float Gain, double& OutMoved)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(50.0, 50.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 100.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, Gain](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 300.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.WakeGain = Gain;
+			Cloth.WakeRadius = 50.0f;
+			Cloth.WakeDecay = 0.0f;
+			Cloth.WakeHistory = 1.0f;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 8);
+		TestTrue(TEXT("Released"), Rig.Cloth->IsReleased());
+		for (int32 Frame = 1; Frame <= 30; ++Frame)
+		{
+			Rig.Host->SetActorLocation(FVector(200.0 * Frame * CSClothTest::FrameDt, 0.0, 0.0));
+			Rig.Cloth->StepSimulation(CSClothTest::FrameDt);
+		}
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		double Sum = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P) Sum += Particles[P].X - Reference.RestPositions[P].X;
+		OutMoved = Particles.Num() ? Sum / Particles.Num() : 0.0;
+		return true;
+	};
+	double Still = 0.0, Carried = 0.0;
+	if (!Run(0.0f, Still) || !Run(1.0f, Carried)) return false;
+	AddInfo(FString::Printf(TEXT("Body walks 100 cm: the cloth moves %.2f cm without a wake, %.1f cm with gain 1"), Still, Carried));
+	TestTrue(FString::Printf(TEXT("Without a wake the released cloth stays put (%.2f cm)"), Still), FMath::Abs(Still) < 1.0);
+	TestTrue(FString::Printf(TEXT("The wake carries it after the body (%.1f cm, body 100 cm)"), Carried), Carried > 30.0 && Carried < 105.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothFieldTurbulenceTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.FieldTurbulence",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothFieldTurbulenceTest::RunTest(const FString& Parameters)
+{
+	// 放开后的一块布（100 cm 见方、5 cm 一格、几乎不抗拉）没有绳、没有尾流、放开时没有初速度，场只有扰动（200 cm/s、尺度 50 cm、
+	// 不随时间变、FieldDrag 300）：0.5 s 后布被带走，而且各处走得不一样（被卷、被剪切），不是整块平移。扰动关掉时布停在原地。
+	auto Run = [this](float Turbulence, double& OutMean, double& OutSpread)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(100.0, 100.0), FIntPoint(20, 20), FTransform(FVector(0.0, 0.0, 100.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, Turbulence](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 300.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.StretchCompliance = 100.0f;
+			Cloth.FieldTurbulence = Turbulence;
+			Cloth.FieldTurbulenceScale = 50.0f;
+			Cloth.FieldTurbulenceSpeed = 0.0f;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 36);   // 第 6 帧放开，之后 0.5 s
+		TestTrue(TEXT("Released"), Rig.Cloth->IsReleased());
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		TestFalse(TEXT("Not halted"), Rig.Cloth->IsHalted());
+		// 平均挪了多远；各粒子的位移离「整块平移」（位移的平均）差多少（均方根）
+		const int32 Num = FMath::Max(Particles.Num(), 1);
+		FVector3d Average = FVector3d::ZeroVector;
+		double Length = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P)
+		{
+			const FVector3d Moved = FVector3d(FVector3f(Particles[P]) - FVector3f(Reference.RestPositions[P]));
+			Average += Moved;
+			Length += Moved.Size();
+		}
+		Average /= double(Num);
+		double Deviation = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P)
+		{
+			Deviation += (FVector3d(FVector3f(Particles[P]) - FVector3f(Reference.RestPositions[P])) - Average).SizeSquared();
+		}
+		OutMean = Length / double(Num);
+		OutSpread = FMath::Sqrt(Deviation / double(Num));
+		return true;
+	};
+	double StillMean = 0.0, StillSpread = 0.0, StirredMean = 0.0, StirredSpread = 0.0;
+	if (!Run(0.0f, StillMean, StillSpread) || !Run(200.0f, StirredMean, StirredSpread)) return false;
+	AddInfo(FString::Printf(TEXT("0.5 s after the release: %.2f cm moved (%.2f cm off a rigid shift) without turbulence, %.1f cm moved (%.1f cm off a rigid shift) with 200 cm/s"),
+		StillMean, StillSpread, StirredMean, StirredSpread));
+	TestTrue(FString::Printf(TEXT("Without turbulence the released cloth stays put (%.2f cm)"), StillMean), StillMean < 0.5);
+	TestTrue(FString::Printf(TEXT("The turbulence carries the cloth away (%.1f cm)"), StirredMean), StirredMean > 20.0);
+	TestTrue(FString::Printf(TEXT("...and shears it instead of shifting it as a whole (%.1f cm off a rigid shift)"), StirredSpread), StirredSpread > 8.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothVortexLiftTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.VortexLift",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothVortexLiftTest::RunTest(const FString& Parameters)
+{
+	// 一块布放开后没有绳；宿主（锚点）挪开 200 cm，布离锚点远过旋涡渐弱的 40 cm。旋涡全局强度 1、切向 0、竖直 100 cm/s、
+	// FieldDrag 300：0.5 s 后布往上走了约 50 cm —— 往上已经背离锚点（布高过锚点），竖直分量不能被「去掉背离分量」吃掉。
+	// 竖直分量为 0 时布不动。
+	auto Run = [this](float Lift, double& OutRise)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(50.0, 50.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 100.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, Lift](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 300.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.ReturnVortexSpeed = 0.0f;
+			Cloth.ReturnVortexLift = Lift;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+			CSClothTest::SetConstantCurve(Cloth.ReturnVortexRamp, 1.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 10);
+		Rig.Host->SetActorLocation(FVector(200.0, 0.0, 0.0));
+		CSClothTest::Step(Rig, 30);
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		double Sum = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P) Sum += Particles[P].Z - Reference.RestPositions[P].Z;
+		OutRise = Particles.Num() ? Sum / Particles.Num() : 0.0;
+		return true;
+	};
+	double Still = 0.0, Lifted = 0.0;
+	if (!Run(0.0f, Still) || !Run(100.0f, Lifted)) return false;
+	AddInfo(FString::Printf(TEXT("0.5 s of return vortex 200 cm from the anchors: %.2f cm up without lift, %.1f cm up with 100 cm/s"), Still, Lifted));
+	TestTrue(FString::Printf(TEXT("Without lift the cloth stays at its height (%.2f cm)"), Still), FMath::Abs(Still) < 0.5);
+	TestTrue(FString::Printf(TEXT("The lift carries it up, past the anchors' height (%.1f cm, want ~50)"), Lifted), Lifted > 35.0 && Lifted < 55.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothReturnCarryTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.ReturnCarry",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothReturnCarryTest::RunTest(const FString& Parameters)
+{
+	// 收回段（拉回进度一直是 1、绳长目标 0、收绳上限 2.53 /s + 120 cm/s）：放开后宿主（锚点）以 300 cm/s 匀速走 1 s。
+	// 只有绳时绳每步只比此刻的长度收一点，布拖在锚点后面（实测约 34 cm）；ReturnCarry 1 时布在场里带上身体的速度，
+	// 跟着走、贴着锚点（实测 0.0 cm）。
+	auto Run = [this](float Carry, double& OutGap)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(50.0, 50.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 100.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, Carry](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 74.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.AnchorReturnStiffness = 30.0f;
+			Cloth.ReturnEase = ECSClothReturnEase::Linear;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			Cloth.ReturnReelRate = 2.53f;
+			Cloth.ReturnReelSpeed = 120.0f;
+			Cloth.ReturnCarry = Carry;
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 1.0f);
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 10);   // 0.1 s 放开
+		FVector Host = FVector::ZeroVector;
+		for (int32 Frame = 0; Frame < 60; ++Frame)
+		{
+			Host.X += 300.0 * double(CSClothTest::FrameDt);
+			Rig.Host->SetActorLocation(Host);
+			CSClothTest::Step(Rig, 1);
+		}
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		double Sum = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P)
+		{
+			Sum += (FVector(Particles[P].X, Particles[P].Y, Particles[P].Z) - (FVector(Reference.RestPositions[P]) + Host)).Size();
+		}
+		OutGap = Particles.Num() ? Sum / Particles.Num() : 0.0;
+		return true;
+	};
+	double Dragged = 0.0, Carried = 0.0;
+	if (!Run(0.0f, Dragged) || !Run(1.0f, Carried)) return false;
+	AddInfo(FString::Printf(TEXT("After 1 s of the anchors running at 300 cm/s: %.1f cm behind with ropes only, %.1f cm with ReturnCarry 1"),
+		Dragged, Carried));
+	TestTrue(FString::Printf(TEXT("With ropes only the cloth trails the running anchors (%.1f cm)"), Dragged), Dragged > 20.0);
+	TestTrue(FString::Printf(TEXT("ReturnCarry keeps it on the anchors (%.1f cm)"), Carried), Carried < 5.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothRunSplitActorTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.RunSplitActor",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothRunSplitActorTest::RunTest(const FString& Parameters)
+{
+	// RunSplit actor 的锚点 = Body 的变换绕脚底往前倾 RunLean、再往前挪 RunVelocity × ∫ RunPace、往上抬 RunLift。放开前布贴着
+	// 锚点，粒子的质心就是锚点变换搬过去的那一点：第 1 帧量出它在锚点局部的位置，0.5 s 时（跑速倍数 1 → 0.75，往前 52.5 cm；
+	// 抬 30 cm、倾 20°）应落在按这个定义算的地方（actor 转了 30°，跑动方向不是世界 X）。地面的暖光：强度 = GlowLightRamp、位置 = 跑者往上 GlowLightHeight，
+	// 曲线为 0 的那段关着。
+	USkeletalMesh* Mannequin = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP"));
+	if (!Mannequin)
+	{
+		AddWarning(TEXT("The engine tutorial mannequin is missing; skipped."));
+		return true;
+	}
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+	ACSClothRunSplitActor* Actor = World->SpawnActor<ACSClothRunSplitActor>(FVector(100.0, -50.0, 0.0), FRotator(0.0, 30.0, 0.0));
+	if (!TestNotNull(TEXT("RunSplit actor"), Actor)) return false;
+	auto SetLinear = [](FRuntimeFloatCurve& Curve, std::initializer_list<FVector2f> Keys)
+	{
+		FRichCurve* Rich = Curve.GetRichCurve();
+		Rich->Reset();
+		for (const FVector2f& Key : Keys) Rich->AddKey(Key.X, Key.Y);
+	};
+	constexpr double Speed = 120.0, PaceDrop = 0.5, LiftRate = 60.0, LeanRate = 40.0, LightPeak = 50.0, LightStart = 0.25, LightHeight = 80.0;
+	Actor->LoopPeriod = 0.0f;
+	Actor->RemeshEdgeLength = 0.0f;
+	Actor->BodyRevealTime = -1.0f;
+	Actor->ClothComponent->bSimulate = false;
+	Actor->ClothComponent->ReleaseDelay = 100.0f;   // 整段都在跟随：粒子 = 锚点
+	Actor->RunVelocity = FVector(Speed, 0.0, 0.0);
+	SetLinear(Actor->RunPace, { {0.0f, 1.0f}, {1.0f, float(1.0 - PaceDrop)} });
+	SetLinear(Actor->RunLift, { {0.0f, 0.0f}, {1.0f, float(LiftRate)} });
+	SetLinear(Actor->RunLean, { {0.0f, 0.0f}, {1.0f, float(LeanRate)} });
+	SetLinear(Actor->GlowLightRamp, { {0.0f, 0.0f}, {float(LightStart), 0.0f}, {1.0f, float(LightPeak)} });
+	Actor->GlowLightHeight = float(LightHeight);
+	Actor->Body->SetSkeletalMeshAsset(Mannequin);
+	Actor->Restart();
+	UCSClothSimComponent* Cloth = Actor->ClothComponent;
+	if (!TestTrue(TEXT("The split cloth is simulating"), Cloth->IsSimulationReady())) return false;
+
+	// 按定义算的锚点变换（不经过 actor 的实现）。
+	const FTransform BodyTransform = Actor->Body->GetComponentTransform();
+	const FVector Forward = Actor->GetActorForwardVector();
+	const FVector Up = Actor->GetActorUpVector();
+	auto Expected = [&](double Time, bool bLeap)
+	{
+		FTransform Anchor = BodyTransform;
+		if (bLeap) Anchor.SetRotation(FQuat(FVector::CrossProduct(Up, Forward), FMath::DegreesToRadians(LeanRate * Time)) * Anchor.GetRotation());
+		const double Travel = bLeap ? Time - 0.5 * PaceDrop * Time * Time : Time;   // ∫₀^T (1 − PaceDrop·t) dt
+		Anchor.AddToTranslation(Forward * Speed * Travel + (bLeap ? Up * LiftRate * Time : FVector::ZeroVector));
+		return Anchor;
+	};
+	int32 Ticks = 0;
+	auto Advance = [&](int32 Frames)
+	{
+		for (int32 Frame = 0; Frame < Frames; ++Frame)
+		{
+			Actor->Tick(CSClothTest::FrameDt);
+			Cloth->StepSimulation(CSClothTest::FrameDt);
+			++Ticks;
+		}
+	};
+	auto Centroid = [&](FVector& Out)
+	{
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Cloth->ReadbackParticlesSync(Particles)) || Particles.Num() == 0) return false;
+		FVector Sum = FVector::ZeroVector;
+		for (const FVector4f& P : Particles) Sum += FVector(P.X, P.Y, P.Z);
+		Out = Sum / double(Particles.Num());
+		return TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+	};
+
+	Advance(1);
+	FVector First;
+	if (!Centroid(First)) return false;
+	const double FirstTime = double(CSClothTest::FrameDt) * Ticks;
+	const FVector Local = Expected(FirstTime, true).InverseTransformPosition(First);
+	TestFalse(TEXT("The glow light is off while its ramp is 0"), Actor->GlowLight->IsVisible());
+
+	Advance(29);
+	const double Time = double(CSClothTest::FrameDt) * Ticks;
+	FVector Now;
+	if (!Centroid(Now)) return false;
+	const FVector Want = Expected(Time, true).TransformPosition(Local);
+	const double LeapShift = (Want - Expected(Time, false).TransformPosition(Local)).Size();
+	AddInfo(FString::Printf(TEXT("At %.3f s the particle centroid is %s, want %s (%.2f cm off; the leap moves it %.1f cm)"),
+		Time, *Now.ToString(), *Want.ToString(), (Now - Want).Size(), LeapShift));
+	TestFalse(TEXT("Still following (not released)"), Cloth->IsReleased());
+	TestTrue(FString::Printf(TEXT("The leap is large enough to measure (%.1f cm)"), LeapShift), LeapShift > 20.0);
+	TestTrue(FString::Printf(TEXT("The cloth follows the leaping, leaning runner (%.2f cm off)"), (Now - Want).Size()), Now.Equals(Want, 1.5));
+
+	const double WantIntensity = LightPeak * (Time - LightStart) / (1.0 - LightStart);
+	const FVector WantLight = Expected(Time, true).GetLocation() + Up * LightHeight;
+	AddInfo(FString::Printf(TEXT("Glow light: %.3f cd at %s (want %.3f cd at %s)"), Actor->GlowLight->Intensity,
+		*Actor->GlowLight->GetComponentLocation().ToString(), WantIntensity, *WantLight.ToString()));
+	TestTrue(TEXT("The glow light is on"), Actor->GlowLight->IsVisible());
+	TestTrue(TEXT("The glow light follows its ramp"), FMath::IsNearlyEqual(double(Actor->GlowLight->Intensity), WantIntensity, 1e-2));
+	TestTrue(TEXT("The glow light rides above the runner"), Actor->GlowLight->GetComponentLocation().Equals(WantLight, 0.01));
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// 结果不变、少做事的开关（GPU：r.CSCloth.PrepareRest / SkipDeadLambdas / SkipBrokenGlue / CollapseFollow；渲染线程：MergePasses；
+// 游戏线程：AnchorBoundsTable / PreDrivePose）：同一块切成两截、带胶、开着胀缩的布，宿主边走边转，开关全关与全开各跑一遍，
+// 跟随段、放开后胶还粘着、胶全断以后逐粒子比位置；另把全关跑两遍，确认 GPU 这边本身是确定的（否则「差 0」说明不了什么）。
+// 派发数按各开关该省的数核对，确认每条路都走到了。游戏线程那两条另见 ClothSplit.SplitActorSavingsMatch。
+// -----------------------------------------------------------------------------
+
+namespace CSClothTest
+{
+static const TCHAR* const FrameSavingNames[] = {
+	TEXT("r.CSCloth.PrepareRest"), TEXT("r.CSCloth.SkipDeadLambdas"), TEXT("r.CSCloth.SkipBrokenGlue"), TEXT("r.CSCloth.CollapseFollow"),
+	TEXT("r.CSCloth.MergePasses"), TEXT("r.CSCloth.AnchorBoundsTable"), TEXT("r.CSCloth.PreDrivePose") };
+
+/** 把这些开关一起设成 Value，返回原来的值（按同样的顺序）。设完冲一下渲染命令：渲染线程那份值在命令队列里排着更新。 */
+TArray<int32> SetFrameSavings(int32 Value)
+{
+	TArray<int32> Old;
+	for (const TCHAR* Name : FrameSavingNames)
+	{
+		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+		Old.Add(Variable ? Variable->GetInt() : 1);
+		if (Variable) Variable->Set(Value, ECVF_SetByCode);
+	}
+	FlushRenderingCommands();
+	return Old;
+}
+
+void RestoreFrameSavings(const TArray<int32>& Old)
+{
+	for (int32 Index = 0; Index < int32(UE_ARRAY_COUNT(FrameSavingNames)) && Index < Old.Num(); ++Index)
+	{
+		if (IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(FrameSavingNames[Index])) Variable->Set(Old[Index], ECVF_SetByCode);
+	}
+	FlushRenderingCommands();
+}
+
+/** 两份粒子位置之间最大的逐粒子距离（cm）；长度不同时返回无穷大。 */
+double MaxParticleGap(const TArray<FVector4f>& A, const TArray<FVector4f>& B)
+{
+	if (A.Num() != B.Num() || A.IsEmpty()) return TNumericLimits<double>::Max();
+	double Max = 0.0;
+	for (int32 P = 0; P < A.Num(); ++P) Max = FMath::Max(Max, double(FVector3f::Dist(FVector3f(A[P]), FVector3f(B[P]))));
+	return Max;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothFrameSavingsTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.FrameSavingsMatch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothFrameSavingsTest::RunTest(const FString& Parameters)
+{
+	const double Size = 100.0;
+	const FCSGpuMeshCPUData Grid = CSClothTest::VerticalGrid(50, Size);
+	FCSClothBandSplitSettings Settings;
+	Settings.bSplitHalves = true;
+	FCSClothBandSplitResult Result;
+	if (!TestTrue(TEXT("Split"), CSClothBandSplit::Split(Grid, Settings, { FVector(0.0, 0.0, Size) }, Result))) return false;
+	const FCSClothVertexBinding& Binding = Result.Binding;
+
+	// 胶的颜色数：开关全开时胶全断以后每次迭代少派发这么多次。宿主没有钉盒 → 没有 tether，与组件 setup 出来的约束一样。
+	FCSClothSetupData Reference;
+	FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+	Options.Binding = &Binding;
+	if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Result.Mesh, Options, Reference))) return false;
+	const int32 GlueColors = Reference.GlueColorEnd - Reference.GlueColorBegin;
+	TestTrue(FString::Printf(TEXT("The halves are glued (%d glue constraints in %d colours)"), Reference.NumGlue, GlueColors), GlueColors > 0);
+	TestEqual(TEXT("Every free particle carries an anchor (the follow frames can collapse)"),
+		Reference.NumAnchored, Reference.NumParticles - Reference.NumPinned);
+
+	// 第 14 帧还在跟随（0.25 s 放开 = 第 15 帧），第 20 帧胶还粘着，第 60 帧（放开后 0.75 s）胶早已在 0.3–0.4 s 断完。
+	constexpr int32 Substeps = 8;
+	const int32 Checkpoints[] = { 14, 20, 60 };
+	constexpr int32 LastFrame = 60;
+	struct FRun
+	{
+		TArray<TArray<FVector4f>> Particles;
+		TArray<int32> Dispatches;
+	};
+	auto RunOnce = [this, &Result, &Binding, &Checkpoints](ECSClothConstraintSolver Solver, FRun& Out) -> bool
+	{
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Result.Mesh, [&Binding, Solver](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Solver = Solver;
+			Cloth.Substeps = Substeps;
+			Cloth.Iterations = 1;
+			Cloth.ReleaseDelay = 0.25f;
+			Cloth.ClothRestScaleRange = FVector2D(2.9, 3.0);   // FallSplit 示例的胀缩：每帧一次的有效原长要走到
+			Cloth.ClothRestScaleRampTime = 0.1f;
+			Cloth.RingOpenStretchKeep = 0.0f;
+			Cloth.GlueBreakTimeRange = FVector2D(0.3, 0.4);
+			Cloth.GlueRingOpenTime = 0.2f;
+		}, Rig)) return false;
+
+		for (int32 Frame = 1; Frame <= LastFrame; ++Frame)
+		{
+			// 宿主边走边转：跟随段的锚点在两帧之间真的有插值可比，放开后钉组 0 的旋转也进场方向。
+			Rig.Host->SetActorLocationAndRotation(FVector(1.2 * Frame, 0.4 * Frame, 0.3 * Frame), FRotator(0.0, 0.6 * Frame, 0.0));
+			Rig.Cloth->StepSimulation(CSClothTest::FrameDt);
+			for (const int32 Checkpoint : Checkpoints)
+			{
+				if (Checkpoint != Frame) continue;
+				TArray<FVector4f> Particles;
+				if (!TestTrue(FString::Printf(TEXT("Particle readback at frame %d"), Frame), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+				Out.Particles.Add(MoveTemp(Particles));
+				Out.Dispatches.Add(Rig.Cloth->GetLastFrameDispatchCount());
+			}
+		}
+		TestTrue(TEXT("Released"), Rig.Cloth->IsReleased());
+		TestFalse(TEXT("Not halted"), Rig.Cloth->IsHalted());
+		return Out.Particles.Num() == int32(UE_ARRAY_COUNT(Checkpoints));
+	};
+
+	const TPair<const TCHAR*, ECSClothConstraintSolver> Solvers[] = {
+		{ TEXT("Gauss-Seidel"), ECSClothConstraintSolver::ColoredGaussSeidel },
+		{ TEXT("Jacobi"), ECSClothConstraintSolver::Jacobi },
+	};
+	const TArray<int32> Saved = CSClothTest::SetFrameSavings(0);
+	bool bRan = true;
+	for (const TPair<const TCHAR*, ECSClothConstraintSolver>& Solver : Solvers)
+	{
+		FRun Off, OffAgain, On;
+		CSClothTest::SetFrameSavings(0);
+		bRan &= RunOnce(Solver.Value, Off) && RunOnce(Solver.Value, OffAgain);
+		CSClothTest::SetFrameSavings(1);
+		bRan &= RunOnce(Solver.Value, On);
+		if (!bRan) break;
+
+		for (int32 Index = 0; Index < int32(UE_ARRAY_COUNT(Checkpoints)); ++Index)
+		{
+			const double Control = CSClothTest::MaxParticleGap(Off.Particles[Index], OffAgain.Particles[Index]);
+			const double Gap = CSClothTest::MaxParticleGap(Off.Particles[Index], On.Particles[Index]);
+			AddInfo(FString::Printf(TEXT("%s frame %d: savings off vs on max gap %.3g cm (off vs off %.3g cm); dispatches %d -> %d"),
+				Solver.Key, Checkpoints[Index], Gap, Control, Off.Dispatches[Index], On.Dispatches[Index]));
+			TestTrue(FString::Printf(TEXT("%s frame %d: two runs with the savings off agree exactly (%.6f cm)"), Solver.Key, Checkpoints[Index], Control),
+				Control == 0.0);
+			TestTrue(FString::Printf(TEXT("%s frame %d: the savings leave the particles where they were (%.6f cm)"), Solver.Key, Checkpoints[Index], Gap),
+				Gap <= 1.0e-3);
+		}
+		// 跟随段：8 次 Predict 收拢成 1 次。胶还粘着：只多一次 PrepareRest。胶全断以后：每个 substep 少派发胶的颜色，仍多一次 PrepareRest。
+		TestEqual(FString::Printf(TEXT("%s: the follow frame collapses to one Predict"), Solver.Key), Off.Dispatches[0] - On.Dispatches[0], Substeps - 1);
+		TestEqual(FString::Printf(TEXT("%s: with glue still holding only PrepareRest is added"), Solver.Key), On.Dispatches[1] - Off.Dispatches[1], 1);
+		TestEqual(FString::Printf(TEXT("%s: broken glue is no longer dispatched"), Solver.Key),
+			Off.Dispatches[2] - On.Dispatches[2], GlueColors * Substeps - 1);
+	}
+	CSClothTest::RestoreFrameSavings(Saved);
+	return bRan;
+}
+
+// -----------------------------------------------------------------------------
+// 演示 actor 那一路（游戏线程的 PreDrivePose / AnchorBoundsTable，加上渲染线程的 MergePasses）结果不变：引擎自带小白人播走路动画，
+// 放开前停在一个姿势上、放开后接着走（姿势每帧在变），锚点在 GPU 上蒙皮。走引擎的 tick（编辑器视口那一路，Body 自己 tick 求姿势），
+// 开关全关跑两遍、全开跑一遍，逐粒子比位置，并核对两条复用的路（姿势、包围盒）确实走到了。
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothSplitActorSavingsTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.SplitActorSavingsMatch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothSplitActorSavingsTest::RunTest(const FString& Parameters)
+{
+	USkeletalMesh* Mannequin = LoadObject<USkeletalMesh>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP"));
+	UAnimSequence* Walk = LoadObject<UAnimSequence>(nullptr, TEXT("/Engine/Tutorial/SubEditors/TutorialAssets/Character/Tutorial_Walk_Fwd.Tutorial_Walk_Fwd"));
+	if (!Mannequin || !Walk)
+	{
+		AddWarning(TEXT("The engine tutorial mannequin or its walk animation is missing; skipped."));
+		return true;
+	}
+
+	// 第 10 帧还停着（0.2 s 放开 = 第 12 帧），第 20 帧放开后刚接着走，第 36 帧走了 0.35 s。
+	const int32 Checkpoints[] = { 10, 20, 36 };
+	constexpr int32 LastFrame = 36;
+	struct FRun
+	{
+		TArray<TArray<FVector4f>> Particles;
+		int32 ReusedPoses = 0;
+		int32 ReusedBounds = 0;
+	};
+	auto RunOnce = [this, Mannequin, Walk, &Checkpoints](FRun& Out) -> bool
+	{
+		UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+		if (!TestNotNull(TEXT("Editor test world"), World)) return false;
+		ACSClothSplitActor* Actor = World->SpawnActor<ACSClothSplitActor>();
+		if (!TestNotNull(TEXT("Split actor"), Actor)) return false;
+		Actor->LoopPeriod = 0.0f;
+		Actor->RemeshEdgeLength = 0.0f;
+		Actor->Animation = Walk;
+		Actor->StartTime = 0.1f;
+		Actor->bHoldPoseUntilReturn = true;
+		Actor->bStartOnHoldPose = true;
+		Actor->HoldPoseTime = 0.3f;
+		Actor->StandUpStartTime = 0.05f;   // 放开后 0.05 s 起从 HoldPoseTime 接着播，0.4 s 播到 0.9 s
+		Actor->StandUpSeconds = 0.4f;
+		Actor->StandUpEndTime = 0.9f;
+		UCSClothSimComponent* Cloth = Actor->ClothComponent;
+		Cloth->bSimulate = true;
+		Cloth->bSimulateInEditor = true;
+		Cloth->ReleaseDelay = 0.2f;
+		Actor->Body->SetSkeletalMeshAsset(Mannequin);
+		Actor->Restart();
+		if (!TestTrue(TEXT("The split cloth is simulating"), Cloth->IsSimulationReady())) return false;
+
+		for (int32 Frame = 1; Frame <= LastFrame; ++Frame)
+		{
+			// 引擎每帧把 GFrameCounter 加一：骨骼网格「这一帧已经求过姿势」、骨骼版本号都按它算，测试里自己推。
+			++GFrameCounter;
+			World->Tick(LEVELTICK_ViewportsOnly, CSClothTest::FrameDt);
+			for (const int32 Checkpoint : Checkpoints)
+			{
+				if (Checkpoint != Frame) continue;
+				TArray<FVector4f> Particles;
+				if (!TestTrue(FString::Printf(TEXT("Particle readback at frame %d"), Frame), Cloth->ReadbackParticlesSync(Particles))) return false;
+				Out.Particles.Add(MoveTemp(Particles));
+			}
+		}
+		TestTrue(TEXT("Released"), Cloth->IsReleased());
+		TestFalse(TEXT("Not halted"), Cloth->IsHalted());
+		Out.ReusedPoses = Actor->GetReusedPoseCount();
+		Out.ReusedBounds = Cloth->GetReusedAnchorBoundsCount();
+		return Out.Particles.Num() == int32(UE_ARRAY_COUNT(Checkpoints));
+	};
+
+	const TArray<int32> Saved = CSClothTest::SetFrameSavings(0);
+	FRun Off, OffAgain, On;
+	bool bRan = RunOnce(Off) && RunOnce(OffAgain);
+	CSClothTest::SetFrameSavings(1);
+	bRan = bRan && RunOnce(On);
+	CSClothTest::RestoreFrameSavings(Saved);
+	if (!bRan) return false;
+
+	AddInfo(FString::Printf(TEXT("Reused poses off %d / on %d, reused anchor bounds off %d / on %d (of %d frames)"),
+		Off.ReusedPoses, On.ReusedPoses, Off.ReusedBounds, On.ReusedBounds, LastFrame));
+	for (int32 Index = 0; Index < int32(UE_ARRAY_COUNT(Checkpoints)); ++Index)
+	{
+		const double Control = CSClothTest::MaxParticleGap(Off.Particles[Index], OffAgain.Particles[Index]);
+		const double Gap = CSClothTest::MaxParticleGap(Off.Particles[Index], On.Particles[Index]);
+		AddInfo(FString::Printf(TEXT("Frame %d: savings off vs on max gap %.3g cm (off vs off %.3g cm)"), Checkpoints[Index], Gap, Control));
+		TestTrue(FString::Printf(TEXT("Frame %d: two runs with the savings off agree exactly (%.6f cm)"), Checkpoints[Index], Control), Control == 0.0);
+		TestTrue(FString::Printf(TEXT("Frame %d: the savings leave the particles where they were (%.6f cm)"), Checkpoints[Index], Gap), Gap == 0.0);
+	}
+	// 开关关着时两条复用的路都不走；开着时：放开头一帧要记 Body 自己播到的时刻，那一帧照旧重求，其余每帧都复用 Body 自己那次求值；
+	// 停着的那几帧骨骼矩阵逐位不变，包围盒沿用。
+	TestEqual(TEXT("Savings off: every pose is evaluated again in the actor's tick"), Off.ReusedPoses, 0);
+	TestEqual(TEXT("Savings off: the anchor bounds are sampled every frame"), Off.ReusedBounds, 0);
+	TestTrue(FString::Printf(TEXT("Savings on: the actor reuses the body's own pose evaluation (%d of %d frames)"), On.ReusedPoses, LastFrame),
+		On.ReusedPoses >= LastFrame - 2);
+	TestTrue(FString::Printf(TEXT("Savings on: the held pose reuses the anchor bounds (%d frames)"), On.ReusedBounds), On.ReusedBounds >= 5);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// 渲染组件藏着时不交 GPU（r.CSCloth.SkipHidden）：时钟照走（照样到点放开），放开那一帧照交；显示出来接着算；开关关掉照算
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothSkipHiddenTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSim.SkipHidden",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothSkipHiddenTest::RunTest(const FString& Parameters)
+{
+	FCSGpuMeshCPUData Grid;
+	CSClothSetup::BuildGridSnapshot(FVector2D(100.0, 100.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 200.0)), false, Grid);
+	FCSClothVertexBinding Binding;
+	Binding.AnchorParams.Init(FVector4f(0.5f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+
+	IConsoleVariable* SkipHidden = IConsoleManager::Get().FindConsoleVariable(TEXT("r.CSCloth.SkipHidden"));
+	if (!TestNotNull(TEXT("r.CSCloth.SkipHidden exists"), SkipHidden)) return false;
+	const int32 Saved = SkipHidden->GetInt();
+	SkipHidden->Set(1, ECVF_SetByCode);
+
+	CSClothTest::FRig Rig;
+	const bool bRig = CSClothTest::MakeRig(*this, Grid, [&Binding](UCSClothSimComponent& Cloth)
+	{
+		Cloth.SetVertexBinding(Binding);
+		Cloth.ReleaseDelay = 0.1f;   // 第 6 帧放开
+	}, Rig, true);
+	if (!bRig || !TestNotNull(TEXT("Render component"), Rig.Render))
+	{
+		SkipHidden->Set(Saved, ECVF_SetByCode);
+		return false;
+	}
+
+	auto Frames = [&Rig]()
+	{
+		FlushRenderingCommands();
+		return Rig.Cloth->GetSimulatedFrameCount();
+	};
+	const int32 Start = Frames();
+	Rig.Render->SetVisibility(false);
+	CSClothTest::Step(Rig, 12);
+	const int32 Hidden = Frames() - Start;
+	AddInfo(FString::Printf(TEXT("Hidden for 12 frames: %d reached the GPU, released = %d"), Hidden, Rig.Cloth->IsReleased() ? 1 : 0));
+	TestTrue(TEXT("The clock keeps running while hidden (released on time)"), Rig.Cloth->IsReleased());
+	TestEqual(TEXT("Only the release frame reaches the GPU while hidden"), Hidden, 1);
+
+	Rig.Render->SetVisibility(true);
+	CSClothTest::Step(Rig, 3);
+	TestEqual(TEXT("Shown again: every frame reaches the GPU"), Frames() - Start, Hidden + 3);
+
+	SkipHidden->Set(0, ECVF_SetByCode);
+	Rig.Render->SetVisibility(false);
+	CSClothTest::Step(Rig, 2);
+	TestEqual(TEXT("r.CSCloth.SkipHidden 0: hidden frames are simulated"), Frames() - Start, Hidden + 5);
+	TArray<FVector4f> Particles;
+	if (TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles)))
+	{
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+	}
+	SkipHidden->Set(Saved, ECVF_SetByCode);
+	return true;
+}
+
+// -----------------------------------------------------------------------------
+// GPU 流体（UCSClothSimComponent::bFluidField）：身体（锚点）的速度叠进格子、压力投影；体积里的螺旋线曲线力带着布转；
+// 开着流体时程序化的场不再加（RunSplit 用它代替尾流、扰动、收回段的旋涡）。
+// -----------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothFluidWakeTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.FluidWake",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothFluidWakeTest::RunTest(const FString& Parameters)
+{
+	// 一块 50 cm 见方的布挂在宿主上（锚点 = rest × 宿主变换，始终不放开），宿主以 300 cm/s 沿 +X 走 0.5 s。一层流体只有身体速度源
+	// （每秒叠 24 份），域 400 × 200 × 200 cm、10 cm 一格。之后：布扫过的那一带流体顺着 +X 走；投影后散度相对速度的尺度小；
+	// 源关掉（每秒 0 份）时流体处处是 0。
+	struct FResult
+	{
+		double MeanAlongX = 0.0;
+		double RelativeDivergence = 0.0;
+		double MaxSpeed = 0.0;
+	};
+	auto Run = [this](float SourceRate, FResult& Out)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(50.0, 50.0), FIntPoint(10, 10), FTransform(FVector(0.0, 0.0, 100.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, SourceRate](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.ReleaseDelay = 100.0f;
+			Cloth.bFluidField = true;
+			Cloth.FluidVoxelSize = 10.0f;
+			Cloth.FluidPressureIterations = 40;
+			Cloth.FluidDomain = FBox(FVector(-100.0, -100.0, 0.0), FVector(300.0, 100.0, 200.0));
+			FCSClothFluidLayer Layer;
+			Layer.SourceRate = SourceRate;
+			Cloth.FluidLayers = { Layer };
+		}, Rig)) return false;
+		FVector Host = FVector::ZeroVector;
+		for (int32 Frame = 0; Frame < 30; ++Frame)
+		{
+			Host.X += 300.0 * double(CSClothTest::FrameDt);
+			Rig.Host->SetActorLocation(Host);
+			CSClothTest::Step(Rig, 1);
+		}
+		TArray<FVector4f> Cells;
+		FIntVector Dims;
+		FBox Domain;
+		if (!TestTrue(TEXT("Fluid readback"), Rig.Cloth->DebugReadbackFluid(0, Cells, Dims, Domain))) return false;
+		if (!TestEqual(TEXT("Cell count"), Cells.Num(), Dims.X * Dims.Y * Dims.Z)) return false;
+		const double Voxel = (Domain.Max.X - Domain.Min.X) / double(FMath::Max(Dims.X, 1));
+		auto At = [&Cells, &Dims](int32 X, int32 Y, int32 Z) -> const FVector4f& { return Cells[(Z * Dims.Y + Y) * Dims.X + X]; };
+		double SumX = 0.0, Swept = 0.0, SumDivergence = 0.0, SumSpeed = 0.0;
+		for (int32 Z = 0; Z < Dims.Z; ++Z)
+		{
+			for (int32 Y = 0; Y < Dims.Y; ++Y)
+			{
+				for (int32 X = 0; X < Dims.X; ++X)
+				{
+					const FVector4f& Cell = At(X, Y, Z);
+					const FVector Velocity(Cell.X, Cell.Y, Cell.Z);
+					Out.MaxSpeed = FMath::Max(Out.MaxSpeed, Velocity.Size());
+					const FVector Center = Domain.Min + (FVector(X, Y, Z) + 0.5) * Voxel;
+					if (Center.X >= 0.0 && Center.X <= 150.0 && FMath::Abs(Center.Y) <= 30.0 && FMath::Abs(Center.Z - 100.0) <= 30.0)
+					{
+						SumX += Cell.X;
+						Swept += 1.0;
+					}
+					if (X > 0 && Y > 0 && Z > 0 && X + 1 < Dims.X && Y + 1 < Dims.Y && Z + 1 < Dims.Z)
+					{
+						SumDivergence += FMath::Abs(0.5 * ((At(X + 1, Y, Z).X - At(X - 1, Y, Z).X) + (At(X, Y + 1, Z).Y - At(X, Y - 1, Z).Y)
+							+ (At(X, Y, Z + 1).Z - At(X, Y, Z - 1).Z)));
+						SumSpeed += Velocity.Size();
+					}
+				}
+			}
+		}
+		Out.MeanAlongX = Swept > 0.0 ? SumX / Swept : 0.0;
+		Out.RelativeDivergence = SumSpeed > 0.0 ? SumDivergence / SumSpeed : 0.0;
+		return true;
+	};
+	FResult Sourced, Quiet;
+	if (!Run(24.0f, Sourced) || !Run(0.0f, Quiet)) return false;
+	AddInfo(FString::Printf(TEXT("Body at 300 cm/s for 0.5 s: swept band flows %.1f cm/s along +X, |div|·h / |v| = %.3f, max %.0f cm/s; without source max %.4f cm/s"),
+		Sourced.MeanAlongX, Sourced.RelativeDivergence, Sourced.MaxSpeed, Quiet.MaxSpeed));
+	TestTrue(FString::Printf(TEXT("The band the body swept flows along +X (%.1f cm/s)"), Sourced.MeanAlongX), Sourced.MeanAlongX > 30.0);
+	TestTrue(FString::Printf(TEXT("The projection keeps the divergence small (%.3f)"), Sourced.RelativeDivergence), Sourced.RelativeDivergence < 0.35);
+	TestTrue(FString::Printf(TEXT("No source, no flow (%.4f cm/s)"), Quiet.MaxSpeed), Quiet.MaxSpeed < 1e-3);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothFluidHelixTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.FluidHelix",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothFluidHelixTest::RunTest(const FString& Parameters)
+{
+	// 一块 140 cm 见方、离地 60 cm 的布挂在原点上方（锚点包围盒的中心就是螺旋线的竖轴），0.1 s 放开、没有绳、没有重力。
+	// 一层流体没有源，只有体积里的螺旋线曲线力：一条高 1 cm、绕一圈的水平环（半径 60 cm，在域的底面 50 cm 处），跟随 100 cm/s、
+	// 半径 40 cm、阻力 2 /s —— 环附近的流体顺着环绕竖轴转，布被带着转：0.5 s 后离轴 30–90 cm 的点平均绕竖轴正向转过 > 8°。
+	// 另两组用程序化的扰动（FieldTurbulence 200 cm/s）、没有曲线力：开着流体时场取流体（0），布不动；关掉流体时扰动照常推布。
+	auto Run = [this](bool bFluid, bool bHelix, double& OutTurnDegrees, double& OutMove)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(140.0, 140.0), FIntPoint(14, 14), FTransform(FVector(0.0, 0.0, 60.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, bFluid, bHelix](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 74.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.AnchorReturnStiffness = 0.0f;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+			Cloth.FieldTurbulence = bHelix ? 0.0f : 200.0f;
+			Cloth.FieldTurbulenceScale = 50.0f;
+			Cloth.bFluidField = bFluid;
+			Cloth.FluidVoxelSize = 10.0f;
+			Cloth.FluidDomain = FBox(FVector(-150.0, -150.0, 50.0), FVector(150.0, 150.0, 200.0));
+			FCSClothFluidLayer Layer;
+			Layer.SourceRate = 0.0f;
+			FCSClothHelixForce& Curve = Layer.CurveForce;
+			Curve.bEnabled = bHelix;
+			Curve.Scale = 100.0f;
+			Curve.Follow = 1.0f;
+			Curve.Suction = 0.0f;
+			Curve.Orbit = 0.0f;
+			Curve.MaxRadius = 40.0f;
+			Curve.AirResist = 2.0f;
+			Curve.HelixRadius = 60.0f;
+			Curve.HelixHeight = 1.0f;
+			Curve.HelixTwist = 2.0f * UE_PI;
+			Curve.HelixCount = 1;
+			Curve.HelixPhaseStep = 0.0f;
+			Cloth.FluidLayers = { Layer };
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 40);
+		TArray<FVector4f> Particles;
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(Particles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(Particles));
+		double Turn = 0.0, Ring = 0.0, Move = 0.0;
+		for (int32 P = 0; P < Particles.Num(); ++P)
+		{
+			const FVector Rest(Reference.RestPositions[P]);
+			const FVector Now(Particles[P].X, Particles[P].Y, Particles[P].Z);
+			Move += (Now - Rest).Size();
+			const double Radius = FVector2D(Rest.X, Rest.Y).Size();
+			if (Radius < 30.0 || Radius > 90.0) continue;
+			Turn += FMath::UnwindRadians(FMath::Atan2(Now.Y, Now.X) - FMath::Atan2(Rest.Y, Rest.X));
+			Ring += 1.0;
+		}
+		OutTurnDegrees = Ring > 0.0 ? FMath::RadiansToDegrees(Turn / Ring) : 0.0;
+		OutMove = Particles.Num() ? Move / Particles.Num() : 0.0;
+		return true;
+	};
+	double HelixTurn = 0.0, HelixMove = 0.0, FluidTurn = 0.0, FluidMove = 0.0, FieldTurn = 0.0, FieldMove = 0.0;
+	if (!Run(true, true, HelixTurn, HelixMove) || !Run(true, false, FluidTurn, FluidMove) || !Run(false, false, FieldTurn, FieldMove)) return false;
+	AddInfo(FString::Printf(TEXT("Helix ring in the fluid: turned %.1f deg (moved %.1f cm); fluid on + turbulence: %.2f cm; fluid off + turbulence: %.1f cm"),
+		HelixTurn, HelixMove, FluidMove, FieldMove));
+	TestTrue(FString::Printf(TEXT("The fluid around the ring carries the cloth round the axis (%.1f deg)"), HelixTurn), HelixTurn > 8.0);
+	TestTrue(FString::Printf(TEXT("With the fluid field on, the procedural turbulence is not added (%.2f cm)"), FluidMove), FluidMove < 0.5);
+	TestTrue(FString::Printf(TEXT("With the fluid field off, the same turbulence moves the cloth (%.1f cm)"), FieldMove), FieldMove > 3.0);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FCSClothForceCurvesTest,
+	"PCGPlugins.ComputeShaderGenerator.ClothSplit.ForceCurves",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSClothForceCurvesTest::RunTest(const FString& Parameters)
+{
+	// 力的曲线资产（UCSClothForceCurves）：一块 140 cm 见方、离地 60 cm 的布 0.1 s 放开，没有绳、没有重力、没有场，只有噪声风
+	// （200 cm/s、尺度 50 cm，阻力 5 /s）。引用一个资产、Wind 是平的 0：布不动；各条曲线都没有键、或 Wind 是平的 1：与不引用资产逐位相同。
+	enum class EMode : uint8 { NoAsset, EmptyAsset, FollowOne, FollowZero };
+	auto Run = [this](EMode Mode, TArray<FVector4f>& OutParticles, double& OutMove)
+	{
+		FCSGpuMeshCPUData Grid;
+		CSClothSetup::BuildGridSnapshot(FVector2D(140.0, 140.0), FIntPoint(14, 14), FTransform(FVector(0.0, 0.0, 60.0)), false, Grid);
+		FCSClothVertexBinding Binding;
+		Binding.AnchorParams.Init(FVector4f(1.0f, 0.5f, 1.0f, 0.0f), Grid.Positions.Num());
+		// 强引用拿着：MakeRig 建测试世界时会回收垃圾，只有局部变量指着的新资产会被收掉（第一版就这样崩在 FRichCurve::Eval 里）。
+		TStrongObjectPtr<UCSClothForceCurves> Holder;
+		UCSClothForceCurves* Curves = nullptr;
+		if (Mode != EMode::NoAsset)
+		{
+			Holder.Reset(NewObject<UCSClothForceCurves>(GetTransientPackage()));
+			Curves = Holder.Get();
+			for (TFieldIterator<FStructProperty> It(UCSClothForceCurves::StaticClass()); It; ++It)
+			{
+				if (It->Struct == FRuntimeFloatCurve::StaticStruct()) It->ContainerPtrToValuePtr<FRuntimeFloatCurve>(Curves)->GetRichCurve()->Reset();
+			}
+			if (Mode == EMode::FollowOne || Mode == EMode::FollowZero)
+			{
+				Curves->Wind.GetRichCurve()->AddKey(0.0f, Mode == EMode::FollowOne ? 1.0f : 0.0f);
+			}
+		}
+		CSClothTest::FRig Rig;
+		if (!CSClothTest::MakeRig(*this, Grid, [&Binding, Curves](UCSClothSimComponent& Cloth)
+		{
+			Cloth.SetVertexBinding(Binding);
+			Cloth.Gravity = FVector::ZeroVector;
+			Cloth.FieldDrag = 0.0f;
+			Cloth.SwirlSpeed = 0.0f;
+			Cloth.ReleaseDelay = 0.1f;
+			Cloth.ReleaseVelocityScale = 0.0f;
+			Cloth.AnchorMaxStiffness = 0.0f;
+			Cloth.AnchorReturnStiffness = 0.0f;
+			Cloth.ClothRestScaleRange = FVector2D(1.0, 1.0);
+			CSClothTest::SetConstantCurve(Cloth.AnchorReturn, 0.0f);
+			Cloth.FieldTurbulence = 0.0f;
+			Cloth.WindTurbulence = 200.0f;
+			Cloth.WindTurbulenceScale = 50.0f;
+			Cloth.WindNormalDrag = 5.0f;
+			Cloth.WindTangentialDrag = 5.0f;
+			Cloth.bFluidField = false;
+			Cloth.ForceCurves = Curves;
+		}, Rig)) return false;
+		FCSClothSetupData Reference;
+		FCSClothSetupOptions Options = CSClothTest::HostAtOriginOptions({}, false);
+		Options.Binding = &Binding;
+		if (!TestTrue(TEXT("CPU reference setup"), CSClothSetup::BuildFromSnapshot(Grid, Options, Reference))) return false;
+		CSClothTest::Step(Rig, 40);
+		if (!TestTrue(TEXT("Particle readback"), Rig.Cloth->ReadbackParticlesSync(OutParticles))) return false;
+		TestTrue(TEXT("No NaN / Inf"), CSClothTest::AllFinite(OutParticles));
+		double Move = 0.0;
+		for (int32 P = 0; P < OutParticles.Num(); ++P)
+		{
+			Move += (FVector(OutParticles[P].X, OutParticles[P].Y, OutParticles[P].Z) - FVector(Reference.RestPositions[P])).Size();
+		}
+		OutMove = OutParticles.Num() ? Move / OutParticles.Num() : 0.0;
+		return true;
+	};
+	TArray<FVector4f> NoAsset, Empty, One, Zero;
+	double MoveNone = 0.0, MoveEmpty = 0.0, MoveOne = 0.0, MoveZero = 0.0;
+	if (!Run(EMode::NoAsset, NoAsset, MoveNone) || !Run(EMode::EmptyAsset, Empty, MoveEmpty) || !Run(EMode::FollowOne, One, MoveOne)
+		|| !Run(EMode::FollowZero, Zero, MoveZero)) return false;
+	auto MaxDiff = [](const TArray<FVector4f>& A, const TArray<FVector4f>& B)
+	{
+		double Max = A.Num() == B.Num() ? 0.0 : 1e30;
+		for (int32 P = 0; P < FMath::Min(A.Num(), B.Num()); ++P)
+		{
+			Max = FMath::Max(Max, double((FVector3f(A[P]) - FVector3f(B[P])).Size()));
+		}
+		return Max;
+	};
+	const double DiffEmpty = MaxDiff(NoAsset, Empty);
+	const double DiffOne = MaxDiff(NoAsset, One);
+	AddInfo(FString::Printf(TEXT("Mean move: no asset %.1f cm, empty asset %.1f, Wind 1 %.1f, Wind 0 %.3f; max diff to no asset: empty %.4f, wind 1 %.4f cm"),
+		MoveNone, MoveEmpty, MoveOne, MoveZero, DiffEmpty, DiffOne));
+	TestTrue(FString::Printf(TEXT("Without the asset the wind moves the cloth (%.1f cm)"), MoveNone), MoveNone > 1.0);
+	TestTrue(FString::Printf(TEXT("An asset whose curves have no keys changes nothing (max %.4f cm)"), DiffEmpty), DiffEmpty < 1e-3);
+	TestTrue(FString::Printf(TEXT("Wind flat at 1 changes nothing (max %.4f cm)"), DiffOne), DiffOne < 1e-3);
+	TestTrue(FString::Printf(TEXT("Wind flat at 0 stops the wind from moving the cloth (%.3f cm)"), MoveZero), MoveZero < 0.05);
 	return true;
 }
 

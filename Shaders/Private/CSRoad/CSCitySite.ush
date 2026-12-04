@@ -1,0 +1,182 @@
+// Where a building on the ground may stand among the world's paths and terraces, on the GPU (CityEditGpu wave 9 F8; CSCitySiteGpu.h has the
+// rule in words and binds what this reads). A footprint is convex, of at most SITE_MAX_CORNERS corners in the pass's frame (cm from its origin,
+// a whole 64 m page), each SITE_CORNER(I): a pass defines SITE_CORNER before including this, as wherever it keeps them (groupshared, a static
+// array). What it comes to: 0 not built (a path across it or within its half width and SiteSizes.x of it, or a terrace's side through it),
+// 1 on the ground (no terrace under it), 2 wholly on one terrace (its top).
+#pragma once
+
+#ifndef SITE_CORNER
+#error "CSCitySite.ush: define SITE_CORNER(I), a footprint's corner I, before including it"
+#endif
+
+// CSCity::SiteMaxPaths, SiteMaxCorners; two rows a path piece.
+#define SITE_MAX_PATHS 4096u
+#define SITE_MAX_CORNERS 64u
+#define SITE_PATH_STRIDE 2u
+// The terrace cells (CSCity::TerraceCellCm, TerracePageCells, TerraceUniformEntry, TerraceNone; CSCityTerraceGpu.h).
+#define SITE_TERRACE_CELL 50.0
+#define SITE_TERRACE_PAGE_SIZE 16384u
+#define SITE_TERRACE_PAGE_UNIFORM 0x80000000u
+#define SITE_TERRACE_NONE (-32768)
+// A cell index at most this far from the frame's origin, so that no index wraps whatever a float holds.
+#define SITE_MAX_CELL 16777216.0
+
+StructuredBuffer<uint4> SitePaths;             // SITE_PATH_STRIDE a piece: (A, B) in the frame, (half width, 0, 0, 0)
+uint SiteNumPaths;
+StructuredBuffer<uint> SiteTerraceTable;       // the field's terrace copy (CSCityTerraceGpu.h): an entry a page
+StructuredBuffer<uint> SiteTerracePool;        // its pages' cells, levels two to a word, row by row
+int4 SiteTerracePages;                         // the table's first page x, y and its size x, y
+uint SiteTerraceOn;
+float SiteTerraceStep;                         // a level's height (cm)
+int2 SiteOriginTerraceCell;                    // the frame's origin in terrace cells
+float4 SiteSizes;                              // the paths' clearance, how far in from a corner the terraces are read (cm)
+
+// Neither an infinity nor a NaN: the exponent's bits, which no fast-math folding takes for granted.
+bool SiteFinite(float V)
+{
+	return (asuint(V) & 0x7F800000u) != 0x7F800000u;
+}
+
+// floor(V / Cell) as an index: what is not finite as 0, what lies past SITE_MAX_CELL cells held there. The division may be off by 2.5 ulp
+// (D3D), so its floor is set right by multiplying back: a point right on a cell's edge falls in the cell the CPU's floor puts it in (the GPU
+// rules of 2026-11-24, item 7).
+int SiteCell1(float V, float Cell)
+{
+	if (!SiteFinite(V)) return 0;
+	float C = clamp(floor(V / Cell), -SITE_MAX_CELL, SITE_MAX_CELL);
+	if ((C + 1.0) * Cell <= V) C += 1.0;
+	if (C * Cell > V) C -= 1.0;
+	return int(clamp(C, -SITE_MAX_CELL, SITE_MAX_CELL));
+}
+
+// The terrace cell a point of the frame lies in (world cells).
+int2 SiteCellOf(float2 P)
+{
+	return SiteOriginTerraceCell + int2(SiteCell1(P.x, SITE_TERRACE_CELL), SiteCell1(P.y, SITE_TERRACE_CELL));
+}
+
+// A terrace cell's level as the field's copy has it, as ACSCityFieldActor::TerraceAt reads it (the outlines' sharp corners cut off):
+// SITE_TERRACE_NONE where none.
+int SiteTerraceLevel(int2 Cell)
+{
+	if (SiteTerraceOn == 0u) return SITE_TERRACE_NONE;
+	const int2 Page = (Cell >> 7) - SiteTerracePages.xy;
+	if (Page.x < 0 || Page.y < 0 || Page.x >= SiteTerracePages.z || Page.y >= SiteTerracePages.w) return SITE_TERRACE_NONE;
+	const uint Entry = SiteTerraceTable[uint(Page.y * SiteTerracePages.z + Page.x)];
+	if (Entry == 0u) return SITE_TERRACE_NONE;
+	uint Bits = Entry & 0xFFFFu;
+	if ((Entry & SITE_TERRACE_PAGE_UNIFORM) == 0u)
+	{
+		const uint I = (Entry - 1u) * SITE_TERRACE_PAGE_SIZE + uint(Cell.y & 127) * 128u + uint(Cell.x & 127);
+		Bits = (SiteTerracePool[I >> 1u] >> ((I & 1u) * 16u)) & 0xFFFFu;
+	}
+	return Bits >= 32768u ? int(Bits) - 65536 : int(Bits);
+}
+
+float SiteCross(float2 A, float2 B)
+{
+	return A.x * B.y - A.y * B.x;
+}
+
+float2 SiteClosest(float2 P, float2 A, float2 B)
+{
+	const float2 D = B - A;
+	const float Length2 = dot(D, D);
+	return Length2 > 1.0e-8 ? A + D * saturate(dot(P - A, D) / Length2) : A;
+}
+
+// How near two segments come (0 where they cross), as CSCityGround.cpp's.
+float SiteSegmentGap(float2 A, float2 B, float2 C, float2 D)
+{
+	const float S1 = SiteCross(B - A, C - A);
+	const float S2 = SiteCross(B - A, D - A);
+	const float S3 = SiteCross(D - C, A - C);
+	const float S4 = SiteCross(D - C, B - C);
+	if (((S1 > 0.0) != (S2 > 0.0)) && ((S3 > 0.0) != (S4 > 0.0))) return 0.0;
+	return min(min(distance(A, SiteClosest(A, C, D)), distance(B, SiteClosest(B, C, D))), min(distance(C, SiteClosest(C, A, B)), distance(D, SiteClosest(D, A, B))));
+}
+
+// Within the footprint (Count corners), its sides included, wound either way.
+bool SiteInside(float2 Q, uint Count)
+{
+	const uint N = min(Count, SITE_MAX_CORNERS);
+	bool bLeft = true;
+	bool bRight = true;
+	[loop] for (uint I = 0u; I < N; I++)
+	{
+		const float2 A = SITE_CORNER(I);
+		const float2 B = SITE_CORNER(I + 1u < N ? I + 1u : 0u);
+		const float Side = SiteCross(B - A, Q - A);
+		bLeft = bLeft && Side >= 0.0;
+		bRight = bRight && Side <= 0.0;
+	}
+	return bLeft || bRight;
+}
+
+// The footprint's middle: its corners' mean, summed as the CPU sums it.
+float2 SiteMiddle(uint Count)
+{
+	const uint N = min(Count, SITE_MAX_CORNERS);
+	float2 Middle = float2(0.0, 0.0);
+	[loop] for (uint I = 0u; I < N; I++) Middle += SITE_CORNER(I) / float(N);
+	return Middle;
+}
+
+// The paths' part of the rule, over the pieces From, From + Step, ... (a thread's share of them): whether one crosses the footprint (Count
+// corners, its box Min..Max) or comes within its half width and SiteSizes.x of it.
+bool SitePathsTouch(uint Count, float2 Min, float2 Max, uint From, uint Step)
+{
+	const uint NumPaths = min(SiteNumPaths, SITE_MAX_PATHS);
+	const uint N = min(Count, SITE_MAX_CORNERS);
+	if (N < 3u || Step == 0u) return false;
+	[loop] for (uint I = From; I < NumPaths; I += Step)
+	{
+		const uint4 Row = SitePaths[I * SITE_PATH_STRIDE];
+		const float2 A = asfloat(Row.xy);
+		const float2 B = asfloat(Row.zw);
+		const float Reach = asfloat(SitePaths[I * SITE_PATH_STRIDE + 1u].x) + SiteSizes.x;
+		if (any(max(A, B) + Reach < Min) || any(min(A, B) - Reach > Max)) continue;
+		if (SiteInside(A, N) || SiteInside(B, N)) return true;
+		[loop] for (uint E = 0u; E < N; E++) if (SiteSegmentGap(A, B, SITE_CORNER(E), SITE_CORNER(E + 1u < N ? E + 1u : 0u)) < Reach) return true;
+	}
+	return false;
+}
+
+// The terraces' part: the level under each corner (SiteSizes.y in from it, towards Middle) and under Middle. 1: none under any; 2: one under
+// all (OutTop its top); 0: a terrace's side through it.
+uint SiteTerracesUnder(uint Count, float2 Middle, out float OutTop)
+{
+	OutTop = 0.0;
+	const uint N = min(Count, SITE_MAX_CORNERS);
+	if (N < 3u || SiteTerraceOn == 0u) return 1u;
+	uint On = 0u;
+	int First = 0;
+	[loop] for (uint J = 0u; J <= N; J++)
+	{
+		float2 Q = Middle;
+		if (J < N)
+		{
+			const float2 Corner = SITE_CORNER(J);
+			const float2 In = Middle - Corner;
+			const float Length = length(In);
+			Q = Length > 1.0e-4 ? Corner + In * (SiteSizes.y / Length) : Corner;
+		}
+		const int Level = SiteTerraceLevel(SiteCellOf(Q));
+		if (Level == SITE_TERRACE_NONE) continue;
+		if (On > 0u && Level != First) return 0u;
+		First = Level;
+		On++;
+	}
+	if (On == 0u) return 1u;
+	if (On <= N) return 0u;
+	OutTop = float(First) * SiteTerraceStep;
+	return 2u;
+}
+
+// The whole rule for a footprint of Count corners (its box Min..Max) by one thread: 0 not built, 1 the ground, 2 on a terrace (OutTop).
+uint CitySite(uint Count, float2 Min, float2 Max, out float OutTop)
+{
+	OutTop = 0.0;
+	if (SitePathsTouch(Count, Min, Max, 0u, 1u)) return 0u;
+	return SiteTerracesUnder(Count, SiteMiddle(Count), OutTop);
+}

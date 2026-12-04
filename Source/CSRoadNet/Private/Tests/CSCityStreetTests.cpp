@@ -68,6 +68,8 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	Street->bOnGround = false;
 	Street->Street->SetSplinePoints({ FVector(0.0, 0.0, 0.0), FVector(12000.0, 0.0, 0.0) }, ESplineCoordinateSpace::World);
 	Street->Rebuild();
+	// Laid out on the GPU (CSCityStreetLotsGpu.h): its plots once that is back.
+	CSMeshWrite::LandMeshWrites();
 
 	const TArray<CSCity::FPolygon> Plots = Street->PlotCorners();
 	TestTrue(TEXT("plots"), Plots.Num() >= 6);
@@ -81,7 +83,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("storeys listed for every building"), Storeys.Num(), Street->NumBuildings);
 	for (const int32 Count : Storeys) TestTrue(TEXT("storeys within the fabric's range"), Count >= Street->MinStoreys && Count <= Street->MaxStoreys);
 	TestTrue(TEXT("modules drawn"), CSCityStreetTests_Modules(Street) > 0);
-	TestFalse(TEXT("unchanged: nothing written"), Street->UpdateFromNetwork({}, 0.0));
+	TestFalse(TEXT("unchanged: nothing written"), Street->UpdateFromNetwork({}, 0.0, /*bWait*/ true));
 
 	// R0 left open, R1 twelve storeys.
 	const int32 Before = Street->NumBuildings;
@@ -92,6 +94,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	Tall.Slot = 1;
 	Tall.Storeys = 12;
 	Street->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	TestEqual(TEXT("overrides: a building fewer"), Street->NumBuildings, Before - 1);
 	TestTrue(TEXT("overrides: R0 open"), Street->Plots.ContainsByPredicate([](const FString& Line) { return Line.StartsWith(TEXT("R0: open")); }));
 	TestTrue(TEXT("overrides: R1 twelve storeys"), Street->Plots.ContainsByPredicate([](const FString& Line) { return Line.StartsWith(TEXT("R1: 12 storeys")); }));
@@ -101,6 +104,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	ACSCityBuildingActor* Special = World->SpawnActor<ACSCityBuildingActor>(FVector(6000.0, 2000.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("special building"), Special)) return false;
 	Street->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	const CSCity::FPolygon Kept = CSCity::Grow(Special->Reservation(), -1.0);
 	int32 Inside = 0;
 	for (const CSCity::FPolygon& Plot : Street->PlotCorners()) Inside += CSCity::Overlap(Plot, Kept) ? 1 : 0;
@@ -112,6 +116,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	const int32 WallMedian = Median(CSCityStreetTests_Storeys(Street));
 	Street->ApplyFabric(ECSCityFabric::HighCore);
 	Street->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	const int32 CoreMedian = Median(CSCityStreetTests_Storeys(Street));
 	TestTrue(TEXT("high-rise core taller than the street wall"), CoreMedian > WallMedian);
 	TestTrue(TEXT("high-rise core: modules drawn"), CSCityStreetTests_Modules(Street) > 0);
@@ -124,8 +129,8 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	Street->OverhangChance = 1.0f;
 	Street->Street->SetSplinePoints({ FVector(0.0, 0.0, 0.0), FVector(12000.0, 0.0, 1200.0) }, ESplineCoordinateSpace::World);
 	Street->Rebuild();
-	TestTrue(TEXT("slope: buildings"), Street->NumBuildings >= 5);
 	CSMeshWrite::LandMeshWrites();
+	TestTrue(TEXT("slope: buildings"), Street->NumBuildings >= 5);
 	int32 Rows = 0;
 	int32 Tilted = 0;
 	float Lowest = TNumericLimits<float>::Max();

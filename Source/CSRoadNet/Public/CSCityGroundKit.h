@@ -1,10 +1,11 @@
 // What the city's ground is made of (CSCityGround.h): its tops at the heights of the user's height map (the field's terraces,
 // ACSCityFieldActor; CSCityGround.h), cut at the roads' surfaces, and a vertical face where it steps and where it stands off a road's
 // edge: one mesh a tile, one layer, its pieces joined at their vertices (19.11), in TopMaterial and FaceMaterial. On it, placed as GPU instances
-// (CSCityGround.h; give their meshes Nanite): stairs where paths cross a step, paving along paths, and what stands in the ground left free between
-// the buildings: planters, or cart shops where the field says it is a night market.
-// And the ground props of Props (CSCityGroundProps.h), as the field's prop layers ask, written a tile at a time on their own
-// (CSCityGroundPropsWrite.h). Props is not in GroundKitHash: another set, or a change in it, rewrites the props and not the ground.
+// (CSCityGround.h; give their meshes Nanite): stairs where paths cross a step and paving along paths.
+// And what stands in the ground left free between the buildings: the ground props of Props (CSCityGroundProps.h), as the field's prop layers
+// ask, written a tile at a time on their own (CSCityGroundPropsWrite.h). Props is not in GroundKitHash: another set, or a change in it, rewrites
+// the props and not the ground. (The kit's own planters and cart shops, and the field's gap styles that placed them, are retired: the user's
+// ruling of 2026-11-27, CSCityGround.h. A kit saved with their slots loads without them.)
 #pragma once
 
 #include "CoreMinimal.h"
@@ -29,22 +30,6 @@ public:
 	 *  road's edge (over it or under it), round a stair's well. Textured along the face and up, a metre a unit. None: the default material. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ground")
 	TObjectPtr<UMaterialInterface> FaceMaterial;
-
-	/** In the ground left free, its long side (+X) along the nearest road, standing on the ground at its box's bottom. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps")
-	FCSCityFacadeModule Planter;
-
-	/** Another, drawn half the time. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps")
-	FCSCityFacadeModule Planter2;
-
-	/** In a night market: its front (+Y) towards the nearest road, standing on the ground at its box's bottom. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps")
-	FCSCityFacadeModule CartShop;
-
-	/** Another, drawn half the time. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps")
-	FCSCityFacadeModule CartShop2;
 
 	/** A flight of stairs where a path crosses a step: across X, going down along +Y from its top at the box's top at Y = 0. Stretched
 	 *  across to the path's width only: flights follow one another down, StairRise and its depth apart, and the last goes into the lower
@@ -76,34 +61,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Terraces")
 	FCSCityFacadeModule Path;
 
-	/** How far from a road the height map's fill paints (a block closed in by roads is filled by anything over half its width), and how far
-	 *  from one planters and carts stand. */
+	/** How far from a road the height map's fill paints (a block closed in by roads is filled by anything over half its width). The ground
+	 *  drawn does not read it: it is the map's. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ground", meta = (ClampMin = "0", Units = "m"))
 	float Reach = 60.0f;
-
-	/** How far from any building ground must be to count as free: a gap between buildings narrower than twice this has nothing in it. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", Units = "m"))
-	float BuildingClearance = 3.0f;
-
-	/** How far from a road's edge. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", Units = "m"))
-	float RoadClearance = 2.0f;
-
-	/** Free ground this steep has nothing on it. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", ClampMax = "1"))
-	float MaxPropSlope = 0.15f;
-
-	/** How likely each 6 m square of free ground has a planter, where the field says nothing. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", ClampMax = "1"))
-	float AutoPlanterChance = 0.25f;
-
-	/** Where the field says planters. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", ClampMax = "1"))
-	float PlanterChance = 0.6f;
-
-	/** Where the field says night market. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Gaps", meta = (ClampMin = "0", ClampMax = "1"))
-	float CartChance = 0.8f;
 
 	/** What stands on the ground's free cells as the city field's prop layers ask (CSCityGroundProps.h): the props and their types.
 	 *  None: no ground props. Not in GroundKitHash: another set, or a change in it, rewrites the props at the next build, not the ground. */

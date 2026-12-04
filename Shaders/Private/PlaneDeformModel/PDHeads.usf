@@ -1,0 +1,501 @@
+// Pose head, contact rotation and rule critic on RDG (ports of ds_model.DSPolicy.pose_head, ds_contact_rotation.pose and
+// ds_rule_critic.RuleCritic with candidate_features / body_features). Weights are the PyTorch Linear layers (out x in).
+#include "PDCommon.ush"
+
+#define HIDDEN 384
+#define POSE_INPUT 73
+#define RESIDUAL_INPUT 402
+#define PLANE_POINTS 512
+#define BODY_POINTS 256
+#define CHUNK 16
+#define LIMIT_RADIANS 0.13089969f        // 7.5 degrees
+#define COORD_SCALE 32.f
+#define LIFT_SCALE 8.f
+
+int3 Crop;
+int3 Lo;                                // window (pose head) / canvas crop (critic) origin in grid voxels
+float3 Origin;                          // world grid origin (m)
+float Voxel;
+float Extent;
+int Resolution;
+uint Count;                             // candidates (critic) or picks bound (pose head)
+uint OffsetRow;                         // first row of the offset outputs in pose.6
+float ScoreScale;                       // critic gain scale
+float PriorWeight;                      // Guidance.combine weights
+float GainWeight;
+float RedundancyWeight;
+int UseCountBuffer;
+int CriticSet;                          // 1: also the body branch and set head (ranking); 0: base head only (repair order)
+
+Buffer<float> Input;                    // [28, X, Y, Z] policy / critic canvas
+Buffer<float> Features;                 // [48, X, Y, Z]
+StructuredBuffer<uint> Picks;
+StructuredBuffer<float> PickLogProb;
+StructuredBuffer<uint> PickCount;
+StructuredBuffer<float> PoseW0;
+StructuredBuffer<float> PoseB0;
+StructuredBuffer<float> PoseW1;
+StructuredBuffer<float> PoseB1;
+StructuredBuffer<float> PoseW2;
+StructuredBuffer<float> PoseB2;
+StructuredBuffer<float> ClassEmbedding;
+StructuredBuffer<float> ContactW0;
+StructuredBuffer<float> ContactB0;
+StructuredBuffer<float> ContactW1;
+StructuredBuffer<float> ContactB1;
+StructuredBuffer<float4> AssetContacts;     // UE local contact per geo
+StructuredBuffer<float> AssetFrames;        // [geo][3][3]
+StructuredBuffer<int> Members;              // class -> geo
+StructuredBuffer<float> Field;              // tile vertex field
+RWStructuredBuffer<PDRow> Candidates;
+RWStructuredBuffer<float4> CandidateInfo;   // [2 i]: contact, log prob; [2 i + 1]: residual angles (degrees), pick
+
+StructuredBuffer<PDRow> CriticPoses;
+StructuredBuffer<uint> CriticCount;
+StructuredBuffer<float4> PlanePoints;       // [geo * 512 + p]: point, weight
+StructuredBuffer<float4> PlaneNormals;      // normal, 0
+StructuredBuffer<float4> PlaneQ;            // contact-frame coordinates
+StructuredBuffer<float4> PlaneContacts;
+StructuredBuffer<float4> BodyPoints;        // [geo * 256 + b]
+StructuredBuffer<float4> BodyQ;
+StructuredBuffer<float> PointW0;
+StructuredBuffer<float> PointB0;
+StructuredBuffer<float> PointW1;
+StructuredBuffer<float> PointB1;
+StructuredBuffer<float> PointW2;
+StructuredBuffer<float> PointB2;
+StructuredBuffer<float> BodyW0;
+StructuredBuffer<float> BodyB0;
+StructuredBuffer<float> BodyW1;
+StructuredBuffer<float> BodyB1;
+StructuredBuffer<float> BodyW2;
+StructuredBuffer<float> BodyB2;
+StructuredBuffer<float> CriticEmbedding;
+StructuredBuffer<float> HeadW0;
+StructuredBuffer<float> HeadB0;
+StructuredBuffer<float> HeadW1;
+StructuredBuffer<float> HeadB1;
+StructuredBuffer<float> HeadW2;
+StructuredBuffer<float> HeadB2;
+StructuredBuffer<float> SetW0;
+StructuredBuffer<float> SetB0;
+StructuredBuffer<float> SetW1;
+StructuredBuffer<float> SetB1;
+StructuredBuffer<float> SetW2;
+StructuredBuffer<float> SetB2;
+RWStructuredBuffer<float> PlanePartial;     // [candidate][chunk][256]: max, sum
+RWStructuredBuffer<float> BodyPartial;
+RWStructuredBuffer<float4> CriticOut;       // deform logit, redundant logit, log score, 0
+RWStructuredBuffer<uint> Order;             // walk order of the picks (rank by the critic score)
+
+float Silu(float X) { return X/(1.f+exp(-X)); }
+uint Voxels() { return uint(Crop.x*Crop.y*Crop.z); }
+
+// ------------------------------------------------------------------ terrain and frames (UE tile metres)
+
+void TerrainAt(float2 XY, out float Height, out float3 Normal)
+{
+	const float2 UV = float2(XY.x+Extent*.5f, Extent*.5f-XY.y);
+	const float2 Cell = clamp(floor(UV), 0, Resolution-2);
+	const float2 F = UV-Cell;
+	const int X = int(Cell.x), Z = int(Cell.y);
+	const float A = Field[Z*Resolution+X], B = Field[Z*Resolution+X+1], C = Field[(Z+1)*Resolution+X], D = Field[(Z+1)*Resolution+X+1];
+	const bool FirstHalf = F.x+F.y <= 1;
+	Height = FirstHalf ? A+(B-A)*F.x+(C-A)*F.y : D+(C-D)*(1-F.x)+(B-D)*(1-F.y);
+	const float Dx = FirstHalf ? B-A : D-C, Dz = FirstHalf ? C-A : D-B;
+	Normal = normalize(float3(-Dx, Dz, 1));
+}
+
+float3 StableContact(float3 P)
+{
+	const float2 UV = float2(P.x+Extent*.5f, Extent*.5f-P.y);
+	const float2 Cell = clamp(floor(UV), 0, Resolution-2);
+	const float U = UV.x-Cell.x, V = UV.y-Cell.y;
+	const bool FirstHalf = U+V <= 1;
+	float3 W = FirstHalf ? float3(1-U-V, U, V) : float3(1-U, 1-V, U+V-1);
+	W = max(W, .002f);
+	W /= W.x+W.y+W.z;
+	const float2 Fraction = FirstHalf ? W.yz : 1-W.xy;
+	const float2 Q = Cell+Fraction;
+	return float3(Q.x-Extent*.5f, Extent*.5f-Q.y, P.z);
+}
+
+// Columns: tangent = normalize(z x n) (fallback -x), n x tangent, n (ds_contact_rotation.slope_frames).
+float3x3 SlopeFrame(float3 N)
+{
+	float3 T = cross(float3(0, 0, 1), N);
+	T = length(T) < 1e-12f ? float3(-1, 0, 0) : normalize(T);
+	const float3 U = cross(N, T);
+	return float3x3(T.x, U.x, N.x, T.y, U.y, N.y, T.z, U.z, N.z);
+}
+
+float3x3 AssetFrame(int Geo)
+{
+	const int B = 9*Geo;
+	return float3x3(AssetFrames[B], AssetFrames[B+1], AssetFrames[B+2], AssetFrames[B+3], AssetFrames[B+4], AssetFrames[B+5],
+		AssetFrames[B+6], AssetFrames[B+7], AssetFrames[B+8]);
+}
+
+// Columns: up x n, up, n from two face-normal deflections and a projected-up twist (relative_matrix).
+float3x3 RelativeMatrix(float3 Angles)
+{
+	const float Theta = length(Angles.xy);
+	const float Sinc = Theta > 1e-8f ? sin(Theta)/Theta : 1.f;
+	const float3 N = float3(Angles.xy*Sinc, cos(Theta));
+	const float2 UpXY = float2(-sin(Angles.z), cos(Angles.z));
+	const float3 Up = normalize(float3(UpXY, -dot(UpXY, N.xy)/N.z));
+	const float3 T = cross(Up, N);
+	return float3x3(T.x, Up.x, N.x, T.y, Up.y, N.y, T.z, Up.z, N.z);
+}
+
+float3 TargetAngles(float3x3 M)
+{
+	const float3 N = float3(M[0][2], M[1][2], M[2][2]);
+	const float Radius = length(N.xy);
+	const float Theta = atan2(Radius, N.z);
+	return float3(N.xy*(Theta/max(Radius, 1e-8f)), atan2(-M[0][1], M[1][1]));
+}
+
+float3x3 RowRotation(PDRow Row) { return float3x3(Row.R0.xyz, Row.R1.xyz, Row.R2.xyz); }
+float3 RowTranslation(PDRow Row) { return float3(Row.R0.w, Row.R1.w, Row.R2.w); }
+
+// ------------------------------------------------------------------ pose head (one group per pick)
+
+groupshared float PoseIn[POSE_INPUT];
+groupshared float Hidden1[HIDDEN];
+groupshared float Residual[RESIDUAL_INPUT];
+groupshared float ResidualHidden[128];
+groupshared float Small[8];
+groupshared int PickVoxel[4];
+
+[numthreads(HIDDEN, 1, 1)]
+void PoseHeadCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint I = Group.x, J = Thread.x;
+	if (I >= min(PickCount[0], Count)) return;
+	const uint N = Voxels();
+	const uint Pick = Picks[I], Class = Pick/N, V = Pick%N;
+	if (J < 48) PoseIn[J] = Features[J*N+V];
+	else if (J < 64) PoseIn[J] = ClassEmbedding[Class*16+J-48];
+	else if (J < POSE_INPUT) PoseIn[J] = Input[(J-64)*N+V];
+	GroupMemoryBarrierWithGroupSync();
+	float Sum = PoseB0[J];
+	for (int K = 0; K < POSE_INPUT; ++K) Sum += PoseW0[J*POSE_INPUT+K]*PoseIn[K];
+	Hidden1[J] = Silu(Sum);
+	GroupMemoryBarrierWithGroupSync();
+	Sum = PoseB1[J];
+	for (int K = 0; K < HIDDEN; ++K) Sum += PoseW1[J*HIDDEN+K]*Hidden1[K];
+	Residual[J] = Silu(Sum);                                              // hidden (first 384 inputs of the residual head)
+	GroupMemoryBarrierWithGroupSync();
+	if (J < 3)
+	{
+		float Offset = PoseB2[OffsetRow+J];
+		for (int K = 0; K < HIDDEN; ++K) Offset += PoseW2[(OffsetRow+J)*HIDDEN+K]*Residual[K];
+		Small[J] = clamp(Offset, -.5f, .5f);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	const int3 P = int3(int(V)/(Crop.y*Crop.z), (int(V)/Crop.z)%Crop.y, int(V)%Crop.z);
+	const int Geo = Members[Class];
+	const float3 Anchor = Origin+(float3(Lo+P)+.5f+float3(Small[0], Small[1], Small[2]))*Voxel;
+	const float3 Contact = StableContact(Anchor);
+	float Height;
+	float3 Ground;
+	TerrainAt(Contact.xy, Height, Ground);
+	const float3x3 T = SlopeFrame(Ground), A = AssetFrame(Geo);
+	if (J < 9) Residual[HIDDEN+J] = T[J/3][J%3];
+	else if (J < 18) Residual[HIDDEN+J] = A[(J-9)/3][(J-9)%3];
+	GroupMemoryBarrierWithGroupSync();
+	if (J < 128)
+	{
+		Sum = ContactB0[J];
+		for (int K = 0; K < RESIDUAL_INPUT; ++K) Sum += ContactW0[J*RESIDUAL_INPUT+K]*Residual[K];
+		ResidualHidden[J] = Silu(Sum);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (J < 3)
+	{
+		Sum = ContactB1[J];
+		for (int K = 0; K < 128; ++K) Sum += ContactW1[J*128+K]*ResidualHidden[K];
+		Small[4+J] = Sum;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (J != 0) return;
+	const float2 Raw = float2(Small[4], Small[5]);
+	const float3 Angles = float3(Raw/sqrt(1+dot(Raw, Raw))*LIMIT_RADIANS, tanh(Small[6])*LIMIT_RADIANS);
+	const float3x3 R = mul(mul(T, RelativeMatrix(Angles)), transpose(A));
+	const float3 Position = Contact-mul(R, AssetContacts[Geo].xyz);
+	PDRow Row;
+	Row.R0 = float4(R[0], Position.x);
+	Row.R1 = float4(R[1], Position.y);
+	Row.R2 = float4(R[2], Position.z);
+	Row.Info = int4(Geo, int(Class), 0, int(I));
+	Candidates[I] = Row;
+	CandidateInfo[2*I] = float4(Contact, PickLogProb[I]);
+	CandidateInfo[2*I+1] = float4(degrees(Angles), float(Pick));
+}
+
+// ------------------------------------------------------------------ rule critic
+
+uint CriticCandidates() { return UseCountBuffer != 0 ? min(Count, CriticCount[0]) : Count; }
+
+groupshared float PointFeature[CHUNK][8];
+groupshared float Layer1[CHUNK][64];
+groupshared float Layer2[CHUNK][128];
+groupshared float Layer3[CHUNK][128];
+
+void PointMlp(uint T, uint InputWidth, StructuredBuffer<float> W0, StructuredBuffer<float> B0, StructuredBuffer<float> W1,
+	StructuredBuffer<float> B1, StructuredBuffer<float> W2, StructuredBuffer<float> B2)
+{
+	for (uint Index = T; Index < CHUNK*64; Index += 128)
+	{
+		const uint P = Index/64, O = Index%64;
+		float S = B0[O];
+		for (uint K = 0; K < InputWidth; ++K) S += W0[O*InputWidth+K]*PointFeature[P][K];
+		Layer1[P][O] = Silu(S);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Index = T; Index < CHUNK*128; Index += 128)
+	{
+		const uint P = Index/128, O = Index%128;
+		float S = B1[O];
+		for (uint K = 0; K < 64; ++K) S += W1[O*64+K]*Layer1[P][K];
+		Layer2[P][O] = Silu(S);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Index = T; Index < CHUNK*128; Index += 128)
+	{
+		const uint P = Index/128, O = Index%128;
+		float S = B2[O];
+		for (uint K = 0; K < 128; ++K) S += W2[O*128+K]*Layer2[P][K];
+		Layer3[P][O] = S;
+	}
+	GroupMemoryBarrierWithGroupSync();
+}
+
+// Group (chunk, candidate): CHUNK plane points through the point MLP; per channel max and sum of the chunk.
+[numthreads(128, 1, 1)]
+void CriticPlaneCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = Group.y, Chunk = Group.x, T = Thread.x;
+	if (C >= CriticCandidates()) return;
+	const PDRow Row = CriticPoses[C];
+	const int Geo = Row.Info.x;
+	const float3x3 R = RowRotation(Row);
+	const float3 Contact = mul(R, AssetContacts[Geo].xyz)+RowTranslation(Row);
+	if (T < CHUNK)
+	{
+		const uint P = Geo*PLANE_POINTS+Chunk*CHUNK+T;
+		const float4 Point = PlanePoints[P];
+		const float3 World = Contact+mul(R, Point.xyz-PlaneContacts[Geo].xyz);
+		float Height;
+		float3 Ground;
+		TerrainAt(World.xy, Height, Ground);
+		const float Lift = (World.z-Height)/LIFT_SCALE;
+		const float3 Q = PlaneQ[P].xyz/COORD_SCALE;
+		PointFeature[T][0] = Q.x;
+		PointFeature[T][1] = Q.y;
+		PointFeature[T][2] = Q.z;
+		PointFeature[T][3] = Point.w;
+		PointFeature[T][4] = clamp(Lift, -8.f, 8.f);
+		PointFeature[T][5] = dot(mul(R, PlaneNormals[P].xyz), Ground);
+		PointFeature[T][6] = Lift > 0 ? 1.f : 0.f;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	PointMlp(T, 7, PointW0, PointB0, PointW1, PointB1, PointW2, PointB2);
+	float Max = -1e30f, Sum = 0;
+	for (uint P = 0; P < CHUNK; ++P) { Max = max(Max, Layer3[P][T]); Sum += Layer3[P][T]; }
+	const uint Base = (C*(PLANE_POINTS/CHUNK)+Chunk)*256;
+	PlanePartial[Base+T] = Max;
+	PlanePartial[Base+128+T] = Sum;
+}
+
+float CanvasAt(int3 V, uint Channel)
+{
+	if (any(V < 0) || any(V >= Crop)) return 0;
+	return Input[Channel*Voxels()+uint((V.x*Crop.y+V.y)*Crop.z+V.z)];
+}
+
+float SurfaceAt(int3 V)
+{
+	if (any(V < 0) || any(V >= Crop)) return 0;
+	float Best = 0;
+	for (uint Channel = 10; Channel < 20; ++Channel) Best = max(Best, Input[Channel*Voxels()+uint((V.x*Crop.y+V.y)*Crop.z+V.z)]);
+	return Best;
+}
+
+// Trilinear solid / class-surface occupancy of the canvas crop at a world point (grid_sample, align_corners false, zero padding).
+float2 SampleCanvas(float3 World)
+{
+	const float3 U = (World-Origin)/Voxel-float3(Lo)-.5f;
+	const int3 I0 = int3(floor(U));
+	const float3 F = U-float3(I0);
+	float2 Out = 0;
+	for (int Corner = 0; Corner < 8; ++Corner)
+	{
+		const int3 D = int3(Corner & 1, (Corner >> 1) & 1, (Corner >> 2) & 1);
+		const float W = (D.x ? F.x : 1-F.x)*(D.y ? F.y : 1-F.y)*(D.z ? F.z : 1-F.z);
+		if (W == 0) continue;
+		Out += W*float2(CanvasAt(I0+D, 9), SurfaceAt(I0+D));
+	}
+	return Out;
+}
+
+[numthreads(128, 1, 1)]
+void CriticBodyCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = Group.y, Chunk = Group.x, T = Thread.x;
+	if (C >= CriticCandidates()) return;
+	const PDRow Row = CriticPoses[C];
+	const int Geo = Row.Info.x;
+	const float3x3 R = RowRotation(Row);
+	const float3 Contact = mul(R, AssetContacts[Geo].xyz)+RowTranslation(Row);
+	if (T < CHUNK)
+	{
+		const uint P = Geo*BODY_POINTS+Chunk*CHUNK+T;
+		const float3 World = Contact+mul(R, BodyPoints[P].xyz-AssetContacts[Geo].xyz);
+		float Height;
+		float3 Ground;
+		TerrainAt(World.xy, Height, Ground);
+		const float Lift = clamp((World.z-Height)/LIFT_SCALE, -8.f, 8.f);
+		const float3 Q = BodyQ[P].xyz/COORD_SCALE;
+		const float2 Canvas = SampleCanvas(World);
+		PointFeature[T][0] = Q.x;
+		PointFeature[T][1] = Q.y;
+		PointFeature[T][2] = Q.z;
+		PointFeature[T][3] = Lift;
+		PointFeature[T][4] = Ground.z;
+		PointFeature[T][5] = Canvas.x;
+		PointFeature[T][6] = Canvas.y;
+		PointFeature[T][7] = Lift > 0 ? 1.f : 0.f;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	PointMlp(T, 8, BodyW0, BodyB0, BodyW1, BodyB1, BodyW2, BodyB2);
+	float Max = -1e30f, Sum = 0;
+	for (uint P = 0; P < CHUNK; ++P) { Max = max(Max, Layer3[P][T]); Sum += Layer3[P][T]; }
+	const uint Base = (C*(BODY_POINTS/CHUNK)+Chunk)*256;
+	BodyPartial[Base+T] = Max;
+	BodyPartial[Base+128+T] = Sum;
+}
+
+groupshared float HeadIn[533];
+groupshared float HeadHidden0[256];
+groupshared float HeadHidden1[128];
+groupshared float HeadOut[8];
+
+// One group per candidate: pooled features, pose features, head (and with the body branch the set head).
+[numthreads(256, 1, 1)]
+void CriticHeadCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint C = Group.x, T = Thread.x;
+	if (C >= CriticCandidates()) return;
+	const bool Set = CriticSet != 0;
+	const PDRow Row = CriticPoses[C];
+	const int Geo = Row.Info.x;
+	if (T < 128)
+	{
+		float Max = -1e30f, Sum = 0;
+		for (uint Chunk = 0; Chunk < PLANE_POINTS/CHUNK; ++Chunk)
+		{
+			const uint Base = (C*(PLANE_POINTS/CHUNK)+Chunk)*256;
+			Max = max(Max, PlanePartial[Base+T]);
+			Sum += PlanePartial[Base+128+T];
+		}
+		HeadIn[T] = Max;
+		HeadIn[128+T] = Sum/PLANE_POINTS;
+		if (Set)
+		{
+			Max = -1e30f;
+			Sum = 0;
+			for (uint Chunk = 0; Chunk < BODY_POINTS/CHUNK; ++Chunk)
+			{
+				const uint Base = (C*(BODY_POINTS/CHUNK)+Chunk)*256;
+				Max = max(Max, BodyPartial[Base+T]);
+				Sum += BodyPartial[Base+128+T];
+			}
+			HeadIn[277+T] = Max;
+			HeadIn[405+T] = Sum/BODY_POINTS;
+		}
+	}
+	else if (T < 136) HeadIn[269+T-128] = CriticEmbedding[Geo*8+T-128];
+	else if (T == 136)
+	{
+		const float3x3 R = RowRotation(Row);
+		const float3 Contact = mul(R, AssetContacts[Geo].xyz)+RowTranslation(Row);
+		float Height;
+		float3 Ground;
+		TerrainAt(Contact.xy, Height, Ground);
+		const float3x3 Rel = mul(mul(transpose(SlopeFrame(Ground)), R), AssetFrame(Geo));
+		const float3 Angles = TargetAngles(Rel)/LIMIT_RADIANS;
+		const float3 Offset = (Contact-Origin)/Voxel;
+		const float3 Fraction = Offset-floor(Offset)-.5f;
+		const float Pose[13] = {Angles.x, Angles.y, Angles.z, Rel[0][0], Rel[0][1], Rel[1][0], Rel[1][1], Rel[2][0], Rel[2][1],
+			(Contact.z-Height)/LIFT_SCALE, Fraction.x, Fraction.y, Fraction.z};
+		for (int K = 0; K < 13; ++K) HeadIn[256+K] = Pose[K];
+	}
+	GroupMemoryBarrierWithGroupSync();
+	// Base head: 277 -> 256 -> 128 -> 4 (deform logit is output 1).
+	float Sum = HeadB0[T];
+	for (int K = 0; K < 277; ++K) Sum += HeadW0[T*277+K]*HeadIn[K];
+	HeadHidden0[T] = Silu(Sum);
+	GroupMemoryBarrierWithGroupSync();
+	if (T < 128)
+	{
+		Sum = HeadB1[T];
+		for (int K = 0; K < 256; ++K) Sum += HeadW1[T*256+K]*HeadHidden0[K];
+		HeadHidden1[T] = Silu(Sum);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (T < 4)
+	{
+		Sum = HeadB2[T];
+		for (int K = 0; K < 128; ++K) Sum += HeadW2[T*128+K]*HeadHidden1[K];
+		HeadOut[T] = Sum;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (Set)
+	{
+		// Set head: [features 277, body max 128, body mean 128] -> 256 -> 128 -> 3.
+		Sum = SetB0[T];
+		for (int K = 0; K < 533; ++K) Sum += SetW0[T*533+K]*HeadIn[K];
+		HeadHidden0[T] = Silu(Sum);
+		GroupMemoryBarrierWithGroupSync();
+		if (T < 128)
+		{
+			Sum = SetB1[T];
+			for (int K = 0; K < 256; ++K) Sum += SetW1[T*256+K]*HeadHidden0[K];
+			HeadHidden1[T] = Silu(Sum);
+		}
+		GroupMemoryBarrierWithGroupSync();
+		if (T < 3)
+		{
+			Sum = SetB2[T];
+			for (int K = 0; K < 128; ++K) Sum += SetW2[T*128+K]*HeadHidden1[K];
+			HeadOut[4+T] = Sum;
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (T == 0) CriticOut[C] = float4(HeadOut[1], Set ? HeadOut[4] : 0, Set ? HeadOut[6] : 0, 0);
+}
+
+// Walk order of a window's picks (Guidance.rank / combine): prior from the log probabilities, critic gain and redundancy.
+[numthreads(64, 1, 1)]
+void RankCS(uint3 Thread : SV_GroupThreadID)
+{
+	const uint K = min(PickCount[0], Count), I = Thread.x;
+	if (I >= K) return;
+	float Max = -1e30f, Mean = 0;
+	for (uint J = 0; J < K; ++J) { Max = max(Max, CandidateInfo[2*J].w); Mean += CandidateInfo[2*J].w; }
+	Mean /= K;
+	float Variance = 0;
+	for (uint J = 0; J < K; ++J) Variance += (CandidateInfo[2*J].w-Mean)*(CandidateInfo[2*J].w-Mean);
+	const float Spread = max(sqrt(Variance/K), 1.f);
+	float Scores[64];
+	for (uint J = 0; J < K; ++J)
+	{
+		const float4 Critic = CriticOut[J];
+		Scores[J] = PriorWeight*(CandidateInfo[2*J].w-Max)/Spread+GainWeight*max(Critic.z, 0.f)/ScoreScale-RedundancyWeight/(1+exp(-Critic.y));
+	}
+	uint Rank = 0;
+	for (uint J = 0; J < K; ++J) Rank += Scores[J] > Scores[I] || (Scores[J] == Scores[I] && J < I) ? 1u : 0u;
+	Order[Rank] = I;
+}

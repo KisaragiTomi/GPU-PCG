@@ -143,8 +143,6 @@ constexpr int32 FitHeightOff = 4095;
 // A fitted page's row buffers, one per DecalFitColumnChoices, and the floats a row of its custom data.
 constexpr int32 DecalVariants = int32(UE_ARRAY_COUNT(DecalFitColumnChoices));
 constexpr int32 DecalFittedFloats = DecalData::FittedCount(DecalFitColumns);
-// The row buffer a fitted grid of Columns is drawn from; INDEX_NONE for none of DecalFitColumnChoices.
-int32 DecalVariant(int32 Columns);
 // RoadDecals' renderer priority, from the lift it gave: .018 + priority * .0003 m.
 int32 DecalPriority(const FGpuDecalItem& Item);
 // The network's space (Unity metres, y up) to the actor's (cm, z up).

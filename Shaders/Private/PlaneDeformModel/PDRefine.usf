@@ -1,0 +1,252 @@
+// GPU local moves of a tile's rocks (port of AutoregressiveSceneGen ds_layout_refine.Refiner): every rock has Slots
+// candidate poses (slot 0 = its current base pose) with gate status and steep-roof cover lists (CSR in Pool). One round of
+// parallel best responses: each rock proposes the allowed candidate with the largest exact coverage gain over its
+// current pose; it commits only if it wins every steep target of its old and new cover by (gain, lower rock id), so
+// committed gains add exactly and coverage never decreases. Areas are integers (1e-4 m2), sums are order independent.
+// The horizontal-distance gate is the costly one and rejects few candidates, so it is probed on demand: a record's status
+// Pass covers every other gate until Checked is set, and a round commits nothing while some rock's chosen candidate is
+// unchecked (CollectCS lists those; after the probe MarkCS stores the outcome and the choice is repeated). The moves
+// are the ones probing every candidate first would make.
+
+#include "/Engine/Public/Platform.ush"
+
+#define STATUS_PASS 0
+#define STATUS_HORIZONTAL 4
+
+uint Rocks;                                 // R
+uint Slots;                                 // K candidates per rock
+uint TargetTotal;                           // steep targets of the tile
+int MinGain;                                // area units a move must gain
+
+StructuredBuffer<int> Status;               // [R * K] gate status (refine candidates of frozen rocks: footprint)
+StructuredBuffer<uint> CoverOffset;         // [R * K] first Pool entry of the candidate's cover
+StructuredBuffer<uint> CoverCount;          // [R * K] cover entries (0 unless the candidate passes)
+StructuredBuffer<uint> Pool;                // steep target ids
+StructuredBuffer<uint> Area;                // [T] target area units
+RWStructuredBuffer<uint> Totals;            // [R * K] cover area of each candidate
+RWStructuredBuffer<uint> Current;           // [R] chosen slot per rock
+RWStructuredBuffer<uint> TargetCount;       // [T] rocks whose current pose covers the target
+RWStructuredBuffer<uint> TargetOwner;       // [T] such a rock (meaningful when the count is 1)
+RWStructuredBuffer<int> Gains;              // [R * K] area the candidate would cover that no other rock covers
+RWStructuredBuffer<int> BestGain;           // [R] best gain over the current pose; -1 when the rock does not move
+RWStructuredBuffer<uint> Choice;            // [R] slot of that best candidate
+RWStructuredBuffer<uint> ClaimGain;         // [T] largest gain of a moving rock touching the target
+RWStructuredBuffer<uint> ClaimRank;         // [T] R - id of the lowest moving rock with that gain (0: none)
+RWStructuredBuffer<uint> Counters;          // [0] winners, [1] movers, [2] covered area units (before commits), [3] choices to probe
+StructuredBuffer<uint> Checked;             // [R * K] 1 once the candidate's horizontal distance was probed
+RWStructuredBuffer<uint> Pending;           // [R] slots of the chosen candidates that still need the probe
+
+// Record updates when a rock's candidates are rebuilt: its new candidates that coincide with old ones take their records.
+uint UpdateCount;
+StructuredBuffer<int4> Updates;             // x: destination slot; y: source slot, or -1 for status z with an empty cover
+RWStructuredBuffer<int4> UpdateRecords;     // the gathered records: status, cover offset, cover count, checked
+RWStructuredBuffer<int> StatusOut;          // Status / CoverOffset / CoverCount / Checked as written by ScatterCS and MarkCS
+RWStructuredBuffer<uint> CoverOffsetOut;
+RWStructuredBuffer<uint> CoverCountOut;
+RWStructuredBuffer<uint> CheckedOut;
+
+// Every source is read before ScatterCS writes any destination (sources and destinations share slots).
+[numthreads(64, 1, 1)]
+void GatherCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= UpdateCount) return;
+	const int4 U = Updates[Id.x];
+	UpdateRecords[Id.x] = U.y >= 0 ? int4(Status[U.y], asint(CoverOffset[U.y]), asint(CoverCount[U.y]), asint(Checked[U.y])) : int4(U.z, 0, 0, 0);
+}
+
+[numthreads(64, 1, 1)]
+void ScatterCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= UpdateCount) return;
+	const int Slot = Updates[Id.x].x;
+	const int4 Record = UpdateRecords[Id.x];
+	StatusOut[Slot] = Record.x;
+	CoverOffsetOut[Slot] = asuint(Record.y);
+	CoverCountOut[Slot] = asuint(Record.z);
+	CheckedOut[Slot] = asuint(Record.w);
+}
+
+// Probe outcomes, x: slot, z: its status now (Pass or Horizontal).
+[numthreads(64, 1, 1)]
+void MarkCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= UpdateCount) return;
+	const int4 U = Updates[Id.x];
+	StatusOut[U.x] = U.z;
+	CheckedOut[U.x] = 1;
+}
+
+[numthreads(64, 1, 1)]
+void TotalsCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint C = Id.x;
+	if (C >= Rocks*Slots) return;
+	uint Sum = 0;
+	for (uint I = 0; I < CoverCount[C]; ++I) Sum += Area[Pool[CoverOffset[C]+I]];
+	Totals[C] = Sum;
+}
+
+[numthreads(64, 1, 1)]
+void ClearCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint T = Id.x;
+	if (T < 4) Counters[T] = 0;
+	if (T >= TargetTotal) return;
+	TargetCount[T] = 0;
+	TargetOwner[T] = 0;
+	ClaimGain[T] = 0;
+	ClaimRank[T] = 0;
+}
+
+[numthreads(64, 1, 1)]
+void CountCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint R = Id.x;
+	if (R >= Rocks) return;
+	const uint C = R*Slots+Current[R];
+	for (uint I = 0; I < CoverCount[C]; ++I)
+	{
+		const uint T = Pool[CoverOffset[C]+I];
+		InterlockedAdd(TargetCount[T], 1);
+		TargetOwner[T] = R;
+	}
+}
+
+[numthreads(64, 1, 1)]
+void CoveredCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint T = Id.x;
+	if (T < TargetTotal && TargetCount[T] > 0) InterlockedAdd(Counters[2], Area[T]);
+}
+
+// Gain of each candidate: its cover area no other rock's current pose covers (the current slot's gain is the rock's unique cover).
+[numthreads(64, 1, 1)]
+void GainsCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint C = Id.x;
+	if (C >= Rocks*Slots) return;
+	const uint R = C/Slots;
+	int Gain = 0;
+	for (uint I = 0; I < CoverCount[C]; ++I)
+	{
+		const uint T = Pool[CoverOffset[C]+I];
+		const uint N = TargetCount[T];
+		if (N == 0 || (N == 1 && TargetOwner[T] == R)) Gain += int(Area[T]);
+	}
+	Gains[C] = Gain;
+}
+
+groupshared int BestDelta[256];
+groupshared uint BestSlot[256];
+
+// One group per rock: the allowed candidate with the largest gain minus the current unique cover (lowest slot on ties).
+// Allowed: passes the gates and less than 85 % of its cover is already covered (100 gain > 15 total); staying always is.
+[numthreads(256, 1, 1)]
+void BestCS(uint3 Group : SV_GroupID, uint3 Thread : SV_GroupThreadID)
+{
+	const uint R = Group.x, J = Thread.x;
+	if (R >= Rocks) return;
+	const uint Cur = Current[R], Base = R*Slots;
+	const int Unique = Gains[Base+Cur];
+	int Best = -2147483647;
+	uint Slot = 0xffffffffu;
+	for (uint K = J; K < Slots; K += 256)
+	{
+		const uint C = Base+K;
+		const bool bAllowed = K == Cur || (Status[C] == STATUS_PASS && 20u*uint(Gains[C]) > 3u*Totals[C]);
+		const int Delta = bAllowed ? Gains[C]-Unique : -1;
+		if (Delta > Best) { Best = Delta; Slot = K; }
+	}
+	BestDelta[J] = Best;
+	BestSlot[J] = Slot;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Stride = 128; Stride > 0; Stride >>= 1)
+	{
+		if (J < Stride)
+		{
+			const int D = BestDelta[J+Stride];
+			const uint S = BestSlot[J+Stride];
+			if (D > BestDelta[J] || (D == BestDelta[J] && S < BestSlot[J])) { BestDelta[J] = D; BestSlot[J] = S; }
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (J != 0) return;
+	const bool bMover = BestDelta[0] >= MinGain && BestSlot[0] != Cur;
+	BestGain[R] = bMover ? BestDelta[0] : -1;
+	Choice[R] = BestSlot[0];
+	if (bMover) InterlockedAdd(Counters[1], 1);
+}
+
+// Before the choice is repeated after a probe: the counts of the round stay, the choice counters restart.
+[numthreads(1, 1, 1)]
+void ResetCS(uint3 Id : SV_DispatchThreadID)
+{
+	Counters[0] = 0;
+	Counters[1] = 0;
+	Counters[3] = 0;
+}
+
+// The moving rocks whose chosen candidate has no horizontal-distance probe yet.
+[numthreads(64, 1, 1)]
+void CollectCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint R = Id.x;
+	if (R >= Rocks || BestGain[R] < 0) return;
+	const uint Slot = R*Slots+Choice[R];
+	if (Checked[Slot] != 0) return;
+	uint At;
+	InterlockedAdd(Counters[3], 1, At);
+	Pending[At] = Slot;
+}
+
+// Claims over the old and new cover of every moving rock: first the largest gain, then the lowest rock id among those.
+[numthreads(64, 1, 1)]
+void ClaimGainCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint R = Id.x;
+	if (R >= Rocks || Counters[3] != 0 || BestGain[R] < 0) return;
+	const uint Gain = uint(BestGain[R]);
+	for (int Side = 0; Side < 2; ++Side)
+	{
+		const uint C = R*Slots+(Side == 0 ? Current[R] : Choice[R]);
+		for (uint I = 0; I < CoverCount[C]; ++I) InterlockedMax(ClaimGain[Pool[CoverOffset[C]+I]], Gain);
+	}
+}
+
+[numthreads(64, 1, 1)]
+void ClaimRankCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint R = Id.x;
+	if (R >= Rocks || Counters[3] != 0 || BestGain[R] < 0) return;
+	const uint Gain = uint(BestGain[R]);
+	for (int Side = 0; Side < 2; ++Side)
+	{
+		const uint C = R*Slots+(Side == 0 ? Current[R] : Choice[R]);
+		for (uint I = 0; I < CoverCount[C]; ++I)
+		{
+			const uint T = Pool[CoverOffset[C]+I];
+			if (ClaimGain[T] == Gain) InterlockedMax(ClaimRank[T], Rocks-R);
+		}
+	}
+}
+
+[numthreads(64, 1, 1)]
+void CommitCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint R = Id.x;
+	if (R >= Rocks || Counters[3] != 0 || BestGain[R] < 0) return;
+	const uint Gain = uint(BestGain[R]);
+	bool bLost = false;
+	for (int Side = 0; Side < 2 && !bLost; ++Side)
+	{
+		const uint C = R*Slots+(Side == 0 ? Current[R] : Choice[R]);
+		for (uint I = 0; I < CoverCount[C] && !bLost; ++I)
+		{
+			const uint T = Pool[CoverOffset[C]+I];
+			bLost = ClaimGain[T] != Gain || ClaimRank[T] != Rocks-R;
+		}
+	}
+	if (bLost) return;
+	Current[R] = Choice[R];
+	InterlockedAdd(Counters[0], 1);
+}

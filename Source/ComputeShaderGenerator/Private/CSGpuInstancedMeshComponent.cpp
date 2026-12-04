@@ -40,7 +40,7 @@ static TAutoConsoleVariable<int32> CVarCSGpuInstancedVisibleSourceIndex(
 	1,
 	TEXT("UCSGpuInstancedMeshComponent 经典剔除路的可见缓冲形态。\n")
 	TEXT(" 0: 剔除把每个可见实例的完整属性抄进可见缓冲（88 B / 槽 / LOD），绘制读那份副本（旧布局，留作对照）。\n")
-	TEXT(" 1: 剔除只写 4 B 的源行号，绘制经它直接读源实例行（默认）。\n")
+	TEXT(" 1: 剔除只写 4 B 的源行号，绘制经它直接读源里的 GPU 实例数据（默认）。\n")
 	TEXT("改动会让所有已注册的实例组件重建常驻缓冲与代理（每个组件一次阻塞刷新）。"),
 	FConsoleVariableDelegate::CreateStatic(&UCSGpuInstancedMeshComponent::HandleVisibleSourceIndexCVarChanged),
 	ECVF_Default);
@@ -648,7 +648,7 @@ void UCSGpuInstancedMeshComponent::ApplyInstanceChanges()
 {
 	bInstanceUploadPending = false;
 	// RebuildGpuMesh 开头会补打包（EnsureInstancePacking），所以这里不必无条件重打一遍：
-	// 区间里有人读过 packed 行的话，那一次已经是最新的了。
+	// 区间里有人读过 GPU 实例数据的话，那一次已经是最新的了。
 	RebuildGpuMesh();
 	MarkRenderStateDirty();
 	UpdateBounds();
@@ -1190,7 +1190,7 @@ bool UCSGpuInstancedMeshComponent::ReadLiveInstanceRowsSync(TArray<FVector4f>& O
 	if (GpuPointSource.IsValid())
 	{
 		UE_LOG(LogCSGpuInstancedMesh, Warning,
-			TEXT("%s: 点云实例源没有 CPU 侧的 packed 行（代理每帧在渲染图里现打），烘不出来。"),
+			TEXT("%s: 点云实例源的 GPU 实例数据没有 CPU 副本（代理每帧在渲染图里现打），烘不出来。"),
 			*GetPathName());
 		return false;
 	}
@@ -1206,7 +1206,7 @@ bool UCSGpuInstancedMeshComponent::ReadLiveInstanceRowsSync(TArray<FVector4f>& O
 
 	const uint32 Rows = uint32(LiveCount) * CS_GPU_INSTANCED_ROW_FLOAT4S;
 	TArray<uint32> Raw;
-	// AuxVertex：packed 行平时停在 SRVMask（生产者的 SetBufferAccessFinal(PackedRef, SRVMask)），
+	// AuxVertex：GPU 实例数据平时停在 SRVMask（生产者的 SetBufferAccessFinal(PackedRef, SRVMask)），
 	// 读完必须放回去，否则下一帧的剔除 pass 在错误的访问状态上撞见它。
 	if (!CSMeshReadback::ReadUintBufferSync(GpuInstanceSource.PackedInstances, Rows * 4u,
 		ECSGpuStreamRole::AuxVertex, Raw) || Raw.Num() < int32(Rows * 4u))
@@ -2027,7 +2027,7 @@ void UCSGpuInstancedMeshComponent::PostEditUndo()
 {
 	Super::PostEditUndo();
 	// 事务把 PerInstanceTransforms / PerInstanceSlots / SlotGenerations 整套换回去了，没经过任何 mutator。
-	// 这里只把缓存标脏（下一次查询或增删时按真值表重建），不重打 packed 行：那要一次阻塞刷新，
+	// 这里只把缓存标脏（下一次查询或增删时按真值表重建），不重打 GPU 实例数据：那要一次阻塞刷新，
 	// 而撤销任何一个 actor 属性都会走到它的每一个组件的这个钩子上。
 	bInstanceIdentityCacheDirty = true;
 	// The undo may have put back settings the stand-in copies: one tick to sync (CityEditGpu C6), not a rebuild.

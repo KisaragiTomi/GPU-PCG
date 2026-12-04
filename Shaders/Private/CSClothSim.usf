@@ -1,7 +1,9 @@
 // GPU 布料：XPBD 常驻算子逐帧驱动 UCSMesh 形变（CSClothSim.h，D3 的 pass 序）。
 //
+//   PrepareRestCS           1 线程/约束    每帧一次（开着布的胀缩时）：拉伸 / 弯曲 / tether 的有效原长，整帧的 substep 共用
 //   for s in Substeps:                     small-steps XPBD：substep 数替代迭代数
 //     PredictCS             1 线程/粒子    Verlet 式预测；钉住粒子按钉组变换做运动学跟随；带锚点的布放开前跟着锚点走
+//                                          （放开前的跟随帧整帧只派发这一次，见 FollowPrevAlpha）
 //     SolveAnchorsCS        1 线程/粒子    放开后：粒子到自己锚点的双边距离约束（绳长、刚度按曲线变），有锚点时；
 //                                          排在布的约束之前，让刚得多的布最后说话（见 CSClothSimRender.cpp）
 //     for i in Iterations:
@@ -34,6 +36,18 @@
 #define THREADGROUPSIZE_X 64
 #endif
 
+// SolveJacobiCS / CollideCS 的排列（r.CSCloth.MergePasses）：1 = 位置、上一步位置经 UAV 读，子步循环里它们只有 UAV 一种绑定、
+// 整段并进一个 RDG pass；0 = 经 SRV 读（每次派发一个 pass 的老路）。读到的值相同。
+#ifndef CS_CLOTH_POSITIONS_UAV
+#define CS_CLOTH_POSITIONS_UAV 0
+#endif
+
+// PredictCS 的排列（UCSClothSimComponent::bFluidField）：1 = 场取 GPU 流体的速度（再加直接推粒子的螺旋线曲线力），程序化的那套场不编进来；
+// 0 = 原来的程序化场。分开编，不用流体的布照旧走合并 pass、不多绑流体的 buffer。
+#ifndef CS_CLOTH_FLUID_FIELD
+#define CS_CLOTH_FLUID_FIELD 0
+#endif
+
 // --- 粒子域（sim 空间）--------------------------------------------------------
 RWStructuredBuffer<float4> RW_Positions;       // xyz 位置，w = InvMass（0 = 钉住）
 RWStructuredBuffer<float4> RW_PrevPositions;   // xyz 上一 substep 末的位置
@@ -51,6 +65,8 @@ StructuredBuffer<uint4>    Constraints;        // (A, B, asuint(RestLength), Typ
 RWStructuredBuffer<float>  RW_Lambdas;         // XPBD 的 λ，每 substep 第一次迭代视为 0
 RWStructuredBuffer<float>  RW_RestCapture;     // 圈开口那一刻这条约束被拉到原长的几倍；0 = 还没记（setup 与重置时清零）
 RWStructuredBuffer<int>    RW_DeltaAccum;      // Jacobi：4 int / 粒子，定点位移和 xyz + 本轮挂上的约束数
+StructuredBuffer<float>    PreparedRest;       // 这一帧的有效原长（PrepareRestCS 写；bPreparedRest = 1 时求解只读它）
+RWStructuredBuffer<float>  RW_PreparedRest;
 StructuredBuffer<uint>     TriangleParticles;  // 3 粒子号 / 三角
 
 // --- 映射域与网格常驻流 ----------------------------------------------------------
@@ -58,6 +74,7 @@ StructuredBuffer<uint>     CornerToParticle;   // 渲染顶点 → 粒子
 StructuredBuffer<uint>     RestTangents;       // 2 uint / 渲染顶点：setup 时网格切线流的原样拷贝（含副切线符号）
 RWBuffer<float>            RW_MeshPositions;   // UCSMesh Position 流：3 float / 顶点，世界空间
 RWBuffer<uint>             RW_MeshTangents;    // UCSMesh TangentBasis 流：2 packed 8888 / 顶点
+RWBuffer<uint>             RW_MeshColors;      // UCSMesh Color 流：BGRA8 / 顶点（只在 bPeelColors 时写）
 RWStructuredBuffer<uint>   RW_Status;          // CS_CLOTH_STATUS_UINTS
 
 // --- 每帧小数组 ----------------------------------------------------------------
@@ -69,6 +86,10 @@ StructuredBuffer<float4>   AnchorParams;       // (High, RandomU, ReleaseSign, �
 StructuredBuffer<float4>   FieldDirs;          // (场方向, 条带坐标 ±(1 + S))，场方向是 sim 空间、setup 时刻的单位向量
 StructuredBuffer<float4>   AnchorTargets;      // 本帧末的锚点位置（sim 空间），bExternalAnchors 时用
 StructuredBuffer<float4>   PrevAnchorTargets;  // 上一帧末的锚点位置
+StructuredBuffer<float4>   AnchorNormals;      // 本帧末锚点处身体的法线（sim 空间，单位长，朝外）：GPU 蒙皮锚点时 SkinAnchorsCS 写，bAnchorNormals 时读
+StructuredBuffer<uint>     ArrivalLatch;       // 每粒子：收回段回到过身上（ArrivalMaskCS 写）；bArrivalLatch 时钉在锚点上不再模拟，到剥落松开
+uint bArrivalLatch;
+StructuredBuffer<float4>   WakeSamples;        // 跑动尾流，2 float4 / 采样：(身体轨迹点 xyz（sim 空间）, 年龄 s)、(那一刻身体的速度 xyz, 身体半高 cm)
 
 uint NumParticles;
 uint NumTriangles;
@@ -83,6 +104,7 @@ float SubstepDt;
 float InvPrevSubstepDt;    // 上一个 substep 的 1/dt：帧长变化时速度 = 位移 / 上一步的步长
 float InvSubstepDtSq;
 float SubstepAlpha;        // 本 substep 末在 [上一帧, 本帧] 之间的位置：(s+1)/S，钉组与碰撞体按它插值
+float FollowPrevAlpha;     // ≥ 0：收拢的跟随帧（这一次派发顶全部 S 个 substep，SubstepAlpha = 1），上一步位置取 Alpha = 它 = (S−1)/S 处；< 0 = 平常
 float DampingFactor;       // exp(-LinearDamping · dt)
 float MaxSpeed;
 float3 Gravity;
@@ -104,14 +126,36 @@ float BendCompliance;
 float TetherCompliance;
 float MaxCorrection;       // 单条约束单次修正、每个端点的位移上限（cm）：炸开时的保险丝
 uint bFirstIteration;
+uint bWriteLambdas;        // 0 = 不写 λ：每次迭代都是第一次（Iterations = 1）时 λ 每个 substep 都从 0 起，写了没人读
+uint bPreparedRest;        // 1 = 拉伸 / 弯曲 / tether 的原长取 PreparedRest（这一帧已经乘好胀缩倍数），见 CSCloth_SolveDistance
 
 float CollisionThickness;
 float Friction;
 
 float3 SimOrigin;
 
+// 写回时数到位（UCSClothSimComponent::GetArrivedFraction）：带锚点的渲染顶点离本帧末的锚点不到 sqrt(它) 就算到位。
+float ArrivalDistanceSq;
+uint bCountArrival;
+
+// 剥落（UCSClothSimComponent::StartPeel）：时间表（先鼓起、再一块块从一端松开）与它的参数在 CSClothPeel.ush。
+// 鼓起：还没松开的粒子钉在「锚点 + 沿身体法线（AnchorNormals）往外 PeelPuffDistance × 噪声」上，PeelPuffTime 里平滑地鼓到位；
+// 噪声按 rest 位置取（频率 PeelPuffNoiseFrequency，1/cm），一处鼓得多、一处鼓得少，还带一点切向的错动。没有锚点法线时不鼓。
+float PeelPuffDistance;
+float PeelPuffNoiseFrequency;
+uint bAnchorNormals;
+// 写回时把剥落写进顶点色（bPeelColors）：(1, 还贴着 ? 1 : 0, 1, 剩下的比例)，剩下的比例在剥落以后 PeelFadeTime 秒里从 1 降到 0
+// （材质按它一格格碎掉）；还贴着的布沿法线往外挪 PeelSurfaceOffset（cm），盖住底下的身体、不和它打架。
+float PeelFadeTime;
+// 碎得快的那部分块（按块随机挑，占 PeelFastFadeFraction）只用 PeelFadeTime × PeelFastFadeScale 就碎完（CSCloth_PeelFadeTimeOf）。
+float PeelFastFadeFraction;
+float PeelFastFadeScale;
+uint bPeelColors;
+float PeelSurfaceOffset;
+
 uint bAnchors;
 uint bExternalAnchors;     // 1 = 锚点读 AnchorTargets；0 = rest 位置随钉组 0（宿主）刚体走
+uint bFuseAnchors;         // 1 = 锚点绳合并进预测：PredictCS 末尾就地解，省掉每个 substep 单独那次 SolveAnchors 派发
 uint ReleaseState;         // CS_CLOTH_RELEASE_*
 float ReleaseKick;         // 放开那一刻：速度 × 它 × ReleaseSign（Houdini：trail 速度 × 5，条带一半取反）
 float AnchorStiffness;          // 绳当前的基础刚度（N/m）：AnchorMaxStiffness × (1 − stiffnesschange)
@@ -125,12 +169,45 @@ uint AnchorReturnEase;          // CS_CLOTH_EASE_*：每一块收回进度的形
 float3 VortexCenter;            // 收回段旋涡的竖轴过的点（sim 空间）
 float VortexSense;              // 旋涡转向 ±1（+1 = 从上往下看逆时针），与放开时的旋流一致
 float ReturnVortexSpeed;        // 旋涡的切向速度（cm/s），0 = 不加
+float ReturnVortexLift;         // 旋涡的竖直分量（cm/s，向上为正），0 = 只在水平面里转
 float ReturnVortexWeight;       // 旋涡的全局强度 [0, 1]，所有粒子一起；< 0 = 每一块按自己的收回进度在前 1/8 里渐入
 float SinkSpeed;                // 下沉场：场里竖直向下的速度（cm/s，已乘 SinkRamp），0 = 不加
 float AnchorNearLength;         // 近约束段：本帧的绳长下限（cm），0 = 不加
 float AnchorNearPush;           // 下限起作用时绳往外推的比例 [0, 1]：1 = 双边
 float AnchorNearCeiling;        // 近约束段的绳长上限 = 它 × 下限，0 = 不限
 float NearSwirlSpeed;           // 下限起作用的粒子照旧受的旋流（cm/s），0 = 不加
+float AnchorNearFraction;       // 近约束段只对块随机数 < 它的块起作用：1 = 全部（FallSplit），RunSplit 只让一部分块先停在那一层
+uint bAnchorNearExact;          // 1 = 停层的块正好落在 AnchorNearLength（短绳也往外推，Houdini restlengthtar → 1.5 m）；0 = 下限不超过这块的绳长
+float ReturnReelRate;           // 收回段收绳的上限：每秒最多收掉「此刻长度 − 绳长」的这个比例（1/s）；与下一项都是 0 时不限
+float ReturnReelSpeed;          // 收绳上限另加的匀速部分（cm/s）
+// 晚到的块（UCSClothSimComponent::ReturnLateFraction）：只有锚点绳与预测（CSCloth_SolveAnchor、PredictCS）按它取每块的收回进度与
+// 停层距离；布自己的胀缩（CSCloth_RestScale）仍按本帧的全局进度，那几个 pass 不绑它。
+StructuredBuffer<float4>   ReturnTimeline;   // 第 k 项：收回时钟往前 k × ReturnLateStep 秒时的 (收回进度, 停层距离 cm, 0, 0)
+uint NumReturnTimeline;         // 0 = 没有晚到的块
+float ReturnLateStep;           // s
+float ReturnLateThreshold;      // 块的晚到哈希（CSCloth_LateHash）大于它才晚到
+float ReturnLateInvRange;       // 1 / (最晚那块的哈希 − 阈值)
+float ReturnLateMaxDelay;       // s
+float ReturnLateShape;          // 推迟 = ReturnLateMaxDelay × r^它
+// 世界里静止的空气与牵引（UCSClothSimComponent::bStillWorldAir / LeashSpeed），只在 PredictCS 的场里。
+uint bStillWorldAir;
+float3 HostVelocity;            // 模拟坐标系在世界里的速度（cm/s）：静止的空气在这里是 −它
+float HostCarryInner;           // cm：离锚点这么近以内，空气全跟着身体走
+float HostCarryOuter;           // cm：这么远以外是世界里静止的空气
+float HostCarryFloor;           // [0, 1]：所有粒子至少跟着走这么多（喊了收回以后渐到 1）
+float LeashStart;               // cm：离锚点超过它才被拽
+float LeashInvRange;            // 1/cm：拽的速度到 LeashStart + 1 / 它处涨满
+float LeashSpeed;               // cm/s，0 = 不加
+float LeashJitter;              // cm：每一块的起点与拉满处一起按块随机平移 ±它（CSCloth_PieceHash），0 = 每块一样
+float ReleaseThreshold;         // 逐粒子放开：< 0 = 全身同一刻放开；≥ 0 时带锚点的粒子要 AnchorParams.x（放开顺序）≥ 它才自由
+uint NumWakeSamples;            // 跑动尾流的采样数，0 = 不加
+float InvWakeRadiusSq;          // 1 / 尾流半径²（1/cm²）
+float WakeDecay;                // 尾流随年龄衰减的速率（1/s）
+float WakeGain;                 // 轨迹上的空气被身体带动的比例
+float3 ReturnCarryVelocity;     // 收回段跟着身体走：身体此刻的速度 × ReturnCarry（sim 空间，cm/s），按这个粒子的收回进度叠进场
+float FieldTurbulence;          // 场里的扰动（旋度噪声）的幅度（cm/s），0 = 不加
+float FieldNoiseFrequency;      // 1 / 扰动的尺度（1/cm）
+float3 FieldNoiseOffset;        // 扰动随时间平移的相位
 float AnchorLengthMin;     // cm：每个粒子的绳长在 [Min, Max] 里按 RandomU 取
 float AnchorLengthMax;
 float AnchorReelIn;        // Houdini restlengthchange：绳长 × saturate(High + 1 − 它)
@@ -147,12 +224,255 @@ float ClothRestScaleMin;   // 每条约束的胀大倍数在 [Min, Max] 里按�
 float ClothRestScaleMax;
 float ClothRestScaleBlend; // 放开后的渐入 [0, 1]
 
+// --- GPU 流体（UCSClothSimComponent::bFluidField）-----------------------------------------------
+// 每层一张速度纹理（xyz cm/s，w = 密度：身体扫过、跟着流走的「烟」），格子 FluidDims、最小角 FluidOrigin（sim 空间）、边长 FluidVoxel。
+// 一帧：FluidSplatCS（锚点速度撒进格子）→ FluidSourceCS（叠源、扰动、湍流、体积里的螺旋线曲线力、耗散）→ FluidAdvectCS（自平流）
+// → FluidDivergenceCS → FluidJacobiCS × N → FluidProjectCS（四周开放 p = 0、底面封闭）。之后每个 substep 的 PredictCS 采样它。
+// 格子都存在结构化 buffer 里（x 最快、z 最慢）：合并 pass 的录制（FCSClothPassBatcher）只认 buffer，三线性插值自己做。
+StructuredBuffer<float4>   FluidVelocity0;     // PredictCS：第 0 / 1 层本帧末的速度
+StructuredBuffer<float4>   FluidVelocity1;
+StructuredBuffer<float4>   FluidIn;            // 流体 pass 的输入
+RWStructuredBuffer<float4> RW_FluidOut;
+StructuredBuffer<float>    FluidPressureIn;
+RWStructuredBuffer<float>  RW_FluidPressure;
+StructuredBuffer<float>    FluidDivergence;
+RWStructuredBuffer<float>  RW_FluidDivergence;
+StructuredBuffer<int>      FluidAccum;         // 4 int / 格：定点的 Σ 速度 × 权重（xyz）与 Σ 权重
+RWStructuredBuffer<int>    RW_FluidAccum;
+uint FluidLayerMask;       // 位 0 / 1：第 0 / 1 层有速度
+uint3 FluidDims;
+float3 FluidOrigin;
+float FluidVoxel;          // cm
+float FluidInvVoxel;
+float FluidDt;             // 这一帧的时长（s），流体每帧走一步
+float FluidInvFrameDt;     // 锚点一帧的位移换成速度
+float FluidSourceAmount;   // 本帧把身体速度叠进去的份数
+float FluidDisturbance;    // cm/s²
+float FluidDisturbanceBlock;   // cm
+float FluidDisturbanceTime;    // 时间 / 脉冲长度
+uint bFluidDisturbanceDensity;
+float FluidTurbulence;     // cm/s²
+float FluidTurbulenceFrequency;    // 1/cm
+float3 FluidTurbulenceOffset;
+uint bFluidTurbulenceDensity;
+float FluidDissipation;    // 本帧的速度衰减倍数
+int3 FluidShift;           // FluidSourceCS：域这一帧挪了几格，上一帧的速度错开这么多格读（出界 = 静止的空气）
+int3 FluidPressureShift;   // FluidJacobiCS：同上，第一次迭代读上一帧的压力当初值时用
+float FluidSourceVerticalScale;    // FluidSplatCS：锚点速度的竖直分量乘它
+// 螺旋线曲线力：体积里的（Helix*，FluidSourceCS）与直接推粒子的（PHelix*，PredictCS）。Shape = (半径, 高, 总转角, 相邻两条差的角),
+// Components = (跟随, 吸入, 绕转), Ramps = (跟随在线上的值, 跟随升到 1 的离线距离, 绕转升到 1 的离线距离, 沿线渐弱开始的位置)：
+// 前三个是离线距离 ÷ 影响半径的渐变（Houdini 的 Follow / Orbit Force Falloff From Curve），Shape2 = (螺旋线收口的起点（沿线，1 = 不收口）,
+// 影响半径在底端的倍数, 0, 0)，长度都是 cm。
+uint bHelix;
+float3 HelixBase;
+float HelixScale;
+float3 HelixComponents;
+float HelixMaxRadius;
+float HelixAirResist;
+float4 HelixShape;
+uint HelixCount;
+float4 HelixRamps;
+float4 HelixShape2;
+uint bPHelix;
+float3 PHelixBase;
+float PHelixScale;
+float3 PHelixComponents;
+float PHelixMaxRadius;
+float PHelixAirResist;
+float4 PHelixShape;
+uint PHelixCount;
+float4 PHelixRamps;
+float4 PHelixShape2;
+
+// 定点比例：速度 1/16 cm/s，权重 1/4096。
+#define CS_CLOTH_FLUID_VEL_SCALE 16.0f
+#define CS_CLOTH_FLUID_WEIGHT_SCALE 4096.0f
+
+struct FCSClothHelix
+{
+	float3 Base;
+	float Scale;
+	float3 Components;
+	float MaxRadius;
+	float4 Shape;
+	uint Count;
+	float4 Ramps;
+	float4 Shape2;
+};
+
+FCSClothHelix CSCloth_VolumeHelix()
+{
+	FCSClothHelix H;
+	H.Base = HelixBase; H.Scale = HelixScale; H.Components = HelixComponents; H.MaxRadius = HelixMaxRadius;
+	H.Shape = HelixShape; H.Count = HelixCount; H.Ramps = HelixRamps; H.Shape2 = HelixShape2;
+	return H;
+}
+
+FCSClothHelix CSCloth_ParticleHelix()
+{
+	FCSClothHelix H;
+	H.Base = PHelixBase; H.Scale = PHelixScale; H.Components = PHelixComponents; H.MaxRadius = PHelixMaxRadius;
+	H.Shape = PHelixShape; H.Count = PHelixCount; H.Ramps = PHelixRamps; H.Shape2 = PHelixShape2;
+	return H;
+}
+
+// 第 J 条螺旋线上参数 U（0 = 底、1 = 顶）处的点与单位切向（往顶）。沿线过了 Shape2.x 以后半径收回竖轴（smoothstep，顶端 0），
+// 切向带上半径的变化。Houdini AnimetionRunSplit 的 CurveVel1：KALOU_rotationcurves 把竖线绕出螺旋，半径 = posoffset 渐变（0.818 以下
+// 为 1、到顶为 0）× fitrange 0.68 × posoffsetscale 0.903 = 61.4 cm。
+float3 CSCloth_HelixPoint(FCSClothHelix H, uint J, float U, out float3 Tangent)
+{
+	const float Theta = H.Shape.z * U + float(J) * H.Shape.w;
+	float S, C;
+	sincos(Theta, S, C);
+	const float CloseStart = H.Shape2.x;
+	const float Span = max(1.0f - CloseStart, 1e-4f);
+	const float Q = CloseStart < 1.0f ? saturate((U - CloseStart) / Span) : 0.0f;
+	const float Radius = H.Shape.x * (1.0f - Q * Q * (3.0f - 2.0f * Q));
+	const float DRadius = (CloseStart < 1.0f && U > CloseStart) ? -H.Shape.x * 6.0f * Q * (1.0f - Q) / Span : 0.0f;
+	Tangent = normalize(float3(DRadius * C - Radius * H.Shape.z * S, DRadius * S + Radius * H.Shape.z * C, H.Shape.y));
+	return H.Base + float3(Radius * C, Radius * S, H.Shape.y * U);
+}
+
+// X 处的螺旋线曲线力的目标速度：最近那条线上最近的点（粗取 96 段、再细化两轮），离线不到影响半径时 Mask = 1。
+// 目标 = Scale × 沿线渐弱 ×（跟随 × 渐变 × 切向 + 吸入 × 渐变 × 指向线 + 绕转 × 渐变 × 切向 × 指向线），三个渐变按离线距离 ÷ 影响半径
+// 取（Houdini gascurveforce / popcurveforce 的 Force Falloff From Curve：跟随 Ramps.x → 1（Ramps.y 处）→ 0，吸入 0 → 1，
+// 绕转 0 → 1（Ramps.z 处）→ 0；Ramps.y / Ramps.z 为 0 时就是 1 → 0）。正负号与手性照 Houdini 时：跟随取负（Houdini 两个节点都沿 −N 推），
+// 绕转在 UE 左手系里体积取负、粒子取正（见 Docs/HoudiniRunSplit_Port.md「曲线力的方向」）。
+// 影响半径 = MaxRadius × lerp(Shape2.y, 1, 沿线位置)（Houdini Scale Radius Along Length：AnimetionRunSplit 的 gascurveforce1 是 0 → 1，
+// popcurveforce1 是 1 → 1）。
+float3 CSCloth_HelixTarget(float3 X, FCSClothHelix H, out float Mask)
+{
+	Mask = 0.0f;
+	const float3 L = X - H.Base;
+	if (length(L.xy) > H.Shape.x + H.MaxRadius || L.z < -H.MaxRadius || L.z > H.Shape.y + H.MaxRadius) return float3(0.0f, 0.0f, 0.0f);
+	const uint Steps = 96u;
+	float BestD2 = 1e30f;
+	float BestU = 0.0f;
+	uint BestJ = 0u;
+	float3 T;
+	for (uint J = 0u; J < H.Count; ++J)
+	{
+		for (uint K = 0u; K <= Steps; ++K)
+		{
+			const float U = float(K) / float(Steps);
+			const float3 D = CSCloth_HelixPoint(H, J, U, T) - X;
+			const float D2 = dot(D, D);
+			if (D2 < BestD2) { BestD2 = D2; BestU = U; BestJ = J; }
+		}
+	}
+	float Span = 1.0f / float(Steps);
+	for (uint R = 0u; R < 2u; ++R)
+	{
+		const float Center = BestU;
+		for (int K = -4; K <= 4; ++K)
+		{
+			const float U = saturate(Center + float(K) * Span * 0.25f);
+			const float3 D = CSCloth_HelixPoint(H, BestJ, U, T) - X;
+			const float D2 = dot(D, D);
+			if (D2 < BestD2) { BestD2 = D2; BestU = U; }
+		}
+		Span *= 0.25f;
+	}
+	const float Dist = sqrt(BestD2);
+	const float Reach = H.MaxRadius * lerp(H.Shape2.y, 1.0f, BestU);
+	if (!(Dist < Reach) || Dist < 1e-3f) return float3(0.0f, 0.0f, 0.0f);
+	const float3 P = CSCloth_HelixPoint(H, BestJ, BestU, T);
+	const float3 N = (P - X) / Dist;
+	const float3 B = cross(T, N);
+	const float D = Dist / Reach;
+	const float RampFollow = D < H.Ramps.y ? lerp(H.Ramps.x, 1.0f, D / H.Ramps.y) : saturate((1.0f - D) / max(1.0f - H.Ramps.y, 1e-4f));
+	const float RampOrbit = D < H.Ramps.z ? D / H.Ramps.z : saturate((1.0f - D) / max(1.0f - H.Ramps.z, 1e-4f));
+	const float Fade = (H.Ramps.w < 1.0f && BestU > H.Ramps.w) ? saturate((1.0f - BestU) / (1.0f - H.Ramps.w)) : 1.0f;
+	Mask = 1.0f;
+	return H.Scale * Fade * (H.Components.x * RampFollow * T + H.Components.y * D * N + H.Components.z * RampOrbit * B);
+}
+
+uint CSCloth_FluidIndex(uint3 Cell)
+{
+	return (Cell.z * FluidDims.y + Cell.y) * FluidDims.x + Cell.x;
+}
+
+// 三线性取值：G 是格子坐标（第 i 格的中心在 i + 0.5），出界的邻格钳到边上那格。
+float4 CSCloth_FluidTrilinear(StructuredBuffer<float4> Cells, float3 G)
+{
+	const float3 H = G - 0.5f;
+	const int3 I0 = int3(floor(H));
+	const float3 F = H - float3(I0);
+	const int3 Max = int3(FluidDims) - 1;
+	float4 Sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	for (uint Corner = 0u; Corner < 8u; ++Corner)
+	{
+		const int3 O = int3(Corner & 1u, (Corner >> 1u) & 1u, (Corner >> 2u) & 1u);
+		const float3 W = lerp(1.0f - F, F, float3(O));
+		Sum += Cells[CSCloth_FluidIndex(uint3(clamp(I0 + O, int3(0, 0, 0), Max)))] * (W.x * W.y * W.z);
+	}
+	return Sum;
+}
+
+// 粒子所在处各层流体速度的和（域外为 0）。
+float3 CSCloth_FluidVelocity(float3 X)
+{
+	const float3 G = (X - FluidOrigin) * FluidInvVoxel;
+	if (any(G < 0.0f) || any(G > float3(FluidDims))) return float3(0.0f, 0.0f, 0.0f);
+	float3 V = float3(0.0f, 0.0f, 0.0f);
+	if ((FluidLayerMask & 1u) != 0u) V += CSCloth_FluidTrilinear(FluidVelocity0, G).xyz;
+	if ((FluidLayerMask & 2u) != 0u) V += CSCloth_FluidTrilinear(FluidVelocity1, G).xyz;
+	return V;
+}
+
+// 同上，两层分开取：V0 = 第一层（尾流，pyrosolver4），V1 = 第二层（绕身体，pyrosolver5）；没开的层与出界为 0。
+void CSCloth_FluidLayerVelocities(float3 X, out float3 V0, out float3 V1)
+{
+	V0 = float3(0.0f, 0.0f, 0.0f);
+	V1 = float3(0.0f, 0.0f, 0.0f);
+	const float3 G = (X - FluidOrigin) * FluidInvVoxel;
+	if (any(G < 0.0f) || any(G > float3(FluidDims))) return;
+	if ((FluidLayerMask & 1u) != 0u) V0 = CSCloth_FluidTrilinear(FluidVelocity0, G).xyz;
+	if ((FluidLayerMask & 2u) != 0u) V1 = CSCloth_FluidTrilinear(FluidVelocity1, G).xyz;
+}
+
 // ---------------------------------------------------------------- helpers
 
 // 所在那一块的随机数（setup 时打包在 w = 1 + 它里）。
 float CSCloth_PieceRandom(float4 Params)
 {
 	return saturate(Params.w - 1.0f);
+}
+
+// 晚到的块挑哪些：块随机数的另一个哈希（PCG，同 CSCloth_Hash01 的式子），[0, 1)。UCSClothSimComponent::SetupFromMeshSync 在 CPU 上
+// 按同一式给每块算一份、排好序，每帧按 ReturnLateFraction 定阈值（CSClothSimComponent.cpp 的 CSCloth_LateHash01）。
+float CSCloth_LateHash(float4 Params)
+{
+	const uint State = (asuint(CSCloth_PieceRandom(Params)) ^ 0x68E31DA4u) * 747796405u + 2891336453u;
+	uint Word = ((State >> ((State >> 28u) + 4u)) ^ State) * 277803737u;
+	Word = (Word >> 22u) ^ Word;
+	return float(Word >> 8u) * (1.0f / 16777216.0f);
+}
+
+// 剥落的时间表（CSCloth_PeelAge）：先鼓起，再一块块从一端松开。
+#include "/Plugin/PCGPlugins/Shaders/Private/CSClothPeel.ush"
+
+// 这一块剥落以后多久碎完（秒）：按块随机挑出 PeelFastFadeFraction 那么多块只用 PeelFadeTime × PeelFastFadeScale，其余的照 PeelFadeTime
+//（用户 2026-12-01「最后布料消失的时候让 80% 的布料消失时间为原来的 20%」：大部分一揭下来就碎掉，少数几块飘得久）。
+float CSCloth_PeelFadeTimeOf(float4 Params)
+{
+	const bool bFast = PeelFastFadeFraction > 0.0f && CSCloth_PieceHash(Params, 0x7A3D91C5u) < PeelFastFadeFraction;
+	return max(PeelFadeTime * (bFast ? PeelFastFadeScale : 1.0f), 1e-3f);
+}
+
+// 这一块的 (收回段的全局进度, 停层距离 cm)：晚到的块按自己的推迟量在时间表（ReturnTimeline）里插值，其余的块就是本帧的值。
+// 推迟 = ReturnLateMaxDelay × r^ReturnLateShape，r 在晚到的块里按哈希均匀排开，最晚那一块 r = 1。
+float2 CSCloth_PieceTimeline(float4 Params)
+{
+	if (NumReturnTimeline == 0u) return float2(AnchorReturn, AnchorNearLength);
+	const float Hash = CSCloth_LateHash(Params);
+	if (!(Hash > ReturnLateThreshold)) return float2(AnchorReturn, AnchorNearLength);
+	const float R = saturate((Hash - ReturnLateThreshold) * ReturnLateInvRange);
+	const float Delay = ReturnLateMaxDelay * pow(R, ReturnLateShape);
+	const float F = clamp(Delay / max(ReturnLateStep, 1e-4f), 0.0f, float(NumReturnTimeline - 1u));
+	const uint I0 = min(uint(F), NumReturnTimeline - 1u);
+	const uint I1 = min(I0 + 1u, NumReturnTimeline - 1u);
+	return lerp(ReturnTimeline[I0].xy, ReturnTimeline[I1].xy, F - float(I0));
 }
 
 // 这一块的收回进度：全局进度 × 它的快慢倍数，先走到 1 的块先贴回身上。两头过 smoothstep：开始收和贴回身上时绳长的速度
@@ -162,15 +482,30 @@ float CSCloth_PieceRandom(float4 Params)
 // smoothstep 下收得慢的块 —— 圆罩最外那层 —— 要到全局进度过半才最快，看着像收缩开始十几二十帧以后才加速，用户 2026-11-16
 // 「88 帧开始似乎有一个加速，我希望加速从刚开始收缩的时候就产生」）。到家时速度仍为 0；起步不再缓，要靠 AnchorReturn 曲线自己
 // 从 0 斜率起步。
-float CSCloth_PieceReturn(float4 Params)
+// Global 是这一块看到的收回段全局进度：本帧的 AnchorReturn，晚到的块是 CSCloth_PieceTimeline 给的推迟后的值。
+float CSCloth_PieceReturnFrom(float Global, float4 Params)
 {
-	const float X = saturate(AnchorReturn * lerp(1.0f, AnchorReturnSpeedSpread, CSCloth_PieceRandom(Params)));
+	const float X = saturate(Global * lerp(1.0f, AnchorReturnSpeedSpread, CSCloth_PieceRandom(Params)));
 	if (AnchorReturnEase == CS_CLOTH_EASE_OUT)
 	{
 		const float Rest = 1.0f - X;
 		return 1.0f - Rest * Rest * Rest;
 	}
+	// 不过形状：收回曲线本身就是进度（RunSplit 照搬 Houdini 那条先慢后快的 stiffness 通道，绳的进度按它线性走）。
+	if (AnchorReturnEase == CS_CLOTH_EASE_LINEAR) return X;
 	return X * X * (3.0f - 2.0f * X);
+}
+
+// 按本帧的全局进度（布自己的胀缩用：那几个 pass 不绑晚到的时间表）。
+float CSCloth_PieceReturn(float4 Params)
+{
+	return CSCloth_PieceReturnFrom(AnchorReturn, Params);
+}
+
+// 锚点绳与预测用：晚到的块按自己推迟后的进度（CSCloth_PieceTimeline）。没有晚到的块时与 CSCloth_PieceReturn 逐位相同。
+float CSCloth_PieceReturnTimed(float4 Params)
+{
+	return CSCloth_PieceReturnFrom(CSCloth_PieceTimeline(Params).x, Params);
 }
 
 // 沿条带离「被拽的那一端」有多远，T ∈ [0, 1]。FieldDirs.w 打包的是 ±(1 + S)（FCSClothVertexBinding::StripCoords）：
@@ -190,12 +525,17 @@ float CSCloth_TowCoord(uint P)
 // 另一端等这一块走到 Delay 才开始，中间这段先被布拖着走（用户 2026-11-10「往回拽的时候只有一边受到牵引，牵引成螺旋形态」）。
 // 没有条带坐标或 Delay = 0 时就是这一块的进度。绳长、绳的刚度、布的胀缩都按它；只拉不推、修正不攒速度、场去掉背离分量
 // 这三个开关仍按这一块的进度：还没轮到的那段同样不能被推开。
-float CSCloth_ParticleReturn(uint P, float4 Params)
+// Piece 是这一块的收回进度（CSCloth_PieceReturn / CSCloth_PieceReturnTimed）。
+float CSCloth_ParticleReturnFrom(uint P, float Piece)
 {
-	const float Piece = CSCloth_PieceReturn(Params);
 	const float T = ReturnTowDelay > 0.0f ? CSCloth_TowCoord(P) : -1.0f;
 	if (T < 0.0f) return Piece;
 	return saturate((Piece - ReturnTowDelay * T) / max(1.0f - ReturnTowDelay, 1e-3f));
+}
+
+float CSCloth_ParticleReturn(uint P, float4 Params)
+{
+	return CSCloth_ParticleReturnFrom(P, CSCloth_PieceReturn(Params));
 }
 
 // 由收回进度派生的那些切换（绳的刚度往 AnchorReturnStiffness 走、只拉不推与修正不攒速度、布的胀缩缩回、旋流与下沉渐停）用的
@@ -212,16 +552,27 @@ float CSCloth_ReturnBlend(float Progress)
 // 走向下限而不是走向 0 再被下限截住：每一块按自己的进度形状落到那一层上，到那一层时速度为 0 —— 截住的做法里收得快的块
 // 带着全速撞上下限、一帧停住（2026-11-16 实测：EaseOut 下第 75–76 帧逐粒子加速度 p90 11.9 cm/帧²，前后 3.8）。
 // Near ∈ [0, 1] 是下限起作用的程度：离那一层不到下限的 1/4 时开始、落到那一层上时到 1。胀开时收回进度为 0、绳长就是全长。
-float CSCloth_AnchorRestLength(uint P, float4 Params, out float Near)
+// Timeline 是这一块的 (全局进度, 停层距离)，CSCloth_PieceTimeline 给的（晚到的块推迟过）。只在锚点绳与预测里用。
+float CSCloth_AnchorRestLengthAt(uint P, float4 Params, float2 Timeline, out float Near)
 {
 	const float Full = lerp(AnchorLengthMin, AnchorLengthMax, Params.y) * saturate(Params.x + 1.0f - AnchorReelIn);
-	const float Floor = min(AnchorNearLength, Full);
-	const float Own = CSCloth_ParticleReturn(P, Params);
+	// 下限只对一部分块（块随机数 < AnchorNearFraction）起作用：Houdini AnimetionRunSplit 里 offsetnoise < 0.5 的块先停在离身体 1.5 m，
+	// return 打开后才收到 0，其余的直接收回身上。
+	const float NearLength = CSCloth_PieceRandom(Params) < AnchorNearFraction ? Timeline.y : 0.0f;
+	// bAnchorNearExact：Houdini 的 restlengthtar 从每块的随机绳长走到 1.5 m —— 短绳也推到那一层（双边），所以下限就是 NearLength。
+	const float Floor = bAnchorNearExact != 0u ? NearLength : min(NearLength, Full);
+	const float Own = CSCloth_ParticleReturnFrom(P, CSCloth_PieceReturnFrom(Timeline.x, Params));
 	const float Returning = lerp(Full, Floor, Own);
-	const float Ceiling = (AnchorNearCeiling > 0.0f && AnchorNearLength > 0.0f) ? max(AnchorNearCeiling * AnchorNearLength, Floor) : Full;
+	const float Ceiling = (AnchorNearCeiling > 0.0f && NearLength > 0.0f) ? max(AnchorNearCeiling * NearLength, Floor)
+		: (bAnchorNearExact != 0u ? max(Full, Floor) : Full);
 	// 只在收回段里：胀开时绳的全长还没放到下限那么长，全长 = 下限会被误当成「落到那一层上」。
-	Near = (AnchorNearLength > 0.0f && Floor > 0.0f && Own > 0.0f) ? saturate(1.0f - (Returning - Floor) / max(0.25f * Floor, 1.0f)) : 0.0f;
+	Near = (NearLength > 0.0f && Floor > 0.0f && Own > 0.0f) ? saturate(1.0f - (Returning - Floor) / max(0.25f * Floor, 1.0f)) : 0.0f;
 	return min(Returning, Ceiling);
+}
+
+float CSCloth_AnchorRestLength(uint P, float4 Params, out float Near)
+{
+	return CSCloth_AnchorRestLengthAt(P, Params, CSCloth_PieceTimeline(Params), Near);
 }
 
 // 定点编码（法线累加用）。clamp 只是兜底：每角的贡献 ≤ π。
@@ -352,14 +703,36 @@ void CSCloth_AddNormal(uint Particle, float3 N)
 	InterlockedAdd(RW_NormalAccum[Particle * 3 + 2], CSCloth_Encode(N.z));
 }
 
-// 本 substep 末的锚点位置：宿主交了逐帧位置就在上一帧 / 本帧之间插值，否则是 rest 位置乘钉组 0（宿主）的变换。
-float3 CSCloth_AnchorPosition(uint P)
+// 锚点在 [上一帧, 本帧] 之间 Alpha 处的位置：宿主交了逐帧位置就在两帧之间插值，否则是 rest 位置乘钉组 0（宿主）的变换。
+float3 CSCloth_AnchorPositionAt(uint P, float Alpha)
 {
-	if (bExternalAnchors != 0u) return lerp(PrevAnchorTargets[P].xyz, AnchorTargets[P].xyz, SubstepAlpha);
+	if (bExternalAnchors != 0u) return lerp(PrevAnchorTargets[P].xyz, AnchorTargets[P].xyz, Alpha);
 	const float3 Rest = RestPositions[P].xyz;
 	const float3 From = CSCloth_TransformPoint(PinTransforms[0], PinTransforms[1], PinTransforms[2], Rest);
 	const float3 To = CSCloth_TransformPoint(PinTransforms[3], PinTransforms[4], PinTransforms[5], Rest);
-	return lerp(From, To, SubstepAlpha);
+	return lerp(From, To, Alpha);
+}
+
+// 本 substep 末的锚点位置。
+float3 CSCloth_AnchorPosition(uint P)
+{
+	return CSCloth_AnchorPositionAt(P, SubstepAlpha);
+}
+
+// 剥落前的鼓起（PredictCS 里还没松开的那段）：沿锚点处身体的法线往外 PeelPuffDistance × [0.25, 1]（rest 位置上的噪声），再加
+// 0.3 倍的切向错动（另三份噪声去掉法向分量）；开始剥以后 PeelPuffTime 里按 smoothstep 鼓到位，之后保持到松开。
+// 用身体的法线而不是粒子法线：粒子法线按 setup 去重时先遇到的那一面算，有的块朝里（2026-11-30 实测）。没有锚点法线时为 0。
+float3 CSCloth_PeelPuffOffset(uint P)
+{
+	if (bAnchorNormals == 0u || !(PeelElapsed >= 0.0f) || !(PeelPuffDistance > 0.0f)) return float3(0.0f, 0.0f, 0.0f);
+	const float3 N = AnchorNormals[P].xyz;
+	if (!(dot(N, N) > 0.25f)) return float3(0.0f, 0.0f, 0.0f);
+	const float Ramp = smoothstep(0.0f, 1.0f, saturate(PeelElapsed / max(PeelPuffTime, 1e-3f)));
+	const float3 Q = RestPositions[P].xyz * PeelPuffNoiseFrequency;
+	const float Amount = lerp(0.25f, 1.0f, saturate(0.5f + 0.9f * VinePerlinNoise3D(Q)));
+	const float3 Shear = float3(VinePerlinNoise3D(Q + float3(17.3f, 0.0f, 0.0f)), VinePerlinNoise3D(Q + float3(0.0f, 31.7f, 0.0f)),
+		VinePerlinNoise3D(Q + float3(0.0f, 0.0f, 47.9f)));
+	return (N * Amount + (Shear - N * dot(Shear, N)) * 0.3f) * (PeelPuffDistance * Ramp);
 }
 
 // setup 时刻（宿主局部）的方向跟着宿主的转动转：钉组 0 本帧变换的线性部分，去掉缩放。
@@ -391,6 +764,48 @@ float3 CSCloth_ReturnVortex(float3 X)
 	return float3(-R.y, R.x, 0.0f) * (VortexSense * ReturnVortexSpeed / Len);
 }
 
+// 跑动尾流（UCSClothSimComponent::WakeGain）：身体最近一段轨迹上的空气被它带着走。Houdini AnimetionRunSplit 用跑动的身体驱动烟雾
+// （pyrosolver4），碎片几乎每步都换成烟雾的速度（popadvectbyvolumes，velblend 0.954）；这里用轨迹点的高斯核代替流体：每个采样点
+// 那一刻的身体速度 × 高斯（到那一刻身体竖向线段的距离）× exp(−年龄 × WakeDecay)，几个采样重叠的地方按权重和归一（和 ≥ 1 时）。
+// 离轨迹远的地方是静止的空气，碎片在那里慢下来、落在身后。
+float3 CSCloth_Wake(float3 X)
+{
+	float3 Sum = float3(0.0f, 0.0f, 0.0f);
+	float WeightSum = 0.0f;
+	for (uint K = 0; K < NumWakeSamples; ++K)
+	{
+		const float4 A = WakeSamples[K * 2u + 0u];
+		const float4 B = WakeSamples[K * 2u + 1u];
+		const float2 Dxy = X.xy - A.xy;
+		const float Dz = max(abs(X.z - A.z) - B.w, 0.0f);
+		const float W = exp(-(dot(Dxy, Dxy) + Dz * Dz) * InvWakeRadiusSq);
+		Sum += B.xyz * (W * exp(-A.w * WakeDecay));
+		WeightSum += W;
+	}
+	return Sum * (WakeGain / max(WeightSum, 1.0f));
+}
+
+// 场里的扰动（UCSClothSimComponent::FieldTurbulence）：Perlin 向量势 ψ = (n(Q), n(Q + O1), n(Q + O2)) 的旋度，中心差分求偏导。
+// 旋度无散：碎片只被卷、被剪切拉长，不往一处聚。Houdini AnimetionRunSplit 的碎片跟着烟雾的速度走（velblend 0.954 / 帧），
+// 那团烟雾自带扰动（pyrosolver4：disturbance 2.5、块 0.549 m）—— 光有平滑的身体尾流时碎片整团跟着走、拉不成丝（2026-11-20 对照）。
+float3 CSCloth_FieldNoise(float3 X)
+{
+	const float3 Q = X * FieldNoiseFrequency + FieldNoiseOffset;
+	const float H = 0.05f;
+	const float3 O1 = float3(31.7f, 47.3f, 13.1f);
+	const float3 O2 = float3(71.9f, 5.3f, 89.2f);
+	const float3 DX = float3(H, 0.0f, 0.0f);
+	const float3 DY = float3(0.0f, H, 0.0f);
+	const float3 DZ = float3(0.0f, 0.0f, H);
+	const float ZdY = VinePerlinNoise3D(Q + O2 + DY) - VinePerlinNoise3D(Q + O2 - DY);
+	const float YdZ = VinePerlinNoise3D(Q + O1 + DZ) - VinePerlinNoise3D(Q + O1 - DZ);
+	const float XdZ = VinePerlinNoise3D(Q + DZ) - VinePerlinNoise3D(Q - DZ);
+	const float ZdX = VinePerlinNoise3D(Q + O2 + DX) - VinePerlinNoise3D(Q + O2 - DX);
+	const float YdX = VinePerlinNoise3D(Q + O1 + DX) - VinePerlinNoise3D(Q + O1 - DX);
+	const float XdY = VinePerlinNoise3D(Q + DY) - VinePerlinNoise3D(Q - DY);
+	return float3(ZdY - YdZ, XdZ - ZdX, YdX - XdY) * (FieldTurbulence / (2.0f * H));
+}
+
 // 收回段里场不再把粒子往离锚点更远的方向吹：去掉场速度里背离锚点的那一份，只留绕着锚点转的部分。绳在收回段只拉不推，
 // 旋流照旧吹的话，已经回到身上（在绳长以内）的条带又被吹开 —— 用户看到的「收束时的推开感」就是它（2026-11-10 对照：
 // 关掉旋流后收回段离锚点变远的粒子 18% → 2%，关掉胀缩不变）。Weight 从 0 渐入到 1，圆罩不会在收回开始的那一下塌掉。
@@ -404,7 +819,104 @@ float3 CSCloth_FieldWithoutAway(float3 Field, float3 X, uint P, float Weight)
 	return Away > 0.0f ? Field + U * (Away * Weight) : Field;
 }
 
+// 世界里静止的空气与牵引（UCSClothSimComponent::bStillWorldAir / LeashSpeed），叠在算好的场上、往场速度收敛之前。
+// 暗影飞跃的布在起跳那一刻的坐标系里算，整团跟着宿主平移显示：离锚点（身体）近的空气被身体带着走 —— 就是这个坐标系里的场；
+// 远了是世界里静止的空气，在这里是 −HostVelocity 的风，远处的布留在世界里、落在身后。这个粒子开始收回了（Own）、或者宿主喊了
+// 收回以后（HostCarryFloor 渐到 1），照旧整团跟着走。离锚点超过 LeashStart 的布再被往锚点拽：拽的速度线性涨，到
+// LeashStart + 1 / LeashInvRange 处满 LeashSpeed（叠在空气上 —— 世界里静止的空气里，远处的布以它朝身体去）。
+float3 CSCloth_HostAir(float3 Field, float3 X, uint P, float Own)
+{
+	if (bStillWorldAir == 0u && !(LeashSpeed > 0.0f)) return Field;
+	const float3 Anchor = CSCloth_AnchorPosition(P);
+	if (bStillWorldAir != 0u)
+	{
+		const float Carry = max(max(1.0f - smoothstep(HostCarryInner, HostCarryOuter, length(Anchor - X)), Own), HostCarryFloor);
+		Field = lerp(-HostVelocity, Field, Carry);
+	}
+	const float3 Home = Anchor - X;
+	const float Dist = length(Home);
+	// 每一块的牵引距离不一样（LeashJitter）：起点与拉满处一起按块平移 ±LeashJitter —— 布团不再停在同一层壳上（用户 2026-12-01
+	//「在角色消失期间让每块碎片的最远约束距离有差异，上下浮动 1m」）。
+	const float4 Params = AnchorParams[P];
+	const float Shift = (LeashJitter > 0.0f && Params.w > 0.5f) ? (CSCloth_PieceHash(Params, 0x5F356495u) * 2.0f - 1.0f) * LeashJitter : 0.0f;
+	const float Pull = saturate((Dist - max(LeashStart + Shift, 0.0f)) * LeashInvRange);
+	if (LeashSpeed > 0.0f && Pull > 0.0f && Dist > 1e-3f) Field += Home * (LeashSpeed * Pull / Dist);
+	return Field;
+}
+
 // ---------------------------------------------------------------- kernels
+
+// 锚点绳对一个粒子的一次修正：X 是这一步预测完的位置（就地改），Prev 是上一步位置（收回段里修正不攒成速度时一起挪）。
+// 返回位 0 = X 改了，位 1 = Prev 改了。单独的 SolveAnchorsCS 与合并进 PredictCS（bFuseAnchors）走同一份算式。
+uint CSCloth_SolveAnchor(uint P, inout float4 X, inout float3 Prev)
+{
+	// Houdini 的 stitch：每个布点与它的锚点之间一条双边距离约束，绳长与刚度每帧由 sopsolver 改写：
+	//   restlength = lerp(restlengthorig = 0, restlengthnoise, clamp(high + 1 − restlengthchange, 0, 1))
+	//   stiffness  = lerp(1000, 0, stiffnesschange)
+	// 每条约束只碰一个可动粒子（锚点是运动学的），所以不用上色，一次派发解完。
+	const float4 Params = AnchorParams[P];
+	if (Params.w < 0.5f) return 0u;
+	if (!(X.w > 0.0f)) return 0u;
+	// 剥落了：绳没了。
+	if (CSCloth_PeelAge(P) >= 0.0f) return 0u;
+
+	// 收回段（这边加的）：这一块的进度到 1 时绳长归零（近约束段的下限还在时停在下限上）；刚度从基础值往 AnchorReturnStiffness
+	// 走，再乘这一块的倍数 —— 一部分条带的绳更硬、收得更快（块的随机数同时决定两者）。
+	// 绳长与刚度按粒子自己的进度（沿条带延后：被拽的那端先收）；只拉不推、修正不攒速度按这一块的进度。刚度与这两个开关用
+	// CSCloth_ReturnBlend 过一遍（EaseOut 形状下从 0 斜率起），绳长在 CSCloth_AnchorRestLength 里按进度本身走。
+	// 晚到的块（ReturnLateFraction）按自己推迟后的时间表：进度、停层距离都从同一份 Timeline 取。
+	const float Piece = CSCloth_PieceRandom(Params);
+	const float2 Timeline = CSCloth_PieceTimeline(Params);
+	const float PieceProgress = CSCloth_PieceReturnFrom(Timeline.x, Params);
+	const float Return = CSCloth_ReturnBlend(PieceProgress);
+	const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturnFrom(P, PieceProgress));
+	const float Spread = lerp(1.0f, AnchorStrengthSpread, Piece);
+	const float Stiffness = lerp(AnchorStiffness, AnchorReturnStiffness, Own) * Spread;
+	if (!(Stiffness > 0.0f)) return 0u;
+
+	const float3 Anchor = CSCloth_AnchorPosition(P);
+	float Near;
+	float RestLength = CSCloth_AnchorRestLengthAt(P, Params, Timeline, Near);
+	const float3 D = X.xyz - Anchor;
+	const float Len = length(D);
+	// 收绳上限（ReturnReelRate / ReturnReelSpeed）：Houdini AnimetionRunSplit 的 stitch 每帧把原长改成 max(此刻长度 + (目标 − 原长) × 0.1
+	// − 5 cm, 目标) —— 只往短里收，每帧最多收 10% 的差 + 5 cm。收回段里这里同样让绳长不短于「此刻长度 − 这一步能收的量」：碎片落在
+	// 身后几米外也只按这个速度被拽回来，不会一开收就被硬绳一下子拽过去。
+	if (Own > 0.0f && (ReturnReelRate > 0.0f || ReturnReelSpeed > 0.0f))
+	{
+		RestLength = max(RestLength, Len - (ReturnReelRate * max(Len - RestLength, 0.0f) + ReturnReelSpeed) * SubstepDt);
+	}
+	// 与锚点重合时方向未定义：沿粒子法线推出去（绳长 > 0 时条带从身上鼓起来，而不是随机方向）。
+	const float3 Dir = Len > 1e-4f ? D / Len : CSCloth_SafeNormalize(ParticleNormals[P].xyz, float3(0.0f, 0.0f, 1.0f));
+	const float Violation = Len - RestLength;
+	// 收回段里绳只拉不推：在绳长以内的粒子不再被往外顶（双边的绳在刚度越收越大时会把里面的条带推开）。
+	// 这处和下面「修正不攒成速度」两处切换按这一块的进度在前 1/8 里渐入（同场里去掉背离分量的那个坡），不在进度刚过 0 时一下子切：
+	// 收回段紧接着胀满开始时，布还在被绳接住，一下子切会让整片布一帧变向（2026-11-13 实测：绳以内那两成粒子沿绳的速度一帧变
+	// −266 cm/s，前后是 −51；整片布的平均速度一帧变 (−14, +6, −25) cm/s）。
+	const float Switch = saturate(Return * 8.0f);
+	// 每个 substep 修正掉违反量的比例（XPBD 单次迭代：w / (w + 1 / (刚度 · dt²))）。绳拆成两份：胀开时的那根（基础刚度，
+	// 双边，修正照常变成速度）在收回段里按 Switch 渐出；收回段加上去的那份（刚度往 AnchorReturnStiffness 走的增量）只拉、
+	// 修正从不变成速度。推力不跟着收回刚度变硬：变硬的双边绳会在切换前把本该落在绳长以内的条带顶在绳长上，Switch 到 1 时
+	// 一下子松开，两帧里往里掉 4–5 cm（2026-11-16 实测：EaseOut 下第 71–75 帧各组沿绳的速度比绳长快 30–45%）。
+	const float Full = X.w / (X.w + InvSubstepDtSq / Stiffness);
+	const float BaseStiffness = AnchorStiffness * Spread;
+	const float Base = BaseStiffness > 0.0f ? X.w / (X.w + InvSubstepDtSq / BaseStiffness) : 0.0f;
+	// 近约束段（绳长下限起作用）又是双边的、按全刚度推：Houdini 的 stitch 一直双边，条带被顶在离锚点下限那么远的一层上。
+	const float Fraction = Violation < 0.0f ? max((1.0f - Switch) * Base, AnchorNearPush * Near * Full) : Full;
+	if (!(Fraction > 0.0f)) return 0u;
+	const float3 Delta = CSCloth_ClampLength(Dir * (-Violation * Fraction), MaxCorrection);
+	X.xyz += Delta;
+	// 收回段里绳的修正不攒成速度（上一步位置一起挪）：否则这一拽带出的速度把粒子甩进绳长以内，只拉不推的绳接不住，
+	// 粒子停在里面等绳长缩过来再被拽一下 —— 两帧一顿的「一拽一停」（2026-11-10 实测：收回段帧间二阶差分 0.03 → 3 cm、
+	// 方向反转 2% → 74%）。只有胀开时那根绳的那份（Base / Fraction，再乘 1 − Switch）还变成速度。
+	const float Kept = (1.0f - Switch) * min(Base / Fraction, 1.0f);
+	if (Kept < 1.0f)
+	{
+		Prev += Delta * (1.0f - Kept);
+		return 3u;
+	}
+	return 1u;
+}
 
 [numthreads(THREADGROUPSIZE_X, 1, 1)]
 void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
@@ -419,25 +931,51 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	if (Group != uint(CS_CLOTH_FREE_PARTICLE))
 	{
 		// 运动学：rest 位置乘上一帧 / 本帧的钉组变换，按 substep 插值。Prev 记下当前位置，
-		// 以后若被解钉，速度从这里接着算，不会凭空多出一跳。
+		// 以后若被解钉，速度从这里接着算，不会凭空多出一跳。收拢的跟随帧里 Prev 直接是第 S−1 步末的位置 ——
+		// 逐 substep 跑时最后一步记下的正是它（同一个 Alpha、同一条 lerp）。
 		const float3 Rest = RestPositions[P].xyz;
 		const uint Base = Group * CS_CLOTH_PIN_GROUP_FLOAT4S;
 		const float3 From = CSCloth_TransformPoint(PinTransforms[Base + 0], PinTransforms[Base + 1], PinTransforms[Base + 2], Rest);
 		const float3 To = CSCloth_TransformPoint(PinTransforms[Base + 3], PinTransforms[Base + 4], PinTransforms[Base + 5], Rest);
-		RW_PrevPositions[P] = float4(X.xyz, 0.0f);
+		RW_PrevPositions[P] = float4(FollowPrevAlpha >= 0.0f ? lerp(From, To, FollowPrevAlpha) : X.xyz, 0.0f);
 		RW_Positions[P] = float4(lerp(From, To, SubstepAlpha), 0.0f);
 		return;
 	}
 
-	const bool bAnchored = bAnchors != 0u && AnchorParams[P].w > 0.5f;
-	if (bAnchored && ReleaseState == CS_CLOTH_RELEASE_FOLLOW)
+	// 剥落（StartPeel 以后）：还没轮到的粒子钉在锚点上（运动学，InvMass 0）—— 跑动时甩得快的手脚上布不再被绳拖在后面，身体一点不从布底下
+	// 透出来（2026-11-30 实测：靠绳贴着时一去掉黑罩，手臂、腿上就露出颜色）；钉的位置先沿身体的法线往外鼓（CSCloth_PeelPuffOffset）。
+	// 轮到它时质量还回来，带着锚点（与鼓起）最后一段的速度松开，从鼓起的地方接着飘。
+	// 剥落了的粒子（CSCloth_PeelAge）按不带锚点的布算：不跟锚点、不进场、不解绳，只受重力与风。
+	// 收回段里回到过身上的粒子（ArrivalLatch，到位遮罩同一个判断）也一样钉住：布彻底贴合身体以后不再模拟，跟着身体走，和按遮罩显出来的
+	// 身体不会分开（用户 2026-12-01「布料完全贴合身体后不再模拟，它们不应该有分离的情况」）；剥落时照样按时间表松开。
+	const bool bLatched = bArrivalLatch != 0u && ArrivalLatch[P] != 0u;
+	if (bAnchors != 0u && (PeelElapsed >= 0.0f || bLatched) && AnchorParams[P].w > 0.5f)
 	{
-		// 放开前：硬跟着锚点走。仍是自由粒子（InvMass 不动），Prev 记下当前位置 —— 放开那一刻的速度
-		// 就是锚点最后一段的速度，接得上。
-		RW_PrevPositions[P] = float4(X.xyz, 0.0f);
-		RW_Positions[P] = float4(CSCloth_AnchorPosition(P), X.w);
+		if (!(CSCloth_PeelAge(P) >= 0.0f))
+		{
+			const float3 Puff = CSCloth_PeelPuffOffset(P);
+			RW_PrevPositions[P] = float4(FollowPrevAlpha >= 0.0f ? CSCloth_AnchorPositionAt(P, FollowPrevAlpha) + Puff : X.xyz, 0.0f);
+			RW_Positions[P] = float4(CSCloth_AnchorPosition(P) + Puff, 0.0f);
+			return;
+		}
+		if (!(X.w > 0.0f)) X.w = RestPositions[P].w;
+	}
+	const bool bAnchored = bAnchors != 0u && AnchorParams[P].w > 0.5f && !(CSCloth_PeelAge(P) >= 0.0f);
+	// 逐粒子放开（ReleaseThreshold ≥ 0；Houdini AnimetionRunSplit：high 大于一条 1/3 s 里从 6 降到 0 的关键帧通道的点才放开，从头
+	// 扫到脚）：全局已经放开，但还没轮到的粒子照旧硬跟着锚点走，并且是运动学的（InvMass 置 0）—— 布的约束只挪已经放开的那一边，
+	// 碎片从放开的那头被风扯走、还没轮到的那头仍贴在身上。
+	const bool bPerParticle = bAnchored && ReleaseThreshold >= 0.0f && ReleaseState != CS_CLOTH_RELEASE_FOLLOW;
+	if (bAnchored && (ReleaseState == CS_CLOTH_RELEASE_FOLLOW || (bPerParticle && AnchorParams[P].x < ReleaseThreshold)))
+	{
+		// 放开前：硬跟着锚点走。全局放开前仍是自由粒子（InvMass 不动），Prev 记下当前位置 —— 放开那一刻的速度
+		// 就是锚点最后一段的速度，接得上。收拢的跟随帧（只有全局跟随会收拢，逐粒子放开的等待段不会）里 Prev 取第 S−1 步末的锚点。
+		RW_PrevPositions[P] = float4(FollowPrevAlpha >= 0.0f ? CSCloth_AnchorPositionAt(P, FollowPrevAlpha) : X.xyz, 0.0f);
+		RW_Positions[P] = float4(CSCloth_AnchorPosition(P), bPerParticle ? 0.0f : X.w);
 		return;
 	}
+	// 逐粒子放开时刚轮到的那一步（InvMass 还是 0）：质量还回来，这一下按放开那一刻处理（速度 × ReleaseKick）。
+	const bool bJustReleased = bPerParticle && !(X.w > 0.0f);
+	if (bJustReleased) X.w = RestPositions[P].w;
 
 	if (bTeleport != 0u)
 	{
@@ -449,9 +987,45 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	float3 V = (X.xyz - Prev) * InvPrevSubstepDt * DampingFactor;
 	if (bAnchored)
 	{
-		if (ReleaseState == CS_CLOTH_RELEASE_KICK) V *= ReleaseKick * AnchorParams[P].z;
+		if (ReleaseState == CS_CLOTH_RELEASE_KICK || bJustReleased) V *= ReleaseKick * AnchorParams[P].z;
 		// 场（Houdini 的 popadvectbyvolumes 当风用）：速度按比例往场速度收敛；收回段里这一块的旋流跟着停下，
 		// 并且不再往离锚点更远的方向吹（这一块的进度到 1/8 时完全去掉）。
+#if CS_CLOTH_FLUID_FIELD
+		if (FieldBlend > 0.0f)
+		{
+			// GPU 流体（bFluidField）：场就是各层流体在这里的速度之和，下面那套程序化的场一份都不加。Houdini AnimetionRunSplit 的碎片
+			// 每帧往两次烟雾的速度各收 95.4%（popadvectbyvolumes2/3），再被 popcurveforce1 沿螺旋线推（风式，阻力 1.9）。
+			// 收回段的处理照程序化的场：尾流那层（对应 rest 时刻的旋流 + 尾流 + 扰动）按这个粒子的收回进度退、换成身体此刻的速度
+			// （ReturnCarry）；绕身体那层与螺旋线的曲线力（对应旋涡）不按进度退，按离家的距离退（最后 CS_CLOTH_VORTEX_FADE_CM 里），
+			// 被拽的那端边收边转；这一块开始收回后谁都不往离锚点更远的方向吹（曲线力往螺旋线上拽的吸入也去掉）。
+			// 螺旋线的粒子曲线力什么时候推由力的曲线资产（UCSClothForceCurves::ParticleCurveForce）定：RunSplit 第 115 帧起（Houdini 碎开段
+			// vellumsolver13 里那个 popcurveforce1 没接到 force_output，起作用的是拉回段 vellumsolver14 的）。
+			// Houdini 那边两份烟雾与曲线力开到最后，收拢靠 1071 帧满刚度的绳与 return 后每步贴到靶子的 stitch；这边的绳只往短里收：
+			// 什么都不退时碎片停在离身体 60–70 cm、拼不回去（2026-11-26 fluid1：第 219–230 帧离锚点中位 60–73 cm）；
+			// 全按进度退时收回段一点不转（fluid3：第 185–207 帧切向速度中位 17–90 cm/s、方向一半对一半，程序化的场 600 cm/s）。
+			const float4 Params = AnchorParams[P];
+			// 晚到的块（ReturnLateFraction）按自己推迟后的进度。
+			const float PieceProgress = CSCloth_PieceReturnTimed(Params);
+			const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturnFrom(P, PieceProgress));
+			const float PieceRamp = saturate(CSCloth_ReturnBlend(PieceProgress) * 8.0f);
+			// 离家近的渐弱只在这一块收回以后起作用（同程序化场的旋涡按 VortexRamp 换进来）：刚放开、还贴着锚点的碎片照样被卷走。
+			const float HomeFade = lerp(1.0f, saturate(length(CSCloth_AnchorPosition(P) - X.xyz) / CS_CLOTH_VORTEX_FADE_CM), PieceRamp);
+			float3 Wake, Swirl;
+			CSCloth_FluidLayerVelocities(X.xyz, Wake, Swirl);
+			float3 Field = Wake * (1.0f - Own) + Swirl * HomeFade;
+			if (PieceRamp > 0.0f) Field = CSCloth_FieldWithoutAway(Field, X.xyz, P, PieceRamp);
+			Field += ReturnCarryVelocity * Own;
+			Field = CSCloth_HostAir(Field, X.xyz, P, Own);
+			V = lerp(V, Field, FieldBlend);
+			if (bPHelix != 0u)
+			{
+				float Mask;
+				float3 Target = CSCloth_HelixTarget(X.xyz, CSCloth_ParticleHelix(), Mask) * HomeFade;
+				if (PieceRamp > 0.0f) Target = CSCloth_FieldWithoutAway(Target, X.xyz, P, PieceRamp);
+				if (Mask > 0.0f) V = lerp(V, Target + ReturnCarryVelocity * Own, 1.0f - exp(-PHelixAirResist * SubstepDt));
+			}
+		}
+#else
 		if (FieldBlend > 0.0f)
 		{
 			// 收回段：场按这一块的进度（前 1/8）从 rest 时刻的旋流换成绕身体竖轴的旋涡。旋涡不按收回进度停，按离家的距离停
@@ -460,8 +1034,10 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 			// 背离锚点的那份同样按这一块的进度去掉（谁都不往外吹）。
 			// 全局强度（ReturnVortexWeight ≥ 0）时旋涡对所有粒子一起渐入，还没开始收的那段也被带着转（用户 2026-11-12）。
 			const float4 Params = AnchorParams[P];
-			const float Return = CSCloth_ReturnBlend(CSCloth_PieceReturn(Params));
-			const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturn(P, Params));
+			// 晚到的块（ReturnLateFraction）按自己推迟后的进度。
+			const float PieceProgress = CSCloth_PieceReturnTimed(Params);
+			const float Return = CSCloth_ReturnBlend(PieceProgress);
+			const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturnFrom(P, PieceProgress));
 			const float PieceRamp = saturate(Return * 8.0f);
 			const float VortexRamp = ReturnVortexWeight >= 0.0f ? saturate(ReturnVortexWeight) : PieceRamp;
 			float3 Field = CSCloth_FieldVelocity(P) * (1.0f - Own);
@@ -472,6 +1048,13 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 			}
 			const float NoAway = max(VortexRamp, PieceRamp);
 			if (NoAway > 0.0f) Field = CSCloth_FieldWithoutAway(Field, X.xyz, P, NoAway);
+			// 旋涡的竖直分量（ReturnVortexLift）：Houdini AnimetionRunSplit 的 CurveVel1 是绕身体竖轴的两条螺旋线，碎片沿着它们边绕
+			// 边往上走，停在 1.5 m 那一层的块被托到层的上半、在跑者头顶堆成罩子（参考视频 1066–1082 帧）。放在去掉背离分量之后：
+			// 被托过锚点的高度以后往上就是背离锚点，放在前面会被去掉。与切向一样随旋涡渐入、离锚点最后 40 cm 里渐弱。
+			if (VortexRamp > 0.0f && ReturnVortexLift != 0.0f)
+			{
+				Field.z += ReturnVortexLift * VortexRamp * saturate(length(CSCloth_AnchorPosition(P) - X.xyz) / CS_CLOTH_VORTEX_FADE_CM);
+			}
 			// 往外的场（FieldOutwardSpeed，已乘 OutwardRamp）：沿 rest 法线往外冲，只推到这根绳当前的长度为止（离绳长不到
 			// CS_CLOTH_OUTWARD_REACH_CM 时渐弱、到了就停）—— 圆罩多大、多快到顶仍由绳长（AnchorLengthRamp）定。胀开时绳几乎没有
 			// 刚度（Houdini 的 stiffnesschange 从 1 起），光靠旋流时条带前十帧只是贴着身体滑（2026-11-16 实测：第 31–40 帧离锚点
@@ -487,6 +1070,15 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 			}
 			// 下沉场（SinkSpeed，已乘 SinkRamp）：竖直向下，这个粒子收回时跟着停。放在去掉背离分量之后，只由自己的曲线管。
 			if (SinkSpeed > 0.0f) Field.z -= SinkSpeed * (1.0f - Own);
+			// 跑动尾流（WakeGain）：同样放在旋涡与去掉背离分量之后、这个粒子收回时跟着停 —— 尾流把碎片往身体跑的方向带，
+			// 不会被当成「背离锚点」去掉，也不该被旋涡换掉（Houdini 拉回段里烟雾与螺旋线的曲线力是叠在一起的）。
+			if (NumWakeSamples > 0u) Field += CSCloth_Wake(X.xyz) * (1.0f - Own);
+			// 收回段跟着身体走（ReturnCarry）：尾流的反面 —— 这个粒子越收回，越带上身体此刻的速度（Houdini 拉回段的 PyroVel2 由跑动的
+			// 靶子驱动，靶子周围的空气跟着它走）。只往短里收的绳追不上跑动的身体时碎片一直拖在身后。放在去掉背离分量之后：
+			// 跑在身体前面的碎片，身体的速度正是「背离锚点」的方向，去掉了它就只剩被身体追上、撞进身体里。
+			Field += ReturnCarryVelocity * Own;
+			// 场里的扰动（FieldTurbulence）：同尾流，叠在旋涡与去掉背离分量之后、这个粒子收回时跟着停。
+			if (FieldTurbulence > 0.0f) Field += CSCloth_FieldNoise(X.xyz) * (1.0f - Own);
 			// 近约束段（绳长下限起作用的粒子）：rest 时刻的旋流照旧推（Houdini 的 BackVel 一直没停），也不去掉背离锚点的那份 ——
 			// 这一段的绳是双边的，条带被顶在那一层上，被它推着在层里爬。
 			if (NearSwirlSpeed > 0.0f && AnchorNearLength > 0.0f)
@@ -495,8 +1087,10 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 				CSCloth_AnchorRestLength(P, Params, Near);
 				if (Near > 0.0f) Field += CSCloth_HostRotate(FieldDirs[P].xyz) * (NearSwirlSpeed * Near);
 			}
+			Field = CSCloth_HostAir(Field, X.xyz, P, Own);
 			V = lerp(V, Field, FieldBlend);
 		}
+#endif
 	}
 	float3 Accel = Gravity;
 	if (bWind != 0u) Accel += CSCloth_WindAcceleration(X.xyz, V, ParticleNormals[P].xyz);
@@ -505,8 +1099,12 @@ void PredictCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	const float Speed = length(V);
 	if (Speed > MaxSpeed) V *= MaxSpeed / Speed;
 
-	RW_PrevPositions[P] = float4(X.xyz, 0.0f);
-	RW_Positions[P] = float4(X.xyz + V * SubstepDt, X.w);
+	float4 NewX = float4(X.xyz + V * SubstepDt, X.w);
+	float3 NewPrev = X.xyz;
+	// 锚点绳合并进来（bFuseAnchors）：与单独那次 SolveAnchors 派发同一份算式，只碰这一个粒子，结果相同。
+	if (bFuseAnchors != 0u && bAnchored) CSCloth_SolveAnchor(P, NewX, NewPrev);
+	RW_PrevPositions[P] = float4(NewPrev, 0.0f);
+	RW_Positions[P] = NewX;
 }
 
 // [0, 1) 的整数哈希（PCG），每条约束一个与帧无关的随机数。
@@ -568,10 +1166,16 @@ bool CSCloth_SolveDistance(uint C, uint4 Record, float4 XA, float4 XB, out float
 		const float BreakAt = RestLength < 0.0f ? GlueRingOpenTime : lerp(GlueBreakMin, GlueBreakMax, RestLength);
 		if (TimeSinceRelease >= BreakAt)
 		{
-			RW_Lambdas[C] = 0.0f;
+			if (bWriteLambdas != 0u) RW_Lambdas[C] = 0.0f;
 			return false;
 		}
 		RestLength = 0.0f;
+	}
+	else if (bPreparedRest != 0u)
+	{
+		// 这一帧的「原长 × 胀缩倍数」PrepareRestCS 已经按下面同一条式子算好：它的输入整帧不变，不必每个 substep 重算。
+		// 圈开口的记录不走这条路（CPU 只在 RingOpenStretchKeep = 0 时打开它）。
+		RestLength = PreparedRest[C];
 	}
 	else
 	{
@@ -592,7 +1196,7 @@ bool CSCloth_SolveDistance(uint C, uint4 Record, float4 XA, float4 XB, out float
 		// 单边：没被拉过上限就什么都不做。
 		if (Violation <= 0.0f)
 		{
-			RW_Lambdas[C] = 0.0f;
+			if (bWriteLambdas != 0u) RW_Lambdas[C] = 0.0f;
 			return false;
 		}
 		Compliance = TetherCompliance;
@@ -608,7 +1212,7 @@ bool CSCloth_SolveDistance(uint C, uint4 Record, float4 XA, float4 XB, out float
 
 	const float AlphaTilde = Compliance * InvSubstepDtSq;
 	const float DeltaLambda = (-Violation - AlphaTilde * Lambda) / (WSum + AlphaTilde);
-	RW_Lambdas[C] = Lambda + DeltaLambda;
+	if (bWriteLambdas != 0u) RW_Lambdas[C] = Lambda + DeltaLambda;
 
 	const float3 Dir = D / Len;
 	// 胶是零长的焊点，不按 MaxCorrection 截断：截断时一次最多合拢 2 × MaxCorrection，放开后胀开的那一阵两截被往两边
@@ -636,6 +1240,19 @@ void SolveColorCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	if (XB.w > 0.0f) RW_Positions[Record.y] = float4(XB.xyz + DeltaB, XB.w);
 }
 
+// 每帧一次（bPreparedRest）：拉伸 / 弯曲 / tether 的有效原长 = 原长 × CSCloth_RestScale，同 CSCloth_SolveDistance 里那一行。
+// 它读的两端 AnchorParams、FieldDirs 与这一帧的收回进度、胀缩参数在整帧的 substep 里都不变 —— 开着胀缩的布（FallSplit）原来
+// 每个 substep 每条约束都重算一遍。胶不在这里：它按 TimeSinceRelease 断开，求解时现判。RingOpenStretchKeep 在这里恒为 0
+// （要记圈开口的拉长时 CPU 不打开这条路），CSCloth_RestScale 不会去读 RW_RestCapture。
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void PrepareRestCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint C = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (C >= NumConstraints) return;
+	const uint4 Record = Constraints[C];
+	RW_PreparedRest[C] = Record.w == CS_CLOTH_CONSTRAINT_GLUE ? 0.0f : asfloat(Record.z) * CSCloth_RestScale(C, Record);
+}
+
 void CSCloth_AccumulateDelta(uint P, float3 Delta)
 {
 	InterlockedAdd(RW_DeltaAccum[P * 4 + 0], CSCloth_EncodeDelta(Delta.x));
@@ -653,8 +1270,15 @@ void SolveJacobiCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 
 	const uint4 Record = Constraints[C];
 	if (Record.w == CS_CLOTH_CONSTRAINT_GLUE) return;   // 胶在平均之后另按颜色解（见 CSClothSimRender.cpp）
+#if CS_CLOTH_POSITIONS_UAV
+	// 经 UAV 读（这次派发不写位置，读到的就是派发前的）：整个 substep 循环里位置只有 UAV 一种绑定，可以并进同一个 RDG pass
+	// （r.CSCloth.MergePasses）。
+	const float4 XA = RW_Positions[Record.x];
+	const float4 XB = RW_Positions[Record.y];
+#else
 	const float4 XA = Positions[Record.x];
 	const float4 XB = Positions[Record.y];
+#endif
 	float3 DeltaA, DeltaB;
 	if (!CSCloth_SolveDistance(C, Record, XA, XB, DeltaA, DeltaB)) return;
 	if (XA.w > 0.0f) CSCloth_AccumulateDelta(Record.x, DeltaA);
@@ -690,57 +1314,11 @@ void SolveAnchorsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
 	if (P >= NumParticles) return;
 
-	// Houdini 的 stitch：每个布点与它的锚点之间一条双边距离约束，绳长与刚度每帧由 sopsolver 改写：
-	//   restlength = lerp(restlengthorig = 0, restlengthnoise, clamp(high + 1 − restlengthchange, 0, 1))
-	//   stiffness  = lerp(1000, 0, stiffnesschange)
-	// 每条约束只碰一个可动粒子（锚点是运动学的），所以不用上色，一次派发解完。
-	const float4 Params = AnchorParams[P];
-	if (Params.w < 0.5f) return;
 	float4 X = RW_Positions[P];
-	if (!(X.w > 0.0f)) return;
-
-	// 收回段（这边加的）：这一块的进度到 1 时绳长归零（近约束段的下限还在时停在下限上）；刚度从基础值往 AnchorReturnStiffness
-	// 走，再乘这一块的倍数 —— 一部分条带的绳更硬、收得更快（块的随机数同时决定两者）。
-	// 绳长与刚度按粒子自己的进度（沿条带延后：被拽的那端先收）；只拉不推、修正不攒速度按这一块的进度。刚度与这两个开关用
-	// CSCloth_ReturnBlend 过一遍（EaseOut 形状下从 0 斜率起），绳长在 CSCloth_AnchorRestLength 里按进度本身走。
-	const float Piece = CSCloth_PieceRandom(Params);
-	const float Return = CSCloth_ReturnBlend(CSCloth_PieceReturn(Params));
-	const float Own = CSCloth_ReturnBlend(CSCloth_ParticleReturn(P, Params));
-	const float Spread = lerp(1.0f, AnchorStrengthSpread, Piece);
-	const float Stiffness = lerp(AnchorStiffness, AnchorReturnStiffness, Own) * Spread;
-	if (!(Stiffness > 0.0f)) return;
-
-	const float3 Anchor = CSCloth_AnchorPosition(P);
-	float Near;
-	const float RestLength = CSCloth_AnchorRestLength(P, Params, Near);
-	const float3 D = X.xyz - Anchor;
-	const float Len = length(D);
-	// 与锚点重合时方向未定义：沿粒子法线推出去（绳长 > 0 时条带从身上鼓起来，而不是随机方向）。
-	const float3 Dir = Len > 1e-4f ? D / Len : CSCloth_SafeNormalize(ParticleNormals[P].xyz, float3(0.0f, 0.0f, 1.0f));
-	const float Violation = Len - RestLength;
-	// 收回段里绳只拉不推：在绳长以内的粒子不再被往外顶（双边的绳在刚度越收越大时会把里面的条带推开）。
-	// 这处和下面「修正不攒成速度」两处切换按这一块的进度在前 1/8 里渐入（同场里去掉背离分量的那个坡），不在进度刚过 0 时一下子切：
-	// 收回段紧接着胀满开始时，布还在被绳接住，一下子切会让整片布一帧变向（2026-11-13 实测：绳以内那两成粒子沿绳的速度一帧变
-	// −266 cm/s，前后是 −51；整片布的平均速度一帧变 (−14, +6, −25) cm/s）。
-	const float Switch = saturate(Return * 8.0f);
-	// 每个 substep 修正掉违反量的比例（XPBD 单次迭代：w / (w + 1 / (刚度 · dt²))）。绳拆成两份：胀开时的那根（基础刚度，
-	// 双边，修正照常变成速度）在收回段里按 Switch 渐出；收回段加上去的那份（刚度往 AnchorReturnStiffness 走的增量）只拉、
-	// 修正从不变成速度。推力不跟着收回刚度变硬：变硬的双边绳会在切换前把本该落在绳长以内的条带顶在绳长上，Switch 到 1 时
-	// 一下子松开，两帧里往里掉 4–5 cm（2026-11-16 实测：EaseOut 下第 71–75 帧各组沿绳的速度比绳长快 30–45%）。
-	const float Full = X.w / (X.w + InvSubstepDtSq / Stiffness);
-	const float BaseStiffness = AnchorStiffness * Spread;
-	const float Base = BaseStiffness > 0.0f ? X.w / (X.w + InvSubstepDtSq / BaseStiffness) : 0.0f;
-	// 近约束段（绳长下限起作用）又是双边的、按全刚度推：Houdini 的 stitch 一直双边，条带被顶在离锚点下限那么远的一层上。
-	const float Fraction = Violation < 0.0f ? max((1.0f - Switch) * Base, AnchorNearPush * Near * Full) : Full;
-	if (!(Fraction > 0.0f)) return;
-	const float3 Delta = CSCloth_ClampLength(Dir * (-Violation * Fraction), MaxCorrection);
-	X.xyz += Delta;
-	RW_Positions[P] = X;
-	// 收回段里绳的修正不攒成速度（上一步位置一起挪）：否则这一拽带出的速度把粒子甩进绳长以内，只拉不推的绳接不住，
-	// 粒子停在里面等绳长缩过来再被拽一下 —— 两帧一顿的「一拽一停」（2026-11-10 实测：收回段帧间二阶差分 0.03 → 3 cm、
-	// 方向反转 2% → 74%）。只有胀开时那根绳的那份（Base / Fraction，再乘 1 − Switch）还变成速度。
-	const float Kept = (1.0f - Switch) * min(Base / Fraction, 1.0f);
-	if (Kept < 1.0f) RW_PrevPositions[P] = float4(RW_PrevPositions[P].xyz + Delta * (1.0f - Kept), 0.0f);
+	float3 Prev = RW_PrevPositions[P].xyz;
+	const uint Changed = CSCloth_SolveAnchor(P, X, Prev);
+	if ((Changed & 1u) != 0u) RW_Positions[P] = X;
+	if ((Changed & 2u) != 0u) RW_PrevPositions[P] = float4(Prev, 0.0f);
 }
 
 [numthreads(THREADGROUPSIZE_X, 1, 1)]
@@ -753,7 +1331,12 @@ void CollideCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	// 写回的永远是不穿插的那份。钉住的粒子不碰撞。
 	float4 X = RW_Positions[P];
 	if (!(X.w > 0.0f)) return;
+#if CS_CLOTH_POSITIONS_UAV
+	// 上一步位置经 UAV 读（同 SolveJacobiCS 读位置）：Predict 写它也是 UAV，两者能并进同一个 RDG pass。
+	X.xyz = CSCloth_Collide(X.xyz, RW_PrevPositions[P].xyz);
+#else
 	X.xyz = CSCloth_Collide(X.xyz, PrevPositions[P].xyz);
+#endif
 	RW_Positions[P] = X;
 }
 
@@ -817,10 +1400,22 @@ void SkinBackCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 		return;
 	}
 
-	const float3 World = X + SimOrigin;
-	RW_MeshPositions[V * 3 + 0] = World.x;
-	RW_MeshPositions[V * 3 + 1] = World.y;
-	RW_MeshPositions[V * 3 + 2] = World.z;
+	// 到位的比例按渲染顶点数（≈ 面积，双面的两份一起算）：宿主拿它决定什么时候换回身体（暗影飞跃：布拼回人形再换）。
+	if (bCountArrival != 0u && AnchorParams[P].w > 0.5f)
+	{
+		InterlockedAdd(RW_Status[CS_CLOTH_STATUS_ANCHORED], 1u);
+		const float3 Away = X - AnchorTargets[P].xyz;
+		if (dot(Away, Away) < ArrivalDistanceSq) InterlockedAdd(RW_Status[CS_CLOTH_STATUS_ARRIVED], 1u);
+		// 布离身体的平均偏移（抽样）：起跳以后身体不显，看见的是布，镜头往布那边偏（Mona 的暗影飞跃）。定点按 int 补码加进 uint。
+		if ((V % CS_CLOTH_OFFSET_SAMPLE_STRIDE) == 0u)
+		{
+			const int3 Fixed = int3(round(clamp(Away, -5000.0f, 5000.0f) * CS_CLOTH_OFFSET_SCALE));
+			InterlockedAdd(RW_Status[CS_CLOTH_STATUS_OFFSET_COUNT], 1u);
+			InterlockedAdd(RW_Status[CS_CLOTH_STATUS_OFFSET_X + 0], asuint(Fixed.x));
+			InterlockedAdd(RW_Status[CS_CLOTH_STATUS_OFFSET_X + 1], asuint(Fixed.y));
+			InterlockedAdd(RW_Status[CS_CLOTH_STATUS_OFFSET_X + 2], asuint(Fixed.z));
+		}
+	}
 
 	// 切线基：把这个渲染顶点自己的 rest 切线基，按所在粒子的法线从 rest 到当前的最小旋转转过去。
 	// 硬边 / UV 缝两侧的渲染顶点共享一个粒子，但各自的 rest 法线与切线不同，转完仍各是各的；
@@ -850,4 +1445,355 @@ void SkinBackCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 
 	RW_MeshTangents[V * 2 + 0] = PackSnorm8888(float4(NewX, 0.0f));
 	RW_MeshTangents[V * 2 + 1] = PackSnorm8888(float4(NewZ, TanZ.w));
+
+	float3 World = X + SimOrigin;
+	if (bPeelColors != 0u)
+	{
+		// 剥落写进顶点色（BGRA8，同 CSMeshOps_PackColorBGRA）：(1, 还贴着, 1, 剩下的比例)。
+		// 还贴着的布沿这个渲染顶点自己的法线挪一点：正面那层往外、盖住底下的身体，双面的背面那层往里藏着。不按粒子法线 —— 粒子法线按
+		// setup 去重时先遇到的那一面算，有的块是背面（朝里），按它挪就把布塞进身体底下、身体从布里透出来（2026-11-30 实测）。
+		const float Age = CSCloth_PeelAge(P);
+		const bool bPeeled = Age >= 0.0f;
+		const float Remain = bPeeled ? 1.0f - saturate(Age / CSCloth_PeelFadeTimeOf(AnchorParams[P])) : 1.0f;
+		// 松开以后这一点挪动在 0.15 s 里收掉：一下子收掉时，正面那层在松开那一帧往里跳一下。
+		const float Offset = PeelSurfaceOffset * (bPeeled ? 1.0f - saturate(Age * (1.0f / 0.15f)) : 1.0f);
+		if (Offset > 0.0f) World += NewZ * Offset;
+		const uint G = bPeeled ? 0u : 255u;
+		const uint A = uint(round(Remain * 255.0f)) & 255u;
+		RW_MeshColors[V] = 255u | (G << 8) | (255u << 16) | (A << 24);
+	}
+	RW_MeshPositions[V * 3 + 0] = World.x;
+	RW_MeshPositions[V * 3 + 1] = World.y;
+	RW_MeshPositions[V * 3 + 2] = World.z;
+}
+
+// -----------------------------------------------------------------------------
+// GPU 蒙皮锚点（UCSClothSimComponent::SetAnchorSkinning / SetAnchorBones）：每帧只传骨骼矩阵，锚点 = 三个源顶点按权重插值的
+// 蒙皮位置（同 CSClothSkinning::ComputeSkinnedPositions 的线性蒙皮），再从骨骼网格的组件空间换到 sim 空间。
+// -----------------------------------------------------------------------------
+
+StructuredBuffer<float4>   SkinPositions;      // xyz = 骨骼网格 LOD 0 的 rest 顶点（参考姿态）
+StructuredBuffer<uint>     SkinInfluences;     // SkinInfluencesPerVertex 个 / 顶点：网格骨骼号 | 原始权重（0–65535）<< 16
+StructuredBuffer<uint4>    AnchorSkinSources;  // 每粒子三个源顶点号（>= SkinVertices = 没有这个源）
+StructuredBuffer<float4>   AnchorSkinWeights;  // 每粒子三个源的权重
+StructuredBuffer<float4>   SkinBones;          // 3 行 / 骨骼：RefToLocal 的转置 3×4（x = dot(行.xyz, p) + 行.w）
+RWStructuredBuffer<float4> RW_AnchorTargets;
+// 锚点处身体的法线（剥落前的鼓起用，bSkinNormals 时才算）：源顶点的 rest 法线按同样的骨骼与权重转过去，再按绑定权重插值。
+StructuredBuffer<float4>   SkinNormals;        // xyz = 骨骼网格 LOD 0 的 rest 顶点法线（TangentZ）
+RWStructuredBuffer<float4> RW_AnchorNormals;
+uint bSkinNormals;
+float4 AnchorToSim0;       // 骨骼网格组件空间 → sim 空间，同样是 3 行
+float4 AnchorToSim1;
+float4 AnchorToSim2;
+uint SkinVertices;
+uint SkinInfluencesPerVertex;
+uint SkinBoneCount;
+
+// 一个源顶点蒙皮后的位置；bNormal 时顺带把它的 rest 法线按同样的骨骼与权重转过去（只取 3×3，不归一化）。
+float3 CSCloth_SkinVertex(uint V, bool bNormal, out float3 OutNormal)
+{
+	const float3 Ref = SkinPositions[V].xyz;
+	const float3 RefNormal = bNormal ? SkinNormals[V].xyz : float3(0.0f, 0.0f, 0.0f);
+	float3 Out = float3(0.0f, 0.0f, 0.0f);
+	OutNormal = float3(0.0f, 0.0f, 0.0f);
+	for (uint I = 0; I < SkinInfluencesPerVertex; ++I)
+	{
+		const uint Packed = SkinInfluences[V * SkinInfluencesPerVertex + I];
+		const uint Raw = Packed >> 16u;
+		const uint Bone = Packed & 0xFFFFu;
+		if (Raw == 0u || Bone >= SkinBoneCount) continue;
+		const float Weight = float(Raw) * (1.0f / 65535.0f);
+		const float4 R0 = SkinBones[Bone * 3u + 0u];
+		const float4 R1 = SkinBones[Bone * 3u + 1u];
+		const float4 R2 = SkinBones[Bone * 3u + 2u];
+		Out += float3(dot(R0.xyz, Ref) + R0.w, dot(R1.xyz, Ref) + R1.w, dot(R2.xyz, Ref) + R2.w) * Weight;
+		if (bNormal) OutNormal += float3(dot(R0.xyz, RefNormal), dot(R1.xyz, RefNormal), dot(R2.xyz, RefNormal)) * Weight;
+	}
+	return Out;
+}
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void SkinAnchorsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (P >= NumParticles) return;
+
+	// 同 CPU 路（UCSClothSimComponent 收锚点那段）：没有源或权重和为 0 的粒子（钉住的那些）锚点停在 rest 位置。
+	const uint4 Sources = AnchorSkinSources[P];
+	const float4 Weights = AnchorSkinWeights[P];
+	const bool bNormal = bSkinNormals != 0u;
+	float3 Local = float3(0.0f, 0.0f, 0.0f);
+	float3 LocalNormal = float3(0.0f, 0.0f, 0.0f);
+	float WeightSum = 0.0f;
+	[unroll] for (uint K = 0; K < 3u; ++K)
+	{
+		if (Sources[K] >= SkinVertices) continue;
+		float3 SourceNormal;
+		Local += CSCloth_SkinVertex(Sources[K], bNormal, SourceNormal) * Weights[K];
+		LocalNormal += SourceNormal * Weights[K];
+		WeightSum += Weights[K];
+	}
+	float3 Sim = RestPositions[P].xyz;
+	if (WeightSum > 1.0e-4f)
+	{
+		Local /= WeightSum;
+		Sim = float3(dot(AnchorToSim0.xyz, Local) + AnchorToSim0.w, dot(AnchorToSim1.xyz, Local) + AnchorToSim1.w,
+			dot(AnchorToSim2.xyz, Local) + AnchorToSim2.w);
+	}
+	RW_AnchorTargets[P] = float4(Sim, 0.0f);
+	if (bNormal)
+	{
+		// 只转方向（3×3），缩放在归一化里抵掉；转不出来（没有源、权重和为 0）时写 0，鼓起那里就不鼓。
+		const float3 SimNormal = float3(dot(AnchorToSim0.xyz, LocalNormal), dot(AnchorToSim1.xyz, LocalNormal), dot(AnchorToSim2.xyz, LocalNormal));
+		const float LenSq = dot(SimNormal, SimNormal);
+		RW_AnchorNormals[P] = float4(WeightSum > 1.0e-4f && LenSq > 1e-12f ? SimNormal * rsqrt(LenSq) : float3(0.0f, 0.0f, 0.0f), 0.0f);
+	}
+}
+
+
+// -----------------------------------------------------------------------------
+// 到位遮罩（UCSClothSimComponent::bWriteArrivalMask）：回到身上（离锚点不到 ArrivalDistance）的带锚点粒子，在它的锚点的参考姿态位置
+// （骨骼网格 LOD 0 的 rest 顶点按绑定权重插值，同 SkinAnchorsCS 的源与权重）写 1 —— 体素按 Z 切片平铺成一张 2D 图，周围 3×3×3 个体素一起写。
+// 只写 1、不写 0：同一个体素被几个粒子写也没有先后问题；喊收回时清零以后一直累积。宿主的身体材质按 Pre-Skinned Local Position 采它
+//（Mona 的暗影飞跃：身体只在布回到的地方显出来，用户 2026-12-01）。
+// -----------------------------------------------------------------------------
+
+RWTexture2D<float> RW_ArrivalMask;
+RWStructuredBuffer<uint> RW_ArrivalLatch;   // 每粒子：回到过身上（1）= 从此钉在锚点上不再模拟，到剥落松开为止（PredictCS 读 ArrivalLatch）
+float3 ArrivalMaskOrigin;      // 体素 0 的最小角（骨骼网格的参考姿态空间，cm）
+float ArrivalMaskInvVoxel;     // 1 / 体素边长（1/cm）
+uint3 ArrivalMaskDims;         // 体素数
+uint ArrivalMaskCols;          // 2D 图里一行放几片 Z 切片
+
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void ArrivalMaskCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (P >= NumParticles) return;
+	// Rest-space coverage persists for this return. Its texture and the per-particle latch clear together.
+	if (RW_ArrivalLatch[P] != 0u) return;
+	if (AnchorParams[P].w < 0.5f) return;
+	const float3 Away = Positions[P].xyz - AnchorTargets[P].xyz;
+	if (!(dot(Away, Away) < ArrivalDistanceSq)) return;
+	// 回到身上了：下一帧起钉在锚点上（PredictCS），和这里写进遮罩、让身体显出来的是同一个判断 —— 身体显出来的地方布一定贴着。
+	RW_ArrivalLatch[P] = 1u;
+
+	const uint4 Sources = AnchorSkinSources[P];
+	const float4 Weights = AnchorSkinWeights[P];
+	float3 Ref = float3(0.0f, 0.0f, 0.0f);
+	float WeightSum = 0.0f;
+	[unroll] for (uint K = 0; K < 3u; ++K)
+	{
+		if (Sources[K] >= SkinVertices) continue;
+		Ref += SkinPositions[Sources[K]].xyz * Weights[K];
+		WeightSum += Weights[K];
+	}
+	if (!(WeightSum > 1.0e-4f)) return;
+	Ref /= WeightSum;
+
+	const int3 Center = int3(floor((Ref - ArrivalMaskOrigin) * ArrivalMaskInvVoxel));
+	const int3 Dims = int3(ArrivalMaskDims);
+	for (int DZ = -1; DZ <= 1; ++DZ)
+	{
+		for (int DY = -1; DY <= 1; ++DY)
+		{
+			for (int DX = -1; DX <= 1; ++DX)
+			{
+				const int3 V = Center + int3(DX, DY, DZ);
+				if (any(V < 0) || any(V >= Dims)) continue;
+				const uint Slice = uint(V.z);
+				const uint2 Texel = uint2((Slice % ArrivalMaskCols) * ArrivalMaskDims.x + uint(V.x), (Slice / ArrivalMaskCols) * ArrivalMaskDims.y + uint(V.y));
+				RW_ArrivalMask[Texel] = 1.0f;
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------- GPU 流体（UCSClothSimComponent::bFluidField）
+
+// 单位幅度的旋度噪声（Perlin 向量势的旋度，中心差分）：无散，只卷不聚。
+float3 CSCloth_CurlNoise(float3 Q)
+{
+	const float H = 0.05f;
+	const float3 O1 = float3(31.7f, 47.3f, 13.1f);
+	const float3 O2 = float3(71.9f, 5.3f, 89.2f);
+	const float3 DX = float3(H, 0.0f, 0.0f);
+	const float3 DY = float3(0.0f, H, 0.0f);
+	const float3 DZ = float3(0.0f, 0.0f, H);
+	const float ZdY = VinePerlinNoise3D(Q + O2 + DY) - VinePerlinNoise3D(Q + O2 - DY);
+	const float YdZ = VinePerlinNoise3D(Q + O1 + DZ) - VinePerlinNoise3D(Q + O1 - DZ);
+	const float XdZ = VinePerlinNoise3D(Q + DZ) - VinePerlinNoise3D(Q - DZ);
+	const float ZdX = VinePerlinNoise3D(Q + O2 + DX) - VinePerlinNoise3D(Q + O2 - DX);
+	const float YdX = VinePerlinNoise3D(Q + O1 + DX) - VinePerlinNoise3D(Q + O1 - DX);
+	const float XdY = VinePerlinNoise3D(Q + DY) - VinePerlinNoise3D(Q - DY);
+	return float3(ZdY - YdZ, XdZ - ZdX, YdX - XdY) * (1.0f / (2.0f * H));
+}
+
+// 一块（Block）在第 Segment 段里的随机单位方向（扰动）。
+float3 CSCloth_HashDir(int3 Block, uint Segment)
+{
+	const uint Seed = (uint(Block.x) * 73856093u) ^ (uint(Block.y) * 19349663u) ^ (uint(Block.z) * 83492791u) ^ (Segment * 2654435761u);
+	const float Z = CSCloth_Hash01(Seed) * 2.0f - 1.0f;
+	const float A = CSCloth_Hash01(Seed ^ 0x9E3779B9u) * 6.2831853f;
+	const float R = sqrt(saturate(1.0f - Z * Z));
+	return float3(R * cos(A), R * sin(A), Z);
+}
+
+// 锚点这一帧的速度撒进格子（三线性权重，定点原子累加）：Houdini 把身体的点速度 rasterize 成体积（粒子大小 = 体素）。
+[numthreads(THREADGROUPSIZE_X, 1, 1)]
+void FluidSplatCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint P = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, THREADGROUPSIZE_X);
+	if (P >= NumParticles) return;
+	if (AnchorParams[P].w < 0.5f) return;
+	const float3 A1 = CSCloth_AnchorPositionAt(P, 1.0f);
+	const float3 A0 = CSCloth_AnchorPositionAt(P, 0.0f);
+	// 竖直分量按 FluidSourceVerticalScale 减：起跳时身体往上冲，空气不跟着往上吹那么多。
+	const float3 V = (A1 - A0) * FluidInvFrameDt * float3(1.0f, 1.0f, FluidSourceVerticalScale);
+	const float3 G = (A1 - FluidOrigin) * FluidInvVoxel - 0.5f;
+	const int3 I0 = int3(floor(G));
+	const float3 F = G - float3(I0);
+	for (uint Corner = 0u; Corner < 8u; ++Corner)
+	{
+		const int3 O = int3(Corner & 1u, (Corner >> 1u) & 1u, (Corner >> 2u) & 1u);
+		const int3 C = I0 + O;
+		if (any(C < 0) || any(C >= int3(FluidDims))) continue;
+		const float3 Wv = lerp(1.0f - F, F, float3(O));
+		const float W = Wv.x * Wv.y * Wv.z;
+		if (!(W > 0.0f)) continue;
+		const uint Index = CSCloth_FluidIndex(uint3(C)) * 4u;
+		InterlockedAdd(RW_FluidAccum[Index + 0u], int(round(V.x * W * CS_CLOTH_FLUID_VEL_SCALE)));
+		InterlockedAdd(RW_FluidAccum[Index + 1u], int(round(V.y * W * CS_CLOTH_FLUID_VEL_SCALE)));
+		InterlockedAdd(RW_FluidAccum[Index + 2u], int(round(V.z * W * CS_CLOTH_FLUID_VEL_SCALE)));
+		InterlockedAdd(RW_FluidAccum[Index + 3u], int(round(W * CS_CLOTH_FLUID_WEIGHT_SCALE)));
+	}
+}
+
+// 叠源（身体速度 × 份数 × 覆盖，Houdini 体积源 add）、扰动、湍流、体积里的螺旋线曲线力、耗散；底面那层不往地里走。
+[numthreads(4, 4, 4)]
+void FluidSourceCS(uint3 Cell : SV_DispatchThreadID)
+{
+	if (any(Cell >= FluidDims)) return;
+	// 域挪了（FluidShift ≠ 0）时上一帧的这团空气在错开 FluidShift 格的地方；挪进来的格子是静止的空气。
+	const int3 Src = int3(Cell) + FluidShift;
+	const float4 S = (all(Src >= 0) && all(Src < int3(FluidDims))) ? FluidIn[CSCloth_FluidIndex(uint3(Src))] : float4(0.0f, 0.0f, 0.0f, 0.0f);
+	float3 V = S.xyz;
+	float Density = S.w;
+	const uint Index = CSCloth_FluidIndex(Cell) * 4u;
+	const float WeightSum = float(FluidAccum[Index + 3u]) * (1.0f / CS_CLOTH_FLUID_WEIGHT_SCALE);
+	if (WeightSum > 1e-4f && FluidSourceAmount > 0.0f)
+	{
+		const float3 Source = float3(float(FluidAccum[Index + 0u]), float(FluidAccum[Index + 1u]), float(FluidAccum[Index + 2u]))
+			* (1.0f / (CS_CLOTH_FLUID_VEL_SCALE * WeightSum));
+		const float Coverage = saturate(WeightSum);
+		V += Source * (FluidSourceAmount * Coverage);
+		Density = max(Density, Coverage);
+	}
+	const float3 X = FluidOrigin + (float3(Cell) + 0.5f) * FluidVoxel;
+	if (FluidDisturbance > 0.0f)
+	{
+		const float Control = bFluidDisturbanceDensity != 0u ? saturate(Density) : 1.0f;
+		if (Control > 0.0f)
+		{
+			const int3 Block = int3(floor(X / FluidDisturbanceBlock));
+			const float Segment = floor(FluidDisturbanceTime);
+			const float T = FluidDisturbanceTime - Segment;
+			const float3 Dir = lerp(CSCloth_HashDir(Block, uint(Segment)), CSCloth_HashDir(Block, uint(Segment) + 1u), T * T * (3.0f - 2.0f * T));
+			V += Dir * (FluidDisturbance * FluidDt * Control);
+		}
+	}
+	if (FluidTurbulence > 0.0f)
+	{
+		const float Control = bFluidTurbulenceDensity != 0u ? saturate(Density) : 1.0f;
+		if (Control > 0.0f) V += CSCloth_CurlNoise(X * FluidTurbulenceFrequency + FluidTurbulenceOffset) * (FluidTurbulence * FluidDt * Control);
+	}
+	if (bHelix != 0u)
+	{
+		float Mask;
+		const float3 Target = CSCloth_HelixTarget(X, CSCloth_VolumeHelix(), Mask);
+		if (Mask > 0.0f) V = lerp(V, Target, 1.0f - exp(-HelixAirResist * FluidDt));
+	}
+	V *= FluidDissipation;
+	if (Cell.z == 0u) V.z = max(V.z, 0.0f);
+	RW_FluidOut[CSCloth_FluidIndex(Cell)] = float4(V, Density);
+}
+
+// 半拉格朗日自平流（速度与密度一起，三线性回溯，出界钳到边上那格 = 开放边界的零梯度）。
+[numthreads(4, 4, 4)]
+void FluidAdvectCS(uint3 Cell : SV_DispatchThreadID)
+{
+	if (any(Cell >= FluidDims)) return;
+	const float4 S = FluidIn[CSCloth_FluidIndex(Cell)];
+	const float3 G = float3(Cell) + 0.5f - S.xyz * (FluidDt * FluidInvVoxel);
+	float4 A = CSCloth_FluidTrilinear(FluidIn, G);
+	if (Cell.z == 0u) A.z = max(A.z, 0.0f);
+	RW_FluidOut[CSCloth_FluidIndex(Cell)] = A;
+}
+
+// 邻格的速度：开放的面取边上那格（零梯度），地面以下取镜像（法向速度反号 = 不穿过地面）。
+float3 CSCloth_FluidVelocityAt(int3 C)
+{
+	const int3 Q = clamp(C, int3(0, 0, 0), int3(FluidDims) - 1);
+	float3 V = FluidIn[CSCloth_FluidIndex(uint3(Q))].xyz;
+	if (C.z < 0) V.z = -V.z;
+	return V;
+}
+
+[numthreads(4, 4, 4)]
+void FluidDivergenceCS(uint3 Cell : SV_DispatchThreadID)
+{
+	if (any(Cell >= FluidDims)) return;
+	const int3 C = int3(Cell);
+	const float Div = 0.5f * FluidInvVoxel * (
+		CSCloth_FluidVelocityAt(C + int3(1, 0, 0)).x - CSCloth_FluidVelocityAt(C - int3(1, 0, 0)).x +
+		CSCloth_FluidVelocityAt(C + int3(0, 1, 0)).y - CSCloth_FluidVelocityAt(C - int3(0, 1, 0)).y +
+		CSCloth_FluidVelocityAt(C + int3(0, 0, 1)).z - CSCloth_FluidVelocityAt(C - int3(0, 0, 1)).z);
+	RW_FluidDivergence[CSCloth_FluidIndex(Cell)] = Div;
+}
+
+// 邻格的压力：开放的面外 p = 0，地面以下取本格（法向梯度 0）。
+float CSCloth_FluidPressureAt(int3 C, float Center)
+{
+	if (C.z < 0) return Center;
+	if (any(C < 0) || any(C >= int3(FluidDims))) return 0.0f;
+	return FluidPressureIn[CSCloth_FluidIndex(uint3(C))];
+}
+
+// Jacobi 读压力：边界按这一帧的格子判断，值从错开 FluidPressureShift 格的地方取（只有第一次迭代读上一帧的压力时非 0）。
+float CSCloth_FluidPressureShiftedAt(int3 C, float Center)
+{
+	if (C.z < 0) return Center;
+	if (any(C < 0) || any(C >= int3(FluidDims))) return 0.0f;
+	const int3 Q = C + FluidPressureShift;
+	if (any(Q < 0) || any(Q >= int3(FluidDims))) return 0.0f;
+	return FluidPressureIn[CSCloth_FluidIndex(uint3(Q))];
+}
+
+[numthreads(4, 4, 4)]
+void FluidJacobiCS(uint3 Cell : SV_DispatchThreadID)
+{
+	if (any(Cell >= FluidDims)) return;
+	const int3 C = int3(Cell);
+	const int3 Q = C + FluidPressureShift;
+	const float Center = (all(Q >= 0) && all(Q < int3(FluidDims))) ? FluidPressureIn[CSCloth_FluidIndex(uint3(Q))] : 0.0f;
+	const float Sum = CSCloth_FluidPressureShiftedAt(C + int3(1, 0, 0), Center) + CSCloth_FluidPressureShiftedAt(C - int3(1, 0, 0), Center)
+		+ CSCloth_FluidPressureShiftedAt(C + int3(0, 1, 0), Center) + CSCloth_FluidPressureShiftedAt(C - int3(0, 1, 0), Center)
+		+ CSCloth_FluidPressureShiftedAt(C + int3(0, 0, 1), Center) + CSCloth_FluidPressureShiftedAt(C - int3(0, 0, 1), Center);
+	RW_FluidPressure[CSCloth_FluidIndex(Cell)] = (Sum - FluidDivergence[CSCloth_FluidIndex(Cell)] * FluidVoxel * FluidVoxel) * (1.0f / 6.0f);
+}
+
+[numthreads(4, 4, 4)]
+void FluidProjectCS(uint3 Cell : SV_DispatchThreadID)
+{
+	if (any(Cell >= FluidDims)) return;
+	const int3 C = int3(Cell);
+	const float Center = FluidPressureIn[CSCloth_FluidIndex(Cell)];
+	const float3 Grad = 0.5f * FluidInvVoxel * float3(
+		CSCloth_FluidPressureAt(C + int3(1, 0, 0), Center) - CSCloth_FluidPressureAt(C - int3(1, 0, 0), Center),
+		CSCloth_FluidPressureAt(C + int3(0, 1, 0), Center) - CSCloth_FluidPressureAt(C - int3(0, 1, 0), Center),
+		CSCloth_FluidPressureAt(C + int3(0, 0, 1), Center) - CSCloth_FluidPressureAt(C - int3(0, 0, 1), Center));
+	float4 S = FluidIn[CSCloth_FluidIndex(Cell)];
+	S.xyz -= Grad;
+	if (Cell.z == 0u) S.z = max(S.z, 0.0f);
+	RW_FluidOut[CSCloth_FluidIndex(Cell)] = S;
 }

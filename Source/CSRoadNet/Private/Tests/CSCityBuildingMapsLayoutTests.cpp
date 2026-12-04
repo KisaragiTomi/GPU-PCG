@@ -47,6 +47,10 @@ ACSRoadNetworkActor* CSCityBuildingMapsLayoutTests_Network(UWorld* World, const 
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
+	// The street's plots alone: what follows is asserted of them (the interior layer's plots would stand round them too, CSCityLotsInterior.h).
+	Network->Lots.bInterior = false;
+	// The base as it was laid out: no reslot lays a road drawn or moved since out again (what follows is asserted of the base's plots).
+	Network->Lots.bReslot = false;
 	Network->Lots.Setback = 3.0f;
 	if (UStaticMesh* House = CSCityBuildingMapsLayoutTests_Cube(MeshName)) Network->BuildingMeshes = { House };
 	return Network;

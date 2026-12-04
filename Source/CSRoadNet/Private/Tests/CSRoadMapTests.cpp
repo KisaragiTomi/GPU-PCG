@@ -110,19 +110,20 @@ bool FCSRoadMapTest::RunTest(const FString& Parameters)
 		TestTrue(Case + TEXT(": the north arm is on the left"), A[6].OnRoad != RoadMapNone && Slot(A[3].CornerLeft) == A[6].OnRoad);
 		TestTrue(Case + TEXT(": the middle: on a road"), A[4].OnRoad != RoadMapNone);
 		TestTrue(Case + FString::Printf(TEXT(": the middle: the same junction, %.2f cm away"), A[4].JunctionDist), A[4].Junction == A[3].Junction && A[4].JunctionDist < 5.0);
-		AddInfo(FString::Printf(TEXT("%s: %d roads, %d nodes, %d tiles in the map, %u updates; half width %.1f cm"), *Case, Map->NumRoads(), Map->NumNodes(), Map->NumTiles(), Map->NumUpdates(), Half));
+		AddInfo(FString::Printf(TEXT("%s: %d roads, %d nodes in the map, %u updates; half width %.1f cm"), *Case, Map->NumRoads(), Map->NumNodes(), Map->NumUpdates(), Half));
 	};
 
-	// Whole, then in tiles.
+	// Whole, then in tiles (a build of everything: the map replaced, its serial on).
 	Network->bLocalUpdate = false;
 	Network->Rebuild();
 	Network->FinishWrites();
 	Crossing(TEXT("whole"), 10000.0);
+	const FRoadMapSerial WholeSerial = Network->GetRoadMap() ? Network->GetRoadMap()->GetSerial() : 0;
 	Network->bLocalUpdate = true;
 	Network->Rebuild();
 	Network->FinishWrites();
 	Crossing(TEXT("tiles"), 10000.0);
-	if (const FRoadMapGpu* Map = Network->GetRoadMap()) TestTrue(TEXT("tiles: the map holds tiles"), Map->NumTiles() > 1);
+	if (const FRoadMapGpu* Map = Network->GetRoadMap()) TestTrue(TEXT("tiles: the map updated again"), Map->GetSerial() > WholeSerial && Map->ChangesSince(WholeSerial).bAll);
 
 	// The second road 40 m east: the crossing with it; nothing of it where it was.
 	Across->Spline->SetLocationAtSplinePoint(0, FVector(14000.0, -8000.0, 0.0), ESplineCoordinateSpace::World);

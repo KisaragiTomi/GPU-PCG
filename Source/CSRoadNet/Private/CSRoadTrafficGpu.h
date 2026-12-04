@@ -5,13 +5,15 @@
 // (FSimulation::Advance), whatever the number of cars. Shaders: CSRoadTraffic.usf. Tests: Tests/CSRoadTrafficTests.cpp (PCGPlugins.CSRoadNet.Traffic.*).
 //
 // What lives where:
-//  - The lanes (FLaneTable, built from the preview's lanes when it is made): a 32-byte FGpuLane each (length, speed limit, flags, junction, signal,
-//    successors, first curve), the successor list, the curves (three float4 a Bezier4x3, Unity metres) and the arc-length tables (64 entries a
-//    curve and one more a lane, FRoadLane::Distances as it is). Uploaded once a preview; for Palmsland's 31,000 lanes an estimated 15 MB, most of
-//    it the arc-length tables (not measured). Where a road is split into segments, its lanes meet end to start through a connector shorter than
-//    1 cm, which is not driveable: there the lane before leads straight on to the lane after (ACSRoadNetworkActor::BuildPreview), no junction in
-//    between. Until the fix of 2026-11-19 (and in the CPU version) that connector was the lane's only way on, so every car left the network at
-//    the end of its segment and none reached a real junction (Traffic.Network: 54 of 80 connectors, 64 of 74 edge lanes dead ends; now 10).
+//  - The lanes: a 48-byte FGpuLane each (length, speed limit, flags, junction, signal, successors, first curve, first arc length, and a lane
+//    table's nodes and source; CSRoadLanesGpu.h), the successors, the curves (three float4 a Bezier4x3, Unity metres) and the arc-length tables
+//    (64 entries a curve and one more a lane, FRoadLane::Distances' rule; the record says where each part starts). From one of two sources: a
+//    lane table on the GPU (CityEditGpu C3, CSRoadLanesGpu.h; UseLanes, UpdateLanes), made and kept up to date there road by road, in slots;
+//    or a table of the CPU's lanes (FLaneTable, SetLanes), uploaded whole and packed: the tests' lanes and, while CSRoad.LanesGpu is 0, the
+//    preview's (ACSRoadNetworkActor::BuildPreview). Where a road is split into segments, its lanes meet end to start through a connector
+//    shorter than 1 cm, which is not driveable: there the lane before leads straight on to the lane after, no junction in between. Until the
+//    fix of 2026-11-19 (and in the CPU version) that connector was the lane's only way on, so every car left the network at the end of its
+//    segment and none reached a real junction (Traffic.Network: 54 of 80 connectors, 64 of 74 edge lanes dead ends; now 10).
 //  - The cars (FGpuCar, 64 bytes): one slot each, at most 4,096 (capacity: the vehicle count rounded up to 64); id, lane, next lane, distance,
 //    speed and up to four tails. Only the GPU holds them; tests read them back.
 //  - The instances: two pairs of instance rows and counters (CSGpuSharedLayout.ush, five float4 a slot; the counter is the capacity, an empty
@@ -58,10 +60,18 @@
 // and the spawns of the next seconds fill the count (256 at 10 s). Random choices hash the car's id, the step, the lane and the seed (PCG): a car turns the
 // same way whichever thread runs it.
 //
-// Lanes rebuilt (a new preview, FSimulation::SetLanes): a lane is known by a hash of its curves, length and flags (FLaneTable::Keys). With the same
-// settings the cars are carried over: a car on a lane whose key is still there keeps its place, speed and id on that lane's new index, its next
-// lane while that is still a successor (else it chooses again) and its tails on unchanged lanes; a car on a changed lane goes, and the next spawn
-// fills the count up again. Otherwise (first time, settings changed) the traffic starts afresh. Lanes by tile, with C3, are still to come.
+// Lanes rebuilt. A table of the CPU's (a new preview, FSimulation::SetLanes): a lane is known by a hash of its curves, length and flags
+// (FLaneTable::Keys). With the same settings the cars are carried over: a car on a lane whose key is still there keeps its place, speed and id on
+// that lane's new index, its next lane while that is still a successor (else it chooses again) and its tails on unchanged lanes; a car on a
+// changed lane goes, and the next spawn fills the count up again. Otherwise (first time, settings changed) the traffic starts afresh. A lane
+// table on the GPU (UpdateLanes, each time an edit's roads land; CityEditGpu C3): the same rule group by group, in the update's own graph
+// (TrafficRepairCS): a car on a lane the update rewrote or let go goes to the lane of the same road or node whose content key its lane had, or
+// is taken out. Switching between the two sources carries no car over (another index space), nor does a table reset since the cars came onto
+// it (FLanesGpu::Reset forgets the groups the repair goes by): the traffic waits for the next Reset.
+// What changed with the lane table on the GPU (the user, 11-30): its lanes are in slot order, not FRoadLanes' order, so the spawns go lane by
+// lane in another order and a car's random turns (hashed with the lane's index) are other than on the CPU's table, both as deterministic; and
+// while a road is dragged its edits land every round, so the cars on the lanes whose geometry changes go every round and the spawns bring the
+// count back (on the CPU's table, once the edits had settled).
 //
 // Differences from the CPU version: random turns are hashed, not a sequence (different routes for the same seed); a car looking ahead sees the bid
 // of a car entering a junction in the same step whatever their ids (the CPU's car order showed it only to the cars after), so a lower id may brake
@@ -73,6 +83,7 @@
 
 #include "CoreMinimal.h"
 #include "CSRoadCore.h"
+#include "CSRoadLanesGpu.h"
 #include "RenderGraphDefinitions.h"
 #include "RenderGraphResources.h"
 
@@ -89,22 +100,9 @@ inline constexpr int32 CurveSteps = 64;
 inline constexpr int32 ResetRounds = 256;
 inline constexpr float DefaultSpeedLimit = 13.888889f;
 
-// A lane as the passes read it (CSRoadTraffic.usf FTrafficLane).
-struct FGpuLane
-{
-	float Length = 0.0f;
-	float SpeedLimit = 0.0f;
-	// Valid (1: driveable, finite and longer than 1 cm), connector (2), the number of curves << 8.
-	uint32 Flags = 0;
-	// The junction's dense index + 1; 0: none.
-	uint32 Junction = 0;
-	// The approach's signal group (0xFFFF: none) | the junction's number of groups << 16.
-	uint32 Signal = 0xFFFFu;
-	uint32 NextFirst = 0;
-	uint32 NextCount = 0;
-	uint32 CurveFirst = 0;
-};
-static_assert(sizeof(FGpuLane) == 32, "FGpuLane must match CSRoadTraffic.usf");
+// A lane as the passes read it (CSRoadTraffic.usf FTrafficLane): a lane table's record (CSRoadLanesGpu.h); a CPU table's leaves its nodes and
+// source none and numbers its junctions densely.
+using FGpuLane = CSRoad::FGpuLane;
 
 // A car as the GPU holds it (CSRoadTraffic.usf FTrafficCar); Id 0xFFFFFFFF is an empty slot.
 struct FGpuCar
@@ -209,6 +207,12 @@ public:
 	// New lanes. bCarryOver: the cars driving now stay where their lanes are unchanged (else the traffic stops until Reset). Before the first
 	// Reset the lanes wait for it.
 	void SetLanes(FLaneTable&& Table, bool bCarryOver);
+	// CityEditGpu C3: the cars drive on Lanes' table from now on (a table on the GPU, CSRoadLanesGpu.h); HasLanes and the bounds follow it.
+	// Coming from another table, or from this one before its last FLanesGpu::Reset, the cars are not carried over: the traffic stops until Reset.
+	void UseLanes(const CSRoad::FLanesGpu& Lanes);
+	// CityEditGpu C3: Lanes updated (FLanesGpu::Update) and, in the same graph, the cars driving on it carried over (TrafficRepairCS) and drawn
+	// again; then UseLanes. False: Lanes refused the update (nothing changed; OutError says why).
+	bool UpdateLanes(CSRoad::FLanesGpu& Lanes, CSRoad::FLaneUpdate&& Update, FString& OutError);
 	// The lanes are gone (the network's preview is being made again): nothing drives or shows until SetLanes, the cars are kept for it.
 	void RetireLanes();
 	// Every car gone and Count placed afresh (at most MaxCars), the clock at 0. The first has the buffers made, for MaxCars, on the render thread
@@ -260,6 +264,10 @@ private:
 	TSharedPtr<FGpuState, ESPMode::ThreadSafe> Gpu;
 	// The lanes waiting for the first Reset.
 	TUniquePtr<FLaneTable> Pending;
+	// The lane table on the GPU the cars drive on (UseLanes); none: the simulation's own table (SetLanes).
+	TSharedPtr<CSRoad::FLanesGpuData, ESPMode::ThreadSafe> LaneSource;
+	// Its FLanesGpu::GetResets when the cars came onto it: a reset since forgets the groups the repair finds lanes by.
+	uint32 LaneResets = 0;
 	// The keys of the lanes on the GPU (or pending).
 	TArray<uint64> Keys;
 	FBox Bounds = FBox(ForceInit);
@@ -286,5 +294,7 @@ private:
 	// A command with the settings as they are now; enqueued (counted in CommandsEnqueued).
 	FCommand MakeCommand() const;
 	void Enqueue(FCommand&& Command);
+	// What a lane table's update runs after its passes: the cars carried over and drawn again (UpdateLanes).
+	CSRoad::FLanesAfter MakeRepair() const;
 };
 }

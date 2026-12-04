@@ -51,7 +51,7 @@ RWBuffer<float4> RWVisOrigins;     // 1 per visible slot
 RWBuffer<float4> RWVisLightmap;    // 1 per visible slot (always 0 — no baked lighting here)
 RWBuffer<float>  RWVisCustomData;  // CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS 个 / 可见槽
 // 「可见源行号」输出（CS_INSTANCE_CULL_OUTPUT_INDEX，CSGpuInstancedMeshComponent.h）：每个可见槽只写 4 字节的源行号，
-// 上面四条可见属性缓冲整个不存在 —— 顶点着色器经这个行号直接读源实例行（CSGpuInstancedIndexedVertexFactory.ush）。
+// 上面四条可见属性缓冲整个不存在 —— 顶点着色器经这个行号直接读源里的 GPU 实例数据（CSGpuInstancedIndexedVertexFactory.ush）。
 RWBuffer<uint>   RWVisSourceIndices; // 1 per visible slot
 RWBuffer<uint>   RWLodCounters;    // 1 per LOD, compaction cursor
 RWBuffer<uint>   RWIndirectArgs;   // 5 uints per draw (LOD × material section)
@@ -223,7 +223,7 @@ void InstanceCullCS(uint3 Id : SV_DispatchThreadID)
 
 	// 距离带：边界按逐实例随机数往里收 [0, DrawFadeDistance]。同一条带、两个组件各取一侧 ⇒
 	// 距离 d 处近侧留下 (B − d) / Fade、远侧留下 1 − (B − d) / Fade，交界处是渐变而不是一道硬圈。
-	// 随机数取 packed 行的 Origin.w（负值已在上面整条跳过；只有设了过渡带的组件才读它的语义）。
+	// 随机数取 GPU 实例数据的 Origin.w（负值已在上面整条跳过；只有设了过渡带的组件才读它的语义）。
 	if (MinDrawDistance > 0.0f || DrawFadeDistance > 0.0f)
 	{
 		const float DistWorld = length(Sphere.xyz - ViewOriginLocal) * ComponentScale;

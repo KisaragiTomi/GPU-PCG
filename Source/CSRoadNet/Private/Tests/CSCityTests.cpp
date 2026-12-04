@@ -9,6 +9,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityStreetActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsLayoutGpu.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuInstancedNaniteComponent.h"
 #include "CSMesh.h"
@@ -54,11 +55,15 @@ CSCity::FRoadLine CSCityTests_Street(uint64 Id, const FVector& A, const FVector&
 	return Line;
 }
 
-bool CSCityTests_SameLots(const TArray<CSCity::FLot>& A, const TArray<CSCity::FLot>& B)
+// Plots laid out along Anchors, kept off Roads and Reserved, on the GPU (CSCityLotsLayoutGpu.h's run of its own: the network's layout with
+// no terrain, each plot's base 50 cm under its anchor), waited for; by id.
+TArray<CSCity::FLot> CSCityTests_LayOut(const TArray<CSCity::FRoadLine>& Anchors, const TArray<CSCity::FRoadLine>& Roads, const TArray<CSCity::FPolygon>& Reserved,
+	const CSCity::FLotSettings& Settings)
 {
-	if (A.Num() != B.Num()) return false;
-	for (int32 I = 0; I < A.Num(); I++) if (A[I].Id != B[I].Id || A[I].Corners != B[I].Corners || A[I].Base != B[I].Base || A[I].Height != B[I].Height) return false;
-	return true;
+	TArray<CSCity::FLot> Out;
+	CSCity::StartLotsLayoutRun(Anchors, Roads, Reserved, Settings, 0.0, CSCity::FLotsLayoutPlace(), [&Out](TArray<CSCity::FLot>&& Lots, const CSCity::FLotsLayoutStats&) { Out = MoveTemp(Lots); });
+	CSMeshWrite::LandMeshWrites();
+	return Out;
 }
 
 // Each building tile, with what changes when it is written: its write landed in its page (CityEditGpu C7: a page's components hold
@@ -137,13 +142,13 @@ TArray<FVector> CSCityTests_Corners(const FBox& Bounds, const FTransform& Transf
 // the near edge; it shrinks to fit, as a whole, and never grows; a pivot off the box's middle, as on the
 // real houses, and any front direction change none of that. Which mesh a plot takes depends on its id and the seed.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotInstanceTest, "PCGPlugins.CSRoadNet.City.LotInstance",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotInstanceTest::RunTest(const FString& Parameters)
 {
 	CSCity::FLotSettings Settings;
 	const TArray<CSCity::FRoadLine> Streets = { CSCityTests_Street(1, FVector(0.0, 0.0, 300.0), FVector(16000.0, 0.0, 300.0), 400.0), CSCityTests_Street(2, FVector(30000.0, 0.0, 300.0), FVector(42000.0, 9000.0, 300.0), 800.0) };
-	const TArray<CSCity::FLot> Lots = CSCity::LayoutLots(Streets, Streets, {}, Settings);
+	const TArray<CSCity::FLot> Lots = CSCityTests_LayOut(Streets, Streets, {}, Settings);
 	if (!TestTrue(TEXT("plots laid out"), Lots.Num() >= 8)) return false;
 
 	struct FCase
@@ -725,7 +730,7 @@ bool FCSCityFacadeOverhangTest::RunTest(const FString& Parameters)
 // building, its edges plinth cells too, and flights of steps from the door every StairEvery bays where the drop asks, as many
 // one after another as there is room for. Without a plinth, none of it.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadePlinthTest, "PCGPlugins.CSRoadNet.City.FacadePlinth",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityFacadePlinthTest::RunTest(const FString& Parameters)
 {
@@ -737,7 +742,7 @@ bool FCSCityFacadePlinthTest::RunTest(const FString& Parameters)
 	Settings.Gap = 0.0;
 	Settings.bFill = false;
 	Settings.Setback = 300.0;
-	const TArray<FLot> Lots = LayoutLots({ Street }, {}, {}, Settings);
+	const TArray<FLot> Lots = CSCityTests_LayOut({ Street }, {}, {}, Settings);
 	TestTrue(TEXT("sloping street: plots"), Lots.Num() >= 16);
 	int32 WrongHeights = 0;
 	int32 WrongSeats = 0;
@@ -985,7 +990,7 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	};
 	TestTrue(TEXT("street: buildings"), Street->NumBuildings >= 5);
 	TestEqual(TEXT("street: no overhangs drawn"), Lines(TEXT("overhang")), 0);
-	TestFalse(TEXT("street: unchanged, nothing written"), Street->UpdateFromNetwork({}, 0.0));
+	TestFalse(TEXT("street: unchanged, nothing written"), Street->UpdateFromNetwork({}, 0.0, /*bWait*/ true));
 	const int32 Writes = Street->WritesForTest();
 	Field->SetOverhangInBox(FVector2D(-2000.0, -5000.0), FVector2D(14000.0, 8000.0), ECSCityOverhangField::Always);
 	CSMeshWrite::LandMeshWrites();
@@ -1156,7 +1161,7 @@ bool FCSCityInstancedTileTest::RunTest(const FString& Parameters)
 
 	CSCity::FLotSettings Settings;
 	const TArray<CSCity::FRoadLine> Streets = { CSCityTests_Street(1, FVector(0.0, 0.0, 0.0), FVector(32000.0, 0.0, 0.0), 400.0), CSCityTests_Street(2, FVector(0.0, 9000.0, 0.0), FVector(32000.0, 9000.0, 0.0), 400.0) };
-	const TArray<CSCity::FLot> Lots = CSCity::LayoutLots(Streets, Streets, {}, Settings);
+	const TArray<CSCity::FLot> Lots = CSCityTests_LayOut(Streets, Streets, {}, Settings);
 	if (!TestTrue(TEXT("plots laid out"), Lots.Num() >= 16)) return false;
 	const FIntPoint Tile(0, 0);
 	Network->WriteBuildingTileForTest(Tile, Lots);
@@ -1307,7 +1312,7 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 	Network->bBuildOnLoad = false;
 	CSCity::FLotSettings Settings;
 	const TArray<CSCity::FRoadLine> Streets = { CSCityTests_Street(1, FVector(0.0, 0.0, 0.0), FVector(16000.0, 0.0, 0.0), 400.0) };
-	TArray<CSCity::FLot> Lots = CSCity::LayoutLots(Streets, Streets, {}, Settings);
+	TArray<CSCity::FLot> Lots = CSCityTests_LayOut(Streets, Streets, {}, Settings);
 	if (!TestTrue(TEXT("plots laid out"), Lots.Num() >= 8)) return false;
 	const FIntPoint Tile(0, 0);
 
@@ -1399,7 +1404,7 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 	// Another street's buildings in the tile too: the capacities grow, on the steps.
 	TArray<CSCity::FLot> More = Lots;
 	const TArray<CSCity::FRoadLine> Second = { CSCityTests_Street(2, FVector(0.0, 9000.0, 0.0), FVector(16000.0, 9000.0, 0.0), 400.0) };
-	More.Append(CSCity::LayoutLots(Second, Second, {}, Settings));
+	More.Append(CSCityTests_LayOut(Second, Second, {}, Settings));
 	Network->WriteBuildingTileForTest(Tile, More);
 	const TArray<FHeld> Grown = Held();
 	Check(TEXT("more buildings"), Grown, false);
@@ -1698,233 +1703,6 @@ bool FCSCityRegionCutTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Plots along two crossing streets: clear of the streets (by half the setback), of a reserved plot
-// and of each other, and the same for the same inputs. A street added 150 m away takes plots along itself but leaves every
-// plot more than 50 m from it as it was; taken away again, the first layout is back.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsTest, "PCGPlugins.CSRoadNet.City.Lots",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FCSCityLotsTest::RunTest(const FString& Parameters)
-{
-	const TArray<CSCity::FRoadLine> Streets = {
-		CSCityTests_Street(1, FVector(-20000.0, 0.0, 0.0), FVector(20000.0, 0.0, 0.0), 400.0),
-		CSCityTests_Street(2, FVector(0.0, -20000.0, 0.0), FVector(500.0, 20000.0, 0.0), 600.0) };
-	const TArray<CSCity::FPolygon> Reserved = { CSCityTests_Box(FVector2D(6000.0, 2500.0), FVector2D(1500.0, 1500.0), 20.0) };
-	CSCity::FLotSettings Settings;
-	const TArray<CSCity::FLot> Lots = CSCity::LayoutLots(Streets, Streets, Reserved, Settings);
-	TestTrue(TEXT("plots taken"), Lots.Num() >= 40);
-
-	int32 OnStreet = 0;
-	int32 OnReserved = 0;
-	int32 Overlapping = 0;
-	for (int32 I = 0; I < Lots.Num(); I++)
-	{
-		for (const CSCity::FRoadLine& Street : Streets) for (const FVector& P : Street.Points) OnStreet += CSCityTests_Distance(Lots[I].Corners, FVector2D(P)) < Street.HalfWidth + Settings.Setback * 0.5 - 1.0 ? 1 : 0;
-		OnReserved += CSCity::Overlap(Lots[I].Corners, Reserved[0]) ? 1 : 0;
-		for (int32 J = I + 1; J < Lots.Num(); J++) Overlapping += CSCity::Overlap(Lots[I].Corners, Lots[J].Corners) ? 1 : 0;
-	}
-	TestEqual(TEXT("plots within half the setback of a street"), OnStreet, 0);
-	TestEqual(TEXT("plots on the reserved plot"), OnReserved, 0);
-	TestEqual(TEXT("plots overlapping each other"), Overlapping, 0);
-	TestTrue(TEXT("the same inputs give the same plots"), CSCityTests_SameLots(Lots, CSCity::LayoutLots(Streets, Streets, Reserved, Settings)));
-
-	TArray<CSCity::FRoadLine> More = Streets;
-	More.Add(CSCityTests_Street(3, FVector(-20000.0, 15000.0, 0.0), FVector(20000.0, 15000.0, 0.0), 600.0));
-	const TArray<CSCity::FLot> After = CSCity::LayoutLots(More, More, Reserved, Settings);
-	TMap<uint64, const CSCity::FLot*> ById;
-	for (const CSCity::FLot& Lot : After) ById.Add(Lot.Id, &Lot);
-	auto Near = [](const CSCity::FLot& Lot)
-	{
-		for (const FVector2D& Corner : Lot.Corners) if (FMath::Abs(Corner.Y - 15000.0) < 5000.0) return true;
-		return false;
-	};
-	int32 Kept = 0;
-	int32 Changed = 0;
-	for (const CSCity::FLot& Lot : Lots)
-	{
-		if (Near(Lot)) continue;
-		const CSCity::FLot* Same = ById.FindRef(Lot.Id);
-		if (Same && Same->Corners == Lot.Corners) Kept++;
-		else Changed++;
-	}
-	TSet<uint64> Before;
-	for (const CSCity::FLot& Lot : Lots) Before.Add(Lot.Id);
-	int32 Appeared = 0;
-	int32 AlongNew = 0;
-	for (const CSCity::FLot& Lot : After)
-	{
-		if (Before.Contains(Lot.Id)) continue;
-		if (Near(Lot)) AlongNew++;
-		else Appeared++;
-	}
-	TestTrue(TEXT("street added: plots away from it kept"), Kept > 20);
-	TestEqual(TEXT("street added: plots away from it changed or gone"), Changed, 0);
-	TestEqual(TEXT("street added: plots away from it appeared"), Appeared, 0);
-	TestTrue(TEXT("street added: plots along it"), AlongNew > 10);
-	TestTrue(TEXT("street taken away: the first plots are back"), CSCityTests_SameLots(Lots, CSCity::LayoutLots(Streets, Streets, Reserved, Settings)));
-	return true;
-}
-
-// An 80 m block closed in by four streets. Filled, its plots run back halfway across the block and cover far more
-// of it than plots of their own depth. Cut north to south by a 3 m lane whose plots stand half a metre from it, it
-// has plots along both sides of the lane facing it, and the street plots run back halfway to the lane's. Either way
-// every plot keeps half a road's setback from every road and a Gap from every other plot, and the same inputs give
-// the same plots.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsFillTest, "PCGPlugins.CSRoadNet.City.LotsFill",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FCSCityLotsFillTest::RunTest(const FString& Parameters)
-{
-	TArray<CSCity::FRoadLine> Streets = {
-		CSCityTests_Street(1, FVector(-4000.0, 0.0, 0.0), FVector(12000.0, 0.0, 0.0), 400.0),
-		CSCityTests_Street(2, FVector(-4000.0, 8000.0, 0.0), FVector(12000.0, 8000.0, 0.0), 400.0),
-		CSCityTests_Street(3, FVector(0.0, -4000.0, 0.0), FVector(0.0, 12000.0, 0.0), 400.0),
-		CSCityTests_Street(4, FVector(8000.0, -4000.0, 0.0), FVector(8000.0, 12000.0, 0.0), 400.0) };
-	TArray<CSCity::FRoadLine> WithLane = Streets;
-	WithLane.Add(CSCityTests_Street(5, FVector(4000.0, 0.0, 0.0), FVector(4000.0, 8000.0, 0.0), 150.0));
-	WithLane.Last().Setback = 50.0;
-	CSCity::FLotSettings Settings;
-	const FBox2D Block(FVector2D(0.0, 0.0), FVector2D(8000.0, 8000.0));
-
-	auto Distance = [](const CSCity::FPolygon& A, const CSCity::FPolygon& B)
-	{
-		if (CSCity::Overlap(A, B)) return 0.0;
-		double Best = TNumericLimits<double>::Max();
-		for (const CSCity::FPolygon* From : { &A, &B }) for (const FVector2D& P : *From) Best = FMath::Min(Best, CSCityTests_Distance(From == &A ? B : A, P));
-		return Best;
-	};
-	auto Area = [](const CSCity::FPolygon& Polygon)
-	{
-		double Twice = 0.0;
-		for (int32 I = 0; I < Polygon.Num(); I++) Twice += Polygon[I].X * Polygon[(I + 1) % Polygon.Num()].Y - Polygon[(I + 1) % Polygon.Num()].X * Polygon[I].Y;
-		return Twice * 0.5;
-	};
-	auto Covered = [&Block, &Area](const TArray<CSCity::FLot>& Lots)
-	{
-		double Sum = 0.0;
-		for (const CSCity::FLot& Lot : Lots) if (Block.IsInside(Lot.Centre)) Sum += Area(Lot.Corners);
-		return Sum / Block.GetArea();
-	};
-	// Clear of the roads and of each other.
-	auto Spaced = [&](const FString& Case, const TArray<CSCity::FRoadLine>& Roads, const TArray<CSCity::FLot>& Lots)
-	{
-		int32 OnRoad = 0;
-		int32 TooNear = 0;
-		for (int32 I = 0; I < Lots.Num(); I++)
-		{
-			for (const CSCity::FRoadLine& Road : Roads)
-			{
-				const double Keep = Road.HalfWidth + (Road.Setback >= 0.0 ? Road.Setback : Settings.Setback) * 0.5 - 1.0;
-				for (const FVector& P : Road.Points) OnRoad += CSCityTests_Distance(Lots[I].Corners, FVector2D(P)) < Keep ? 1 : 0;
-			}
-			for (int32 J = I + 1; J < Lots.Num(); J++) TooNear += Distance(Lots[I].Corners, Lots[J].Corners) < Settings.Gap - 1.0 ? 1 : 0;
-		}
-		TestEqual(Case + TEXT(": plots within half a road's setback of it"), OnRoad, 0);
-		TestEqual(Case + TEXT(": plots nearer each other than a Gap"), TooNear, 0);
-	};
-
-	// The block alone.
-	const TArray<CSCity::FLot> Filled = CSCity::LayoutLots(Streets, Streets, {}, Settings);
-	TestTrue(TEXT("block: the same inputs give the same plots"), CSCityTests_SameLots(Filled, CSCity::LayoutLots(Streets, Streets, {}, Settings)));
-	Spaced(TEXT("block"), Streets, Filled);
-	double Middle = 0.0;
-	for (const CSCity::FLot& Lot : Filled) if (Block.IsInside(Lot.Centre) && FMath::Abs(Lot.Front.Y + 1.0) < 1e-6) for (const FVector2D& Corner : Lot.Corners) Middle = FMath::Max(Middle, Corner.Y);
-	// Towards the middle of the block, where the four streets' ground meets (40 m), half a Gap short of the diagonals;
-	// unfilled plots reach 25 m at most.
-	TestTrue(FString::Printf(TEXT("block: south street plots run back near the middle (to %.0f cm)"), Middle), Middle > 3500.0 && Middle <= 3901.0);
-	Settings.bFill = false;
-	const TArray<CSCity::FLot> Unfilled = CSCity::LayoutLots(Streets, Streets, {}, Settings);
-	Settings.bFill = true;
-	AddInfo(FString::Printf(TEXT("block: %.0f%% covered filled, %.0f%% not"), Covered(Filled) * 100.0, Covered(Unfilled) * 100.0));
-	TestTrue(TEXT("block: filled plots cover far more of it"), Covered(Filled) > Covered(Unfilled) + 0.1);
-
-	// The block with the lane.
-	const TArray<CSCity::FLot> Lots = CSCity::LayoutLots(WithLane, WithLane, {}, Settings);
-	Spaced(TEXT("lane"), WithLane, Lots);
-	int32 AlongLane = 0;
-	double Deepest = 0.0;
-	for (const CSCity::FLot& Lot : Lots)
-	{
-		if (!Block.IsInside(Lot.Centre)) continue;
-		// A lane plot: its front on the lane, half a metre from its edge, facing it.
-		const FVector2D FrontMiddle = Lot.Centre + Lot.Front * (Lot.Depth * 0.5);
-		if (FMath::Abs(FMath::Abs(FrontMiddle.X - 4000.0) - 200.0) < 1.0 && FMath::Abs(Lot.Front.Y) < 1e-6) AlongLane++;
-		// How far a west street plot (west of the lane, facing west) runs back towards the lane.
-		if (Lot.Centre.X < 4000.0 && FMath::Abs(Lot.Front.X + 1.0) < 1e-6) for (const FVector2D& Corner : Lot.Corners) Deepest = FMath::Max(Deepest, Corner.X);
-	}
-	AddInfo(FString::Printf(TEXT("lane: %d plots along it, %.0f%% of the block covered"), AlongLane, Covered(Lots) * 100.0));
-	TestTrue(TEXT("lane: plots along both sides of it"), AlongLane >= 6);
-	// Halfway between the west street's plot fronts (7 m) and the lane's (38 m), half a Gap short.
-	TestTrue(FString::Printf(TEXT("lane: west street plots run back halfway to the lane's (to %.0f cm)"), Deepest), Deepest > 2100.0 && Deepest <= 2151.0);
-	return true;
-}
-
-// A street grid with a diagonal, wide and narrow streets and reserved plots, laid out whole, then only
-// from the inputs within reach (CSCity::AnchorReach and the like) of each of several windows: every plot
-// centred in a window comes out the same, id, corners, base and height.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsWindowsTest, "PCGPlugins.CSRoadNet.City.LotsWindows",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FCSCityLotsWindowsTest::RunTest(const FString& Parameters)
-{
-	TArray<CSCity::FRoadLine> Streets;
-	for (int32 I = 0; I < 5; I++) Streets.Add(CSCityTests_Street(10 + I, FVector(-30000.0, -24000.0 + I * 12000.0, 0.0), FVector(30000.0, -24000.0 + I * 12000.0 + 800.0 * I, 0.0), I == 2 ? 700.0 : 400.0));
-	for (int32 I = 0; I < 5; I++) Streets.Add(CSCityTests_Street(20 + I, FVector(-24000.0 + I * 12000.0, -30000.0, 0.0), FVector(-24000.0 + I * 12000.0 - 600.0 * I, 30000.0, 0.0), 400.0));
-	Streets.Add(CSCityTests_Street(30, FVector(-30000.0, -30000.0, 0.0), FVector(30000.0, 26000.0, 0.0), 600.0));
-	const TArray<CSCity::FPolygon> Reserved = {
-		CSCityTests_Box(FVector2D(6000.0, 6000.0), FVector2D(2500.0, 1500.0), 15.0),
-		CSCityTests_Box(FVector2D(-13000.0, -5000.0), FVector2D(1800.0, 1800.0), 40.0),
-		CSCityTests_Box(FVector2D(18000.0, -17000.0), FVector2D(3000.0, 1200.0)) };
-	CSCity::FLotSettings Settings;
-	const TArray<CSCity::FLot> Whole = CSCity::LayoutLots(Streets, Streets, Reserved, Settings);
-	TestTrue(TEXT("plots laid out"), Whole.Num() > 200);
-
-	auto Bounds = [](const CSCity::FRoadLine& Line)
-	{
-		FBox2D Box(ForceInit);
-		for (const FVector& P : Line.Points) Box += FVector2D(P);
-		return Box;
-	};
-	auto Same = [](const CSCity::FLot& A, const CSCity::FLot& B) { return A.Id == B.Id && A.Corners == B.Corners && A.Base == B.Base && A.Height == B.Height; };
-	const FBox2D Windows[] = {
-		FBox2D(FVector2D(-6000.0, -6000.0), FVector2D(6000.0, 6000.0)),
-		FBox2D(FVector2D(2000.0, 3000.0), FVector2D(9000.0, 9000.0)),
-		FBox2D(FVector2D(-30000.0, -30000.0), FVector2D(-18000.0, -20000.0)),
-		FBox2D(FVector2D(11000.0, -23000.0), FVector2D(25000.0, -11000.0)),
-		FBox2D(FVector2D(-1000.0, -26000.0), FVector2D(1000.0, 26000.0)) };
-	for (int32 W = 0; W < UE_ARRAY_COUNT(Windows); W++)
-	{
-		const FBox2D& Window = Windows[W];
-		TArray<CSCity::FRoadLine> Anchors;
-		TArray<CSCity::FRoadLine> Roads;
-		TArray<CSCity::FPolygon> Plots;
-		for (const CSCity::FRoadLine& Street : Streets)
-		{
-			if (Bounds(Street).ExpandBy(CSCity::AnchorReach(Settings, Street.HalfWidth)).Intersect(Window)) Anchors.Add(Street);
-			if (Bounds(Street).ExpandBy(CSCity::RoadReach(Settings, Street.HalfWidth)).Intersect(Window)) Roads.Add(Street);
-		}
-		for (const CSCity::FPolygon& Plot : Reserved) if (FBox2D(Plot).ExpandBy(CSCity::ReservedReach(Settings)).Intersect(Window)) Plots.Add(Plot);
-		const TArray<CSCity::FLot> Local = CSCity::LayoutLots(Anchors, Roads, Plots, Settings);
-		TMap<uint64, const CSCity::FLot*> LocalById;
-		for (const CSCity::FLot& Lot : Local) if (Window.IsInside(Lot.Centre)) LocalById.Add(Lot.Id, &Lot);
-		int32 Inside = 0;
-		int32 Different = 0;
-		for (const CSCity::FLot& Lot : Whole)
-		{
-			if (!Window.IsInside(Lot.Centre)) continue;
-			Inside++;
-			const CSCity::FLot* Mine = LocalById.FindRef(Lot.Id);
-			Different += Mine && Same(*Mine, Lot) ? 0 : 1;
-		}
-		const FString Case = FString::Printf(TEXT("window %d"), W);
-		TestTrue(Case + TEXT(": plots in it"), Inside > 0);
-		TestEqual(Case + TEXT(": plots the window lays out differently"), Different, 0);
-		TestEqual(Case + TEXT(": plots only the window lays out"), LocalById.Num(), Inside);
-		AddInfo(FString::Printf(TEXT("%s: %d plots from %d of %d streets and %d of %d reserved plots"), *Case, Inside, Roads.Num(), Streets.Num(), Plots.Num(), Reserved.Num()));
-	}
-	return true;
-}
-
 // The city on a network built in tiles: a special building placed first, alleys laid out around it,
 // batch buildings along every road. The alleys and the batch buildings keep out of the special
 // building's plot; an unchanged rebuild writes no building tile; a main road drawn over a corner
@@ -2072,6 +1850,10 @@ bool FCSCityBuildingInputDeltaTest::RunTest(const FString& Parameters)
 	Network->MaxTilesPerBatch = 0;
 	Network->TileSize = 64.0f;
 	Network->BuildingMeshes = { CSCityTests_NaniteCube(TEXT("SM_CSCityDeltaHouse")) };
+	// The street's plots alone: what follows is asserted of them (the interior layer's plots would stand round them too, CSCityLotsInterior.h).
+	Network->Lots.bInterior = false;
+	// The base as it was laid out: no reslot lays a road drawn or moved since out again (what follows is asserted of the base's plots).
+	Network->Lots.bReslot = false;
 	TArray<ACSRoadSplineActor*> Drawn;
 	for (int32 I = 0; I < 32; I++)
 	{

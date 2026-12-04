@@ -2,12 +2,16 @@
 
 #include "CoreMinimal.h"
 #include "CSClothSim.h"
+#include "CSClothFluid.h"
 #include "Components/ActorComponent.h"
 #include "Curves/CurveFloat.h"
 #include "CSClothSimComponent.generated.h"
 
 class UCSClothCurveSet;
+class UCSClothForceCurves;
 class UCSMesh;
+class UTextureRenderTarget2D;
+struct FCSClothFrameParams;
 struct FCSClothGpuState;
 
 /**
@@ -164,13 +168,34 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors")
 	TObjectPtr<UCSClothCurveSet> CurveSet;
 
+	/**
+	 * 力的曲线资产（UCSClothForceCurves，横轴是重播以来的帧）：放开、尾流烟的源、绕身体的螺旋烟、粒子的螺旋线曲线力、噪声风、
+	 * 拉回进度、停层距离、布的刚度，一种一条浮点曲线（同 Saved/RunSplitLoop 力的时间线 SVG 的那几道）。倍数的没有键时当 1；
+	 * 放开、拉回进度、停层距离有键时代替 CurveSet / 组件自己的那条。改资产下一帧就生效。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors")
+	TObjectPtr<UCSClothForceCurves> ForceCurves;
+
 	/** setup 之后多少秒放开。< 0 = 不自动放开，等 Release()。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (Units = "s"))
 	float ReleaseDelay = 0.5f;
 
+	/** Optional gameplay-clock sweep, 1 (held) to 0 (all pieces free). Negative uses the authored simulation curves. */
+	UPROPERTY(Transient, BlueprintReadOnly, Category = "CS Cloth|Anchors")
+	float ReleaseThresholdOverride = -1.f;
+
 	/** 放开那一刻：速度 = 锚点速度 × 它 × 条带半段的正负号（Houdini：trail 算的动画速度 × 5，curvev < 0.5 的那一半取反）。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors")
 	float ReleaseVelocityScale = 5.0f;
+
+	/**
+	 * 逐粒子放开：放开后的秒数 → 阈值 [0, 1]。带锚点的粒子要放开顺序（绑定的 AnchorParams.x，起伏斜面切块时给的是从头到脚的顺序）≥ 它
+	 * 才自由；还没轮到的照旧硬跟着锚点走，并且是运动学的 —— 布的约束只挪已经放开的那一边，碎片从放开的那头被扯走。刚轮到的那一步
+	 * 带着锚点的速度（× ReleaseVelocityScale）离开。Houdini AnimetionRunSplit：high 大于一条 1/3 s 里从 6 降到 0 的关键帧通道的点才放开，
+	 * 从头扫到脚。没有键 = 全身同一刻放开（FallSplit）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (EditCondition = "CurveSet == nullptr"))
+	FRuntimeFloatCurve ReleaseSweep;
 
 	/**
 	 * 绳的最大刚度（N/m）。刚度 = 它 × (1 − AnchorStiffnessFade(t))（Houdini sopsolver：lerp(1000, 0, stiffnesschange)）。
@@ -287,6 +312,13 @@ public:
 	float ReturnVortexSpeed = 500.0f;
 
 	/**
+	 * 旋涡的竖直分量（向上为正）：与切向一起渐入、离锚点最后 40 cm 里一起渐弱，粒子边绕边往上走。Houdini AnimetionRunSplit 的
+	 * CurveVel1 是绕身体竖轴的两条螺旋线，停在 1.5 m 那一层的块被托到层的上半、在头顶堆成罩子。不受曲线集的 ForceSpeed 管。0 = 不加。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (UIMin = "-300.0", UIMax = "300.0", Units = "CentimetersPerSecond"))
+	float ReturnVortexLift = 0.0f;
+
+	/**
 	 * 放开后的秒数 → 收回段旋涡的强度 [0, 1]，所有布料一起：有键时旋涡按它渐入、对每个粒子都起作用（还没开始收的那段也被带着转），
 	 * 场里背离锚点的那一份同样按它去掉（用户 2026-11-12「收缩漩涡场一开始就存在，只是一开始为 0，在 90 帧到 100 帧之间变到 1」）。
 	 * 没有键 = 每一块按自己的收回进度在前 1/8 里渐入。
@@ -337,6 +369,229 @@ public:
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (ClampMin = "0.0"))
 	float AnchorNearCeiling = 0.0f;
+
+	/**
+	 * 近约束段只对一部分块起作用：块随机数 < 它的块（约这个比例）收到下限那一层就停在那里，其余的直接收回身上。1 = 全部（FallSplit）。
+	 * Houdini AnimetionRunSplit：offsetnoise < 0.5 的块先停在离身体 1.5 m，return 打开后才收到 0；这边按块随机数挑，不跟收回的先后挂钩。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float AnchorNearFraction = 1.0f;
+
+	/**
+	 * 停层的块正好落在 AnchorNearLength 那一层：绳长比它短的块也往外推到这一层（Houdini AnimetionRunSplit 的 restlengthtar 从每块的
+	 * 随机绳长走到 1.5 m）。关着时下限不超过这一块自己的绳长（FallSplit）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors")
+	bool bAnchorNearExact = false;
+
+	/**
+	 * 收回段收绳的上限：每秒最多收掉「此刻离锚点的距离 − 绳长」的这个比例（1/s），另加 ReturnReelSpeed 的匀速。绳只往短里收，落在几米外的
+	 * 布按这个速度被拽回来，不会一开收就被硬绳一下子拽过去。Houdini AnimetionRunSplit 的 stitch 每帧（24 fps）收 10% 的差 + 5 cm，
+	 * 即 −ln 0.9 × 24 ≈ 2.53 /s 与 120 cm/s。两项都是 0 = 不限（FallSplit）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (ClampMin = "0.0", UIMax = "10.0"))
+	float ReturnReelRate = 0.0f;
+
+	/** 收绳上限另加的匀速部分，见 ReturnReelRate。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Anchors", meta = (ClampMin = "0.0", Units = "CentimetersPerSecond"))
+	float ReturnReelSpeed = 0.0f;
+
+	// -------------------------------------------------------------------------
+	// 宿主喊收回、晚到的块（暗影飞跃：落点与滞空时间都不固定，角色落地那一刻才开始收）
+	// -------------------------------------------------------------------------
+
+	/**
+	 * 收回段等宿主喊开始（TriggerReturn）：力的曲线资产（ForceCurves）里收回段那几条 —— 收回进度 RopeReturn、停层距离 RopeHold、
+	 * 粒子的螺旋线曲线力 ParticleCurveForce、绕身体的螺旋烟 Swirl，连同流体各层的起始时刻 —— 改按「收回时钟」取：喊之前它跟着重播以来的
+	 * 时间走，走到收回段开始（RopeReturn 的第一个键）前半帧就停住；喊了以后从收回段开始那一帧接着走（喊得早就直接跳过去）。
+	 * 放开、尾流烟的源、噪声风、布的刚度照旧按重播以来的时间。关着时收回时钟就是重播以来的时间（原来的做法）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return")
+	bool bHoldReturnUntilTriggered = false;
+
+	/**
+	 * 晚到的块：按粒子数这么大比例的布，整段收回（收回进度与停层距离）往后推；推迟 = ReturnLateMaxDelay × r^ReturnLateShape，
+	 * r 按块在 (0, 1] 里均匀排开 —— 推得越久的块越少，推迟最多的那一块正好 ReturnLateMaxDelay，其余的块照原来的时间收。
+	 * 挑哪些块按块随机数的另一个哈希，与停层挑块（AnchorNearFraction）无关。只对力的曲线资产的 RopeReturn（有键时）起作用；
+	 * 布自己的胀缩（ClothRestScaleRange）仍按全局进度。0 = 都不推。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float ReturnLateFraction = 0.0f;
+
+	/** 晚到的块最多推迟多久，见 ReturnLateFraction。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return", meta = (ClampMin = "0.0", UIMax = "3.0", Units = "s"))
+	float ReturnLateMaxDelay = 1.0f;
+
+	/** 晚到的块推迟量的形状：推迟 ∝ r^它，越大推得久的块越少。1 = 在 (0, 最大推迟] 里均匀。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return", meta = (ClampMin = "1.0", UIMax = "6.0"))
+	float ReturnLateShape = 2.5f;
+
+	/**
+	 * 到位的距离：带锚点的布离本帧末的锚点不到它就算回到了身上（GetArrivedFraction）。只在宿主交锚点（SetAnchorBones /
+	 * SetAnchorSourcePositions）时数，写回网格时顺带数、几帧后读回来。0 = 不数。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return", meta = (ClampMin = "0.0", UIMax = "30.0", Units = "cm"))
+	float ArrivalDistance = 0.0f;
+
+	/**
+	 * 到位遮罩：回到身上（ArrivalDistance 以内）的布在锚点的参考姿态位置（骨骼网格 LOD 0 的 rest 顶点按绑定权重插值）写进一张遮罩 ——
+	 * 参考姿态空间的体素（ArrivalMaskVoxelSize），按 Z 切片平铺成一张 2D 渲染目标（GetArrivalMask）。喊收回（TriggerReturn）时清零、
+	 * 之后一直累积。宿主的身体材质按 Pre-Skinned Local Position 采它（GetArrivalMaskParameters），身体只在布回到的地方显出来。
+	 * 要 GPU 蒙皮锚点（SetAnchorSkinning）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return")
+	bool bWriteArrivalMask = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Return", meta = (ClampMin = "0.5", UIMax = "5.0", Units = "cm"))
+	float ArrivalMaskVoxelSize = 2.0f;
+
+	// -------------------------------------------------------------------------
+	// 剥落（StartPeel）：收回以后贴在身上的布先整体往外鼓一下，再一块块从一端揭起来，变回普通的布落下来、碎掉（CSClothPeel.ush）
+
+	/**
+	 * 开始剥以后先鼓起多久（秒）：这段时间里谁都不松开，贴着的布沿身体的法线往外鼓 PeelPuffDistance（噪声定每处鼓多少，PredictCS）。
+	 * 身体的法线要宿主交蒙皮的 rest 法线（SetAnchorSkinning 的 RefNormals），没有时不鼓、照样等这么久。默认 0 = 不鼓、一开始就松开。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "s"))
+	float PeelPuffTime = 0.0f;
+
+	/** 鼓起最多往外多少（cm）：每处按噪声取 25%–100%，再带 30% 的切向错动。0 = 不鼓。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", UIMax = "15.0", Units = "cm"))
+	float PeelPuffDistance = 0.0f;
+
+	/** 鼓起的噪声频率（1/cm，按 rest 位置取）：0.05 = 一团大约 20 cm。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", UIMax = "0.2"))
+	float PeelPuffNoiseFrequency = 0.05f;
+
+	/** 鼓完以后各块开始松开的时刻在这么长里随机散开（秒）：块与块之间随机间隔着进入模拟、脱落。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "s"))
+	float PeelDuration = 1.2f;
+
+	/** 一块从开始松开的那端扩到另一端用多久（秒）：没轮到的那头还贴在身上，像撕胶带（setup 时按块的长轴排的先后，FCSClothSetupData::PeelCoords）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "s"))
+	float PeelSpreadTime = 0.4f;
+
+	/** 每个粒子松开以后多久碎完（bWritePeelColors：顶点色 A 从 1 降到 0，材质按它一格格碎掉）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.01", Units = "s"))
+	float PeelFadeTime = 1.0f;
+
+	/**
+	 * 碎得快的块：按块随机挑出这么大比例的块（块随机数再哈希一次），它们松开以后只用 PeelFadeTime × PeelFastFadeScale 就碎完，其余的
+	 * 照 PeelFadeTime（全部碎完的时刻仍按 PeelFadeTime 算，IsPeelFinished）。0 = 每块一样。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float PeelFastFadeFraction = 0.0f;
+
+	/** 碎得快的那些块碎完的时间是 PeelFadeTime 的几倍，见 PeelFastFadeFraction。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.01", ClampMax = "1.0"))
+	float PeelFastFadeScale = 1.0f;
+
+	/** 剥着的时候的重力：世界重力乘它（贴着的布有绳拽着）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelGravityScale = 0.5f;
+
+	/** 剥着的时候的风：水平方向在 StartPeel 时随机挑，这么快（cm/s），再加 PeelWindTurbulence 的噪声扰动。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "CentimetersPerSecond"))
+	float PeelWindSpeed = 120.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "CentimetersPerSecond"))
+	float PeelWindTurbulence = 250.0f;
+
+	/** 剥着的时候风里往上的那一份（cm/s，加在随机方向的底风上）：剥落的布被风托着往上飘。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "CentimetersPerSecond"))
+	float PeelWindLift = 0.0f;
+
+	/**
+	 * 剥着的时候风的噪声多大一团（cm）、变得多快（1/s，噪声相位每秒走多少）：低频风场 = 一团比人大得多、几秒才变一次 —— 整片布被同一阵风
+	 * 往一个方向拽，而不是各处乱抖。噪声的起点 StartPeel 时随机挑，每次剥都是不同的几阵风。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "10.0", Units = "cm"))
+	float PeelWindScale = 900.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelWindGustSpeed = 0.4f;
+
+	/** 剥着的时候布兜风的阻力（1/s，代替 WindNormalDrag / WindTangentialDrag）：相对风速沿法线 / 切向往风速收敛的速率。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelWindNormalDrag = 3.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelWindTangentialDrag = 0.5f;
+
+	/**
+	 * 剥着的时候的拉伸柔度（代替 StretchCompliance；0 = 照旧）。剥落时还贴着的粒子都是运动学的，只有松开了的布受它影响：一头还粘在身上、
+	 * 另一头被风和惯性拽走时布被拉长（XPBD：伸长 ≈ 柔度 × 张力，s²/kg）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelStretchCompliance = 0.0f;
+
+	/** 剥着的时候的弯曲柔度（代替 BendCompliance；0 = 照旧）。这边的弯曲是跨边的距离约束，也抗拉：要拉长得明显，它也得一起放软。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0"))
+	float PeelBendCompliance = 0.0f;
+
+	/** 剥着的时候每帧的 substep 数（代替 Substeps；0 = 照旧）：少解几遍约束，松开的布更容易被拉长。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0", ClampMax = "32"))
+	int32 PeelSubsteps = 0;
+
+	/** 剥落了的布碰全局距离场（场景里不动的东西：地面、墙、高台），离表面不到 PeelCollisionThickness 就推出去。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel")
+	bool bPeelGlobalDistanceField = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", Units = "cm"))
+	float PeelCollisionThickness = 2.0f;
+
+	/**
+	 * 写回网格时把剥落写进顶点色：(1, 还贴着 ? 1 : 0, 1, 剩下的比例)，材质按它碎掉；还贴着的布沿法线往外挪 PeelSurfaceOffset，
+	 * 盖住底下的身体、不和它打架。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel")
+	bool bWritePeelColors = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Peel", meta = (ClampMin = "0.0", UIMax = "3.0", Units = "cm"))
+	float PeelSurfaceOffset = 0.5f;
+
+	// -------------------------------------------------------------------------
+	// 宿主在世界里走（暗影飞跃：布在起跳那一刻的坐标系里算，整团跟着角色平移显示）
+	// -------------------------------------------------------------------------
+
+	/**
+	 * 世界里静止的空气：模拟坐标系被宿主带着以 HostVelocity 在世界里走，静止的空气在这个坐标系里是 −HostVelocity 的风。离锚点（身体）
+	 * HostCarryRadius.X 以内的布被身体带着走（原来整团跟着角色），HostCarryRadius.Y 以外的留在世界里、落在身后，中间 smoothstep；
+	 * 已经开始收回的粒子、以及喊了收回以后（HostCarryReturnBlend）的所有粒子照旧跟着走。在场里起作用（要 FieldDrag > 0）。
+	 * 关着 = 整团跟着走（原来的做法）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host")
+	bool bStillWorldAir = false;
+
+	/** 模拟坐标系此刻在世界里的速度（cm/s；sim 空间与世界只差一个平移，方向相同）。每帧由宿主设，见 bStillWorldAir。 */
+	UPROPERTY(Transient, BlueprintReadWrite, Category = "CS Cloth|Host", meta = (Units = "CentimetersPerSecond"))
+	FVector HostVelocity = FVector::ZeroVector;
+
+	/** 空气跟着身体走的范围（cm，离这个粒子的锚点）：X 以内全跟，Y 以外是世界里静止的空气，见 bStillWorldAir。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host", meta = (EditCondition = "bStillWorldAir"))
+	FVector2D HostCarryRadius = FVector2D(200.0, 400.0);
+
+	/** 喊了收回（TriggerReturn）以后，这么多秒里所有的布渐渐都被身体带着走（收回段同原来：整团跟着角色）。0 = 一喊就全跟。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host", meta = (EditCondition = "bStillWorldAir", ClampMin = "0.0", Units = "s"))
+	float HostCarryReturnBlend = 0.3f;
+
+	/**
+	 * 牵引：离锚点（身体）超过 LeashRange.X 的布被往锚点拽，拽的速度（叠在空气上）从 0 线性涨到 LeashRange.Y 处的 LeashSpeed，再远也是
+	 * LeashSpeed。在场里起作用（要 FieldDrag > 0），放开以后才有。LeashSpeed 为 0 = 不加。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host")
+	FVector2D LeashRange = FVector2D(500.0, 1000.0);
+
+	/** 牵引的最大速度，见 LeashRange。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host", meta = (ClampMin = "0.0", Units = "CentimetersPerSecond"))
+	float LeashSpeed = 0.0f;
+
+	/**
+	 * 每一块的牵引距离不一样：LeashRange 的起点与拉满处一起按块随机平移 ±它（cm；块随机数再哈希一次，和收回快慢、剥落先后都不相关）。
+	 * 0 = 每块一样。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Host", meta = (ClampMin = "0.0", Units = "cm"))
+	float LeashJitter = 0.0f;
 
 	/**
 	 * 近约束段的旋流（cm/s）：下限起作用的粒子照旧被 rest 时刻的旋流推（Houdini 的 BackVel 一直没停，表面附近约 5 m/s），
@@ -394,6 +649,107 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0"))
 	float FieldDrag = 300.0f;
 
+	/**
+	 * 跑动尾流：身体（锚点包围盒的中心）最近 WakeHistory 秒的轨迹上，空气被身体带着走 —— 场速度 = 各轨迹点那一刻的身体速度 × 它
+	 * × 高斯（到那一刻身体竖向线段的距离，WakeRadius）× exp(−年龄 × WakeDecay)。Houdini AnimetionRunSplit 用跑动的身体驱动烟雾、碎片
+	 * 按烟雾的速度走（popadvectbyvolumes，velblend 0.954），这是它的程序化替身：刚放开的碎片被带着往前，之后慢下来落在身后。
+	 * 放开后起作用，这个粒子收回时跟着停；身体不动时为零。0 = 不加。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0", UIMax = "1.5"))
+	float WakeGain = 0.0f;
+
+	/** 尾流离身体竖向线段的高斯半径。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "1.0", Units = "cm"))
+	float WakeRadius = 35.0f;
+
+	/** 尾流随年龄衰减的速率（1/s）：1.5 = 约 0.67 s 衰减到 1/e。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0"))
+	float WakeDecay = 1.5f;
+
+	/** 记多长的轨迹：在这段里均匀取至多 32 个采样交给 GPU。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.05", UIMax = "3.0", Units = "s"))
+	float WakeHistory = 1.5f;
+
+	/**
+	 * 收回段跟着身体走：粒子按自己的收回进度在场里叠上身体（锚点包围盒的中心，同尾流那条轨迹）此刻的速度 × 它。
+	 * Houdini AnimetionRunSplit 拉回段的第二次烟雾（PyroVel2）由跑动的靶子驱动，靶子周围的空气跟着它走，碎片边被绳收、边跟着跑；
+	 * 只有绳时，收回段的绳只往短里收（ReturnReelRate / ReturnReelSpeed），身体跑得比收绳快时碎片一直拖在身后
+	 * （2026-11-20：324 cm/s 时拖在身后约 80 cm，拼不回身上）。放在去掉背离分量之后。0 = 不加。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0", UIMax = "1.5"))
+	float ReturnCarry = 0.0f;
+
+	/**
+	 * 场里的扰动：一个随时间缓慢变化的旋度噪声速度场（无散 —— 只卷、只剪切拉长，不往一处聚），叠进场速度。Houdini AnimetionRunSplit
+	 * 的碎片跟着烟雾的速度走，那团烟雾自带扰动（pyrosolver4：disturbance 2.5、块 0.549 m），碎片因此被扯成一条条丝、卷成涡；
+	 * 只有平滑的跑动尾流时碎片整团跟着身体走。放开后起作用，这个粒子收回时跟着停。0 = 不加。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0", UIMax = "500.0", Units = "CentimetersPerSecond"))
+	float FieldTurbulence = 0.0f;
+
+	/** 扰动的尺度（噪声一格多大）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "1.0", Units = "cm"))
+	float FieldTurbulenceScale = 55.0f;
+
+	/** 扰动随时间变化的快慢（噪声空间里每秒平移多少格）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Field", meta = (ClampMin = "0.0", UIMax = "3.0"))
+	float FieldTurbulenceSpeed = 0.5f;
+
+	// -------------------------------------------------------------------------
+	// 流体（代替上面那套程序化的场）
+	// -------------------------------------------------------------------------
+
+	/**
+	 * 场 = GPU 流体：FluidLayers 几层速度的和（放开后的粒子每 substep 往它收 FieldDrag），代替程序化的那几份
+	 * （旋流、往外、下沉、跑动尾流、扰动、收回段的旋涡与升力、跟着身体走、近约束段的旋流）—— 开着时它们都不加。
+	 * 另加 ParticleCurveForce（直接推粒子的螺旋线曲线力）。Houdini AnimetionRunSplit 的碎片就是跟着两次烟雾的速度走。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	bool bFluidField = false;
+
+	/** 流体的几层（至多 2 层），速度相加。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	TArray<FCSClothFluidLayer> FluidLayers;
+
+	/** 体素边长（cm）。域按它分格；格子太多（> FluidMaxCells）时自动放大。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid", meta = (ClampMin = "2.0", Units = "cm"))
+	float FluidVoxelSize = 10.0f;
+
+	/** 一层流体至多多少格。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid", meta = (ClampMin = "4096"))
+	int32 FluidMaxCells = 2000000;
+
+	/** 流体的域（世界空间，底面是封闭的地面，其余各面开放）。无效时在每次重置后的第一帧围着锚点的包围盒、四周外扩 FluidDomainMargin，
+	 *  底面落在锚点最低处。宿主可以每轮重设（RunSplit 按这一轮跑过的路）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	FBox FluidDomain = FBox(ForceInit);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid", meta = (ClampMin = "0.0", Units = "cm"))
+	float FluidDomainMargin = 250.0f;
+
+	/**
+	 * 流体的域跟着宿主走（FluidDomainFollowPoint）：水平居中在那一点上，底面（封闭的地面）放在它的高度。按整格挪，格子里的空气
+	 * 留在世界里 —— 挪出域的丢掉，新进来的是静止的空气。布在世界里模拟、身体会跑出起跳那片域时用（暗影飞跃）。
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	bool bFluidDomainFollow = false;
+
+	/** 见 bFluidDomainFollow：世界空间，宿主每帧设（X、Y = 域的水平中心，Z = 地面高度）。 */
+	UPROPERTY(Transient, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	FVector FluidDomainFollowPoint = FVector::ZeroVector;
+
+	/** 锚点（身体）的速度撒进流体时，竖直分量乘它：身体往上冲时，空气不跟着往上吹那么多。1 = 照原样。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float FluidSourceVerticalScale = 1.0f;
+
+	/** 压力投影的 Jacobi 迭代次数（用上一帧的压力当初值）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid", meta = (ClampMin = "1", ClampMax = "200"))
+	int32 FluidPressureIterations = 40;
+
+	/** 直接推粒子的螺旋线曲线力（Houdini vellumsolver14 的 popcurveforce1），bFluidField 时在往场收之后加。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Cloth|Fluid")
+	FCSClothHelixForce ParticleCurveForce;
+
 	// -------------------------------------------------------------------------
 	// 钉点（钉盒是 P0，顶点色遮罩是 P1；改了都要重新 setup）
 	// -------------------------------------------------------------------------
@@ -442,6 +798,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CS Cloth")
 	bool SetupFromMeshSync();
 
+	/** A split actor can supply the CPU snapshot it just uploaded to its target mesh. */
+	bool SetupFromMesh(const FCSGpuMeshCPUData* UploadedSnapshot);
+
 	/**
 	 * 回到 rest 姿态（跟着宿主当前的变换摆）、速度清零，并当场写回网格。不重建约束，不阻塞。
 	 * 带锚点的布同时回到跟随阶段：放开计时归零，锚点回到 rest。
@@ -464,6 +823,20 @@ public:
 	 */
 	void SetAnchorSourcePositions(TConstArrayView<FVector3f> Positions, const FTransform& ToWorld);
 
+	/**
+	 * GPU 蒙皮锚点：骨骼网格 LOD 0 的 rest 顶点与逐顶点骨骼影响（下标对应绑定里的 AnchorSources），InfluencesPerVertex 个一组，
+	 * 每个 = 网格骨骼号 | 原始权重（0–65535）<< 16，0 = 空位。交过以后每帧用 SetAnchorBones 只交骨骼矩阵：锚点在 GPU 上蒙皮，
+	 * 不再在 CPU 上蒙皮整个 LOD 0、每帧上传 0.5 MB 锚点（2026-11-19：游戏线程每帧省约 1 ms）。setup 之后自动重传。
+	 * RefNormals（可选，与 RefPositions 一样多）：rest 顶点法线，剥落前沿身体法线往外鼓（PeelPuffDistance）要它；空 = 不鼓。
+	 */
+	void SetAnchorSkinning(TArray<FVector3f> RefPositions, TArray<uint32> Influences, int32 InfluencesPerVertex,
+		TArray<FVector3f> RefNormals = TArray<FVector3f>());
+	void ClearAnchorSkinning();
+	bool HasAnchorSkinning() const { return SkinInfluencesPerVertex > 0 && SkinRefPositions.Num() > 0; }
+
+	/** 本帧的骨骼矩阵（USkinnedMeshComponent::CacheRefToLocalMatrices）与骨骼网格组件到世界的变换，每帧在本组件 tick 之前交。 */
+	void SetAnchorBones(TConstArrayView<FMatrix44f> RefToLocals, const FTransform& ToWorld);
+
 	/** 立刻放开（不等 ReleaseDelay）。只对带锚点的布有意义。 */
 	UFUNCTION(BlueprintCallable, Category = "CS Cloth")
 	void Release();
@@ -476,6 +849,80 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "CS Cloth")
 	float GetTimeSinceRelease() const { return bReleased ? float(SimulatedTime - ReleaseTime) : 0.0f; }
+
+	/** 开始收回（见 bHoldReturnUntilTriggered）：收回时钟从收回段开始那一帧接着走。重复调用不起作用；setup / 复位后清掉。 */
+	UFUNCTION(BlueprintCallable, Category = "CS Cloth|Return")
+	void TriggerReturn();
+
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	bool IsReturnTriggered() const { return ReturnTriggerTime >= 0.0; }
+
+	/** 收回时钟（秒，力的曲线资产的横轴 ÷ 帧率），见 bHoldReturnUntilTriggered；关着时等于重播以来的时间。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	float GetReturnClock() const { return float(ComputeReturnClock()); }
+
+	/** 收回段在力的曲线资产上开始的时刻（秒）：RopeReturn 的第一个键；没有资产或没有键时 0。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	float GetReturnStartTime() const;
+
+	/** 收回段收完的时刻（秒，收回时钟）：RopeReturn、RopeHold 最后一个键里晚的那个；有晚到的块时再加 ReturnLateMaxDelay。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	float GetReturnEndTime() const;
+
+	/** setup 以来带锚点的块数。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	int32 GetPieceCount() const { return LatePieces.Num(); }
+
+	/** 此刻的 ReturnLateFraction 下晚到的块数，与它们占的粒子比例。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	int32 GetLatePieceCount(float& OutParticleFraction) const;
+
+	/**
+	 * 回到身上的布的比例 [0, 1]（按渲染顶点数，≈ 面积）：离锚点不到 ArrivalDistance 的带锚点顶点 / 全部带锚点顶点。GPU 上写回时数、
+	 * 非阻塞读回，比此刻晚几帧。还没数到（ArrivalDistance = 0、没有外部锚点、刚 setup 完）时 −1。
+	 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	float GetArrivedFraction() const;
+
+	/**
+	 * 布离身体的平均偏移（世界轴向，cm）：带锚点的渲染顶点每 16 个抽一个，离本帧末锚点的偏移取平均。与 GetArrivedFraction 同一份
+	 * 非阻塞回读、同样的前提（ArrivalDistance > 0、宿主交锚点），晚几帧。还没数到时返回 false、OutOffset 为 0。
+	 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	bool GetClothOffsetFromAnchors(FVector& OutOffset) const;
+
+	/** 到位遮罩（bWriteArrivalMask）的渲染目标：R8，按 Z 切片平铺的参考姿态体素；还没建（没有蒙皮数据或没开）时为空。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	UTextureRenderTarget2D* GetArrivalMask() const { return ArrivalMask; }
+
+	/**
+	 * 材质采到位遮罩用的参数：OutOrigin = (体素 0 的最小角 xyz（骨骼网格参考姿态空间，cm）, 1 / 体素边长)，OutLayout = (体素数 xyz,
+	 * 一行几片 Z 切片)。还没有遮罩时返回 false。
+	 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Return")
+	bool GetArrivalMaskParameters(FLinearColor& OutOrigin, FLinearColor& OutLayout) const;
+
+	/** 开始剥落（带锚点的布）：先鼓起 PeelPuffTime，再一块块（PeelDuration 里随机散开）从一端揭起来。重复调用不起作用；setup / 复位后清掉。 */
+	UFUNCTION(BlueprintCallable, Category = "CS Cloth|Peel")
+	void StartPeel();
+
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Peel")
+	bool IsPeeling() const { return PeelStartTime >= 0.0; }
+
+	/** 开始剥以来的秒数；没在剥时 −1。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Peel")
+	float GetPeelElapsed() const { return PeelStartTime >= 0.0 ? float(SimulatedTime - PeelStartTime) : -1.0f; }
+
+	/** 最后一个粒子松开的时刻（开始剥以后的秒数）：鼓起 + 各块散开 + 一块揭完。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Peel")
+	float GetPeelReleaseEnd() const { return FMath::Max(PeelPuffTime, 0.0f) + FMath::Max(PeelDuration, 0.0f) + FMath::Max(PeelSpreadTime, 0.0f); }
+
+	/** 全部松开并碎完了（开始剥以后 GetPeelReleaseEnd + PeelFadeTime）。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth|Peel")
+	bool IsPeelFinished() const { return PeelStartTime >= 0.0 && GetPeelElapsed() >= GetPeelReleaseEnd() + PeelFadeTime; }
+
+	/** 最近一次收成的锚点的世界包围盒（模拟坐标系里；还没有锚点时无效）。 */
+	FBox GetAnchorWorldBounds() const { return LastAnchorWorldBounds; }
 
 	/** 手动推进一帧（bSimulate 关掉时由调用方驱动；测试也走这里）。不阻塞。 */
 	UFUNCTION(BlueprintCallable, Category = "CS Cloth")
@@ -502,6 +949,13 @@ public:
 	 *  编辑器 world 那时按 LEVELTICK_TimeOnly 走，任何 actor / 组件都不 tick。 */
 	UFUNCTION(BlueprintPure, Category = "CS Cloth")
 	int32 GetSimulatedFrameCount() const;
+
+	/** 最近一帧模拟录了多少次 compute 派发（不含拷贝 / 清零）。诊断与测试用：确认 r.CSCloth.* 那几条省派发的路确实走到了。 */
+	UFUNCTION(BlueprintPure, Category = "CS Cloth")
+	int32 GetLastFrameDispatchCount() const;
+
+	/** 锚点包围盒抽样有多少帧直接沿用了上一次的结果（骨骼矩阵与变换逐位没变，r.CSCloth.AnchorBoundsTable）。测试用。 */
+	int32 GetReusedAnchorBoundsCount() const { return NumReusedAnchorBounds; }
 
 	/** setup 产物的统计（粒子数、各类约束数、钉住数、总质量）。 */
 	struct FSetupStats
@@ -566,6 +1020,16 @@ public:
 	/** DebugSetCurveKeys 的反向：这条曲线现在的键（时间, 值）；找不到时为空。 */
 	UFUNCTION(BlueprintCallable, Category = "CS Cloth|Debug")
 	TArray<FVector2D> DebugGetCurveKeys(FName CurveName) const;
+
+	/**
+	 * 读回第 Layer 层流体此刻的格子：每格 (速度 xyz cm/s, 密度)，x 最快、z 最慢；OutDims 是格数，OutWorldDomain 是域（世界）。
+	 * 阻塞地回读 GPU，**测试 / 诊断专用**；这一层还没算过时返回 false。
+	 */
+	bool DebugReadbackFluid(int32 Layer, TArray<FVector4f>& OutCells, FIntVector& OutDims, FBox& OutWorldDomain) const;
+
+	/** 把第 Layer 层流体的格子写成 float32 文件：头 7 个数是格数 (x, y, z)、域的最小角（世界 cm）与体素边长，之后每格 4 个数。**诊断专用**。 */
+	UFUNCTION(BlueprintCallable, Category = "CS Cloth|Debug")
+	bool DebugWriteFluidToFile(int32 Layer, const FString& FilePath) const;
 
 	//~ UActorComponent interface
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
@@ -650,6 +1114,32 @@ private:
 	double SimulatedTime = 0.0;
 	bool bHalted = false;
 
+	/** TriggerReturn 那一刻的 SimulatedTime；< 0 = 还没喊。 */
+	double ReturnTriggerTime = -1.0;
+	/** StartPeel 那一刻的 SimulatedTime（< 0 = 没在剥）、那一下挑的风、是不是登记了要用全局距离场（CSClothGDF::AddUser）。 */
+	double PeelStartTime = -1.0;
+	FVector PeelWind = FVector::ZeroVector;
+	/** 这一次剥落的风噪声起点（StartPeel 时随机挑）。 */
+	FVector3f PeelWindSeed = FVector3f::ZeroVector;
+	bool bPeelGDFUser = false;
+	/** 不再要全局距离场了（剥完、复位、销毁）：撤掉登记。 */
+	void ReleasePeelGDF();
+	/** 这一帧 StepSimulation 算好的收回时钟（UpdateFluid 也用它）。 */
+	double StepReturnClock = 0.0;
+	double ComputeReturnClock() const;
+
+	/** 晚到的块（ReturnLateFraction）：setup 时每块一项（块随机数的另一个哈希，与 shader 的 CSCloth_LateHash 同一式；这块的粒子数），
+	 *  按哈希从大到小排。阈值每帧按此刻的比例现找，比例改了下一帧就生效。 */
+	struct FLatePiece
+	{
+		float Hash = 0.0f;
+		int32 Particles = 0;
+	};
+	TArray<FLatePiece> LatePieces;
+	int32 LatePieceParticles = 0;
+	/** 按此刻的 ReturnLateFraction 挑晚到的块：返回块数；哈希大于 OutThreshold 的块晚到，OutMaxHash 是最晚那块的哈希。 */
+	int32 FindLatePieces(float& OutThreshold, float& OutMaxHash, int32* OutParticles = nullptr) const;
+
 	/** SetVertexBinding 给的绑定（bHasBinding 时有效）。 */
 	FCSClothVertexBinding Binding;
 	bool bHasBinding = false;
@@ -666,6 +1156,92 @@ private:
 	bool bExternalAnchors = false;
 	/** 最近一次收成的锚点的世界包围盒（外部锚点时用它发布网格包围盒）。 */
 	FBox LastAnchorWorldBounds = FBox(ForceInit);
+	/** 放开以来锚点包围盒的并：身体跑开以后布落在身后，发布的网格包围盒要罩住整段路。 */
+	FBox ReleasedAnchorBounds = FBox(ForceInit);
+
+	/** 跑动尾流（WakeGain）：身体中心的轨迹，按时间先后，只留 WakeHistory 秒。 */
+	struct FWakeSample
+	{
+		double Time = 0.0;
+		FVector Center = FVector::ZeroVector;
+		FVector Velocity = FVector::ZeroVector;
+		float HalfHeight = 0.0f;
+	};
+	TArray<FWakeSample> WakeTrail;
+	/** 记一个轨迹点，并在 Params 里填本帧交给 GPU 的尾流采样（WakeGain > 0、放开后）。 */
+	void UpdateWake(const FVector& Center, float HalfHeight, float FrameDt, FCSClothFrameParams& Params);
+
+	/** 流体（bFluidField）：重置以来的秒数、这一轮用的域（世界）与格数、各层是否已经开始、下一帧要不要把格子清零重来。 */
+	double FluidTime = 0.0;
+	FBox FluidDomainActive = FBox(ForceInit);
+	FIntVector FluidDims = FIntVector::ZeroValue;
+	float FluidVoxelActive = 0.0f;
+	bool FluidLayerStarted[2] = { false, false };
+	bool bFluidResetPending = true;
+	/** 填本帧的流体参数（域、各层的源、扰动、湍流、曲线力）。 */
+	void UpdateFluid(float FrameDt, FCSClothFrameParams& Params);
+
+	/** SetAnchorSkinning 交来的蒙皮数据（CPU 留一份：setup 后重传，包围盒抽样与诊断也用它）。 */
+	TArray<FVector3f> SkinRefPositions;
+	/** 与 SkinRefPositions 一样多的 rest 顶点法线；空 = 没交。 */
+	TArray<FVector3f> SkinRefNormals;
+
+	/** 到位遮罩（bWriteArrivalMask）：渲染目标、体素 0 的最小角、1 / 体素边长、体素数、一行几片、下一帧要不要先清零。EnsureArrivalMask 建。 */
+	UPROPERTY(Transient)
+	TObjectPtr<UTextureRenderTarget2D> ArrivalMask;
+	FVector3f ArrivalMaskOrigin = FVector3f::ZeroVector;
+	float ArrivalMaskInvVoxel = 0.5f;
+	FIntVector ArrivalMaskDims = FIntVector::ZeroValue;
+	int32 ArrivalMaskCols = 0;
+	bool bArrivalMaskClearPending = false;
+	void EnsureArrivalMask();
+	TArray<uint32> SkinInfluences;
+	int32 SkinInfluencesPerVertex = 0;
+	bool bSkinUploadPending = false;
+	/** SetAnchorBones 交来、还没用掉的一份。 */
+	TArray<FMatrix44f> PendingBones;
+	FTransform PendingBonesToWorld = FTransform::Identity;
+	bool bPendingBones = false;
+
+	/** 锚点的一个源顶点：rest 位置、绑定权重、它的影响在某个打包影响数组里的 [FirstInfluence, + NumInfluences)。 */
+	struct FAnchorSkinSource
+	{
+		FVector3f Ref = FVector3f::ZeroVector;
+		float Weight = 0.0f;
+		uint32 FirstInfluence = 0;
+		uint32 NumInfluences = 0;
+	};
+	/**
+	 * CPU 上蒙皮一个锚点（组件空间），同 GPU 的 SkinAnchorsCS：每个源 Σ RefToLocal[骨骼]·p × 权重（按影响的存放顺序），再按绑定权重
+	 * 插值；没有源时返回 false。包围盒抽样的两条路（紧凑表 / 逐粒子）与诊断留底都走这一个不内联的函数，同样的输入逐位同样的结果。
+	 */
+	static bool SkinAnchorSources(const FAnchorSkinSource* Sources, int32 NumSources, const uint32* Influences,
+		TConstArrayView<FMatrix44f> Bones, FVector3f& OutLocal);
+	/** 每粒子的锚点（组件空间），源与影响直接从 ParticleAnchorSources / SkinInfluences 取；没有源时返回 false。 */
+	bool SkinAnchorCpu(int32 Particle, TConstArrayView<FMatrix44f> Bones, FVector3f& OutLocal) const;
+
+	/**
+	 * 包围盒抽样的紧凑表（r.CSCloth.AnchorBoundsTable）：每 16 个粒子一个样本，样本的有效源（rest 位置、权重、原始权重非零的影响）
+	 * 按样本顺序连续存放，代替逐样本跳着读 4.6 万顶点的 SkinRefPositions / SkinInfluences。蒙皮数据或 setup 变了就重建。
+	 */
+	TArray<FAnchorSkinSource> AnchorSampleSources;
+	/** 每个样本在 AnchorSampleSources 里的 (First, Num)，Num = 有效源数（0–3）。 */
+	TArray<FUintVector2> AnchorSampleRanges;
+	TArray<uint32> AnchorSampleInfluences;
+	bool bAnchorSampleTableDirty = true;
+	void BuildAnchorSampleTable();
+	/** 上一次抽样的输入（骨骼矩阵、到世界的变换）与结果：输入逐位相同（姿势停住的那几秒）就直接沿用。 */
+	TArray<FMatrix44f> AnchorBoundsBones;
+	FTransform AnchorBoundsToWorld = FTransform::Identity;
+	FBox AnchorBoundsResult = FBox(ForceInit);
+	bool bAnchorBoundsCached = false;
+	int32 NumReusedAnchorBounds = 0;
+	/** 蒙皮数据、绑定或粒子变了：紧凑表重建，沿用的抽样结果作废。 */
+	void InvalidateAnchorSampling()
+	{
+		bAnchorSampleTableDirty = true;
+		bAnchorBoundsCached = false;
+	}
 
 	bool bAnchored = false;
 	bool bReleased = false;

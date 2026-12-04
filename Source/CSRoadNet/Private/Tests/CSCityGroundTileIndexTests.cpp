@@ -19,6 +19,8 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "RenderingThread.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 #include "UObject/Package.h"
 
@@ -194,6 +196,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundTileIndexGpuTest, "PCGPlugins.CSRo
 
 bool FCSCityGroundTileIndexGpuTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -213,7 +223,7 @@ bool FCSCityGroundTileIndexGpuTest::RunTest(const FString& Parameters)
 	};
 	Build();
 	Network->FillGroundHeightMap();
-	// A terrace across the ground tiles' (and the terrace tiles') border at x = 72 m.
+	// A terrace across the ground tiles' (and the terrace tiles') border at x = 64 m.
 	Field->SetTerraceInBox(FVector2D(2000.0, 1500.0), FVector2D(8500.0, 4500.0), 225.0f);
 	ACSCityBuildingActor* Building = World->SpawnActor<ACSCityBuildingActor>(FVector(14000.0, -3000.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("building"), Building)) return false;
@@ -237,9 +247,9 @@ bool FCSCityGroundTileIndexGpuTest::RunTest(const FString& Parameters)
 	const TArray<int32> Built = Check(TEXT("built"));
 	for (int32 Kind = 0; Kind < GroundInputKinds; Kind++) TestTrue(FString::Printf(TEXT("built: %s in the index"), CSCityGroundTileIndexTests_Kinds[Kind]), Built[Kind] > 0);
 
-	// A stroke biting the terrace's north edge where it crosses the ground tiles' border at x = 72 m (its outline's stretches in two terrace
+	// A stroke biting the terrace's north edge where it crosses the ground tiles' border at x = 64 m (its outline's stretches in two terrace
 	// tiles, and their ways across it, made again).
-	CSCityGroundTileIndexTests_Stroke(Field, FVector2D(6600.0, 4100.0), FVector2D(7800.0, 4100.0), 4.0f, -3);
+	CSCityGroundTileIndexTests_Stroke(Field, FVector2D(5800.0, 4100.0), FVector2D(7000.0, 4100.0), 4.0f, -3);
 	Build();
 	Check(TEXT("a stroke across a tile's border"));
 
@@ -268,6 +278,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEdgesByTerraceTileTest, "PCGPlugin
 
 bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -285,8 +303,8 @@ bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 	};
 	Build();
 	Network->FillGroundHeightMap();
-	// The strip: x 10 to 390 m (terrace tiles of 72 m, 0 to 5), y 15 to 45 m.
-	Field->SetTerraceInBox(FVector2D(1000.0, 1500.0), FVector2D(39000.0, 4500.0), 225.0f);
+	// The strip: x 10 to 380 m (terrace tiles of 64 m, 0 to 5), y 15 to 45 m.
+	Field->SetTerraceInBox(FVector2D(1000.0, 1500.0), FVector2D(38000.0, 4500.0), 225.0f);
 	Build();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	if (!TestTrue(TEXT("built: ground tiles"), Network->NumGroundTiles > 4)) return false;
@@ -331,10 +349,10 @@ bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: the GPU's index the CPU's tests'"), What), CSCityGroundTileIndexTests_Index(*this, *Network, What, Entries), 0);
 	};
 
-	// A raised blob in the strip within terrace tile 5 (x 360 to 432 m), away from its borders.
-	Check(TEXT("a stroke within a terrace tile"), [&]() { CSCityGroundTileIndexTests_Stroke(Field, FVector2D(37500.0, 3000.0), FVector2D(38500.0, 3000.0), 4.0f, 2); });
-	// A notch down to the fill's level out of the strip's north edge, across the border of terrace tiles 4 and 5 (x = 360 m).
-	Check(TEXT("a stroke across a terrace tiles' border"), [&]() { CSCityGroundTileIndexTests_Stroke(Field, FVector2D(35600.0, 4100.0), FVector2D(36400.0, 4100.0), 4.0f, -3); });
+	// A raised blob in the strip within terrace tile 5 (x 320 to 384 m), away from its borders.
+	Check(TEXT("a stroke within a terrace tile"), [&]() { CSCityGroundTileIndexTests_Stroke(Field, FVector2D(34500.0, 3000.0), FVector2D(35500.0, 3000.0), 4.0f, 2); });
+	// A notch down to the fill's level out of the strip's north edge, across the border of terrace tiles 4 and 5 (x = 320 m).
+	Check(TEXT("a stroke across a terrace tiles' border"), [&]() { CSCityGroundTileIndexTests_Stroke(Field, FVector2D(31600.0, 4100.0), FVector2D(32400.0, 4100.0), 4.0f, -3); });
 
 	// Nothing changed: nothing uploaded.
 	const TArray<int32> Settled = Network->GroundInputUploadsForTest();
@@ -353,12 +371,22 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundLotsByBuildingTileTest, "PCGPlugin
 
 bool FCSCityGroundLotsByBuildingTileTest::RunTest(const FString& Parameters)
 {
+	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
+	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
+	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
+	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
+	ON_SCOPE_EXIT
+	{
+		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
+	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSRoadNetworkActor* Network = CSCityGroundTileIndexTests_Network(World);
 	if (!TestNotNull(TEXT("network"), Network)) return false;
 	Network->bBakeNanite = false;
+	// Building tiles as small as the roads' (64 m; 256 m by default), so the street's plots lie in several and an edit touches only some.
+	Network->BuildingTileSize = 64.0f;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
 	Network->Lots.Setback = 3.0f;

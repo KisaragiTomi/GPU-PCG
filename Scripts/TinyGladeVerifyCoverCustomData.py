@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""逐实例 custom data 验收：证明**数据写对了、而且和 packed 行逐实例配得上**。
+"""逐实例 custom data 验收：证明**数据写对了、而且和 GPU 实例数据逐实例配得上**。
 
 地被这一家的语义：`[0]` = 弯曲幅度（TG `_945`/`_997`），**`[1]` 保留、恒 0**
 （它曾经存"该株世界高度"，2026-09-07 拆掉 —— 材质能从逐实例 Local→World 自己推出来，
@@ -9,7 +9,7 @@
 
   A. **配对**：弯曲幅度的公式末尾有 `× (1 − 遮罩)`，所以每一株都必须满足
      `BendAmp ≤ BendRange.Max × (1 − 遮罩(该株原点)) + eps`。
-     这条才是关键 —— custom data 与 packed 行是**两块并列的缓冲**，下标写错的症状是
+     这条才是关键 —— custom data 与 GPU 实例数据是**两块并列的缓冲**，下标写错的症状是
      "数值张冠李戴、剔除一变就换一批"，而光看数值范围完全看不出来，
      必须有一条把两块缓冲**绑在一起**的判据。
      （原来那条是 `高度cm / 高度缩放 == 网格高度`，随 `[1]` 一起拆了。）
@@ -78,7 +78,7 @@ unreal.log("CUSTOM A 配对：BendAmp ≤ %.2f×(1−遮罩) —— 越界 %d �
            % (bend_max, bad, worst_over, worst_i, on_road))
 if on_road < 50:
     unreal.log_warning("CUSTOM A 关卡里几乎没有画过的路，这条判据没有有效样本 —— 先画一条路再测")
-unreal.log("CUSTOM A %s" % ("PASS" if bad == 0 and on_road >= 50 else "**FAIL**（custom data 与 packed 行下标错位）"))
+unreal.log("CUSTOM A %s" % ("PASS" if bad == 0 and on_road >= 50 else "**FAIL**（custom data 与 GPU 实例数据下标错位）"))
 
 # ---- A2. [1] 恒 0 ----
 nz = sum(1 for v in reserved if abs(v) > 1e-6)

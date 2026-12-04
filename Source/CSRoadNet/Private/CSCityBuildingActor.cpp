@@ -6,6 +6,8 @@
 #include "CSCityFieldActor.h"
 #include "CSCityGround.h"
 #include "CSCityLayout.h"
+#include "CSCityLotEditActor.h"
+#include "CSCityManualLot.h"
 #include "CSCityStreetActor.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSRoadNetworkActor.h"
@@ -13,11 +15,36 @@
 
 namespace
 {
-// Where a building stands among the paths and the terraces (CSCity::FootprintSite), the CPU's still (CSCityBuildingPrint.h).
-CSCity::ELotSite CSCityBuildingActor_Site(const ACSCityBuildingActor& Building)
+// Its building, as its write puts it together: the smallest box round its footprint, its windows drawn from its actor name (the same in every
+// session), what is asked of its massing, and its door on the side facing its garage, where the garage is along it (else in the middle of the
+// front). What a manual building taken in from it keeps (MakeManualLot), so that it looks as it did.
+CSCity::FFacadeBuilding CSCityBuildingActor_Building(const ACSCityBuildingActor& Actor)
 {
-	double Top = 0.0;
-	return CSCity::FootprintSite(Building.Footprint(), CSCity::GroundLotObstacles(Building.GetWorld()), Top);
+	CSCity::FFacadeBuilding Building;
+	Building.Block = CSCity::HullBlock(Actor.Footprint(), Actor.GetActorLocation().Z, double(Actor.Height) * 100.0);
+	const FString Identity = Actor.GetPathName(Actor.GetOuter());
+	Building.Seed = uint32(FXxHash64::HashBuffer(*Identity, Identity.Len() * sizeof(TCHAR)).Hash);
+	Building.Shape = Actor.MassShape;
+	Building.Stack = Actor.MassStack;
+	Building.Overhang = Actor.MassOverhang;
+	Building.bLockMassing = Actor.MassStack != ECSCityMassStack::Auto;
+	Building.CornerStyle = Actor.CornerStyle;
+	FVector Door;
+	FVector Facing;
+	if (Actor.GarageDoor(Door, Facing))
+	{
+		CSCity::FBlock& Block = Building.Block;
+		const FVector2D Front = Block.Front.GetSafeNormal();
+		// The sides' outward directions: the front, the building's +X, the back, its -X.
+		const FVector2D Out[4] = { Front, FVector2D(Front.Y, -Front.X), -Front, FVector2D(-Front.Y, Front.X) };
+		int32 Best = 0;
+		for (int32 Side = 1; Side < 4; Side++) if (FVector2D::DotProduct(Out[Side], FVector2D(Facing)) > FVector2D::DotProduct(Out[Best], FVector2D(Facing))) Best = Side;
+		if (Best % 2 == 1) Swap(Block.Width, Block.Depth);
+		Block.Front = Out[Best];
+		const FVector2D Along(Block.Front.Y, -Block.Front.X);
+		Building.DoorAt = Block.Width > 0.0 ? FMath::Clamp((FVector2D(Door - Block.Base).Dot(Along) + 0.5 * Block.Width) / Block.Width, 0.0, 1.0) : 0.5;
+	}
+	return Building;
 }
 }
 
@@ -94,33 +121,49 @@ TArray<FString> ACSCityBuildingActor::GetRoadPrefabOptions() const
 void ACSCityBuildingActor::Rebuild()
 {
 	if (!Outline || IsTemplate() || !GetWorld()) return;
-	WriteModules();
+	StartPrintScan(/*bEdit*/ true);
 	NotifyNetwork();
 }
 
-void ACSCityBuildingActor::StartPrintScan(bool bRecord)
+void ACSCityBuildingActor::StartPrintScan(bool bEdit)
 {
 	const TArray<FVector2D> Hull = Footprint();
-	if (Hull.Num() < 3) return;
+	if (bEdit) Edits++;
+	const uint32 Scan = ++Scans;
+	// No footprint: on the ground, as the rule has it, and nothing to read the field over.
+	if (Hull.Num() < 3)
+	{
+		Site = uint8(CSCity::ELotSite::Ground);
+		SiteScan = Scan;
+		if (bEdit) WriteModules();
+		return;
+	}
 	if (!PrintTable) PrintTable = CSCity::MakeBuildingPrintTable();
-	CSCity::FBuildingPrintInputs In;
-	const ACSCityFieldActor* Field = ACSCityFieldActor::Find(GetWorld());
-	In.Field = Field ? Field->GpuField() : nullptr;
-	In.Box = FBox2D(Hull);
-	// Changed: written again, the fingerprint the scan stored being what the write reads (but for a change since, which scans again).
-	TFunction<void(bool)> Landed;
-	if (!bRecord) Landed = [Self = TWeakObjectPtr<ACSCityBuildingActor>(this)](bool bChanged) { if (ACSCityBuildingActor* This = Self.Get(); This && bChanged) This->WriteModules(/*bScanned*/ true); };
-	CSCity::StartBuildingPrintScan(*PrintTable, MoveTemp(In), MoveTemp(Landed));
+	// Back: where it stands, if the scan says (with a change) and no later scan said already; a scan that says nothing read what the one
+	// before it read, whether or not that one wrote. Then written if it was an edit's or found a change, the fingerprints the scan stored
+	// being what the write reads (but for a change since, which scans again). A scan that an edit of its own has since followed writes
+	// nothing: that edit's scan writes, whatever it finds.
+	const uint32 Edit = Edits;
+	CSCity::StartBuildingPrintScan(*PrintTable, GetWorld(), Hull, [Self = TWeakObjectPtr<ACSCityBuildingActor>(this), Edit, Scan, bEdit](const CSCity::FBuildingPrintResult& Result)
+	{
+		ACSCityBuildingActor* This = Self.Get();
+		if (!This) return;
+		if (Result.bSite && Scan > This->SiteScan)
+		{
+			This->Site = uint8(Result.Site);
+			This->SiteScan = Scan;
+		}
+		if (This->Edits != Edit) return;
+		if (bEdit || Result.bChanged) This->WriteModules();
+	});
 }
 
-void ACSCityBuildingActor::WriteModules(bool bScanned)
+void ACSCityBuildingActor::WriteModules()
 {
 	if (!Outline || IsTemplate() || !GetWorld()) return;
-	// Never over a path or across a terrace's side, as every building on the ground (CSCityGround.h): not built there. Where it stands
-	// stays the user's: on a terrace too, at the actor's height.
-	const CSCity::ELotSite Where = CSCityBuildingActor_Site(*this);
-	WrittenSite = uint8(Where);
-	const bool bBuildable = Where != CSCity::ELotSite::None;
+	// Never over a path or across a terrace's side, as every building on the ground (CSCitySiteGpu.h; the GPU's verdict, CSCityBuildingPrint.h):
+	// not built there. Where it stands stays the user's: on a terrace too, at the actor's height.
+	const bool bBuildable = CSCity::ELotSite(Site) != CSCity::ELotSite::None;
 	Status = bBuildable ? FString() : FString(TEXT("Not built: over a path, or across a terrace's side"));
 	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
 	if (!Used || !bBuildable)
@@ -135,32 +178,7 @@ void ACSCityBuildingActor::WriteModules(bool bScanned)
 		if (ACSCityBuildingActor* Waiting = Self.Get()) Waiting->WriteModules();
 	});
 	if (!Tables) return;
-	CSCity::FFacadeBuilding Building;
-	Building.Block = CSCity::HullBlock(Footprint(), GetActorLocation().Z, double(Height) * 100.0);
-	// Its windows drawn from its actor name, the same in every session.
-	const FString Identity = GetPathName(GetOuter());
-	Building.Seed = uint32(FXxHash64::HashBuffer(*Identity, Identity.Len() * sizeof(TCHAR)).Hash);
-	Building.Shape = MassShape;
-	Building.Stack = MassStack;
-	Building.Overhang = MassOverhang;
-	Building.bLockMassing = MassStack != ECSCityMassStack::Auto;
-	Building.CornerStyle = CornerStyle;
-	// The door on the side facing the garage, where the garage is along it; else in the middle of the front.
-	FVector Door;
-	FVector Facing;
-	if (GarageDoor(Door, Facing))
-	{
-		CSCity::FBlock& Block = Building.Block;
-		const FVector2D Front = Block.Front.GetSafeNormal();
-		// The sides' outward directions: the front, the building's +X, the back, its -X.
-		const FVector2D Out[4] = { Front, FVector2D(Front.Y, -Front.X), -Front, FVector2D(-Front.Y, Front.X) };
-		int32 Best = 0;
-		for (int32 Side = 1; Side < 4; Side++) if (FVector2D::DotProduct(Out[Side], FVector2D(Facing)) > FVector2D::DotProduct(Out[Best], FVector2D(Facing))) Best = Side;
-		if (Best % 2 == 1) Swap(Block.Width, Block.Depth);
-		Block.Front = Out[Best];
-		const FVector2D Along(Block.Front.Y, -Block.Front.X);
-		Building.DoorAt = Block.Width > 0.0 ? FMath::Clamp((FVector2D(Door - Block.Base).Dot(Along) + 0.5 * Block.Width) / Block.Width, 0.0, 1.0) : 0.5;
-	}
+	const CSCity::FFacadeBuilding Building = CSCityBuildingActor_Building(*this);
 	if (!FacadePage)
 	{
 		// One key (CityEditGpu C7): the components follow the building while it is dragged, until the next write puts them at its base.
@@ -181,9 +199,51 @@ void ACSCityBuildingActor::WriteModules(bool bScanned)
 	const TSharedRef<const CSCity::FFacadeKitTables> Banks[] = { Tables.ToSharedRef() };
 	CSCity::WriteFacade(*FacadePage, FIntPoint::ZeroValue, Building.Block.Base, MakeArrayView(Banks), MakeArrayView(&Building, 1));
 	Writes++;
-	// What the write reads of the field, stored on the GPU for the next change to be weighed against (CSCityBuildingPrint.h); a scan that
-	// asked for it stored it already.
-	if (!bScanned) StartPrintScan(/*bRecord*/ true);
+}
+
+bool ACSCityBuildingActor::MakeManualLot(FCSCityManualLot& Out) const
+{
+	const TArray<FVector2D> Hull = Footprint();
+	if (Hull.Num() < 3) return false;
+	const CSCity::FFacadeBuilding Building = CSCityBuildingActor_Building(*this);
+	Out = FCSCityManualLot();
+	Out.Origin = ECSCityManualLotOrigin::Placed;
+	Out.Seed = Building.Seed;
+	Out.Corners = Hull;
+	Out.Setback = double(Setback) * 100.0;
+	Out.Base = Building.Block.Base.Z;
+	Out.Height = Building.Block.Height;
+	Out.Centre = FVector2D(Building.Block.Base);
+	Out.Front = Building.Block.Front;
+	Out.Width = Building.Block.Width;
+	Out.Depth = Building.Block.Depth;
+	Out.DoorAt = Building.DoorAt;
+	Out.Kit = Kit;
+	Out.Shape = Building.Shape;
+	Out.Stack = Building.Stack;
+	Out.Overhang = Building.Overhang;
+	Out.bLockMassing = Building.bLockMassing;
+	Out.CornerStyle = Building.CornerStyle;
+	Out.bHasGarage = bHasGarage;
+	Out.GarageLocation = GetActorTransform().TransformPosition(GarageLocation);
+	Out.GarageRoad = GarageRoad;
+	Out.GarageReach = GarageReach;
+	// The driveway's id as AddGarageRoads gave it, and the network that joined it.
+	const FString Identity = GetPathName(GetOuter()) + TEXT(".Garage");
+	Out.GarageId = FXxHash64::HashBuffer(*Identity, Identity.Len() * sizeof(TCHAR)).Hash;
+	Out.GarageNetwork = ACSRoadNetworkActor::NetworkOf(this);
+	return true;
+}
+
+void ACSCityBuildingActor::JoinGpuTable()
+{
+	ACSCityLotEditActor* Manager = ACSCityLotEditActor::Active(GetWorld(), /*bWarn*/ true);
+	if (!Manager)
+	{
+		ACSCityLotEditActor::Warn(GetWorld(), FText::FromString(TEXT("No BP_CityLotEdit in the level: place one to take buildings into the GPU table.")));
+		return;
+	}
+	Manager->TakeIn({ this });
 }
 
 void ACSCityBuildingActor::FieldChanged(const FBox2D& Box)
@@ -191,17 +251,9 @@ void ACSCityBuildingActor::FieldChanged(const FBox2D& Box)
 	if (!Outline || IsTemplate() || !GetWorld()) return;
 	const TArray<FVector2D> Hull = Footprint();
 	if (Hull.Num() < 3 || !FBox2D(Hull).Intersect(Box)) return;
-	// A path or a terrace's side came or went under it: written again (or let go) there and then.
-	const CSCity::ELotSite Where = CSCityBuildingActor_Site(*this);
-	if (uint8(Where) != WrittenSite)
-	{
-		WriteModules();
-		return;
-	}
-	// Not built where it stands: nothing the field's cells say changes that.
-	if (Where == CSCity::ELotSite::None) return;
-	// The field's cells it reads: written again once the GPU finds them changed since its last write (CityEditGpu, CSCityBuildingPrint.h).
-	StartPrintScan(/*bRecord*/ false);
+	// What its write reads there, the field's cells and whether it can be built (a path or a terrace's side that came or went under it):
+	// written again, or let go, once the GPU finds that changed since its last write (CSCityBuildingPrint.h).
+	StartPrintScan(/*bEdit*/ false);
 }
 
 void ACSCityBuildingActor::NotifyNetwork() const

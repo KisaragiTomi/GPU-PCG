@@ -8,7 +8,16 @@
 //  - 已做：P0、P1，另提前做了 tether 与约束上色（GS 默认，另有 Jacobi）；风、解析碰撞体、顶点色钉点、钉点跟宿主。没做：P2 场景碰撞
 //    （LBVH 还是 GDF 未定）、自碰撞、多实例批处理（沉降姊妹篇 GpuRigidSettle_Plan.md 先落地批处理）。
 //  - 已知限制：顶点工厂没有上一帧位置（TAA/TSR 拖影）；光追 BLAS 停在 rest 姿态；连不到钉点的布按 rest 尺寸放宽包围盒；
-//    每帧约 substep × (颜色数 + 2) + 3 个 pass，几十块同屏时录制开销显出来；定点累加器的比例与上限在 CSClothLayout.ush。
+//    每帧约 substep × (颜色数 + 2) + 3 次派发（L_ClothDemo 四块 48² 的布每帧 492 次、GPU 1.25 ms）；每块布每帧自己一张图，
+//    并进少数几个 RDG pass 以后渲染线程建图仍要 0.47 ms（逐次派发的参数绑定 + 每张图的固定开销）；定点累加器的比例与上限在 CSClothLayout.ush。
+//  - 结果逐位不变、少做事的开关（ClothSplit.FrameSavingsMatch / SplitActorSavingsMatch 两边逐粒子比；0 = 原来的做法）。
+//    GPU：r.CSCloth.FuseAnchors（绳并进预测）、PrepareRest（开着胀缩时有效原长每帧算一次）、SkipDeadLambdas（Iterations = 1 不写 λ）、
+//    SkipBrokenGlue（胶全断后不派发胶）、CollapseFollow（全局跟随帧只派发一次 Predict）、SkipHidden（画这张网格的渲染组件全藏着时
+//    不交 GPU，时钟照走）。CPU：MergePasses（渲染线程：相邻不冲突的派发并进一个 RDG pass、view 每帧一份）、AnchorBoundsTable（游戏线程：
+//    锚点包围盒抽样读紧凑表、骨骼不变时沿用）、PreDrivePose（ACSClothSplitActor：动画时间在 Body 自己 tick 之前定，不再同步重求姿势）。
+//    r.CSCloth.ABTestPeriod N 让值为 1 的开关每 N 帧整体翻一次（0 恒关、2 恒开；交错 A/B，Scripts/RunClothABCapture.ps1）；计时看
+//    `stat CSCloth`、`stat gpu` 的 CSCloth、csvprofile 的 CSCloth/*（含 RecordFrame / ExecuteGraph / SplitDrivePose / StepSkinBones 细分）。
+//    实测见 Docs/HoudiniFallSplit_Port.md「性能」。
 //  - 测试 PCGPlugins.ComputeShaderGenerator.ClothSim.* / ClothSplit.*（真 RHI，-NullRHI 下 compute shader 不存在）；
 //    真编辑器检查 Scripts/RunClothEditorModeCheck.ps1。
 // -----------------------------------------------------------------------------
@@ -122,6 +131,8 @@ enum class ECSClothReturnEase : uint8
 	SmoothStep = 0,
 	/** 1 − (1 − x)³：一开始就最快，越近家越慢、到家时速度为 0。起步的那一下要靠收回曲线自己从 0 斜率起（否则每块一帧起速）。 */
 	EaseOut = 1,
+	/** 不过形状：收回曲线（× 这一块的快慢倍数）本身就是进度。曲线已经是想要的形状时用（RunSplit 照搬 Houdini 那条先慢后快的通道）。 */
+	Linear = 2,
 };
 
 /** 顶点色钉点（P1）：哪个通道当钉点遮罩。 */
@@ -298,6 +309,11 @@ struct COMPUTESHADERGENERATOR_API FCSClothSetupData
 	float VortexSense = 1.0f;
 	TArray<FIntVector> AnchorSources;
 	TArray<FVector3f> AnchorWeights;
+	/**
+	 * 剥落时块内的先后（CSClothPeel.ush）：每粒子在所在那一块（三角 / 胶连通的粒子）里沿长轴离先松开那端多远 [0, 1]。长轴取块里
+	 * 相距最远的两点（从质心找最远点 A、再找离 A 最远的 B）；哪一端先松开按块号哈希挑。不带锚点的粒子为 0。有锚点时逐粒子。
+	 */
+	TArray<float> PeelCoords;
 	int32 NumAnchored = 0;
 
 	bool HasAnchors() const { return NumAnchored > 0 && AnchorParams.Num() == NumParticles; }

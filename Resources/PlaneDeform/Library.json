@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "source": "MeshFill-Godot/planedeform",
+  "units": "metres, Godot Y-up",
+  "assets": [
+    "3e1d085efb53b987",
+    "a86424ce42ddfbb2",
+    "ce5b57a77677ea93",
+    "c835aa7b8fd57e9e",
+    "ab021d4c52322630"
+  ],
+  "triangles": 44306,
+  "nodes": 15355,
+  "reference_triangles": 43804,
+  "bytes": 5765112,
+  "sha256": "0421f6727fcb83fdce94d31ee3dacf1a370d5bbd70cef433efacb0783790ea3a"
+}

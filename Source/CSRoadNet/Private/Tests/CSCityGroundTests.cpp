@@ -5,6 +5,7 @@
 #include "AssetCompilingManager.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFieldActor.h"
+#include "CSCityGrid.h"
 #include "CSCityGround.h"
 #include "CSCityGroundKit.h"
 #include "CSCityLayout.h"
@@ -15,6 +16,7 @@
 #include "CSMesh.h"
 #include "CSMeshRenderComponent.h"
 #include "CSMeshWrite.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -41,12 +43,8 @@ const FVector2D CSCityGroundTests_PaintMax(18000.0, 18000.0);
 FGroundKitShape CSCityGroundTests_Kit()
 {
 	FGroundKitShape Kit;
-	// Planter, Planter2, CartShop, CartShop2, Stair, Path (EGroundSlot).
+	// Stair, Path (EGroundSlot).
 	const FBox Boxes[GroundSlots] = {
-		FBox(FVector(0.0, 0.0, 0.0), FVector(300.0, 150.0, 100.0)),
-		FBox(FVector(0.0, 0.0, 0.0), FVector(200.0, 200.0, 500.0)),
-		FBox(FVector(0.0, 0.0, 0.0), FVector(240.0, 150.0, 260.0)),
-		FBox(FVector(0.0, 0.0, 0.0), FVector(300.0, 150.0, 280.0)),
 		FBox(FVector(0.0, 0.0, -300.0), FVector(300.0, 150.0, 0.0)),
 		FBox(FVector(0.0, 0.0, -10.0), FVector(300.0, 300.0, 0.0)),
 	};
@@ -58,44 +56,29 @@ FGroundKitShape CSCityGroundTests_Kit()
 	return Kit;
 }
 
-// A 120 m square at the origin with a road 10 m wide along X through its middle, rising Slope per cm: its pieces, and its surface and outer
-// edges made of them, which are all the ground knows of it; and the height map, the terraces' edges and the paths of World round it, as a
-// network's tile takes them.
+// A 120 m square at the origin with a road 10 m wide along X through its middle, rising Slope per cm: a straight road from x = -60 m to 180 m
+// (its ends well past the tile and its margin) on a road map of its own, which is all the ground knows of it (CityEditGpu C3; the map's data
+// outlives the map, the tile holding it); and the height map, the terraces' edges and the paths of World round it, as a network's tile takes them.
 FGroundTile CSCityGroundTests_Tile(UWorld* World, double Slope = 0.0)
 {
 	FGroundTile Tile;
 	Tile.Min = FVector2D::ZeroVector;
 	Tile.Size = 12000.0;
-	for (double X = -6000.0; X < 18000.0; X += 800.0)
-	{
-		FGroundRoad& Piece = Tile.Roads.AddDefaulted_GetRef();
-		Piece.A = FVector(X, CSCityGroundTests_RoadY, X * Slope);
-		Piece.B = FVector(X + 800.0, CSCityGroundTests_RoadY, (X + 800.0) * Slope);
-		Piece.HalfWidth = CSCityGroundTests_HalfWidth;
-	}
-	GroundSurfacesOfPieces(Tile.Roads, Tile.Surfaces, Tile.Borders);
-	// A network's tile is a whole number of the 36 m cells; this one is not, and its last cells reach past it: the map round all of them, or
+	CSRoad::FRoadMapGpu Map(FVector2D::ZeroVector);
+	CSRoad::FRoadMapSyntheticRoad Road;
+	Road.Key = 1;
+	Road.StartNode = 1;
+	Road.EndNode = 2;
+	Road.Start = FVector(-6000.0, CSCityGroundTests_RoadY, -6000.0 * Slope);
+	Road.End = FVector(18000.0, CSCityGroundTests_RoadY, 18000.0 * Slope);
+	Road.HalfWidth = CSCityGroundTests_HalfWidth;
+	Map.WriteSyntheticForTest({ Road });
+	Tile.RoadMap = Map.GetData();
+	// A network's tile is a whole number of the 32 m cells; this one is not, and its last cells reach past it: the map round all of them, or
 	// past the window they would find it unpainted and split all along there.
-	const double Cells = FMath::CeilToDouble(Tile.Size / 3600.0) * 3600.0;
+	const double Cells = FMath::CeilToDouble(Tile.Size / GridCellCm) * GridCellCm;
 	GroundTerracesAndPaths(World, FBox2D(Tile.Min, Tile.Min + FVector2D(Cells)).ExpandBy(GroundTileMargin), Tile);
 	return Tile;
-}
-
-FGroundLot CSCityGroundTests_Lot(double MinX, double MaxX, double MinY, double MaxY)
-{
-	FGroundLot Lot;
-	Lot.Centre = FVector2D((MinX + MaxX) * 0.5, (MinY + MaxY) * 0.5);
-	Lot.Front = FVector2D(0.0, -1.0);
-	Lot.HalfWidth = (MaxX - MinX) * 0.5;
-	Lot.HalfDepth = (MaxY - MinY) * 0.5;
-	return Lot;
-}
-
-TArray<FBox> CSCityGroundTests_Props(const FGroundLayout& Layout)
-{
-	TArray<FBox> Out;
-	for (const EGroundSlot Slot : { EGroundSlot::Planter, EGroundSlot::Planter2, EGroundSlot::CartShop, EGroundSlot::CartShop2 }) Out.Append(Layout.Boxes[int32(Slot)]);
-	return Out;
 }
 
 double CSCityGroundTests_DistToOutline(const TArray<FVector2D>& Polygon, const FVector2D& P)
@@ -219,7 +202,7 @@ int32 CSCityGroundTests_TopsOff(const FGroundKitShape& Kit, const FGroundTile& T
 // painted, no ground; a level painted, its tops at its height wherever it is painted and never on the road, exactly to the road's edges, in big
 // pieces away from it, a face on each of the road's edges where it stands over them, facing the road; level with the road, no faces; over a
 // sloping road the faces change sides where the road passes the level's height; two levels, a face between them facing the lower, the tops
-// exactly to it; half painted, none on the other half; free ground with planters, none on the road or by a plot.
+// exactly to it; half painted, none on the other half.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundTest, "PCGPlugins.CSRoadNet.City.Ground",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -230,8 +213,7 @@ bool FCSCityGroundTest::RunTest(const FString& Parameters)
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
-	FGroundKitShape Kit = CSCityGroundTests_Kit();
-	Kit.AutoPlanterChance = 0.0;
+	const FGroundKitShape Kit = CSCityGroundTests_Kit();
 	const FVector2D South(3000.0, 3000.0);
 	const FVector2D North(3000.0, 9000.0);
 
@@ -506,34 +488,6 @@ bool FCSCityGroundTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("half: faces south"), Southern, 0);
 		TestTrue(TEXT("half: faces on the north edge"), Out.EdgeWalls.Num() > 0);
 	}
-
-	// Free ground at the road's level: planters, none on the road or within the clearances, none by a plot, all on the ground.
-	Field->SetTerraceInBox(CSCityGroundTests_PaintMin, CSCityGroundTests_PaintMax, 0.0f);
-	{
-		FGroundKitShape Planting = Kit;
-		Planting.AutoPlanterChance = 1.0;
-		FGroundTile Tile = CSCityGroundTests_Tile(World);
-		const FGroundLot Plot = CSCityGroundTests_Lot(7000.0, 9000.0, 1000.0, 3000.0);
-		Tile.Lots.Add(Plot);
-		const FGroundLayout Out = LayoutGround(Planting, Tile);
-		const TArray<FBox> Props = CSCityGroundTests_Props(Out);
-		int32 NearRoad = 0;
-		int32 ByPlot = 0;
-		int32 Floating = 0;
-		for (const FBox& Box : Props)
-		{
-			const FVector2D Centre(Box.GetCenter());
-			NearRoad += CSCityGroundTests_RoadDist(Centre) < Planting.RoadClearance - 1.0 ? 1 : 0;
-			const FVector2D Outside(FMath::Max(FMath::Abs(Centre.X - Plot.Centre.X) - Plot.HalfWidth, 0.0), FMath::Max(FMath::Abs(Centre.Y - Plot.Centre.Y) - Plot.HalfDepth, 0.0));
-			ByPlot += Outside.Size() < Planting.BuildingClearance - 1.0 ? 1 : 0;
-			Floating += FMath::Abs(Box.Min.Z) > 1.0 ? 1 : 0;
-		}
-		AddInfo(FString::Printf(TEXT("free ground: %d planters"), Props.Num()));
-		TestTrue(TEXT("free ground: planters"), Props.Num() > 10);
-		TestEqual(TEXT("free ground: planters near the road"), NearRoad, 0);
-		TestEqual(TEXT("free ground: planters by the plot"), ByPlot, 0);
-		TestEqual(TEXT("free ground: planters off the ground"), Floating, 0);
-	}
 	return true;
 }
 
@@ -552,13 +506,13 @@ bool FCSCityFieldBrushTest::RunTest(const FString& Parameters)
 
 	const FVector2D At(3200.0, 3200.0);
 	Field->BrushRadius = 12.0f;
-	Field->BrushChannel = ECSCityFieldChannel::GapStyle;
-	Field->BrushGap = ECSCityGapStyle::NightMarket;
+	Field->BrushChannel = ECSCityFieldChannel::Overhang;
+	Field->BrushOverhang = ECSCityOverhangField::Always;
 	Field->PaintDab(At);
-	TestEqual(TEXT("dab: the middle"), Field->GapStyleAt(At), ECSCityGapStyle::NightMarket);
-	TestEqual(TEXT("dab: within the radius"), Field->GapStyleAt(At + FVector2D(1000.0, 0.0)), ECSCityGapStyle::NightMarket);
-	TestEqual(TEXT("dab: out of it"), Field->GapStyleAt(At + FVector2D(1600.0, 0.0)), ECSCityGapStyle::Auto);
-	TestEqual(TEXT("dab: round, not its corner"), Field->GapStyleAt(At + FVector2D(1100.0, 1100.0)), ECSCityGapStyle::Auto);
+	TestEqual(TEXT("dab: the middle"), Field->OverhangAt(At), ECSCityOverhangField::Always);
+	TestEqual(TEXT("dab: within the radius"), Field->OverhangAt(At + FVector2D(1000.0, 0.0)), ECSCityOverhangField::Always);
+	TestEqual(TEXT("dab: out of it"), Field->OverhangAt(At + FVector2D(1600.0, 0.0)), ECSCityOverhangField::Unset);
+	TestEqual(TEXT("dab: round, not its corner"), Field->OverhangAt(At + FVector2D(1100.0, 1100.0)), ECSCityOverhangField::Unset);
 	const int32 Tiles = Field->MapTiles();
 	TestTrue(TEXT("dab: on the map at once"), Tiles > 0);
 	Field->EndPaintStroke();
@@ -570,12 +524,13 @@ bool FCSCityFieldBrushTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("corner channel: nothing on its map yet"), Field->MapTiles(), 0);
 	Field->PaintDab(At);
 	TestEqual(TEXT("corner channel: painted"), Field->CornerStyleAt(At), ECSCityCornerStyle::Round);
-	TestEqual(TEXT("corner channel: the gap style left alone"), Field->GapStyleAt(At), ECSCityGapStyle::NightMarket);
+	TestEqual(TEXT("corner channel: the overhang left alone"), Field->OverhangAt(At), ECSCityOverhangField::Always);
 	TestTrue(TEXT("corner channel: on its map"), Field->MapTiles() > 0);
 	Field->BrushChannel = ECSCityFieldChannel::Overhang;
 	Field->BrushOverhang = ECSCityOverhangField::Never;
 	Field->PaintDab(At);
-	TestEqual(TEXT("overhang channel: painted"), Field->OverhangAt(At), ECSCityOverhangField::Never);
+	TestEqual(TEXT("overhang again: painted over"), Field->OverhangAt(At), ECSCityOverhangField::Never);
+	TestEqual(TEXT("overhang again: the corner style left alone"), Field->CornerStyleAt(At), ECSCityCornerStyle::Round);
 	Field->BrushChannel = ECSCityFieldChannel::Elevation;
 	Field->BrushElevation = -2.5f;
 	Field->PaintDab(At);
@@ -592,9 +547,6 @@ bool FCSCityFieldBrushTest::RunTest(const FString& Parameters)
 	Field->BrushChannel = ECSCityFieldChannel::CornerStyle;
 	Field->BrushCorner = ECSCityCornerStyle::Auto;
 	Field->PaintDab(At);
-	Field->BrushChannel = ECSCityFieldChannel::GapStyle;
-	Field->BrushGap = ECSCityGapStyle::Auto;
-	Field->PaintDab(At);
 	Field->EndPaintStroke();
 	TestEqual(TEXT("off again: a clear map"), Field->MapTiles(), 0);
 	TestEqual(TEXT("off again: no pages"), Field->NumPages, 0);
@@ -603,7 +555,7 @@ bool FCSCityFieldBrushTest::RunTest(const FString& Parameters)
 
 // On a network (CSCityGround.h): nothing painted, no ground; the height map filled from the roads (what was painted before left as it was,
 // by the road its height in whole levels, none past the kit's reach), ground tiles over it, drawn, and the height there; an unchanged rebuild
-// writes none; painting the field's gap style writes only the tiles near it; vacant plots leave fewer buildings; off, it goes.
+// writes none; a small terrace painted writes only the tiles near it; vacant plots leave fewer buildings; off, it goes.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundNetworkTest, "PCGPlugins.CSRoadNet.City.GroundNetwork",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -688,8 +640,9 @@ bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 	Network->FinishWrites();
 	TestEqual(TEXT("again: nothing written"), Network->GroundTilesRebuilt, 0);
 
-	// The gap style painted over part of it, and the ground over that written again, not all of it.
-	Field->SetGapStyleInBox(FVector2D(1000.0, 1500.0), FVector2D(1800.0, 2300.0), ECSCityGapStyle::NightMarket);
+	// A terrace three steps up over part of it, in the middle of a 64 m ground tile (more than its 15 m margin from the others), and the ground
+	// over that written again, not all of it.
+	Field->SetTerraceInBox(FVector2D(2400.0, 2400.0), FVector2D(3200.0, 3200.0), 225.0f);
 	Network->Rebuild();
 	Network->FinishWrites();
 	const int32 Painted = Network->GroundTilesRebuilt;
@@ -707,9 +660,9 @@ bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 	};
 	const int32 Standing = Network->NumBuildings;
 	const int32 MeshesBefore = GroundMeshes();
-	TestEqual(TEXT("before resizing: the ground tiles' size from the roads'"), Network->GroundTileSizeInUse, 72.0f);
+	TestEqual(TEXT("before resizing: the ground tiles' size from the roads'"), Network->GroundTileSizeInUse, 64.0f);
 	TestEqual(TEXT("before resizing: no old tiles"), Network->NumOldTiles, 0);
-	Network->GroundTileSize = 36.0f;
+	Network->GroundTileSize = 32.0f;
 	Network->BuildingTileSize = 32.0f;
 	Network->RequestRebuild();
 	Network->Tick(0.0f);
@@ -720,7 +673,7 @@ bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 	Network->FinishWrites();
 	TestEqual(TEXT("resized: error"), Network->LastError, FString());
 	TestEqual(TEXT("resized: no old tiles left"), Network->NumOldTiles, 0);
-	TestEqual(TEXT("resized: the ground tiles' size in use"), Network->GroundTileSizeInUse, 36.0f);
+	TestEqual(TEXT("resized: the ground tiles' size in use"), Network->GroundTileSizeInUse, 32.0f);
 	TestTrue(FString::Printf(TEXT("resized: more ground tiles, %d after %d"), Network->NumGroundTiles, Tiles), Network->NumGroundTiles > Tiles);
 	TestTrue(TEXT("resized: the ground drawn"), GroundTriangles() > 1000);
 	TestEqual(TEXT("resized: a mesh a tile at most"), GroundMeshes() <= Network->NumGroundTiles, true);
@@ -833,8 +786,7 @@ bool FCSCityTerraceGroundTest::RunTest(const FString& Parameters)
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
-	FGroundKitShape Kit = CSCityGroundTests_Kit();
-	Kit.AutoPlanterChance = 0.0;
+	const FGroundKitShape Kit = CSCityGroundTests_Kit();
 	auto Base = [&]()
 	{
 		Field->ClearField();
@@ -985,96 +937,10 @@ bool FCSCityTerraceGroundTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Plots among paths and terraces (CSCityGround.h): none is built over a path or within its clearance; one wholly on a terrace stands on
-// its top; one across a terrace's side is left empty; the rest as ever.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotSitesTest, "PCGPlugins.CSRoadNet.City.LotSites",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
-
-bool FCSCityLotSitesTest::RunTest(const FString& Parameters)
-{
-	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
-	if (!TestNotNull(TEXT("editor world"), World)) return false;
-	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
-	if (!TestNotNull(TEXT("field"), Field)) return false;
-	Field->TerraceStep = 75.0f;
-
-	// Plots 18 m wide along both sides of a street on y = 0, from 8 m off its middle.
-	FRoadLine Street;
-	Street.Id = 7;
-	Street.HalfWidth = 500.0;
-	for (int32 S = 0; S <= 15; S++) Street.Points.Add(FVector(800.0 * S, 0.0, 0.0));
-	FLotSettings Settings;
-	Settings.Frontage = 1800.0;
-	Settings.Gap = 0.0;
-	Settings.bFill = false;
-	const TArray<FLot> Lots = LayoutLots({ Street }, {}, {}, Settings);
-	if (!TestTrue(TEXT("plots"), Lots.Num() >= 10)) return false;
-
-	{
-		double Top = 0.0;
-		int32 NotGround = 0;
-		const FLotObstacles None = GroundLotObstacles(World);
-		for (const FLot& Lot : Lots) NotGround += LotSite(Lot, None, Top) == ELotSite::Ground ? 0 : 1;
-		TestEqual(TEXT("nothing painted, no path: every plot as ever"), NotGround, 0);
-	}
-
-	// A terrace over the north side's first plots and part of the next, and a path north from the street at x = 90 m.
-	const double Edge = 5000.0;
-	Field->SetTerraceInBox(FVector2D(-2000.0, 300.0), FVector2D(Edge, 4000.0), 150.0f);
-	ACSCityPathActor* Path = World->SpawnActor<ACSCityPathActor>();
-	if (!TestNotNull(TEXT("path"), Path)) return false;
-	Path->Width = 3.0f;
-	Path->Path->SetSplinePoints({ FVector(9000.0, 400.0, 0.0), FVector(9000.0, 4000.0, 0.0) }, ESplineCoordinateSpace::World);
-	const FLotObstacles Obstacles = GroundLotObstacles(World);
-	TestTrue(TEXT("the path's pieces"), Obstacles.Paths.Num() > 0);
-
-	int32 OnTerrace = 0;
-	int32 WrongTop = 0;
-	int32 Straddling = 0;
-	int32 Built = 0;
-	int32 OverPath = 0;
-	int32 SouthTouched = 0;
-	for (const FLot& Lot : Lots)
-	{
-		double Top = 0.0;
-		const ELotSite Site = LotSite(Lot, Obstacles, Top);
-		FBox2D Box(ForceInit);
-		for (const FVector2D& Corner : Lot.Corners) Box += Corner;
-		const bool bNorth = Lot.Centre.Y > 0.0;
-		const bool bNearPath = bNorth && Box.Min.X < 9000.0 + 150.0 + LotPathClearance && Box.Max.X > 9000.0 - 150.0 - LotPathClearance;
-		const bool bAcross = bNorth && Box.Min.X < Edge && Box.Max.X > Edge;
-		const bool bUnder = bNorth && Box.Max.X <= Edge;
-		if (!bNorth)
-		{
-			SouthTouched += Site == ELotSite::Ground ? 0 : 1;
-			continue;
-		}
-		if (bNearPath)
-		{
-			OverPath += Site == ELotSite::None ? 0 : 1;
-			continue;
-		}
-		if (bAcross) Straddling += Site == ELotSite::None ? 1 : 0;
-		if (bUnder)
-		{
-			OnTerrace += Site == ELotSite::Terrace ? 1 : 0;
-			WrongTop += Site == ELotSite::Terrace && !FMath::IsNearlyEqual(Top, 150.0, 0.01) ? 1 : 0;
-		}
-		Built += !bAcross && !bUnder && Site == ELotSite::Ground ? 1 : 0;
-	}
-	AddInfo(FString::Printf(TEXT("%d plots: %d on the terrace, %d across its side left empty, %d as ever"), Lots.Num(), OnTerrace, Straddling, Built));
-	TestTrue(TEXT("plots wholly on the terrace stand on it"), OnTerrace >= 2);
-	TestEqual(TEXT("plots on the terrace at another height"), WrongTop, 0);
-	TestTrue(TEXT("the plot across the terrace's side is left empty"), Straddling >= 1);
-	TestEqual(TEXT("plots built over the path or within its clearance"), OverPath, 0);
-	TestTrue(TEXT("the rest of the north side as ever"), Built >= 1);
-	TestEqual(TEXT("the south side touched"), SouthTouched, 0);
-	return true;
-}
-
 // The rule for every building on the ground (the user, 2026-11-18): a street's plots and a building placed by hand keep off paths and
 // terrace sides as the batch plots do, and follow by themselves when a terrace is painted or a path drawn (ACSCityFieldActor::
-// GroundChanged); a plot wholly on a terrace stands level on its top (CSCity::SiteLot).
+// GroundChanged); a plot wholly on a terrace stands level on its top. Where each stands is the GPU's (CSCitySiteGpu.h; City.SiteGpu has
+// the rule's cases): the street's layouts and the building's scans are waited for.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRulesTest, "PCGPlugins.CSRoadNet.City.GroundRulesEveryBuilding",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1098,6 +964,7 @@ bool FCSCityGroundRulesTest::RunTest(const FString& Parameters)
 	Street->bOnGround = false;
 	Street->Street->SetSplinePoints({ FVector(0.0, 0.0, 0.0), FVector(14000.0, 0.0, 0.0) }, ESplineCoordinateSpace::World);
 	Street->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	const int32 Before = Street->PlotCorners().Num();
 	if (!TestTrue(TEXT("plots"), Before >= 6)) return false;
 	auto Across = [](const TArray<FPolygon>& Plots, double X)
@@ -1111,6 +978,7 @@ bool FCSCityGroundRulesTest::RunTest(const FString& Parameters)
 	const double Edge = 5000.0;
 	const int32 AcrossBefore = Across(Street->PlotCorners(), Edge);
 	Field->SetTerraceInBox(FVector2D(-2000.0, 300.0), FVector2D(Edge, 6000.0), 150.0f);
+	CSMeshWrite::LandMeshWrites();
 	const TArray<FPolygon> Terraced = Street->PlotCorners();
 	int32 OnTop = 0;
 	for (const FPolygon& Plot : Terraced) OnTop += FBox2D(Plot).Max.X <= Edge ? 1 : 0;
@@ -1123,41 +991,31 @@ bool FCSCityGroundRulesTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("path"), Path)) return false;
 	Path->Width = 3.0f;
 	Path->Path->SetSplinePoints({ FVector(10000.0, 400.0, 0.0), FVector(10000.0, 6000.0, 0.0) }, ESplineCoordinateSpace::World);
+	CSMeshWrite::LandMeshWrites();
 	const double Reach = 150.0 + LotPathClearance - 1.0;
 	int32 NearPath = 0;
 	for (const FPolygon& Plot : Street->PlotCorners()) NearPath += FBox2D(Plot).Min.X < 10000.0 + Reach && FBox2D(Plot).Max.X > 10000.0 - Reach ? 1 : 0;
 	TestEqual(TEXT("street: no plot over the path or within its clearance"), NearPath, 0);
 
-	// SiteLot: wholly on the terrace, level on its top and half a metre into it; across its side, left out.
-	{
-		FLot On;
-		On.Centre = FVector2D(1000.0, 2000.0);
-		On.Front = FVector2D(0.0, -1.0);
-		On.Width = 1200.0;
-		On.Depth = 1000.0;
-		bool bSeated = false;
-		const FLotObstacles Obstacles = GroundLotObstacles(World);
-		const bool bPlaced = SiteLot(On, Obstacles, false, bSeated);
-		TestTrue(FString::Printf(TEXT("SiteLot: on the terrace, on its top (base %.1f)"), On.Base), bPlaced && bSeated && FMath::IsNearlyEqual(On.Base, 100.0, 0.01) && FMath::IsNearlyEqual(On.FrontHeightStart, 150.0, 0.01));
-		FLot Off = On;
-		Off.Centre.X = Edge;
-		TestFalse(TEXT("SiteLot: across the terrace's side, left out"), SiteLot(Off, Obstacles, false, bSeated));
-	}
-
 	// A building placed by hand (a 20 x 14 m outline round its location): across the terrace's side or over the path, not built, and its
-	// Status says why; wholly on the terrace, built where it is put.
+	// Status says why; wholly on the terrace, built where it is put. Where it stands is the GPU's (CSCityBuildingPrint.h): each time once the
+	// scan is back.
 	ACSCityBuildingActor* Building = World->SpawnActor<ACSCityBuildingActor>(FVector(Edge, 4500.0, 0.0), FRotator::ZeroRotator);
 	if (!TestNotNull(TEXT("building"), Building)) return false;
 	Building->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	TestFalse(TEXT("by hand, across the terrace's side: not built"), Building->Status.IsEmpty());
 	Building->SetActorLocation(FVector(10000.0, 4500.0, 0.0));
 	Building->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	TestFalse(TEXT("by hand, over the path: not built"), Building->Status.IsEmpty());
 	Building->SetActorLocation(FVector(2000.0, 4500.0, 150.0));
 	Building->Rebuild();
+	CSMeshWrite::LandMeshWrites();
 	TestTrue(FString::Printf(TEXT("by hand, wholly on the terrace: built (%s)"), *Building->Status), Building->Status.IsEmpty());
 	// The terrace painted away under its east half: across a side now, by the stroke alone.
 	Field->SetTerraceInBox(FVector2D(2000.0, 3000.0), FVector2D(Edge, 6000.0), 0.0f);
+	CSMeshWrite::LandMeshWrites();
 	TestFalse(TEXT("by hand: a terrace's side painted under it, not built"), Building->Status.IsEmpty());
 	return true;
 }
@@ -1353,7 +1211,7 @@ bool FCSCityTerraceNetworkTest::RunTest(const FString& Parameters)
 
 	// Far along the road: only the ground near it again.
 	Build();
-	// Within one 72 m ground tile (two of the 36 m cells, CSCityGround.h: x from 144 m) and more than its 15 m margin from the others.
+	// Within one 64 m ground tile (two of the 32 m cells, CSCityGround.h: x from 128 m) and more than its 15 m margin from the others.
 	Field->SetTerraceInBox(FVector2D(16000.0, -4300.0), FVector2D(17500.0, -1700.0), -75.0f);
 	Build();
 	AddInfo(FString::Printf(TEXT("far terrace: %d of %d ground tiles written"), Network->GroundTilesRebuilt, Network->NumGroundTiles));
@@ -1476,8 +1334,7 @@ bool FCSCityGroundMeshTest::RunTest(const FString& Parameters)
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	Field->TerraceStep = 75.0f;
-	FGroundKitShape Kit = CSCityGroundTests_Kit();
-	Kit.AutoPlanterChance = 0.0;
+	const FGroundKitShape Kit = CSCityGroundTests_Kit();
 	auto Check = [&](const FString& Case, double Slope)
 	{
 		const FGroundTile Tile = CSCityGroundTests_Tile(World, Slope);

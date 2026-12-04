@@ -386,22 +386,27 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_GroundPropsRunCount);
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityGroundProps.Count"));
 		const uint32 NumCounts = NumProps + CSCityGroundPropsWrite_Stats;
-		FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumCounts);
+		// The counts, then the road rows' info (CityEditGpu C3, P2; zero without the road map, or with no pass).
+		const uint32 Words = NumCounts + GroundRoadInfoWords;
+		FRDGBufferDesc Desc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Words);
 		Desc.Usage |= EBufferUsageFlags::SourceCopy;
 		FRDGBufferRef Buffer = GraphBuilder.CreateBuffer(Desc, TEXT("CSCityGroundProps.Counts"));
 		FRDGBufferUAVRef UAV = GraphBuilder.CreateUAV(Buffer);
 		AddClearUAVPass(GraphBuilder, UAV, 0u);
 		if (Cells() > 0 && NumProps > 0)
 		{
+			// The roads' rows from the map, made once here and kept for the write (the map may change before it).
+			const FGroundRoadRowsRdg Rows = MakeRoadRows(GraphBuilder);
 			FCSCityGroundPropCountCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundPropCountCS::FParameters>();
-			FillCommon(GraphBuilder, Params->Common);
+			FillCommon(GraphBuilder, Rows, Params->Common);
 			FillProps(GraphBuilder, Params->Props);
 			Params->PropCounts = UAV;
 			TShaderMapRef<FCSCityGroundPropCountCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityGroundProps.Count"), Shader, Params, FComputeShaderUtils::GetGroupCount(int32(Cells()), 64));
+			if (Rows.Info) AddCopyBufferPass(GraphBuilder, Buffer, uint64(NumCounts) * sizeof(uint32), Rows.Info, 0, uint64(GroundRoadInfoWords) * sizeof(uint32));
 		}
 		CountsReadback = new FRHIGPUBufferReadback(TEXT("CSCityGroundProps.CountsReadback"));
-		AddEnqueueCopyPass(GraphBuilder, CountsReadback, Buffer, sizeof(uint32) * NumCounts);
+		AddEnqueueCopyPass(GraphBuilder, CountsReadback, Buffer, sizeof(uint32) * Words);
 		GraphBuilder.Execute();
 	}
 
@@ -432,7 +437,8 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 		if (NumCells > 0 && Props > 0 && (Used.Num() > 0 || bReadRows))
 		{
 			FCSCityGroundCommon Common;
-			FillCommon(GraphBuilder, Common);
+			// The road rows the count was made from (CityEditGpu C3, P2).
+			FillCommon(GraphBuilder, KeptRoadRows(GraphBuilder), Common);
 			FCSCityGroundPropsParams Shared;
 			FillProps(GraphBuilder, Shared);
 			FRDGBufferDesc CandFDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), NumCells * CSCityGroundPropsWrite_CandF);
@@ -567,6 +573,8 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 		}
 		GraphBuilder.Execute();
 		for (int32 Prop = 0; Prop < Props; Prop++) Landed[Prop] = SlotOf(Prop);
+		// Written: the road rows are not needed any more.
+		RoadRows = FGroundRoadRows();
 	}
 
 	virtual void Look(FRHICommandListImmediate& RHICmdList) override
@@ -574,17 +582,26 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 		if (State.load(std::memory_order_relaxed) != 0 || !CountsReadback || !CountsReadback->IsReady()) return;
 		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_GroundPropsLook);
 		const uint32 Bytes = sizeof(uint32) * uint32(Counts.Num());
-		const void* Data = CountsReadback->Lock(Bytes);
+		const uint8* Data = static_cast<const uint8*>(CountsReadback->Lock(Bytes + sizeof(uint32) * GroundRoadInfoWords));
 		if (!Data)
 		{
 			State.store(2, std::memory_order_release);
 			return;
 		}
 		FMemory::Memcpy(Counts.GetData(), Data, Bytes);
+		FMemory::Memcpy(RoadInfo, Data + Bytes, sizeof(uint32) * GroundRoadInfoWords);
 		CountsReadback->Unlock();
 		if (Serial != Gpu->Latest.load(std::memory_order_acquire))
 		{
 			State.store(2, std::memory_order_release);
+			return;
+		}
+		// CityEditGpu C3 (P2): the road rows had too little room: counted again with what they need, here on the render thread.
+		if (RoadRowsAgain())
+		{
+			delete CountsReadback;
+			CountsReadback = nullptr;
+			RunCount(RHICmdList);
 			return;
 		}
 		RunWrite(RHICmdList);
@@ -748,10 +765,11 @@ FGroundPropLayout LayoutGroundProps(const FGroundPropTable& Table, const FGround
 	{
 		Job->RunCount(RHICmdList);
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		// Not done yet: the counts not back, or counted again for want of road rows' room (CityEditGpu C3): the GPU given it and waited for.
 		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
 		{
 			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) FPlatformProcess::Sleep(0.001f);
+			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
 		}
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
 		auto Read = [](FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)

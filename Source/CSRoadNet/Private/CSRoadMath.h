@@ -147,8 +147,6 @@ struct float2
 	constexpr float2(float v) : x(v), y(v) {}
 	constexpr float2(float InX, float InY) : x(InX), y(InY) {}
 	float2 yx() const { return float2(y, x); }
-	float2 xx() const { return float2(x, x); }
-	float2 yy() const { return float2(y, y); }
 	float& operator[](int32 i) { return (&x)[i]; }
 	float operator[](int32 i) const { return (&x)[i]; }
 };
@@ -162,10 +160,7 @@ struct float3
 	constexpr float3(float2 InXY, float InZ) : x(InXY.x), y(InXY.y), z(InZ) {}
 	float2 xy() const { return float2(x, y); }
 	float2 xz() const { return float2(x, z); }
-	float2 yz() const { return float2(y, z); }
-	float2 zx() const { return float2(z, x); }
 	float3 yzx() const { return float3(y, z, x); }
-	float3 zxy() const { return float3(z, x, y); }
 	void set_xz(float2 v) { x = v.x; z = v.y; }
 	void set_xy(float2 v) { x = v.x; y = v.y; }
 	float& operator[](int32 i) { return (&x)[i]; }
@@ -184,14 +179,12 @@ struct float4
 	float2 xy() const { return float2(x, y); }
 	float2 zw() const { return float2(z, w); }
 	float2 xz() const { return float2(x, z); }
-	float2 yw() const { return float2(y, w); }
 	float2 yx() const { return float2(y, x); }
 	float2 wz() const { return float2(w, z); }
 	float2 zy() const { return float2(z, y); }
 	float3 xyz() const { return float3(x, y, z); }
 	float4 yxwz() const { return float4(y, x, w, z); }
 	float4 zwxy() const { return float4(z, w, x, y); }
-	float4 wzyx() const { return float4(w, z, y, x); }
 	void set_xy(float2 v) { x = v.x; y = v.y; }
 	void set_zw(float2 v) { z = v.x; w = v.y; }
 	void set_yz(float2 v) { y = v.x; z = v.y; }
@@ -333,9 +326,6 @@ inline float distance(float2 a, float2 b) { return length(b - a); }
 inline float distance(float3 a, float3 b) { return length(b - a); }
 inline float distancesq(float2 a, float2 b) { return lengthsq(b - a); }
 inline float distancesq(float3 a, float3 b) { return lengthsq(b - a); }
-inline float3 cross(float3 a, float3 b) { return float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
-inline float2 normalize(float2 v) { return v * rsqrt(dot(v, v)); }
-inline float3 normalize(float3 v) { return v * rsqrt(dot(v, v)); }
 // Unity: returns defaultValue when the squared length is not above FLT_MIN.
 inline float2 normalizesafe(float2 v, float2 d = float2(0.0f)) { float l = dot(v, v); return select(d, v * rsqrt(l), l > FLT_MIN); }
 inline float3 normalizesafe(float3 v, float3 d = float3(0.0f)) { float l = dot(v, v); return select(d, v * rsqrt(l), l > FLT_MIN); }
@@ -345,13 +335,7 @@ inline float ceil(float v) { return std::ceil(v); }
 inline float round(float v) { return std::nearbyint(v); }
 inline float sin(float v) { return std::sin(v); }
 inline float cos(float v) { return std::cos(v); }
-inline float tan(float v) { return std::tan(v); }
-inline float acos(float v) { return std::acos(v); }
-inline float asin(float v) { return std::asin(v); }
-inline float atan2(float y, float x) { return std::atan2(y, x); }
 inline float radians(float v) { return v * 0.0174532925f; }
-inline float sign(float v) { return v > 0.0f ? 1.0f : (v < 0.0f ? -1.0f : 0.0f); }
-inline float smoothstep(float a, float b, float x) { float t = saturate((x - a) / (b - a)); return t * t * (3.0f - 2.0f * t); }
 }
 
 // Unity Mathf.RoundToInt / MathF.Round round half to even.

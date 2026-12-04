@@ -299,9 +299,9 @@ bool FCSCityStreetAirStylesTest::RunTest(const FString& Parameters)
 	// The second style over the +X half of the street.
 	Field->SetBuildingStyleInBox(FVector2D(6000.0, -6000.0), FVector2D(14000.0, 6000.0), 1);
 	Street->Rebuild();
-	TestTrue(TEXT("buildings"), Street->NumBuildings >= 4);
-	// The air blocks come back from the GPU with the writes, and the modules are written with them.
+	// The plots and the air blocks come back from the GPU, and the modules are written with them.
 	CSMeshWrite::LandMeshWrites();
+	TestTrue(TEXT("buildings"), Street->NumBuildings >= 4);
 	TestTrue(TEXT("air blocks"), Street->NumAirBlocks >= 4);
 	TestEqual(TEXT("a bank of components a kit"), Street->Facade.Num(), 2 * CSCity::FacadeAllSlots);
 	int32 Default = 0;
@@ -358,6 +358,8 @@ bool FCSCityNetworkAirBlocksTest::RunTest(const FString& Parameters)
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
+	// The street's plots alone: what follows is asserted of them (the interior layer's plots would stand round them too, CSCityLotsInterior.h).
+	Network->Lots.bInterior = false;
 	Network->Lots.Setback = 3.0f;
 	Network->BuildingKit = UCSCityFacadeKit::Default();
 	Network->AirBlocks.bEnabled = true;

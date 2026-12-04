@@ -1,7 +1,9 @@
 // The batch buildings' base laid out on the GPU (CityEditGpu wave 8 L8; the user's rulings of 2026-11-06 and 11-23: the field's building maps,
 // which the CPU never reads, lay the base out, so the GPU lays all of it out).
 //
-// CSCity::LayoutLots (CSCityLayout.cpp) in its two halves, neither of which depends on the order things are done in (CSCityLotsLayout.usf):
+// CSCity::LayoutLots, the CPU's layout this took the place of (CityEditGpu wave 9 L8: gone; what it gave on City.LotsLayoutGpuParity's cases
+// is frozen in Tests/Data/LotsLayoutCpuGolden.json, which the GPU is held to; "LayoutLots" below is its rule), in its two halves, neither of
+// which depends on the order things are done in (CSCityLotsLayout.usf):
 //  - Slots: each anchor side in N slots Pitch apart from the anchor's start (LayoutLots' split: with bFill as many whole slots as come nearest
 //    its frontage, none when it is shorter than its least width and a Gap; else one every frontage), each a candidate address.
 //  - Candidates, a thread group each, from its inputs alone: with bFill Fit (what of its front's first MinFill the roads' clearance, the other
@@ -55,6 +57,9 @@ struct FSavedTerrain;
 namespace CSCity
 {
 class FBuildingMapsGpu;
+class ICSCityInteriorField;
+struct FInteriorLayout;
+struct FInteriorRegion;
 
 // How a layout's plots stand on the ground (the network's Place, ACSRoadNetworkActor::BuildBatchBuildings): the snapshot's terrain (none: the
 // road's heights), the network's transform between the world and the terrain's space, a kit with a plinth.
@@ -148,20 +153,61 @@ struct FLotsLayoutInputs
 	FVector4f ToUnity = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
 	FVector4f ToUnity2 = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
 	FVector4f WorldZ = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
-	// The building tiles the rows' plots are in (the network's tile frame as CSCityLotsGpu.cpp gives it the derive; none: one tile each way,
-	// 256 m).
-	FVector4f TileFrame = FVector4f(0.0f, 0.0f, 1.0f, 0.0f);
-	FVector4f TileFrame2 = FVector4f(0.0f, 1.0f, 1.0f / 25600.0f, 0.0f);
+	// The building tiles the rows' plots are in (FLotsTileFrame's GpuFrame and GpuOrigin, as the derive takes them; none: 256 m squares of
+	// the world, Origin at a tile's corner).
+	FVector4f TileFrame = FVector4f(0.0f, 0.0f, 1.0f / 25600.0f, 0.0f);
+	FIntVector4 TileOrigin = FIntVector4(0, 0, 0, 0);
+	// CityEditGpu wave 9 L8: the interior layer's (CSCityLotsInterior.h, PackInteriorLayout): its anchors, their points and segments are made
+	// on the GPU from it (Anchors, AnchorPoints and Segments stay empty), a candidate off its region is none, and its rows are flagged as the
+	// interior's. None: a layout of anchors along roads, as ever.
+	TSharedPtr<const FInteriorLayout> Interior;
+};
+
+// A base row: LAYOUT_BASE_STRIDE uint4 a candidate address, CSCityLotsLayout.usf's LayoutBaseRows (LotFromBaseRow reads it back).
+inline constexpr int32 LotsBaseRowWords = 32;
+// The candidate addresses a layout packs at most (an anchor past them packs none).
+inline constexpr uint32 LotsMaxAddresses = 1u << 22;
+// CityEditGpu wave 9 L8: where an anchor row's A2.z keeps the serial of the reslot that laid it out last (FLotsRelayoutPass::Serial; its
+// sides below it).
+inline constexpr uint32 LotsAnchorSerialShift = 8;
+
+// An anchor's place in a layout: its row in the anchor table, its first candidate address, its room a side (its addresses: its right side's
+// Room from First, then its left side's); for a reslot (PackLotsLayoutAt), whether it is laid out again. Row INDEX_NONE: not packed.
+struct FLotsAnchorPlace
+{
+	int32 Row = INDEX_NONE;
+	uint32 First = 0;
+	uint32 Room = 0;
+	bool bReslot = false;
 };
 
 // A layout packed: LayoutLots' inputs (Anchors, Roads, Reserved, Settings) with the network's Place, relative to Origin; with Vacancy above 0,
 // LotVacant's plots left out. SlotRoom above 0: the narrowest size the building maps paint, and each anchor side has room for as many slots
 // as fit along it that far apart (an anchor with room and no slot still packed); else room for its slots. SizeCap: the widest size painted.
+// Each anchor's row and addresses after the last packed's; OutPlaces: each anchor's place (CityEditGpu wave 9 L8).
 TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved,
-	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0);
+	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0,
+	TArray<FLotsAnchorPlace>* OutPlaces = nullptr);
+
+// CityEditGpu wave 9 L8: an anchor's room a side as PackLotsLayout gives it (0: none, it packs no address).
+int32 LotsAnchorRoom(const FRoadLine& Anchor, const FLotSettings& Settings, double SlotRoom);
+
+// CityEditGpu wave 9 L8: a street layout packed again with each anchor at its place (FLotsGpu::Reslot): row R of the anchor table Rows[R]'s
+// at Places[R] (none, or one that no longer fits its room: a row of no anchor, its addresses' plots gone when laid out again), those laid out
+// again (bReslot) with Serial in their A2.z; NumAddresses addresses in all (room for anchors to come). The rest as PackLotsLayout.
+TSharedRef<FLotsLayoutInputs> PackLotsLayoutAt(TConstArrayView<const FRoadLine*> Rows, TConstArrayView<FLotsAnchorPlace> Places, uint32 NumAddresses, uint32 Serial,
+	const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved, const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin,
+	double SlotRoom, double SizeCap);
+
+// The interior layer packed (CityEditGpu wave 9 L8, CSCityLotsInterior.h): Field's pieces over Region (relative to Origin), each an anchor of
+// Settings' frontage and Gap with plots InteriorDepth deep on both sides (Gap / 2 off it, two rows a streamline back to back), filled; Settings'
+// heights, least size, seed; Vacancy, Place, SlotRoom and SizeCap as PackLotsLayout. No road, no reserved plot is in it: a pure function of the
+// field. Each side has the same room (as many slots as the least size and a Gap fit along a piece and a tenth).
+TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityInteriorField>& Field, const FInteriorRegion& Region, const FLotSettings& Settings,
+	double InteriorDepth, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0);
 
 // What a layout keeps on the GPU between laying it out and laying parts of it out again (FLotsGpu's; render thread): its inputs and their
-// grids, the slots, each anchor side's flags, the candidates, each row's registry.
+// grids, the slots, the candidates, each row's registry.
 struct FLotsLayoutResident
 {
 	TRefCountPtr<FRDGPooledBuffer> Anchors;
@@ -173,7 +219,6 @@ struct FLotsLayoutResident
 	TRefCountPtr<FRDGPooledBuffer> ReservedOffsets;
 	TRefCountPtr<FRDGPooledBuffer> ReservedItems;
 	TRefCountPtr<FRDGPooledBuffer> Slots;
-	TRefCountPtr<FRDGPooledBuffer> SideFlags;
 	TRefCountPtr<FRDGPooledBuffer> Candidates;
 	TRefCountPtr<FRDGPooledBuffer> Registry;
 	uint32 SegmentCapacity = 1;
@@ -181,10 +226,14 @@ struct FLotsLayoutResident
 };
 
 // Laying part of a layout out again: the boxes the maps changed in (relative to Origin: min, max; 64 at most), room for the rows that change.
+// CityEditGpu wave 9 L8 (a reslot, FLotsGpu::Reslot): bFreshInputs, the inputs laid out from are the pass's (uploaded and kept from then on),
+// else those kept; the anchors whose A2.z holds Serial (above 0) laid out again whatever the boxes.
 struct FLotsRelayoutPass
 {
 	TArray<FVector4f> Boxes;
 	uint32 ChangedCapacity = 1;
+	bool bFreshInputs = false;
+	uint32 Serial = 0;
 };
 
 // The passes (render thread): every candidate address's plot as a base row (CSCityLotsGpu.cpp's layout; none: all 0) into Base (made when
@@ -199,8 +248,15 @@ struct FLotsLayoutBuffers
 	FRDGBufferRef Changed = nullptr;
 	FRDGBufferRef ChangedRows = nullptr;
 };
+// CityEditGpu wave 9 L8: a layout that is a part of a base laid out in parts (the network's: the interior layer, then the street layer), its
+// rows from RowBase on in Base and in Registry, the base's own (made and kept by the caller, never cleared here). Defaults: a layout of its own.
+struct FLotsLayoutExtra
+{
+	uint32 RowBase = 0;
+	FRDGBufferRef Registry = nullptr;
+};
 FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLayoutInputs& In, FRDGBufferRef Base = nullptr, const FBuildingMapsGpu* Maps = nullptr,
-	FLotsLayoutResident* Resident = nullptr, const FLotsRelayoutPass* Relayout = nullptr);
+	FLotsLayoutResident* Resident = nullptr, const FLotsRelayoutPass* Relayout = nullptr, const FLotsLayoutExtra& Extra = FLotsLayoutExtra());
 
 // The rows with a plot by base tile (render thread): Order the rows, a tile's together; TileIndex a tile of Rect (its first tile, how many each
 // way) where its rows start in Order and how many (a tile past Rect: the edge's).
@@ -219,9 +275,8 @@ FIntVector4 LotsIndexRectOf(const FIntVector4& Rect);
 // A base row's plot back in the world (false for none).
 bool LotFromBaseRow(const uint32* Words, const FVector2D& Origin, FLot& Out);
 
-// A layout of its own (the parity test; a street's plots later): LayoutLots' plots, less the vacant ones, sorted by id, landed on the game
-// thread with the city's GPU writes (CSMeshWrite::LandMeshWrites brings it on for tests). Its origin: the first anchor's first point, to a
-// whole 64 m page.
+// A layout of its own (the tests' plots): LayoutLots' plots, less the vacant ones, sorted by id, landed on the game thread with the city's GPU
+// writes (CSMeshWrite::LandMeshWrites brings it on for tests). Its origin: the first anchor's first point, to a whole 64 m page.
 void StartLotsLayoutRun(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved, const FLotSettings& Settings,
 	double Vacancy, const FLotsLayoutPlace& Place, TFunction<void(TArray<FLot>&&, const FLotsLayoutStats&)> Landed);
 }

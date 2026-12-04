@@ -11,7 +11,7 @@
 //    Nanite 路 100 万静止槽 7.83 → 6.08 ms（VSM 不再每帧作废）；L_HouseGroundDemo 11.70 → 11.39 ms；
 //    CPU 实例连改 8 个（10 万）82.5 → 7.3 ms（Begin/EndInstanceUpdate 合批 + 基数排序）。跑测：-game 里的
 //    CSGpuInstanced.Bench（Scripts/RunGpuInstancedBench.ps1 + GpuInstancedBenchReport.py，支持交错 A/B）。
-//  - 约束：一个视图族渲染期间生产者不许改写 packed 行；IndexedVertexFactory 画的是引擎 LocalVertexFactory.ush 的打补丁
+//  - 约束：一个视图族渲染期间生产者不许改写 GPU 实例数据；IndexedVertexFactory 画的是引擎 LocalVertexFactory.ush 的打补丁
 //    副本（Scripts/GenerateGpuInstancedVertexFactoryShader.py 生成，引擎升级要重生成）。
 //  - 遗留：经典路的阴影（100 万实例 edge 机位 20.6 ms，方向未定：进 VSM / 自剔回退级联 / 交给 Nanite 替身）；
 //    房子那几家生产者没接"改了就通知"；真正的跨组件合批；旧顶点工厂退役。
@@ -158,7 +158,7 @@ struct FCSGpuInstanceSourceGPU
 	/**
 	 * Buffer<float>, CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS per instance。**可空** ——
 	 * 只有需要逐实例 custom data 的生产者（藤蔓的叶 / 花）才填，别的留空即可，
-	 * 剔除 pass 会给可见槽写零。刻意做成**并列缓冲**而不是把 packed 行加宽：
+	 * 剔除 pass 会给可见槽写零。刻意做成**并列缓冲**而不是把 GPU 实例数据加宽：
 	 * 行 stride（CS_GPU_INSTANCED_ROW_FLOAT4S）是九条打包路 + 剔除 pass + GPU-Scene 写入 pass 共用的契约，
 	 * 加宽它等于让每一家都改，代价与风险都不对等。
 	 */
@@ -252,7 +252,7 @@ struct FCSGpuInstancedGpuLayout
 	/**
 	 * 可见缓冲的形态（CSGpuInstancedMeshComponent.h），建常驻缓冲时按 `r.CSGpuInstanced.VisibleSourceIndex` 定下来：
 	 *   false  剔除把每个可见实例的完整属性抄进可见缓冲（88 B / 槽），绘制读那份副本（引擎的 LocalVertexFactory.ush）；
-	 *   true   剔除只写 4 字节的源行号，绘制经它直接读源实例行（CSGpuInstancedIndexedVertexFactory.ush）。
+	 *   true   剔除只写 4 字节的源行号，绘制经它直接读源里的 GPU 实例数据（CSGpuInstancedIndexedVertexFactory.ush）。
 	 * 是布局的一部分：两种形态声明的常驻流不同、代理用的顶点工厂不同，所以它跟着布局一起抄进代理，
 	 * 代理不许自己再去读一遍 CVar（建缓冲与建代理之间 CVar 变了的话两边就对不上）。
 	 */
@@ -347,7 +347,7 @@ struct FCSGpuInstanceHandle
  *
  * 两条路读同一个语义，靠的是「两者恰好互斥地为零」：
  *   · GPU 实例路：上传基础网格时把 A **清零**（就在 `RebuildBaseMeshSnapshot` /
- *     `SetBaseMeshFromGpuData` 里，各一处），随机数由 packed 行的 `Origin.w` 送到
+ *     `SetBaseMeshFromGpuData` 里，各一处），随机数由 GPU 实例数据的 `Origin.w` 送到
  *     `PerInstanceRandom`；
  *   · 烘焙路：`PerInstanceRandom` 恒 0，随机数写进该实例**全部顶点**的 A。
  * ⇒ 材质两条路一律写 `CSInstanceRandom = PerInstanceRandom + VertexColor.A`，取值逐位相同，
@@ -379,7 +379,7 @@ struct FCSGpuInstanceHandle
  *
  * 同一套实例源，换一条渲染路：本组件不再上传基础网格、不再跑自己的剔除，而是挂一个渲染替身
  * UCSGpuInstancedNaniteComponent（一个 UStaticMeshComponent，网格就是 BaseMesh），引擎在 GPU-Scene
- * 里给它分一段**只在 GPU 上**的实例区间，由 CSGpuInstancedNaniteWriter.usf 把 packed 行直接写进去。
+ * 里给它分一段**只在 GPU 上**的实例区间，由 CSGpuInstancedNaniteWriter.usf 把 GPU 实例数据直接写进去。
  * 之后剔除 / LOD / 光栅 / 阴影全归引擎的 Nanite 管线 —— 所以 VSM 有影子、主视锥外的实例照样投影，
  * 这两条经典路都做不到（见构造函数里那段实测）。
  *
@@ -406,13 +406,13 @@ struct FCSGpuInstanceHandle
  *   · 稳定句柄 `FCSGpuInstanceHandle`：逻辑身份，实例活着就不变。CPU 实例数组的每个实例都有（见 GetInstanceHandle）。
  *   · 数组下标（AddInstance 返回的、RemoveInstance / UpdateInstanceTransform 收的那个 int32）：
  *     `PerInstanceTransforms` 的当前位置。删除是把**末尾**实例换进空位，被换的那个下标就变了。
- *   · 源行号 SourceIndex：packed 行（`PackedInstances` / GPU 源的 buffer）里的位置，剔除与 GPU-Scene 写入按它取数。
+ *   · 源行号 SourceIndex：GPU 实例数据（`PackedInstances` / GPU 源的 buffer）里的位置，剔除与 GPU-Scene 写入按它取数。
  *     CPU 源是 Morton 序，任何一次增删都可能整体重排（包围盒一变编码的归一化范围就变）；
  *     `GetPackedInstanceSlots()` 给出"第几行是哪个槽"。GPU 源的行号归生产者管：只改计数器、不搬行，行号就不变。
  *   · 可见槽 VisibleIndex（SV_InstanceID + 区段起点）与 GPU-Scene 地址（Nanite 路的 `InstanceSceneDataOffset + 行号`）：
  *     前者由原子计数压出来，同一帧内线程到达顺序都不固定；后者随代理重建换区间。都只在当帧内部自洽。
  *
- * 逐实例随机数（packed 行 `Origin.w`、材质里的 `PerInstanceRandom`）：CPU 源按**稳定槽**取（2026-10-02 以前按数组下标取，
+ * 逐实例随机数（GPU 实例数据 `Origin.w`、材质里的 `PerInstanceRandom`）：CPU 源按**稳定槽**取（2026-10-02 以前按数组下标取，
  * 中间删一个实例，被换进空位的那个实例随机数就变了）。从没删过实例的内容槽号 == 下标，数值与改动前逐位相同。
  * GPU 源的随机数由生产者写进行里：要它跨重排 / 重新生成保持稳定，生产者得用稳定的生成键（格子坐标、路径参数……）取，
  * 不能用本帧的行号 —— 地被、石阶、门框砖、瓦、藤都是按生成键取的；点云源（PackPointInstancesCS）按行号取，
@@ -564,7 +564,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CS GPU Instanced Mesh|Instances")
 	int32 RemoveInstances(const TArray<int32>& InstanceIndices);
 
-	/** packed 行重排打包过几次（只增不减）。诊断 / 测试用：一批改动该是 +1，不是每个改动 +1。 */
+	/** GPU 实例数据重排打包过几次（只增不减）。诊断 / 测试用：一批改动该是 +1，不是每个改动 +1。 */
 	int32 GetInstancePackSerial() const { return InstancePackSerial; }
 
 	// -------------------------------------------------------------------------
@@ -595,7 +595,7 @@ public:
 	bool GetInstanceTransformByHandle(FCSGpuInstanceHandle Handle, FTransform& OutInstanceTransform, bool bWorldSpace = false) const;
 
 	/**
-	 * packed 行（`GetPackedInstances()`，Morton 序）的第 r 行是哪个稳定槽 —— SourceIndex → 稳定身份的那张表。
+	 * GPU 实例数据（`GetPackedInstances()`，Morton 序）的第 r 行是哪个稳定槽 —— SourceIndex → 稳定身份的那张表。
 	 * 只有 CPU 实例源有；GPU 源时为空（行归生产者管，身份也归它）。与 PackedInstances 同时重建，长度 = 行数。
 	 * 剔除 / GPU-Scene 写入回读出来的是源行号，拿这张表换成槽号才能跨帧、跨重排比较"是不是同一个实例"。
 	 */
@@ -684,7 +684,7 @@ public:
 	 * 而实例路此前**一个出口都没有** —— 变换只活在 GPU buffer 里，网格路那条
 	 * （`UCSMeshRenderComponent::SaveToStaticMesh`）读的是常驻三角流，这里根本没有那种流：
 	 * 常驻的只有**一份**基础网格 + 一张逐实例变换表。所以这条出口做的是**展开**：
-	 * 回读实例行 → 每个实例把 LOD0 的顶点乘上自己的变换 → 拼成一张三角汤 → 走
+	 * 回读 GPU 实例数据 → 每个实例把 LOD0 的顶点乘上自己的变换 → 拼成一张三角汤 → 走
 	 * `UCSGpuMeshComponent::BuildStaticMesh`（与网格路同一条落盘实现，材质槽/多组 UV/
 	 * 顶点色的装配规则因此不会两条路各写一份）。
 	 *
@@ -696,7 +696,7 @@ public:
 	 * 再由落盘层烘回 BakeSpace 的局部 —— 与岩壳/道路那两条出口同一口径（传 actor 变换即可）。
 	 *
 	 * ⚠️ 覆盖面：GPU 实例源（`SetInstanceSourceGPU`，门框砖/接缝砖/藤/摆件/石阶走这条）与
-	 * CPU 实例数组都能烘。**点云源（`SetInstanceSourceFromPoints`）烘不出来** —— 它的实例行
+	 * CPU 实例数组都能烘。**点云源（`SetInstanceSourceFromPoints`）烘不出来** —— 它的 GPU 实例数据
 	 * 是代理每帧在渲染图里现打的（`PackPointInstancesCS` 写进 aux 槽），组件手上只有点位与法线，
 	 * 没有渲染过就压根不存在那批行。要么在 CPU 上把那段打包数学再写一遍（两份会分叉），
 	 * 要么给它一条离线 pass —— 都超出本条的范围，故如实返回 nullptr 并落一条日志。
@@ -707,7 +707,7 @@ public:
 #endif
 
 	/**
-	 * 烘焙时喂给每个实例的随机数。GPU 源上它就是 packed 行里 `Origin.w`（也就是画面上
+	 * 烘焙时喂给每个实例的随机数。GPU 源上它就是 GPU 实例数据里 `Origin.w`（也就是画面上
 	 * `PerInstanceRandom` 读到的那个值），CPU 源上是按插入序算的同一个哈希。
 	 *
 	 * 暴露出来只为一件事：让断言能拿"烘出来的顶点色 A"和"GPU 上那一行的 .w"逐位对，
@@ -716,7 +716,7 @@ public:
 	bool DebugReadInstanceRandomsSync(TArray<float>& OutRandoms) const;
 
 	/**
-	 * 回读活着的 packed 实例行（5 float4/实例，布局见 FCSGpuInstanceSourceGPU）：让无头断言核对 GPU 生产者写出的变换
+	 * 回读活着的 GPU 实例数据（5 float4/实例，布局见 FCSGpuInstanceSourceGPU）：让无头断言核对 GPU 生产者写出的变换
 	 * （城市立面套件的模块是否落在地块里）。**阻塞**，与上面几条同一道警戒线；false = 读不到（与"真的是 0 个实例"分开）。
 	 */
 	bool DebugReadInstanceRowsSync(TArray<FVector4f>& OutRows) const { return ReadLiveInstanceRowsSync(OutRows); }
@@ -769,7 +769,7 @@ public:
 	float InstanceStartCullDistance = 0.0f;
 
 	/**
-	 * 起止两道距离边界的**过渡带宽**（cm，0 = 硬边）。带内每个实例按自己的逐实例随机数（packed 行 `Origin.w`）
+	 * 起止两道距离边界的**过渡带宽**（cm，0 = 硬边）。带内每个实例按自己的逐实例随机数（GPU 实例数据 `Origin.w`）
 	 * 在 `[边界 − 带宽, 边界]` 里取一个点当自己的边界：近侧组件越往外越稀、远侧组件越往外越密，
 	 * 两个组件用同一条带就互补，交界处不会出一道硬圈。
 	 */
@@ -873,7 +873,7 @@ public:
 	virtual void PostLoad() override;
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
-	/** 撤销 / 重做把实例数组与槽表整套换回去了：槽 → 下标的缓存与 packed 行都要跟着重建。 */
+	/** 撤销 / 重做把实例数组与槽表整套换回去了：槽 → 下标的缓存与 GPU 实例数据都要跟着重建。 */
 	virtual void PostEditUndo() override;
 #endif
 
@@ -889,7 +889,7 @@ protected:
 
 private:
 	/**
-	 * 取本组件这一族**活着**的 packed 实例行（5 float4/实例，布局见 FCSGpuInstanceSourceGPU）。
+	 * 取本组件这一族**活着**的 GPU 实例数据（5 float4/实例，布局见 FCSGpuInstanceSourceGPU）。
 	 * **阻塞**（GPU 源要回读两次：先计数器、再按计数取行）。
 	 *
 	 * 返回 false = **读不到**，与"真的是 0 个实例"分开 —— 把读失败当空集会让烘焙出口在回读
@@ -986,7 +986,7 @@ private:
 	/** 空闲槽的栈。末尾是下一个要用的；整套重置后按降序压，所以只增不删的内容拿到的槽号恒等于下标。 */
 	TArray<int32> FreeSlots;
 
-	/** packed 行 → 稳定槽（Morton 序），见 GetPackedInstanceSlots。 */
+	/** GPU 实例数据 → 稳定槽（Morton 序），见 GetPackedInstanceSlots。 */
 	TArray<int32> PackedRowSlots;
 
 	/** 缓存要不要整个重建：读盘、撤销、复制之后为真（那几条路直接换掉了 UPROPERTY，没经过任何 mutator）。 */
@@ -1013,12 +1013,12 @@ private:
 	/** 把攒着的改动落下去：重排打包（如果还脏）→ 上传 → 渲染状态与包围盒。 */
 	void ApplyInstanceChanges();
 
-	/** packed 行 / 簇球 / 行表落后于实例数组时补一次打包（只是 CPU 那一半，不上传）。读这三张表之前调。 */
+	/** GPU 实例数据 / 簇球 / 行表落后于实例数组时补一次打包（只是 CPU 那一半，不上传）。读这三张表之前调。 */
 	void EnsureInstancePacking() const;
 
 	/** BeginInstanceUpdate 的嵌套深度。> 0 时所有 CPU 实例改动只记脏。 */
 	int32 InstanceUpdateDepth = 0;
-	/** packed 行 / 簇球 / 行表落后于 PerInstanceTransforms（有改动还没重排打包）。 */
+	/** GPU 实例数据 / 簇球 / 行表落后于 PerInstanceTransforms（有改动还没重排打包）。 */
 	bool bInstancePackingDirty = false;
 	/** 有改动还没传到 GPU、渲染状态与包围盒也还没更新。 */
 	bool bInstanceUploadPending = false;

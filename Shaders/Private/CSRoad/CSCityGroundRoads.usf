@@ -1,0 +1,15 @@
+// The ground's roads from the road map, written as a tile's rows (CSCityGroundRoads.h; the work is CSCityGroundRoads.ush's): GroundRoadRowsCS, a
+// thread group a tile, its quads into GroundRoadSurfacesOut (4 float4s each), its outer edges' pieces into GroundRoadBordersOut (2 each), both
+// within GroundRoadRoom, and its counts, z range and flags into GroundRoadInfoOut. The ground's and the ground props' passes read them in place of
+// their roads (CSCityGroundQuery.ush).
+
+#include "/Engine/Public/Platform.ush"
+
+#define GROUND_ROADS_MODE 1
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityGroundRoads.ush"
+
+[numthreads(64, 1, 1)]
+void GroundRoadRowsCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	GroundRoadMain(GroupId, Thread);
+}

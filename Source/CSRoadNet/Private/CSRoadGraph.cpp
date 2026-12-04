@@ -528,12 +528,10 @@ int32 FGraph::NewEntity()
 int32 FGraph::Prefab(FAssets& Assets, const FString& Name)
 {
 	if (const int32* Existing = PrefabIndices.Find(Name)) return *Existing;
-	const int32 Index = PrefabNames.Add(Name);
-	PrefabRoadIds.Add(Assets.RoadId(Name));
+	const int32 Index = PrefabRoadIds.Add(Assets.RoadId(Name));
 	PrefabGeometry.Add(Assets.Geometry(Name));
 	PrefabNet.Add(Assets.Network(Name));
 	PrefabRoad.Add(Assets.Road(Name));
-	PrefabPlaceable.Add(Assets.Placeable(Name));
 	PrefabIndices.Add(Name, Index);
 	return Index;
 }
@@ -603,12 +601,10 @@ bool FGraph::Build(FAssets& Assets, const TArray<FRoadSpec>& Specs, const TArray
 	}
 	// Index 0 of every table is the null entity / prefab / composition.
 	NewEntity();
-	PrefabNames.AddDefaulted();
 	PrefabRoadIds.Add(0);
 	PrefabGeometry.AddDefaulted();
 	PrefabNet.AddDefaulted();
 	PrefabRoad.AddDefaulted();
-	PrefabPlaceable.AddDefaulted();
 	Compositions.Add(nullptr);
 	SavedNodeEntities.Reserve(int32(FMath::Min(int64(Specs.Num()) * 2, int64(SavedNodes.Num()))));
 

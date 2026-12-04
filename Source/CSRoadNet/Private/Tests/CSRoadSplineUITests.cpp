@@ -91,6 +91,11 @@ bool FCSRoadSplineUITest::RunTest(const FString&)
 	TRefCountPtr<HSplineTangentHandleProxy> TangentProxy = new HSplineTangentHandleProxy(Spline, 0, false);
 	TestTrue(TEXT("Spherical tangent handle is selectable"), Visualizer->VisProxyHandleClick(Client, TangentProxy, Click));
 	Visualizer->EndEditing();
+	// The visualizer goes with this test. Its click bound it raw to the spline's deselect (FSplineComponentVisualizer takes that off only when
+	// the spline is deselected, not in EndEditing or its destructor): off first, or the next test's new map deselects the spline into the
+	// freed visualizer (an access violation in OnDeselectedInEditor, CityEditGpu w10f 12-03, whenever the memory was reused).
+	Spline->OnDeselectedInEditor.RemoveAll(Visualizer.Get());
+	GEditor->SelectNone(true, true, false);
 	return true;
 }
 

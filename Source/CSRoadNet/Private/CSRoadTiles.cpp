@@ -8,8 +8,8 @@ namespace CSRoad
 {
 namespace
 {
-// CityEditGpu wave 5 S: how far below a cell's edge a road's middle still belongs to the cell above it (m; CSRoadTiles.h).
-constexpr double CSRoadTiles_EdgeMargin = 0.5;
+// CityEditGpu wave 5 S: how far below a cell's edge a road's middle still belongs to the cell above it (cm; CSRoadTiles.h).
+constexpr double CSRoadTiles_EdgeMargin = 50.0;
 
 struct FCSRoadTiles_Hash
 {
@@ -48,7 +48,7 @@ uint64 CSRoadTiles_NodeKey(const FSavedNode* Saved, float3 End)
 	return Hash.Get();
 }
 
-FTileRoad CSRoadTiles_Road(const FRoadSpec& Spec, const TArray<FSavedNode>& Nodes, double TileSize)
+FTileRoad CSRoadTiles_Road(const FRoadSpec& Spec, const TArray<FSavedNode>& Nodes, const FTileFrame& Frame)
 {
 	FTileRoad Out;
 	const bool bSaved = Spec.bHasSource && Nodes.IsValidIndex(Spec.SourceStart) && Nodes.IsValidIndex(Spec.SourceEnd);
@@ -66,7 +66,7 @@ FTileRoad CSRoadTiles_Road(const FRoadSpec& Spec, const TArray<FSavedNode>& Node
 	// The cell its middle lies in, the cells' edges taken EdgeMargin below where they lie (CityEditGpu wave 5 S, CSRoadTiles.h): a road drawn
 	// along an edge stays in the cell on its positive side however an edit's conversion wobbles its curve, up to that.
 	const float3 Middle = MathUtils::Position(Spec.Curve, 0.5f);
-	Out.Tile = FIntPoint(FMath::FloorToInt32((double(Middle.x) + CSRoadTiles_EdgeMargin) / TileSize), FMath::FloorToInt32((double(Middle.z) + CSRoadTiles_EdgeMargin) / TileSize));
+	Out.Tile = Frame.TileOf(FVector(Middle.x, Middle.y, Middle.z), CSRoadTiles_EdgeMargin);
 	Out.StartNode = CSRoadTiles_NodeKey(Start, Spec.Curve.a);
 	Out.EndNode = CSRoadTiles_NodeKey(End, Spec.Curve.d);
 	Out.SavedStart = bSaved ? Spec.SourceStart : INDEX_NONE;
@@ -75,7 +75,15 @@ FTileRoad CSRoadTiles_Road(const FRoadSpec& Spec, const TArray<FSavedNode>& Node
 }
 }
 
-void FTileNetwork::Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize)
+FIntPoint FTileFrame::TileOf(const FVector& UnityMetres, double EdgeCm) const
+{
+	// Unity x, y up, z: the network's x, its -y, its z, in metres (as the network's other ways into the world).
+	const FVector World = NetworkToWorld.TransformPosition(FVector(UnityMetres.X * 100.0, -UnityMetres.Z * 100.0, UnityMetres.Y * 100.0));
+	const double Cm = FMath::Max(TileCm, 1.0);
+	return FIntPoint(FMath::FloorToInt32((World.X + EdgeCm) / Cm), FMath::FloorToInt32((World.Y + EdgeCm) / Cm));
+}
+
+void FTileNetwork::Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, const FTileFrame& InFrame)
 {
 	Roads.Reset();
 	AtNode.Reset();
@@ -86,14 +94,14 @@ void FTileNetwork::Build(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode
 	PreviousRoads.Reset();
 	bIncremental = false;
 	bRepeatedKeys = false;
-	Cell = TileSize;
+	Frame = InFrame;
 	KeysBuilt = Specs.Num();
 	Roads.SetNum(Specs.Num());
 	TMap<uint64, int32> Repeats;
 	for (int32 Index = 0; Index < Specs.Num(); Index++)
 	{
 		FTileRoad& Out = Roads[Index];
-		Out = CSRoadTiles_Road(Specs[Index], Nodes, TileSize);
+		Out = CSRoadTiles_Road(Specs[Index], Nodes, Frame);
 		// The same road twice (drawn on top of itself) still needs two keys.
 		int32& Seen = Repeats.FindOrAdd(Out.Key);
 		if (Seen++ > 0)
@@ -138,9 +146,9 @@ void FTileNetwork::Unindex(int32 Road)
 	if (Here.SavedEnd != INDEX_NONE && Here.SavedEnd != Here.SavedStart) Remove(AtSavedNode, Here.SavedEnd);
 }
 
-bool FTileNetwork::Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, double TileSize, const FSplineNetworkDiff& Diff)
+bool FTileNetwork::Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode>& Nodes, const FTileFrame& InFrame, const FSplineNetworkDiff& Diff)
 {
-	if (!Diff.bValid || !Diff.bStableSlots || Roads.Num() != Specs.Num() || Cell != TileSize || bRepeatedKeys) return false;
+	if (!Diff.bValid || !Diff.bStableSlots || Roads.Num() != Specs.Num() || !(Frame == InFrame) || bRepeatedKeys) return false;
 	TSet<int32> Changed;
 	for (const int32 Road : Diff.AddedRoads) Changed.Add(Road);
 	for (const int32 Road : Diff.RemovedRoads) Changed.Add(Road);
@@ -153,7 +161,7 @@ bool FTileNetwork::Patch(const TArray<FRoadSpec>& Specs, const TArray<FSavedNode
 	for (const int32 Road : Order)
 	{
 		if (!Specs.IsValidIndex(Road)) return false;
-		FTileRoad Next = CSRoadTiles_Road(Specs[Road], Nodes, TileSize);
+		FTileRoad Next = CSRoadTiles_Road(Specs[Road], Nodes, Frame);
 		const int32* Existing = ByKey.Find(Next.Key);
 		// Repeated content needs the full occurrence numbering. Check before mutating the index.
 		if (NewKeys.Contains(Next.Key) || (Existing && !Changed.Contains(*Existing))) return false;
@@ -231,7 +239,7 @@ TArray<int32> FTileNetwork::Around(const TArray<int32>& From, const TSet<uint64>
 	return Out;
 }
 
-void FTileState::Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const FSplineNetworkDiff* Diff, double TileSize, FTileNetwork& Out)
+void FTileState::Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const FSplineNetworkDiff* Diff, const FTileFrame& Frame, FTileNetwork& Out)
 {
 	Out = MoveTemp(Indexed);
 	const TSharedPtr<const FSavedNetwork> Before = IndexedSnapshot.Pin();
@@ -240,7 +248,7 @@ void FTileState::Prepare(const TSharedPtr<const FSavedNetwork>& Snapshot, const 
 	Unchanged.bStableSlots = true;
 	const bool bSame = Before && Before == Snapshot;
 	const bool bDelta = Before && Diff && Diff->bValid && Diff->bStableSlots && Diff->BaseSnapshot.Pin() == Before;
-	if ((!bSame && !bDelta) || !Out.Patch(Snapshot->Roads, Snapshot->Nodes, TileSize, bSame ? Unchanged : *Diff)) Out.Build(Snapshot->Roads, Snapshot->Nodes, TileSize);
+	if ((!bSame && !bDelta) || !Out.Patch(Snapshot->Roads, Snapshot->Nodes, Frame, bSame ? Unchanged : *Diff)) Out.Build(Snapshot->Roads, Snapshot->Nodes, Frame);
 	IndexedSnapshot.Reset();
 }
 

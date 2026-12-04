@@ -9,20 +9,21 @@ every tile in one go, and the shots wait for its props to land.
 
 Views (1920 x 1080, a horizontal field of 60 degrees but where said):
   t<type>_<district>_d<dirt>_top     each painted ground tile straight down from 125 m, the street upright (+X up, +Y right): the
-                                     tile's 72 m along the street and the ground 72 m either side of it
+                                     tile's 64 m along the street and the ground beside it
   t<type>_<district>_d<dirt>_street  the district's cleanest and dirtiest tile from the south sidewalk, along its forecourt (75 degrees)
   t<type>_<district>_overview        the district's four tiles from the south-west, 60 m up
   map_type, map_dirt                 the field's map of the prop types, then of the dirt, over the whole demo from 1100 m up (+X right)
 
 Output: Saved/NCGroundPropsShots/<view>.png and summary.json, and NCGROUNDPROPSSHOT lines in the log: the props drawn in each tile by
 mesh (read back from the GPU), the totals by type and by mesh, the set's CheckProps problems, the network's stats and these checks:
-  painted    the field's cells are the layout below, as MakeNCGroundProps.py paints it (the dirt a cell past the types)
+  painted    the field's cells are the layout below, as MakeNCGroundProps.py paints it (the dirt a cell past the types, type 0 past the
+             band)
   props      every painted tile has props
   buckets    each tile draws only meshes of its (type, dirt) bucket as the set's table makes it (CSCity::GroundPropTable): a district's
              type is never mixed with another's, and its dirt is the tile's own all over the band
   dirt       where a type has meshes with a Dirtiness over 0 (the slum's litter, the snack street's bags), they stand in its dirtiest tile
   unpainted  no props past the painted tiles
-  old kit    none of the old gap styles' planters and cart shops (the level paints its gap style EMPTY)
+  old kit    no ground tile's own component draws a planter or cart shop mesh (the ground kit's slots for them are retired; a guard)
   readable   every count read back (-1 is a readback that failed)
 Meshes of the set that stand nowhere are listed, not failed: the vending machines, which only a narrow band along the walls lets
 stand, may miss a tile or all. The log's last line is "done" (every check passed) or "FAILED".
@@ -35,8 +36,8 @@ import time
 import unreal
 
 # The demo's layout, as MakeNCGroundProps.py's: ground tiles TILE_M square from x = 0, district k on tiles 4k..4k+3, its type
-# and its tiles' dirts in that order; types painted to BAND_M either side of the street (y = 0), dirts to DIRT_BAND_M.
-TILE_M = 72.0
+# and its tiles' dirts in that order; types painted to BAND_M either side of the street (y = 0), dirts to DIRT_BAND_M, type 0 past them.
+TILE_M = 64.0
 DISTRICTS = ((1, "rich", (0, 1, 2, 3)), (2, "slum", (3, 2, 1, 0)), (3, "construction", (0, 1, 2, 3)), (4, "snack", (3, 2, 1, 0)))
 BAND_M = 40.0
 DIRT_BAND_M = BAND_M + 4.0
@@ -176,14 +177,14 @@ def painted_problems(field):
             got = (field.prop_type_at(unreal.Vector2D(x, y)), field.prop_dirt_at(unreal.Vector2D(x, y)))
             if got[0] != kind or abs(got[1] - dirt) > 1e-3:
                 wrong.append("{} d{} at ({:.0f}, {:.0f}) m: type {}, dirt {:g}".format(name, dirt, x / 100.0, y / 100.0, got[0], got[1]))
-        # A cell past the types: no type, the tile's dirt; past that, nothing.
+        # A cell past the types: type 0 (nothing, whatever the set's AutoType), the tile's dirt; past that, type 0 still.
         for y in (-(BAND_M + 2.0) * 100.0, (BAND_M + 2.0) * 100.0):
             got = (field.prop_type_at(unreal.Vector2D(x, y)), field.prop_dirt_at(unreal.Vector2D(x, y)))
-            if got[0] != -1 or abs(got[1] - dirt) > 1e-3:
-                wrong.append("{} d{} at ({:.0f}, {:.0f}) m: type {}, dirt {:g}, wanted none and {}".format(name, dirt, x / 100.0, y / 100.0, got[0], got[1], dirt))
+            if got[0] != 0 or abs(got[1] - dirt) > 1e-3:
+                wrong.append("{} d{} at ({:.0f}, {:.0f}) m: type {}, dirt {:g}, wanted 0 and {}".format(name, dirt, x / 100.0, y / 100.0, got[0], got[1], dirt))
         outside = field.prop_type_at(unreal.Vector2D(x, (DIRT_BAND_M + 2.0) * 100.0))
-        if outside != -1:
-            wrong.append("{} d{}: type {} past the band".format(name, dirt, outside))
+        if outside != 0:
+            wrong.append("{} d{}: type {} past the band, wanted 0".format(name, dirt, outside))
     return wrong
 
 

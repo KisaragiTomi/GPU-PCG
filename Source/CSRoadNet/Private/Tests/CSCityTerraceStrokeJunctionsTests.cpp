@@ -15,8 +15,9 @@
 #include "HAL/IConsoleManager.h"
 #include "Tests/AutomationEditorCommon.h"
 
-// The stroke the wave 4 measurement made on L_NCCornerTest (CityEditGpu B4, wave 4 W, 11-20): a plateau one level up, 30 m long across the
-// terrace tiles' border at x = 72 m, each of whose ends meets two other levels at a junction squaring cuts square (CSCityTerrace.h). The map
+// The stroke the wave 4 measurement made on L_NCCornerTest (CityEditGpu B4, wave 4 W, 11-20): a plateau one level up, 30 m long, across the
+// terrace tiles' border at x = 72 m then (its 72 m ground); with the 64 m ground the stroke starts on the border, x = 64 m. Each of its ends
+// meets two other levels at a junction squaring cuts square (CSCityTerrace.h). The map
 // showed the west one's cut running on past the plateau's outline: that is how the map draws outlines at two heights in perspective
 // (CSCityFieldActor.h), not an outline there; the "wall" in the oblique shot was the east end's 75 cm step. This holds every layer at both ends.
 

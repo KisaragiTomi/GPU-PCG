@@ -2,7 +2,7 @@
 // each mesh's own data asset allows.
 //
 // The layers: a type, a density and a dirt for every 4 m cell of the field, floats, -1 unset, in pages of their own (FCSCityPropPage), not
-// in the field's: a prop stroke changes neither HashBox nor GpuField and tells only the road networks. A value becomes a tag 0..15 by
+// in the field's: a prop stroke changes neither the field's pages nor GpuField and tells only the road networks. A value becomes a tag 0..15 by
 // floor(v + 0.5), clamped (GroundPropTag): never HLSL round(), which takes halves to even. The type is the nearest cell's and is never
 // interpolated (between types 1 and 4, 2.5 would be a third type that has nothing to do with either); the dirt is interpolated
 // bilinearly, then made a tag; the density is interpolated and stays a float. Where a layer is unset (FGroundPropTable::ResolveCell):
@@ -39,8 +39,13 @@
 // set's table, and the field's prop cells and building styles over the tile and the props' margin round it, cell by cell, so a prop stroke
 // (ACSRoadNetworkActor::PropsChanged) writes the props of the tiles whose cells it changed and nothing else: no ground, no plot layout.
 //
-// Not done yet (the ground props plan's later steps): the assets (MakeNCGroundProps.py); retiring the gap styles (ECSCityGapStyle and
-// the ground kit's Planter and CartShop slots). The field's map colours the types itself until it can see the set's MapColor.
+// The ground kit's planters and cart shops and the field's gap styles that placed them are retired (the plan's 6b, the user's ruling of
+// 2026-11-27): the props are all that stands on the free ground. A field saved with gap styles moves them into the type layer when it
+// registers (CSCityFieldActor.h): Planter as type 1, NightMarket as 4, Empty as 0 (nothing, whatever AutoType says), Auto left unset; the
+// densities left to the types (the user's ruling of 2026-11-30).
+//
+// Not done yet (the ground props plan's later steps): the assets (MakeNCGroundProps.py). The field's map colours the types itself until it
+// can see the set's MapColor.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -283,7 +288,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ground Props", meta = (ClampMin = "0", ClampMax = "15"))
 	int32 AutoType = 1;
 
-	/** Its density there: 0.0694 x AttemptsPerM2 0.1 is one try in 144 m2, today's 25% chance of a planter in each 36 m2 square. */
+	/** Its density there: 0.0694 x AttemptsPerM2 0.1 is one try in 144 m2, as often as the retired planters' 25% chance in each 6 m square
+	 *  (DA_NCGroundProps: type 1 at 0.23, its AttemptsPerM2 being 0.03). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ground Props", meta = (ClampMin = "0", ClampMax = "1"))
 	float AutoDensity = 0.0694f;
 

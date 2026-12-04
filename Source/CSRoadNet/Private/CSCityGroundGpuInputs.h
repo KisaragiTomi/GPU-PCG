@@ -1,23 +1,23 @@
 // A ground tile's inputs as the GPU takes them (CSCityGround.h): the tile and what bears on it, relative to its middle (CSCityGround_Inputs),
-// and FCSCityGroundCommon, which binds them, the field and the ground passes' own parameters for every ground pass (FillCommon). The shaders
+// and FCSCityGroundCommon, which binds them, the field's page table (only the ground props read it, for the building styles: the ground's own
+// passes read nothing of the field but its terraces) and the ground passes' own parameters for every ground pass (FillCommon). The shaders
 // declare them in CSCityGroundQuery.ush, the passes' own in CSCityGround.usf. Included by CSCityGround.cpp, whose writes (FGroundJob) are
-// made of these inputs.
+// made of these inputs, and by the props' (CSCityGroundPropsWrite.cpp).
 #pragma once
 
 #include "CoreMinimal.h"
 #include "CSCityGround.h"
 #include "CSCityGroundResident.h"
+#include "CSCityGroundRoads.h"
 #include "RenderGraphBuilder.h"
 #include "ShaderParameterStruct.h"
 
 BEGIN_SHADER_PARAMETER_STRUCT(FCSCityGroundCommon, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundSurfaces)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundBorders)
-	SHADER_PARAMETER(uint32, GroundNumSurfaces)
-	SHADER_PARAMETER(uint32, GroundNumBorders)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundRoadInfo)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundLots)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundFieldTable)
-	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundFieldPages)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundTerraceEdges)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundTerraceTable)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundTerracePool)
@@ -42,20 +42,13 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityGroundCommon, )
 	SHADER_PARAMETER(uint32, GroundNumEdgeThreads)
 	SHADER_PARAMETER_ARRAY(FVector4f, GroundSlotMin, [CSCity::GroundSlots])
 	SHADER_PARAMETER_ARRAY(FVector4f, GroundSlotSize, [CSCity::GroundSlots])
-	SHADER_PARAMETER(float, GroundReach)
-	SHADER_PARAMETER(float, GroundBuildingClearance)
-	SHADER_PARAMETER(float, GroundRoadClearance)
-	SHADER_PARAMETER(float, GroundMaxPropSlope)
-	SHADER_PARAMETER(float, GroundAutoPlanterChance)
-	SHADER_PARAMETER(float, GroundPlanterChance)
-	SHADER_PARAMETER(float, GroundCartChance)
 	SHADER_PARAMETER(float, GroundStairRise)
 END_SHADER_PARAMETER_STRUCT()
 
 namespace CSCity
 {
-// As the shader's CELL_JOBS: a cell's threads, 16 for its top (CELL_ROOTS) and one per 6 m square of its free ground (PROP_SQUARES²).
-inline constexpr uint32 CSCityGround_CellJobs = 16 + 6 * 6;
+// As the shader's CELL_JOBS: a cell's threads, one a quarter of a quarter of its top.
+inline constexpr uint32 CSCityGround_CellJobs = 16;
 // How many stairs a tile lists (the shader's STAIR_FLOAT4S float4s each), and a thread each in the edge pass.
 inline constexpr uint32 CSCityGround_StairCapacity = 64;
 inline constexpr uint32 CSCityGround_StairFloat4s = 4;
@@ -80,6 +73,7 @@ struct FGroundGpuInputs
 	bool bTerraceCells = false;
 	float TerraceStep = 75.0f;
 	TArray<FVector4f> Paths;
+	// The field's copy on the GPU: only the props' passes set it (their building styles); a ground write leaves it null.
 	TSharedPtr<FFacadeFieldGpu> Field;
 	// CityEditGpu G2: the inputs kept on the GPU (FGroundTile::Inputs, CSCityGroundResident.h) and the tile's key among them: with them the
 	// five arrays of rows above stay empty and FillCommon packs the tile's slices on the GPU instead. How many elements of each kind
@@ -87,6 +81,17 @@ struct FGroundGpuInputs
 	TSharedPtr<const FGroundInputsSnapshot> Resident;
 	FIntPoint ResidentKey = FIntPoint::ZeroValue;
 	uint32 InputCounts[GroundInputKinds] = {};
+	// CityEditGpu C3 (P2): the roads from a road map (CSCityGroundRoads.h; null: the rows above, or the sets'): made for the tile on the GPU in
+	// the graph that counts (MakeRoadRows), kept for the one that writes (KeptRoadRows). RoadRoom: the room they are made with; RoomSink: the
+	// network's, told what they took; RoadInfo: theirs as it came back with the counts; RoadRetries: counts run again for want of room;
+	// BorderThreads: the edge passes' threads for the outer edges' pieces (the room while counting, as many as were written when writing).
+	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
+	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
+	TSharedPtr<FGroundRoadRoom> RoomSink;
+	FGroundRoadRows RoadRows;
+	uint32 RoadInfo[GroundRoadInfoWords] = {};
+	int32 RoadRetries = 0;
+	uint32 BorderThreads = 0;
 
 	// The cells' threads (GroundCellCS): CSCityGround_CellJobs a cell.
 	uint32 Threads() const { return NumX * NumX * CSCityGround_CellJobs; }
@@ -97,11 +102,22 @@ struct FGroundGpuInputs
 	uint32 NumTerraceEdges() const { return InputCounts[int32(EGroundInput::TerraceEdges)]; }
 	uint32 NumPaths() const { return InputCounts[int32(EGroundInput::Paths)]; }
 	uint32 StairThreads() const { return NumPaths() > 0 ? CSCityGround_StairCapacity : 0u; }
-	// A thread per edge of the map's levels, per piece of the roads' outer edges, per piece of path, per stair it may list.
-	uint32 EdgeThreads() const { return NumTerraceEdges() + NumBorders() + NumPaths() + StairThreads(); }
+	// A thread per edge of the map's levels, per piece of the roads' outer edges (or of room for one), per piece of path, per stair it may list.
+	uint32 EdgeThreads() const { return NumTerraceEdges() + BorderThreads + NumPaths() + StairThreads(); }
 
-	// FCSCityGroundCommon for these inputs, uploaded into GraphBuilder: no stairs listed in it yet (FGroundJob::ListStairs, CSCityGround.cpp).
-	void FillCommon(FRDGBuilder& GraphBuilder, FCSCityGroundCommon& Out) const;
+	// Render thread. The rows of the road map's the passes read: made into GraphBuilder and kept (the graph that counts), or those kept (the
+	// graph that writes); none (all null) without a road map, when FillCommon takes the rows above. Each sets BorderThreads.
+	FGroundRoadRowsRdg MakeRoadRows(FRDGBuilder& GraphBuilder);
+	FGroundRoadRowsRdg KeptRoadRows(FRDGBuilder& GraphBuilder);
+	// Render thread, RoadInfo back: whether the rows had too little room and the count is to run again with the room they need (twice at the
+	// most); the network's room told what they took.
+	bool RoadRowsAgain();
+	// The written pieces' lowest and highest z as RoadInfo has them (false: none, or no road map).
+	bool RoadRowsZ(double& OutLow, double& OutHigh) const;
+
+	// FCSCityGroundCommon for these inputs, uploaded into GraphBuilder, the roads Rows' (null: the rows above): no stairs listed in it yet
+	// (FGroundJob::ListStairs, CSCityGround.cpp).
+	void FillCommon(FRDGBuilder& GraphBuilder, const FGroundRoadRowsRdg& Rows, FCSCityGroundCommon& Out) const;
 };
 
 // A tile's inputs, relative to its middle.

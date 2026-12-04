@@ -3013,7 +3013,7 @@ int32 ACSGroundActor::DebugReadGroundCoverOriginsSync(int32 SpeciesIndex, TArray
 	OutWorldOrigins.Reset();
 	if (!CoverBuffers.IsValidIndex(SpeciesIndex)) return -1;
 	const int32 Count = CSGroundCover::DebugReadInstancesSync(CoverBuffers[SpeciesIndex], &OutWorldOrigins, nullptr);
-	// kernel 写的是**组件空间**的原点（packed 行按组件空间存），带出来的要是世界坐标才好断言。
+	// kernel 写的是**组件空间**的原点（GPU 实例数据按组件空间存），带出来的要是世界坐标才好断言。
 	const FTransform Transform = GetActorTransform();
 	for (FVector& One : OutWorldOrigins) One = Transform.TransformPosition(One);
 	return Count;

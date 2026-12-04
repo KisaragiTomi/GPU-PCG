@@ -66,7 +66,8 @@ def field_views():
 
 
 def blocks_views():
-    """Four blocks 100 m across on a hill: from above, each block's free ground from above and from its street, then the field's maps."""
+    """Four blocks 100 m across on a hill: from above, each block's free ground from above and from its street (named by the gap styles they
+    were painted with, now their ground prop types: rich, snack street, half of each, nothing), then the field's maps."""
     out = [("overview", unreal.Vector(-6000.0, -8000.0, 12000.0), unreal.Vector(10000.0, 10000.0, 200.0), 65.0),
            ("overview_ne", unreal.Vector(27000.0, 27000.0, 9000.0), unreal.Vector(10000.0, 10000.0, 600.0), 65.0),
            ("top", unreal.Vector(10000.0, 10000.0, 26000.0), unreal.Vector(10000.0, 10001.0, 0.0), 60.0)]
@@ -110,7 +111,7 @@ def blocks_views():
     out += [("steep_top", unreal.Vector(24500.0, 4000.0, 6500.0), unreal.Vector(24500.0, 10000.0, 1500.0), 70.0),
             ("steep_up", unreal.Vector(19000.0, 8200.0, 1500.0), unreal.Vector(27000.0, 9200.0, 2000.0), 70.0),
             ("bend_sw_out", unreal.Vector(-2600.0, -2600.0, 1500.0), unreal.Vector(-900.0, -900.0, 0.0), 70.0)]
-    out += [("map_gap", unreal.Vector(10000.0, 10000.0, 26000.0), unreal.Vector(10000.0, 10001.0, 0.0), 60.0),
+    out += [("map_prop_type", unreal.Vector(10000.0, 10000.0, 26000.0), unreal.Vector(10000.0, 10001.0, 0.0), 60.0),
             ("map_elevation", unreal.Vector(10000.0, 10000.0, 26000.0), unreal.Vector(10000.0, 10001.0, 0.0), 60.0)]
     return out
 
@@ -164,7 +165,7 @@ def corner_test_holes_views():
 
 
 # A view named so shows the field's map of that channel.
-MAP_VIEWS = {"map_gap": "GAP_STYLE", "map_elevation": "ELEVATION", "map_corner": "CORNER_STYLE", "map_overhang": "OVERHANG", "map_terrace": "TERRACE"}
+MAP_VIEWS = {"map_prop_type": "PROP_TYPE", "map_elevation": "ELEVATION", "map_corner": "CORNER_STYLE", "map_overhang": "OVERHANG", "map_terrace": "TERRACE"}
 
 if LEVEL == "L_NCFieldTest":
     views = field_views()

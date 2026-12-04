@@ -1,0 +1,156 @@
+// The field's manual plot table (CSCityManualLots.h has the rules).
+//
+// MANUAL_PASS (set by the C++) picks the entry:
+//  0 ManualEditCS: the edits the game thread made, in order (one thread: a slot put and then moved in one batch must come out moved).
+//  1 ManualReservedCS: a thread a slot: the slot as a reserved plot of a building placed by hand, as CSCityLotsGpu.cpp's PackPolygonRows packs
+//    one (relative to a network's origin, grown as CSCityLayout.cpp's Grow grows a polygon).
+//  2 ManualGatherCS: a thread a row of the slots asked for, copied out for the CPU's copy.
+//
+// A slot, MANUAL_STRIDE uint4 (CSCityManualLots.cpp's PackManualLot):
+//  R0 (id low, id high, corners, seed)       corners 0: an empty slot
+//  R1 (centre x, centre y, base, height)      floats (asuint); world cm
+//  R2 (front x, front y, width, depth)
+//  R3 (setback, drop, drop x, drop y)
+//  R4 (front room, garage x, garage y, garage z)
+//  R5..R8 the corners, two to a row
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef MANUAL_PASS
+#define MANUAL_PASS 0
+#endif
+
+#define MANUAL_STRIDE 9u
+#define MANUAL_MAX_CORNERS 8u
+// An edit: (op, slot, 0, 0), then a slot's rows (put) or the step (move: x, y, z).
+#define MANUAL_EDIT_STRIDE 10u
+#define MANUAL_OP_PUT 1u
+#define MANUAL_OP_MOVE 2u
+#define MANUAL_OP_CLEAR 3u
+// The edits one batch holds at most (CSCityManualLots.cpp sends no more).
+#define MANUAL_MAX_EDITS 4096u
+// As CSCityLots.usf: a reserved plot's rows, its kind.
+#define MANUAL_RESERVED_STRIDE 5u
+#define MANUAL_RESERVED_BUILDING 1u
+
+#if MANUAL_PASS == 0
+
+StructuredBuffer<uint4> ManualEdits;
+uint ManualNumEdits;
+uint ManualCapacity;
+RWStructuredBuffer<uint4> ManualTableRW;
+
+[numthreads(1, 1, 1)]
+void ManualEditCS(uint3 Id : SV_DispatchThreadID)
+{
+	const uint Count = min(ManualNumEdits, MANUAL_MAX_EDITS);
+	[loop] for (uint E = 0u; E < Count; E++)
+	{
+		const uint4 Head = ManualEdits[E * MANUAL_EDIT_STRIDE];
+		const uint Slot = Head.y;
+		if (Slot >= ManualCapacity) continue;
+		const uint At = Slot * MANUAL_STRIDE;
+		if (Head.x == MANUAL_OP_PUT)
+		{
+			for (uint R = 0u; R < MANUAL_STRIDE; R++) ManualTableRW[At + R] = ManualEdits[E * MANUAL_EDIT_STRIDE + 1u + R];
+		}
+		else if (Head.x == MANUAL_OP_CLEAR)
+		{
+			for (uint R = 0u; R < MANUAL_STRIDE; R++) ManualTableRW[At + R] = uint4(0u, 0u, 0u, 0u);
+		}
+		else if (Head.x == MANUAL_OP_MOVE)
+		{
+			const uint4 Row0 = ManualTableRW[At];
+			if (Row0.z == 0u) continue;
+			const float3 Step = asfloat(ManualEdits[E * MANUAL_EDIT_STRIDE + 1u].xyz);
+			// Every point of it: its box's middle and base, its garage, its corners.
+			float4 R1 = asfloat(ManualTableRW[At + 1u]);
+			R1.xy += Step.xy;
+			R1.z += Step.z;
+			ManualTableRW[At + 1u] = asuint(R1);
+			float4 R4 = asfloat(ManualTableRW[At + 4u]);
+			R4.yzw += Step;
+			ManualTableRW[At + 4u] = asuint(R4);
+			for (uint C = 0u; C < MANUAL_MAX_CORNERS / 2u; C++)
+			{
+				float4 Pair = asfloat(ManualTableRW[At + 5u + C]);
+				Pair += float4(Step.xy, Step.xy);
+				ManualTableRW[At + 5u + C] = asuint(Pair);
+			}
+		}
+	}
+}
+
+#elif MANUAL_PASS == 1
+
+StructuredBuffer<uint4> ManualTable;
+uint ManualNumSlots;
+float2 ManualOrigin;
+float ManualGrowBy;
+uint ManualFirstRow;
+uint ManualGroupsX;
+RWStructuredBuffer<uint4> ManualReservedRW;
+
+float2 ManualSafeNormal(float2 V)
+{
+	const float Length2 = dot(V, V);
+	return Length2 > 1.0e-12 ? V * rsqrt(Length2) : float2(0.0, 0.0);
+}
+
+[numthreads(64, 1, 1)]
+void ManualReservedCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Slot = (Group.y * ManualGroupsX + Group.x) * 64u + Thread;
+	if (Slot >= ManualNumSlots) return;
+	const uint At = Slot * MANUAL_STRIDE;
+	const uint Out = (ManualFirstRow + Slot) * MANUAL_RESERVED_STRIDE;
+	const uint4 Row0 = ManualTable[At];
+	const uint Count = min(Row0.z, MANUAL_MAX_CORNERS);
+	if (Count < 3u)
+	{
+		for (uint R = 0u; R < MANUAL_RESERVED_STRIDE; R++) ManualReservedRW[Out + R] = uint4(0u, 0u, 0u, 0u);
+		return;
+	}
+	float2 P[MANUAL_MAX_CORNERS];
+	for (uint C = 0u; C < MANUAL_MAX_CORNERS / 2u; C++)
+	{
+		const float4 Pair = asfloat(ManualTable[At + 5u + C]);
+		P[C * 2u] = Pair.xy - ManualOrigin;
+		P[C * 2u + 1u] = Pair.zw - ManualOrigin;
+	}
+	// Grown by its setback and the network's half Gap, each corner along its mitre (CSCityLayout.cpp's Grow).
+	const float Distance = asfloat(ManualTable[At + 3u].x) + ManualGrowBy;
+	float2 G[MANUAL_MAX_CORNERS];
+	for (uint I = 0u; I < MANUAL_MAX_CORNERS; I++)
+	{
+		G[I] = float2(0.0, 0.0);
+		if (I >= Count) continue;
+		const float2 In = ManualSafeNormal(P[I] - P[(I + Count - 1u) % Count]);
+		const float2 On = ManualSafeNormal(P[(I + 1u) % Count] - P[I]);
+		const float2 Mitre = ManualSafeNormal(float2(In.y, -In.x) + float2(On.y, -On.x));
+		const float Cos = max(dot(Mitre, float2(On.y, -On.x)), 0.25);
+		G[I] = Distance != 0.0 ? P[I] + Mitre * (Distance / Cos) : P[I];
+	}
+	ManualReservedRW[Out] = uint4(Count, MANUAL_RESERVED_BUILDING, 0u, 0u);
+	for (uint V = 0u; V < MANUAL_MAX_CORNERS / 2u; V++) ManualReservedRW[Out + 1u + V] = asuint(float4(G[V * 2u], G[V * 2u + 1u]));
+}
+
+#elif MANUAL_PASS == 2
+
+StructuredBuffer<uint4> ManualTable;
+StructuredBuffer<uint> ManualGatherSlots;
+uint ManualNumGather;
+uint ManualGroupsX;
+RWStructuredBuffer<uint4> ManualGatherRW;
+
+[numthreads(64, 1, 1)]
+void ManualGatherCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Index = (Group.y * ManualGroupsX + Group.x) * 64u + Thread;
+	if (Index >= ManualNumGather * MANUAL_STRIDE) return;
+	const uint K = Index / MANUAL_STRIDE;
+	const uint R = Index - K * MANUAL_STRIDE;
+	ManualGatherRW[Index] = ManualTable[ManualGatherSlots[K] * MANUAL_STRIDE + R];
+}
+
+#endif

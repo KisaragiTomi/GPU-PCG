@@ -240,7 +240,7 @@ foreach (string Folder in SourceFolders)
 
 | 合并后 | 原文件 | 说明 |
 | --- | --- | --- |
-| `CSHousePack.usf` | `CSHouseDecor.usf`、`CSHousePillar.usf`、`CSHouseTile.usf`、`CSHouseVine.usf` | 四支按 CPU 记录打包实例行的 kernel，共用 `CSHousePack_Rows`（三行缩放基 + 原点与随机数 + 剔除球）；门框砖是解析推导，仍在 `CSHouseFrame.usf` |
+| `CSHousePack.usf` | `CSHouseDecor.usf`、`CSHousePillar.usf`、`CSHouseTile.usf`、`CSHouseVine.usf` | 四支按 CPU 记录打包 GPU 实例数据的 kernel，共用 `CSHousePack_Rows`（三行缩放基 + 原点与随机数 + 剔除球）；门框砖是解析推导，仍在 `CSHouseFrame.usf` |
 | `CSPackedVertex.ush` | 8 个文件各自的 `PackSnorm8888` / `PackColorBGRA`（含 `CSRockShell_`、`CSNC_`、`MBOut` 前缀版）与 `CSMeshOps.usf` 的两个解包函数 | 常驻顶点流的唯一编码定义，逐字节比对过各副本相同 |
 | （删除） | `CSDirectMesh.usf` | 没有任何 shader 类、材质或脚本引用 |
 
