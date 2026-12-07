@@ -9,17 +9,18 @@
 //    ties and cuts go to the first; not the plots', of which they only take the nearest, so that plots listed in another order are the same),
 //    its record's constants and the column and row values the pack would move for this tile; each kind's count; and GroundSeed, what holds for
 //    every tile (the kit's shape and materials, the tile size, the terrace step, whether there are terraces). Record offsets are not in it:
-//    an element moved to another slot (the road set's free list) is the same input.
+//    an element moved to another slot (a set's free list) is the same input.
 //  - The props' lane is the ground's, the prop layers' cells and the field's building styles within PropReach of the tile, and PropSeed
 //    (the prop set's table). So a tile whose ground changes has its props written too.
 //  - The payload is the window's lowest and highest levels (TerraceNone: no cell), which the tile's bounds take (GroundTerraceRange), and the
-//    road rows' flags (CSCity::GroundRoadFlag; 0 without the road map).
+//    road rows' flags (CSCity::GroundRoadFlag).
 //  - The copies a scan hashes (the inputs' snapshot, the terraces', the field's, the prop layers') are those the writes it decides are made
 //    from: a change after it is another scan's.
-//  - With the road map (CityEditGpu C3, P2; CSCity.GroundRoadMap): the roads are not the sets' (their surfaces' and borders' slices are left
-//    out) but the rows the tile's write makes from the map, made the same way in a pass before (GroundRoadHashCS, CSCityGroundRoads.h) and
-//    hashed place by place, with their counts and flags, into the ground's lane. A tile with more roads than its rows take (GroundRoadsMax)
-//    hashes the scan's number too, and is written every scan (its write warns).
+//  - The roads (CityEditGpu C3, P2): the rows the tile's write makes from the road map, made the same way in a pass before (GroundRoadHashCS,
+//    CSCityGroundRoads.h) and hashed place by place, with their counts and flags, into the ground's lane. The inputs keep no roads of their own
+//    since step 4a (12-04): the kinds' salts and the counts' term are what they were with the road sets in them, empty (their counts 0), so that
+//    no tile's fingerprint changed. A tile with more roads than its rows take (GroundRoadsMax) hashes the scan's number too, and is written
+//    every scan (its write warns).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -54,9 +55,8 @@ struct FGroundFingerprintInputs
 	double PropReach = 0.0;
 	uint64 GroundSeed = 0;
 	uint64 PropSeed = 0;
-	// CityEditGpu C3 (P2): the ground's roads from RoadMap (null: none) instead of the inputs' road sets.
+	// CityEditGpu C3 (P2): the ground's roads, from the road map (null: none yet).
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
-	bool bRoadMap = false;
 };
 
 // Render thread, in a scan's graph (FGpuDirtyScanDesc::AddPass): the fingerprints and payloads of the candidates, tiles of In's.

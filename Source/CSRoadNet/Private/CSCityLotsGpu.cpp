@@ -8,10 +8,10 @@
 #include "CSCityLotsInterior.h"
 #include "CSCityLotsLayoutGpu.h"
 #include "CSCityTerraceGpu.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNet.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
-#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "Hash/CityHash.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -22,49 +22,6 @@
 #include "ShaderParameterStruct.h"
 
 // The passes of CSCityLots.usf (CSCityLotsGpu.h), each its own LOTS_PASS.
-class FCSCityLotsSegmentWriteCS : public FGlobalShader
-{
-public:
-	DECLARE_GLOBAL_SHADER(FCSCityLotsSegmentWriteCS);
-	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsSegmentWriteCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsSegmentWrites)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, LotsSegmentsRW)
-		SHADER_PARAMETER(uint32, LotsNumWrites)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("LOTS_PASS"), 0);
-	}
-};
-IMPLEMENT_GLOBAL_SHADER(FCSCityLotsSegmentWriteCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsSegmentWriteCS", SF_Compute);
-
-class FCSCityLotsGridCountCS : public FGlobalShader
-{
-public:
-	DECLARE_GLOBAL_SHADER(FCSCityLotsGridCountCS);
-	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsGridCountCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsSegments)
-		SHADER_PARAMETER(float, LotsInvCell)
-		SHADER_PARAMETER(uint32, LotsNumSlots)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LotsGridCounts)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("LOTS_PASS"), 1);
-	}
-};
-IMPLEMENT_GLOBAL_SHADER(FCSCityLotsGridCountCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsGridCountCS", SF_Compute);
-
 class FCSCityLotsGridScanCS : public FGlobalShader
 {
 public:
@@ -85,31 +42,6 @@ public:
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityLotsGridScanCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsGridScanCS", SF_Compute);
 
-class FCSCityLotsGridFillCS : public FGlobalShader
-{
-public:
-	DECLARE_GLOBAL_SHADER(FCSCityLotsGridFillCS);
-	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsGridFillCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsSegments)
-		SHADER_PARAMETER(float, LotsInvCell)
-		SHADER_PARAMETER(uint32, LotsNumSlots)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsGridOffsets)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LotsGridCursor)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LotsGridItemsRW)
-		SHADER_PARAMETER(uint32, LotsGridCapacity)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("LOTS_PASS"), 3);
-	}
-};
-IMPLEMENT_GLOBAL_SHADER(FCSCityLotsGridFillCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsGridFillCS", SF_Compute);
-
 class FCSCityLotsDeriveCS : public FGlobalShader
 {
 public:
@@ -117,7 +49,6 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsDeriveCS, FGlobalShader);
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsSegments)
 		SHADER_PARAMETER(float, LotsInvCell)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsBase)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, LotsAux)
@@ -129,9 +60,6 @@ public:
 		SHADER_PARAMETER(uint32, LotsCountAt)
 		SHADER_PARAMETER(uint32, LotsGroupsX)
 		SHADER_PARAMETER(uint32, LotsBaseMode)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsGridOffsets)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsGridItems)
-		SHADER_PARAMETER(uint32, LotsGridCapacity)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsReserved)
 		SHADER_PARAMETER(uint32, LotsNumReserved)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsPaths)
@@ -161,6 +89,11 @@ public:
 		SHADER_PARAMETER(uint32, LotsStreetCapacity)
 		SHADER_PARAMETER(uint32, LotsStreetOn)
 		SHADER_PARAMETER(uint32, LotsOutBase)
+		// CityEditGpu P8: the roads from the road map (CSRoadMapGpu.h), and each prefab's clearance by the map's id (FLotsRoadSource).
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSRoadMapParameters, RoadMap)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, LotsClearance)
+		SHADER_PARAMETER(uint32, LotsNumClearance)
+		SHADER_PARAMETER(float, LotsRoadReachMax)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -268,7 +201,6 @@ namespace
 constexpr uint32 CSCityLots_BaseStride = 8;
 constexpr uint32 CSCityLots_AuxStride = 9;
 constexpr uint32 CSCityLots_PieceStride = 7;
-constexpr uint32 CSCityLots_SegmentStride = 3;
 constexpr uint32 CSCityLots_ReservedStride = 5;
 constexpr uint32 CSCityLots_PathStride = 2;
 constexpr uint32 CSCityLots_StreetStride = 3;
@@ -307,6 +239,13 @@ FRDGBufferSRVRef CSCityLots_None1(FRDGBuilder& GraphBuilder, const TCHAR* Name)
 {
 	static const TArray<uint32> Zero = { 0u, 0u };
 	return CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Zero, Name, false, true).SRV;
+}
+
+// CityEditGpu P8: no prefab's clearance (FLotsRoadSource).
+FRDGBufferSRVRef CSCityLots_NoClearance(FRDGBuilder& GraphBuilder)
+{
+	static const TArray<FVector4f> Zero = { FVector4f(0.0f, 0.0f, 0.0f, 0.0f) };
+	return CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Zero, TEXT("CSCityLots.NoClearance"), false, true).SRV;
 }
 
 // A piece as the shader writes it (LOTS_PIECE_STRIDE rows, CSCityLots.usf's LotsWritePiece), back in the world.
@@ -361,16 +300,6 @@ FCSCityLots_Shape CSCityLots_ShapeOf(const FLotsTileFrame& Frame, const FLotsGpu
 	return Out;
 }
 
-TAutoConsoleVariable<int32> CVarCSCityLotsRoadMap(TEXT("CSCity.LotsRoadMap"), 0,
-	TEXT("1: the batch buildings wait for the road map (CityEditGpu P8, CSCityLotsGpu.h): a build that may change the roads starts its plots' derive")
-	TEXT(" and building dirty tile scan once its road map is written, with what else started meanwhile merged into them; no reslot starts and the")
-	TEXT(" ground is not written before. 0: they start as the build lays its buildings out, as before. Read as each build starts."));
-
-}
-
-bool LotsRoadMapOn()
-{
-	return CVarCSCityLotsRoadMap.GetValueOnAnyThread() != 0;
 }
 
 int32 LotsGridCells(const FVector2D& RelMin, const FVector2D& RelMax)
@@ -457,9 +386,9 @@ bool PackPolygonRows(const FPolygon& Polygon, double GrowBy, const FVector2D& Or
 // The plots' buffers, render thread only (CSCityLotsGpu.h). A row of Base, Aux and Derived is a candidate address of a layout (NumLots of
 // them, the base's rows: the interior layer's InteriorRows first, then the street layer's), its plot's or none; Registry each row's (has a plot,
 // base tile); Order the rows with a plot by base tile, TileIndex where each base tile's rows start in it. Each layout's inputs, slots and
-// candidates (Layout the street layer's, InteriorLayout the interior layer's), and the roads' stretches and grid as they were when the street
-// layer was last packed (R0: the base, or the last reslot; what every street candidate was laid out among, so what a street row laid out
-// again has its columns kept among), for laying parts of it out again.
+// candidates (Layout the street layer's, InteriorLayout the interior layer's), and the road map as it was when the street layer was last
+// packed (R0: the base, or the last reslot; what every street candidate was laid out among, so what a street row laid out again has its
+// columns kept among), for laying parts of it out again.
 class FLotsGpuData
 {
 public:
@@ -469,124 +398,18 @@ public:
 	TRefCountPtr<FRDGPooledBuffer> Registry;
 	TRefCountPtr<FRDGPooledBuffer> Order;
 	TRefCountPtr<FRDGPooledBuffer> TileIndex;
-	TRefCountPtr<FRDGPooledBuffer> Segments;
-	TRefCountPtr<FRDGPooledBuffer> GridOffsets;
-	TRefCountPtr<FRDGPooledBuffer> GridItems;
 	FLotsLayoutResident Layout;
 	FLotsLayoutResident InteriorLayout;
-	TRefCountPtr<FRDGPooledBuffer> BaseSegments;
-	TRefCountPtr<FRDGPooledBuffer> BaseGridOffsets;
-	TRefCountPtr<FRDGPooledBuffer> BaseGridItems;
+	// CityEditGpu P8: R0, the road map's records copied when the street layer was packed, with the grid the map had made of them (each update
+	// makes a new one) and its nodes as they were (a node item is never read). None: no road.
+	TSharedPtr<CSRoad::FRoadMapGpuData> BaseMap;
 	uint32 NumLots = 0;
 	uint32 InteriorRows = 0;
-	uint32 SegmentSlots = 0;
-	uint32 LiveSlots = 0;
-	uint32 GridCapacity = 0;
 	FIntVector4 IndexRect = FIntVector4(0, 0, 0, 0);
-};
-
-// What goes up with a derive or a layout: the stretches that came or went since the last.
-struct FLotsUpload
-{
-	bool bSegments = false;
-	// 4 rows a write: (slot, 0, 0, 0), then the slot's three. One write a slot (Write), so that no two threads of the write pass write one slot.
-	TArray<FUintVector4> SegmentWrites;
-	TMap<int32, int32> SlotWrites;
-	int32 SegmentSlots = 0;
-	int64 GridCapacity = 0;
-
-	// A slot's three rows into the upload. A slot written already in it (a road gone and the next one put into the slot it freed) takes the
-	// later rows in place: the pass writes a record a thread, and two records of one slot raced, the zeros of the road gone could win over the
-	// road that came (found at the wave-4 integration, 2026-11-20).
-	void Write(int32 Slot, const FUintVector4& Row0, const FUintVector4& Row1, const FUintVector4& Row2)
-	{
-		bSegments = true;
-		int32& At = SlotWrites.FindOrAdd(Slot, INDEX_NONE);
-		if (At == INDEX_NONE)
-		{
-			At = SegmentWrites.Num();
-			SegmentWrites.Add(FUintVector4(uint32(Slot), 0u, 0u, 0u));
-			SegmentWrites.AddDefaulted(3);
-		}
-		SegmentWrites[At + 1] = Row0;
-		SegmentWrites[At + 2] = Row1;
-		SegmentWrites[At + 3] = Row2;
-	}
 };
 
 namespace
 {
-// The stretches that came or went into their slots (grown first, what they held kept), then the grid binned again from every slot.
-void CSCityLots_AddUploadPasses(FRDGBuilder& GraphBuilder, FLotsGpuData& D, const FLotsUpload* Upload, FRDGBufferRef& Segments, FRDGBufferRef& Offsets, FRDGBufferRef& Items)
-{
-	if (!Upload || !Upload->bSegments) return;
-	const uint32 Needed = uint32(FMath::Max(Upload->SegmentSlots, 1));
-	if (!Segments || D.SegmentSlots < Needed)
-	{
-		const uint32 Slots = FMath::Max3(Needed, D.SegmentSlots * 2u, 1024u);
-		const FRDGBufferRef Grown = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Slots * CSCityLots_SegmentStride), TEXT("CSCityLots.Segments"));
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Grown), 0u);
-		if (Segments && D.SegmentSlots > 0) AddCopyBufferPass(GraphBuilder, Grown, 0, Segments, 0, uint64(D.SegmentSlots) * CSCityLots_SegmentStride * sizeof(FUintVector4));
-		Segments = Grown;
-		D.SegmentSlots = Slots;
-		GraphBuilder.QueueBufferExtraction(Grown, &D.Segments);
-	}
-	D.LiveSlots = FMath::Max(D.LiveSlots, uint32(Upload->SegmentSlots));
-	// One record a slot (FLotsUpload::Write): a thread a record, none racing another.
-	if (Upload->SegmentWrites.Num() >= 4)
-	{
-		const uint32 Writes = uint32(Upload->SegmentWrites.Num() / 4);
-		FCSCityLotsSegmentWriteCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsSegmentWriteCS::FParameters>();
-		Params->LotsSegmentWrites = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Upload->SegmentWrites, TEXT("CSCityLots.SegmentWrites"), false, true).SRV;
-		Params->LotsSegmentsRW = GraphBuilder.CreateUAV(Segments);
-		Params->LotsNumWrites = Writes;
-		TShaderMapRef<FCSCityLotsSegmentWriteCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.SegmentWrite (%u)", Writes), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(Writes), 64));
-	}
-	const float InvCell = float(1.0 / LotsGridCellCm);
-	const FRDGBufferRef Counts = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLots_Buckets), TEXT("CSCityLots.GridCounts"));
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Counts), 0u);
-	if (D.LiveSlots > 0)
-	{
-		FCSCityLotsGridCountCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsGridCountCS::FParameters>();
-		Params->LotsSegments = GraphBuilder.CreateSRV(Segments);
-		Params->LotsInvCell = InvCell;
-		Params->LotsNumSlots = D.LiveSlots;
-		Params->LotsGridCounts = GraphBuilder.CreateUAV(Counts);
-		TShaderMapRef<FCSCityLotsGridCountCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.GridCount"), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(D.LiveSlots), 64));
-	}
-	Offsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLots_Buckets + 1u), TEXT("CSCityLots.GridOffsets"));
-	{
-		FCSCityLotsGridScanCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsGridScanCS::FParameters>();
-		Params->LotsGridCountsIn = GraphBuilder.CreateSRV(Counts);
-		Params->LotsGridOffsetsRW = GraphBuilder.CreateUAV(Offsets);
-		TShaderMapRef<FCSCityLotsGridScanCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.GridScan"), Shader, Params, FIntVector(1, 1, 1));
-	}
-	const uint32 Capacity = uint32(FMath::Clamp<int64>(Upload->GridCapacity, 1, MAX_int32 / 4));
-	Items = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Capacity), TEXT("CSCityLots.GridItems"));
-	if (D.LiveSlots > 0)
-	{
-		// The counts again, as each bucket's cursor.
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Counts), 0u);
-		FCSCityLotsGridFillCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsGridFillCS::FParameters>();
-		Params->LotsSegments = GraphBuilder.CreateSRV(Segments);
-		Params->LotsInvCell = InvCell;
-		Params->LotsNumSlots = D.LiveSlots;
-		Params->LotsGridOffsets = GraphBuilder.CreateSRV(Offsets);
-		Params->LotsGridCursor = GraphBuilder.CreateUAV(Counts);
-		Params->LotsGridItemsRW = GraphBuilder.CreateUAV(Items);
-		Params->LotsGridCapacity = Capacity;
-		TShaderMapRef<FCSCityLotsGridFillCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.GridFill"), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(D.LiveSlots), 64));
-	}
-	else AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Items), 0u);
-	GraphBuilder.QueueBufferExtraction(Offsets, &D.GridOffsets);
-	GraphBuilder.QueueBufferExtraction(Items, &D.GridItems);
-	D.GridCapacity = Capacity;
-}
-
 // What the derive pass reads besides the rows it derives (FLotsGpu's, as a job took them).
 struct FCSCityLots_Obstacles
 {
@@ -602,6 +425,8 @@ struct FCSCityLots_Obstacles
 	FLotsGpuSettings Settings;
 	// CityLotEdit: the field's manual buildings, their rows after Reserved's (FLotsGpu::SetManual).
 	TSharedPtr<FManualLotsGpu::FRender, ESPMode::ThreadSafe> Manual;
+	// CityEditGpu P8: where the roads are read from (FLotsGpu::SetRoadSource).
+	FLotsRoadSource Roads;
 };
 
 // Rows to derive as a list made on the GPU (a relayout's changed rows): at most Capacity of them, their count Counts[CountAt].
@@ -689,9 +514,9 @@ FCSCityLots_StreetGrid CSCityLots_AddStreetGridPasses(FRDGBuilder& GraphBuilder,
 
 // The derive pass over the rows Lots, or GpuList's (LotsDeriveCS): Mode as LotsBaseMode, Out the list read back (with Mode 2 none is written:
 // a stand-in), the pieces of Lots from its OutBase'th place on. Street: the street layer's pieces that cut the interior layer's rows (none: a
-// pass of street rows).
-void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, FRDGBufferRef Segments, FRDGBufferRef Offsets, FRDGBufferRef Items, FRDGBufferRef Base, FRDGBufferRef Aux, FRDGBufferRef Derived,
-	FRDGBufferRef Out, const TArray<uint32>& Lots, uint32 Mode, const FCSCityLots_Obstacles& In, const FCSCityLots_GpuList* GpuList = nullptr,
+// pass of street rows). CityEditGpu P8: the roads are Map's (the live map, or R0's copy of it; null: none).
+void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, FRDGBufferRef Base,
+	FRDGBufferRef Aux, FRDGBufferRef Derived, FRDGBufferRef Out, const TArray<uint32>& Lots, uint32 Mode, const FCSCityLots_Obstacles& In, const FCSCityLots_GpuList* GpuList = nullptr,
 	const FCSCityLots_StreetGrid* Street = nullptr, uint32 OutBase = 0)
 {
 	const int32 Count = GpuList ? int32(GpuList->Capacity) : Lots.Num();
@@ -699,7 +524,6 @@ void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, FRDGBufferRef Segments,
 	const FCSCityLots_Shape Shape = CSCityLots_ShapeOf(In.Frame, In.Settings);
 	if (!Out) Out = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), LotPieces * CSCityLots_PieceStride), TEXT("CSCityLots.NoOut"));
 	FCSCityLotsDeriveCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsDeriveCS::FParameters>();
-	Params->LotsSegments = Segments ? GraphBuilder.CreateSRV(Segments) : CSCityLots_None4(GraphBuilder, TEXT("CSCityLots.NoSegments"));
 	Params->LotsInvCell = float(1.0 / LotsGridCellCm);
 	Params->LotsBase = GraphBuilder.CreateSRV(Base);
 	Params->LotsAux = GraphBuilder.CreateUAV(Aux);
@@ -712,11 +536,6 @@ void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, FRDGBufferRef Segments,
 	const int32 GroupsX = FMath::Min(Count, 65535);
 	Params->LotsGroupsX = uint32(GroupsX);
 	Params->LotsBaseMode = Mode;
-	// With no road yet, every bucket reads as empty (past the one-element buffer, a read gives 0).
-	Params->LotsGridOffsets = Offsets ? GraphBuilder.CreateSRV(Offsets) : CSCityLots_None1(GraphBuilder, TEXT("CSCityLots.NoOffsets"));
-	Params->LotsGridItems = Items ? GraphBuilder.CreateSRV(Items) : CSCityLots_None1(GraphBuilder, TEXT("CSCityLots.NoItems"));
-	// The items the grid holds: a bucket's past them were never written (the fill drops them; the derive then counts its plot overflowed).
-	Params->LotsGridCapacity = Items ? Items->Desc.NumElements : 1u;
 	// CityLotEdit: the manual buildings' rows after those the CPU packed (a pass of their own turns the field's table into them).
 	uint32 NumReserved = uint32(In.NumReserved);
 	Params->LotsReserved = GraphBuilder.CreateSRV(ManualReservedBuffer(GraphBuilder, In.Reserved, NumReserved, In.Manual.Get(), In.Frame.Origin, In.Settings.Gap * 0.5,
@@ -749,6 +568,12 @@ void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, FRDGBufferRef Segments,
 	Params->LotsStreetCapacity = Street ? Street->Capacity : 1u;
 	Params->LotsStreetOn = Street ? 1u : 0u;
 	Params->LotsOutBase = OutBase;
+	// CityEditGpu P8: the map bound by every pass anew (RDG clears what two passes share); unbound (RoadMapOn 0) with no map, or none in it.
+	CSRoad::SetRoadMapParameters(GraphBuilder, Map, In.Frame.Origin, Params->RoadMap);
+	const TArray<FVector4f>& Clearance = In.Roads.Clearance;
+	Params->LotsClearance = Clearance.Num() > 0 ? CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Clearance, TEXT("CSCityLots.Clearance"), false, true).SRV : CSCityLots_NoClearance(GraphBuilder);
+	Params->LotsNumClearance = uint32(Clearance.Num());
+	Params->LotsRoadReachMax = In.Roads.ReachMax;
 	TShaderMapRef<FCSCityLotsDeriveCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.Derive (%d plots, mode %u)", Count, Mode), Shader, Params, FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
 }
@@ -758,7 +583,6 @@ class FCSCityLots_Derive : public FGpuWrite
 {
 public:
 	TSharedPtr<FLotsGpuData> Data;
-	TSharedPtr<FLotsUpload> Upload;
 	FCSCityLots_Obstacles Obstacles;
 	// The rows asked for: the street layer's first (NumStreet of them), then the interior layer's (CityEditGpu wave 9 L8).
 	TArray<int32> Lots;
@@ -784,10 +608,6 @@ public:
 		const FRDGBufferRef Base = Registered(D.Base, TEXT("CSCityLots.Base"));
 		const FRDGBufferRef Aux = Registered(D.Aux, TEXT("CSCityLots.Aux"));
 		const FRDGBufferRef Derived = Registered(D.Derived, TEXT("CSCityLots.Derived"));
-		FRDGBufferRef Segments = Registered(D.Segments, TEXT("CSCityLots.Segments"));
-		FRDGBufferRef Offsets = Registered(D.GridOffsets, TEXT("CSCityLots.GridOffsets"));
-		FRDGBufferRef Items = Registered(D.GridItems, TEXT("CSCityLots.GridItems"));
-		CSCityLots_AddUploadPasses(GraphBuilder, D, Upload.Get(), Segments, Offsets, Items);
 
 		// The plots asked for, derived again; their pieces into the current set and the list read back. The street layer's rows first, as ever;
 		// then the interior layer's (CityEditGpu wave 9 L8), which the street layer's pieces cut as this derive leaves them (binned between the
@@ -803,11 +623,13 @@ public:
 			OutDesc.Usage |= EBufferUsageFlags::SourceCopy;
 			const FRDGBufferRef Out = GraphBuilder.CreateBuffer(OutDesc, TEXT("CSCityLots.Out"));
 			const uint32 Mode = bBase ? 1u : 0u;
-			if (Street.Num() > 0) CSCityLots_AddDerivePass(GraphBuilder, Segments, Offsets, Items, Base, Aux, Derived, Out, Street, Mode, Obstacles);
+			// CityEditGpu P8: the road map as it now is (this job started once it held the build's roads).
+			const CSRoad::FRoadMapGpuData* Map = Obstacles.Roads.Map.Get();
+			if (Street.Num() > 0) CSCityLots_AddDerivePass(GraphBuilder, Map, Base, Aux, Derived, Out, Street, Mode, Obstacles);
 			if (Interior.Num() > 0)
 			{
 				const FCSCityLots_StreetGrid Grid = CSCityLots_AddStreetGridPasses(GraphBuilder, Derived, D.InteriorRows, D.NumLots, Obstacles.Settings);
-				CSCityLots_AddDerivePass(GraphBuilder, Segments, Offsets, Items, Base, Aux, Derived, Out, Interior, Mode, Obstacles, nullptr, &Grid, uint32(Street.Num()));
+				CSCityLots_AddDerivePass(GraphBuilder, Map, Base, Aux, Derived, Out, Interior, Mode, Obstacles, nullptr, &Grid, uint32(Street.Num()));
 			}
 			Readback = new FRHIGPUBufferReadback(TEXT("CSCityLots.OutReadback"));
 			AddEnqueueCopyPass(GraphBuilder, Readback, Out, OutBytes);
@@ -862,28 +684,35 @@ public:
 
 namespace
 {
-// R0 (FLotsGpuData): the roads' stretches and their grid as they are now, copied (the live ones are written in place as roads come and go).
-void CSCityLots_KeepR0(FRDGBuilder& GraphBuilder, FLotsGpuData& D, FRDGBufferRef Segments, FRDGBufferRef Offsets, FRDGBufferRef Items)
+// CityEditGpu P8: R0 (FLotsGpuData) from the road map as it is now: the records of its slots in use copied (the map writes them in place), the
+// grid it made of them and its nodes held as they are (an update makes a new grid; its slots in use are all the grid lists). No map, or one
+// with nothing in it: no R0 (no road).
+void CSCityLots_KeepMapR0(FRDGBuilder& GraphBuilder, FLotsGpuData& D, const CSRoad::FRoadMapGpuData* Map)
 {
-	D.BaseSegments.SafeRelease();
-	D.BaseGridOffsets.SafeRelease();
-	D.BaseGridItems.SafeRelease();
-	auto KeepCopy = [&GraphBuilder](FRDGBufferRef From, TRefCountPtr<FRDGPooledBuffer>& To)
-	{
-		if (!From) return;
-		const FRDGBufferRef Copy = GraphBuilder.CreateBuffer(From->Desc, TEXT("CSCityLots.R0"));
-		AddCopyBufferPass(GraphBuilder, Copy, From);
-		GraphBuilder.QueueBufferExtraction(Copy, &To);
-	};
-	KeepCopy(Segments, D.BaseSegments);
-	KeepCopy(Offsets, D.BaseGridOffsets);
-	KeepCopy(Items, D.BaseGridItems);
+	D.BaseMap.Reset();
+	if (!Map || !Map->Roads.IsValid() || !Map->Nodes.IsValid() || !Map->GridOffsets.IsValid() || !Map->GridItems.IsValid() || Map->RoadSlots == 0) return;
+	const TSharedRef<CSRoad::FRoadMapGpuData> Kept = MakeShared<CSRoad::FRoadMapGpuData>();
+	const uint32 Rows = Map->RoadSlots * CSRoad::RoadMapRoadStride;
+	const FRDGBufferRef Copy = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Rows), TEXT("CSCityLots.R0Map"));
+	AddCopyBufferPass(GraphBuilder, Copy, 0, GraphBuilder.RegisterExternalBuffer(Map->Roads, TEXT("CSRoadMap.Roads")), 0, uint64(Rows) * sizeof(FVector4f));
+	GraphBuilder.QueueBufferExtraction(Copy, &Kept->Roads);
+	Kept->Nodes = Map->Nodes;
+	Kept->GridOffsets = Map->GridOffsets;
+	Kept->GridItems = Map->GridItems;
+	Kept->RoadCapacity = Map->RoadSlots;
+	Kept->NodeCapacity = Map->NodeCapacity;
+	Kept->RoadSlots = Map->RoadSlots;
+	Kept->NodeSlots = Map->NodeSlots;
+	Kept->GridCapacity = Map->GridCapacity;
+	Kept->Origin = Map->Origin;
+	Kept->Serial = Map->Serial;
+	D.BaseMap = Kept;
 }
 }
 
-// The base on the GPU being laid out (FLotsGpu::LayOut): the stretches up, the layouts' passes writing the base's rows (CSCityLotsLayoutGpu.h:
-// the interior layer's first, then the street layer's; the building maps read; what they read kept), the base pass keeping each street plot's
-// columns (no pieces: the derive after it), the roads' stretches as they are then copied (R0), the rows by tile; each row's base tile read
+// The base on the GPU being laid out (FLotsGpu::LayOut): the layouts' passes writing the base's rows (CSCityLotsLayoutGpu.h: the interior
+// layer's first, then the street layer's; the building maps read; what they read kept), the base pass keeping each street plot's columns (no
+// pieces: the derive after it), the road map's records as they are then copied (R0), the rows by tile; each row's base tile read
 // back. Or part of it laid out again (FLotsGpu::Reslot): each layer's passes over what was kept (the street layer's from its inputs packed
 // afresh, a reslot's), the rows that changed rewritten and listed, the street rows' columns kept again among R0 and the streets' reserved
 // plots the street layer was packed with (packed afresh: the roads as they are now, R0 from then on), the rows by tile again; the lists read
@@ -894,7 +723,6 @@ public:
 	enum class EMode : uint8 { LayOut, Relayout, Relist };
 	EMode Mode = EMode::LayOut;
 	TSharedPtr<FLotsGpuData> Data;
-	TSharedPtr<FLotsUpload> Upload;
 	// The street layer's inputs, and the interior layer's (CityEditGpu wave 9 L8; none: no interior rows), whose rows come first.
 	TSharedPtr<FLotsLayoutInputs> Inputs;
 	TSharedPtr<FLotsLayoutInputs> InteriorInputs;
@@ -956,10 +784,8 @@ public:
 		FLotsGpuData& D = *Data;
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityLots.LayOut"));
 		auto Registered = [&GraphBuilder](const TRefCountPtr<FRDGPooledBuffer>& Pooled, const TCHAR* Name) { return Pooled.IsValid() ? GraphBuilder.RegisterExternalBuffer(Pooled, Name) : FRDGBufferRef(nullptr); };
-		FRDGBufferRef Segments = Registered(D.Segments, TEXT("CSCityLots.Segments"));
-		FRDGBufferRef Offsets = Registered(D.GridOffsets, TEXT("CSCityLots.GridOffsets"));
-		FRDGBufferRef Items = Registered(D.GridItems, TEXT("CSCityLots.GridItems"));
-		CSCityLots_AddUploadPasses(GraphBuilder, D, Upload.Get(), Segments, Offsets, Items);
+		// CityEditGpu P8: the road map as it now is (a new base's job started once it held the build's roads).
+		const CSRoad::FRoadMapGpuData* Map = Obstacles.Roads.Map.Get();
 		InteriorRows = InteriorInputs ? InteriorInputs->NumAddresses : 0u;
 		Rows = InteriorRows + Inputs->NumAddresses;
 		const uint32 Count = FMath::Max(Rows, 1u);
@@ -978,9 +804,8 @@ public:
 			// What the street rows' columns are kept among: R0, or the roads as they are now where the street layer is packed afresh (a reslot,
 			// whose sides within reach of what changed since are all laid out among them: R0 from then on).
 			const bool bPacked = Mode == EMode::Relayout && Pass.bFreshInputs;
-			const FRDGBufferRef KeptSegments = bPacked ? Segments : Registered(D.BaseSegments, TEXT("CSCityLots.BaseSegments"));
-			const FRDGBufferRef KeptOffsets = bPacked ? Offsets : Registered(D.BaseGridOffsets, TEXT("CSCityLots.BaseGridOffsets"));
-			const FRDGBufferRef KeptItems = bPacked ? Items : Registered(D.BaseGridItems, TEXT("CSCityLots.BaseGridItems"));
+			// CityEditGpu P8: the road map's R0 copy, or the map as it now is.
+			const CSRoad::FRoadMapGpuData* KeptMap = bPacked ? Map : D.BaseMap.Get();
 			if (Mode == EMode::Relayout)
 			{
 				// Each layer's rows that changed rewritten in place and listed. The interior layer's keep no columns (CSCityLots.usf); the street
@@ -1000,15 +825,15 @@ public:
 				Changed.Capacity = FMath::Max(Pass.ChangedCapacity, 1u);
 				Changed.Counts = Laid.Stats;
 				Changed.CountAt = uint32(ELotsLayoutStat::Changed);
-				CSCityLots_AddDerivePass(GraphBuilder, KeptSegments, KeptOffsets, KeptItems, Base, Aux, Derived, nullptr, TArray<uint32>(), 2u, Obstacles, &Changed);
-				if (bPacked) CSCityLots_KeepR0(GraphBuilder, D, Segments, Offsets, Items);
+				CSCityLots_AddDerivePass(GraphBuilder, KeptMap, Base, Aux, Derived, nullptr, TArray<uint32>(), 2u, Obstacles, &Changed);
+				if (bPacked) CSCityLots_KeepMapR0(GraphBuilder, D, Map);
 				ReadList(GraphBuilder, 0, Laid.Changed, Changed.Capacity);
 				ReadStats(GraphBuilder, 0, Laid.Stats);
 			}
 			else
 			{
 				// Every street row's columns kept again among R0; the registry as the relayouts left it.
-				if (Rows > InteriorRows) CSCityLots_AddDerivePass(GraphBuilder, KeptSegments, KeptOffsets, KeptItems, Base, Aux, Derived, nullptr, StreetRows(), 2u, Obstacles);
+				if (Rows > InteriorRows) CSCityLots_AddDerivePass(GraphBuilder, KeptMap, Base, Aux, Derived, nullptr, StreetRows(), 2u, Obstacles);
 				ReadList(GraphBuilder, 0, Registry, Rows);
 			}
 			const FLotsOrderBuffers Ordered = AddLotsOrderPasses(GraphBuilder, Registry, Rows, D.IndexRect);
@@ -1046,9 +871,9 @@ public:
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Aux), 0u);
 		const FRDGBufferRef Derived = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Count * LotPieces * CSCityLots_PieceStride), TEXT("CSCityLots.Derived"));
 		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Derived), 0u);
-		if (Rows > InteriorRows) CSCityLots_AddDerivePass(GraphBuilder, Segments, Offsets, Items, Base, Aux, Derived, nullptr, StreetRows(), 2u, Obstacles);
-		// R0: the roads' stretches and their grid as they are now, what the rows laid out again later keep their columns among.
-		CSCityLots_KeepR0(GraphBuilder, D, Segments, Offsets, Items);
+		if (Rows > InteriorRows) CSCityLots_AddDerivePass(GraphBuilder, Map, Base, Aux, Derived, nullptr, StreetRows(), 2u, Obstacles);
+		// R0: the road map's records and grid as they are now, what the rows laid out again later keep their columns among.
+		CSCityLots_KeepMapR0(GraphBuilder, D, Map);
 		const FLotsOrderBuffers Ordered = AddLotsOrderPasses(GraphBuilder, Registry, Rows, Rect);
 		GraphBuilder.QueueBufferExtraction(Base, &D.Base);
 		GraphBuilder.QueueBufferExtraction(Aux, &D.Aux);
@@ -1139,14 +964,8 @@ FLotsGpu::FLotsGpu(const FLotsTileFrame& InFrame, const FLotsGpuSettings& InSett
 
 FLotsGpu::~FLotsGpu() = default;
 
-FLotsUpload& FLotsGpu::Next()
-{
-	if (!Pending) Pending = MakeShared<FLotsUpload>();
-	return *Pending;
-}
-
 void FLotsGpu::LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const TSharedPtr<FLotsLayoutInputs>& Interior, const FIntRect& TileRect, const TSharedPtr<FBuildingMapsGpu>& Maps,
-	TFunction<void(FLotsLaidOut&&)> Landed)
+	TFunction<void(FLotsLaidOut&&)> Landed, TFunction<void()>* OutStart)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_LotsLayOut);
 	CurrentWrites++;
@@ -1176,8 +995,6 @@ void FLotsGpu::LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const TShared
 	const TSharedRef<FCSCityLots_Layout> Job = MakeShared<FCSCityLots_Layout>();
 	Job->Gpu = InFlight;
 	Job->Data = Data;
-	Job->Upload = MoveTemp(Pending);
-	Pending.Reset();
 	Job->Inputs = Inputs;
 	Job->InteriorInputs = InteriorInputs;
 	Job->Maps = Maps;
@@ -1186,11 +1003,18 @@ void FLotsGpu::LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const TShared
 	Job->Obstacles.NumReserved = NumBaseReserved;
 	Job->Obstacles.Frame = Frame;
 	Job->Obstacles.Settings = Settings;
+	Job->Obstacles.Roads = RoadSource;
 	Job->Rect = IndexRect;
 	Job->Result.BaseSerial = Serial;
 	Job->Landed = MoveTemp(Landed);
-	ENQUEUE_RENDER_COMMAND(CSCityLotsLayOut)([Job](FRHICommandListImmediate& RHICmdList) { Job->Run(RHICmdList); });
-	AddGpuWrite(Job);
+	// CityEditGpu P8: started now, or handed back for the caller to start (its base pass and R0 read the road map as it is then).
+	TFunction<void()> Start = [Job]()
+	{
+		ENQUEUE_RENDER_COMMAND(CSCityLotsLayOut)([Job](FRHICommandListImmediate& RHICmdList) { Job->Run(RHICmdList); });
+		AddGpuWrite(Job);
+	};
+	if (OutStart) *OutStart = MoveTemp(Start);
+	else Start();
 }
 
 namespace
@@ -1429,8 +1253,6 @@ bool FLotsGpu::Reslot(TConstArrayView<uint64> CameKeys, TConstArrayView<FRoadLin
 	Job->Mode = FCSCityLots_Layout::EMode::Relayout;
 	Job->Gpu = InFlight;
 	Job->Data = Data;
-	Job->Upload = MoveTemp(Pending);
-	Pending.Reset();
 	Job->Inputs = Inputs;
 	Job->InteriorInputs = InteriorInputs;
 	Job->Maps = Maps;
@@ -1438,6 +1260,7 @@ bool FLotsGpu::Reslot(TConstArrayView<uint64> CameKeys, TConstArrayView<FRoadLin
 	Job->Obstacles.NumReserved = NumBaseReserved;
 	Job->Obstacles.Frame = Frame;
 	Job->Obstacles.Settings = Settings;
+	Job->Obstacles.Roads = RoadSource;
 	// Each layer's own room for the rows it changes: the street layer's, those of the sides laid out again and of every anchor whose plots can
 	// give way to theirs or they to them, and the rows the anchors that went emptied; the interior layer's those the maps' boxes reach (it reads
 	// no road; none: not laid out again).
@@ -1469,14 +1292,13 @@ void FLotsGpu::Relist(TFunction<void(FLotsLaidOut&&)> Landed)
 	Job->Mode = FCSCityLots_Layout::EMode::Relist;
 	Job->Gpu = InFlight;
 	Job->Data = Data;
-	Job->Upload = MoveTemp(Pending);
-	Pending.Reset();
 	Job->Inputs = LayoutInputs.IsValid() ? LayoutInputs : TSharedPtr<FLotsLayoutInputs>(MakeShared<FLotsLayoutInputs>());
 	Job->InteriorInputs = InteriorInputs;
 	Job->Obstacles.Reserved = BaseReserved;
 	Job->Obstacles.NumReserved = NumBaseReserved;
 	Job->Obstacles.Frame = Frame;
 	Job->Obstacles.Settings = Settings;
+	Job->Obstacles.Roads = RoadSource;
 	Job->Result.BaseSerial = Serial;
 	Job->Landed = MoveTemp(Landed);
 	ENQUEUE_RENDER_COMMAND(CSCityLotsRelist)([Job](FRHICommandListImmediate& RHICmdList) { Job->Run(RHICmdList); });
@@ -1590,48 +1412,19 @@ void FLotsGpu::NoteChanged(const FBox2D& Box)
 	ChangedSincePack = { Round };
 }
 
-void FLotsGpu::PutRoad(uint64 Key, TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group)
+void FLotsGpu::NoteRoad(uint64 Key, TConstArrayView<FVector> Points)
 {
-	if (RoadSlots.Contains(Key)) RemoveRoad(Key);
+	if (RoadBoxes.Contains(Key)) RemoveRoad(Key);
 	FBox2D Box(ForceInit);
 	for (const FVector& Point : Points) Box += FVector2D(Point);
 	RoadBoxes.Add(Key, Box);
 	NoteChanged(Box);
-	TArray<int32>& Slots = RoadSlots.Add(Key);
-	FLotsUpload& Up = Next();
-	Up.bSegments = true;
-	// The line in stretches as long as it keeps within 2 cm of straight (a straight road is one), each a box: as wide as the road and half its
-	// setback each side, and as far past its ends.
-	ForEachRoadStretch(Points, HalfWidth, Setback, Group, Frame.Origin, [&](const FUintVector4& Row0, const FUintVector4& Row1, const FUintVector4& Head, const FVector2D& RelMin, const FVector2D& RelMax)
-	{
-		const int32 Slot = FreeSlots.Num() > 0 ? FreeSlots.Pop(EAllowShrinking::No) : HighWater++;
-		if (SlotCells.Num() <= Slot) SlotCells.SetNumZeroed(Slot + 1);
-		SlotCells[Slot] = LotsGridCells(RelMin, RelMax);
-		Cells += SlotCells[Slot];
-		Slots.Add(Slot);
-		Up.Write(Slot, Row0, Row1, Head);
-	});
-	Up.SegmentSlots = HighWater;
-	Up.GridCapacity = Cells;
 }
 
 void FLotsGpu::RemoveRoad(uint64 Key)
 {
 	FBox2D Was;
 	if (RoadBoxes.RemoveAndCopyValue(Key, Was)) NoteChanged(Was);
-	TArray<int32> Slots;
-	if (!RoadSlots.RemoveAndCopyValue(Key, Slots)) return;
-	FLotsUpload& Up = Next();
-	Up.bSegments = true;
-	for (const int32 Slot : Slots)
-	{
-		Up.Write(Slot, FUintVector4(0u, 0u, 0u, 0u), FUintVector4(0u, 0u, 0u, 0u), FUintVector4(0u, 0u, 0u, 0u));
-		Cells -= SlotCells.IsValidIndex(Slot) ? SlotCells[Slot] : 0;
-		if (SlotCells.IsValidIndex(Slot)) SlotCells[Slot] = 0;
-		FreeSlots.Add(Slot);
-	}
-	Up.SegmentSlots = HighWater;
-	Up.GridCapacity = Cells;
 }
 
 void FLotsGpu::SetReserved(TConstArrayView<FPolygon> Plots, TConstArrayView<ELotsReserved> Kinds)
@@ -1683,6 +1476,11 @@ void FLotsGpu::SetPaths(TConstArrayView<FGroundPath> Paths)
 	}
 }
 
+void FLotsGpu::SetRoadSource(FLotsRoadSource&& Source)
+{
+	RoadSource = MoveTemp(Source);
+}
+
 void FLotsGpu::Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerraceFieldGpu>& Terraces, double TerraceStep, const TSharedPtr<FBuildingMapsGpu>& BuildingMaps,
 	double StoreyHeight, TFunction<void(FLotsDerived&&)> Landed)
 {
@@ -1690,8 +1488,6 @@ void FLotsGpu::Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerrac
 	const TSharedRef<FCSCityLots_Derive> Job = MakeShared<FCSCityLots_Derive>();
 	Job->Gpu = InFlight;
 	Job->Data = Data;
-	Job->Upload = MoveTemp(Pending);
-	Pending.Reset();
 	FCSCityLots_Obstacles& Obstacles = Job->Obstacles;
 	Obstacles.Reserved = ReservedRows;
 	Obstacles.NumReserved = NumReserved;
@@ -1704,6 +1500,7 @@ void FLotsGpu::Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerrac
 	Obstacles.Frame = Frame;
 	Obstacles.Settings = Settings;
 	if (Manual) Obstacles.Manual = Manual->Rt;
+	Obstacles.Roads = RoadSource;
 	Job->bBase = bBase;
 	Job->Result.BaseSerial = Serial;
 	// The street layer's rows first, then the interior layer's (CityEditGpu wave 9 L8): the street pieces this derive leaves cut those.
@@ -1723,14 +1520,7 @@ void FLotsGpu::Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerrac
 		Job->Result.Lots = Lots;
 		Job->Lots = MoveTemp(Lots);
 		Job->Landed = MoveTemp(Landed);
-	}
-	// The macro is more than one statement: braces.
-	if (Job->Upload || bRead)
-	{
 		ENQUEUE_RENDER_COMMAND(CSCityLotsDerive)([Job](FRHICommandListImmediate& RHICmdList) { Job->Run(RHICmdList); });
-	}
-	if (bRead)
-	{
 		AddGpuWrite(Job);
 		return;
 	}
@@ -1754,6 +1544,7 @@ FLotsPrintInputs FLotsGpu::PrintInputs(const TSharedPtr<FFacadeFieldGpu>& Field,
 	In.Settings = Settings;
 	In.Reserved = ReservedRows;
 	if (Manual) In.Manual = Manual->Rt;
+	In.Roads = RoadSource;
 	return In;
 }
 
@@ -1835,14 +1626,9 @@ void AddLotsAirPasses(FRDGBuilder& GraphBuilder, const FLotsPrintInputs& In, con
 	if (Candidates.Num() == 0 || !In.Data || (Plan.IsEmpty() && !Plan.Writes)) return;
 	const FLotsGpuData& D = *In.Data;
 	FAirLotsGraphInputs Graph;
-	// The roads as the derive before this put them (none yet: the plan's own, none).
-	if (D.Segments.IsValid() && D.GridOffsets.IsValid() && D.GridItems.IsValid())
-	{
-		Graph.Segments = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(D.Segments, TEXT("CSCityLots.Segments")));
-		Graph.BandOffsets = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(D.GridOffsets, TEXT("CSCityLots.GridOffsets")));
-		Graph.BandItems = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(D.GridItems, TEXT("CSCityLots.GridItems")));
-		Graph.BandSide = 512;
-	}
+	// The roads (CityEditGpu P8 step 3): the road map the scan was started with, its prefabs' table beside it (none: the plan's own, none).
+	Graph.RoadMap = In.Roads.Map.Get();
+	Graph.Clearance = &In.Roads.Clearance;
 	if (D.Derived.IsValid() && D.NumLots > 0)
 	{
 		Graph.Pieces = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(D.Derived, TEXT("CSCityLots.Derived")));

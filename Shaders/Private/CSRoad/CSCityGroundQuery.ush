@@ -65,7 +65,7 @@ bool GroundInTile(float2 P)
 }
 
 // How many quads of the roads' surfaces and pieces of their outer edges the tile has (CityEditGpu C3, P2: made on the GPU from the road map, the
-// counts with them; or uploaded with them): never more than any rows hold.
+// counts with them; none without one): never more than any rows hold.
 #define GROUND_ROAD_ROWS_MOST 65536u
 
 uint GroundNumSurfaces()

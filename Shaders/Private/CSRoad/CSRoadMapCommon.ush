@@ -9,7 +9,8 @@
 //  2: their lowest and highest z, its half width, its centre curve's length (cm)
 //  3 + 3 K: curve K's control points (a.xyz b.x, b.yz c.xy, c.z d.xyz)
 //  48 (ROADMAP_DECK_ROW): x its deck's bottom below its surface, in the build's own space (CS2's metres, not cm): its edge composition's
-//     min(-0.35, m_HeightRange.min), bit for bit what the bridge piers take (CSRoadBridgePiers::Deck); y, z, w reserved (0)
+//     min(-0.35, m_HeightRange.min), bit for bit what the bridge piers take (CSRoadBridgePiers::Deck); y, z its spline's id (asuint: its
+//     low and high 32 bits; 0, 0 none); w reserved (0)
 // Its curves, as the build's geometry has them (EdgeGeometry, EdgeNodeGeometry): 0 the centre; 1, 2 its start half's left and right edges;
 // 3, 4 its end half's; 5 .. 9 its share of the junction at its start: its left half's outer and inner curves, its right half's inner and outer
 // curves, the middle curve; 10 .. 14 the same at its end.
@@ -179,7 +180,7 @@ uint RoadMapSteps(FRoadMapCurve K)
 }
 
 // The surface strips (two curves each, the surface between them) and the outer edges, as the ground takes a road's surface and its outer
-// edges (CSRoadNetworkActor.cpp, UpdateGroundShapes). Strips: 0 its start half, 1 its end half; 2, 3 its start junction's halves, 4, 5 between
+// edges (CSCityGroundRoads.ush). Strips: 0 its start half, 1 its end half; 2, 3 its start junction's halves, 4, 5 between
 // their inner curves and the middle curve (or 6, between the inner curves, where there is no middle curve); 7 .. 11 the same at its end. Edges:
 // 0 .. 3 its halves' edges; 4, 5 its start junction's outer curves; 6, 7 its end junction's. Each a nibble of curve indices.
 uint2 RoadMapStripCurves(uint Strip)

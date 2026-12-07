@@ -399,8 +399,8 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 	TWeakObjectPtr<USceneComponent> Parent;
 	FString Name;
 	FBox Bounds = FBox(ForceInit);
-	// The heights the bounds take (cm; Low > High: none): the map's levels round it and, without the road map, its roads' outer edges; with it,
-	// those come back with the counts (CityEditGpu C3, P2), and the bounds are made once they have (FinishBounds).
+	// The heights the bounds take (cm; Low > High: none): the map's levels round it and its roads' outer edges, which come back with the counts
+	// (CityEditGpu C3, P2): the bounds are made again once they have (FinishBounds).
 	double BoundsLow = TNumericLimits<double>::Max();
 	double BoundsHigh = TNumericLimits<double>::Lowest();
 	TWeakObjectPtr<UStaticMesh> Meshes[GroundSlots];
@@ -747,36 +747,6 @@ FGroundLot GroundLot(const FLot& Lot)
 	return Out;
 }
 
-void GroundSurfacesOfPieces(TConstArrayView<FGroundRoad> Pieces, TArray<FGroundSurface>& OutSurfaces, TArray<FGroundBorder>& OutBorders)
-{
-	// Whether another piece starts or ends within a centimetre of P: the road goes on from there.
-	auto GoesOn = [&Pieces](int32 Self, const FVector& P)
-	{
-		for (int32 Other = 0; Other < Pieces.Num(); Other++)
-		{
-			if (Other == Self) continue;
-			if (FVector2D::DistSquared(FVector2D(Pieces[Other].A), FVector2D(P)) < 1.0 || FVector2D::DistSquared(FVector2D(Pieces[Other].B), FVector2D(P)) < 1.0) return true;
-		}
-		return false;
-	};
-	for (int32 Index = 0; Index < Pieces.Num(); Index++)
-	{
-		const FGroundRoad& Piece = Pieces[Index];
-		const FVector2D Dir = (FVector2D(Piece.B) - FVector2D(Piece.A)).GetSafeNormal();
-		if (Dir.IsNearlyZero() || Piece.HalfWidth <= 0.0) continue;
-		const FVector Side = FVector(-Dir.Y, Dir.X, 0.0) * Piece.HalfWidth;
-		FGroundSurface& Surface = OutSurfaces.AddDefaulted_GetRef();
-		Surface.P[0] = Piece.A + Side;
-		Surface.P[1] = Piece.A - Side;
-		Surface.P[2] = Piece.B - Side;
-		Surface.P[3] = Piece.B + Side;
-		OutBorders.Add({ Surface.P[0], Surface.P[3] });
-		OutBorders.Add({ Surface.P[1], Surface.P[2] });
-		if (!GoesOn(Index, Piece.A)) OutBorders.Add({ Surface.P[0], Surface.P[1] });
-		if (!GoesOn(Index, Piece.B)) OutBorders.Add({ Surface.P[3], Surface.P[2] });
-	}
-}
-
 namespace
 {
 // CityEditGpu B4 (wave 4 W): an outline across a terrace tile's border is a stretch in each tile, ending where it crosses (CSCityTerraceTiles.h).
@@ -1023,25 +993,11 @@ void WriteGround(AActor& Owner, USceneComponent* Parent, const FString& Name, co
 	// The mesh's materials, in its slots (the shader's MESH_*): the faces, the tops.
 	Job->EdgeMaterials[0] = Kit.FaceMaterial.Get();
 	Job->EdgeMaterials[1] = Kit.TopMaterial.Get();
-	// As high and low as the map's levels round it go, and the roads' edges, which the walls along them reach to; what stands on the ground
-	// and the walls' feet are within 6 m of that.
+	// As high and low as the map's levels round it go, and the roads' edges, which the walls along them reach to (theirs come back with the
+	// counts: CityEditGpu C3, P2); what stands on the ground and the walls' feet are within 6 m of that.
 	double Low = TNumericLimits<double>::Max();
 	double High = TNumericLimits<double>::Lowest();
 	GroundTerraceRange(Tile, Low, High);
-	for (const FGroundBorder& Border : Tile.Borders)
-	{
-		Low = FMath::Min3(Low, Border.A.Z, Border.B.Z);
-		High = FMath::Max3(High, Border.A.Z, Border.B.Z);
-	}
-	// CityEditGpu G2: the borders kept on the GPU, their range over the tile kept with their index (CityEditGpu C3, P2: with the road map, the
-	// rows' range comes back with the counts, and the bounds are made then).
-	double BorderLow = 0.0;
-	double BorderHigh = 0.0;
-	if (!Tile.RoadMap && Tile.Inputs && Tile.Inputs->BorderHeights(Tile.InputsKey, BorderLow, BorderHigh))
-	{
-		Low = FMath::Min(Low, BorderLow);
-		High = FMath::Max(High, BorderHigh);
-	}
 	Job->BoundsLow = Low;
 	Job->BoundsHigh = High;
 	Job->FinishBounds();

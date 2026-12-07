@@ -179,6 +179,22 @@ public:
 };
 IMPLEMENT_GLOBAL_SHADER(FCSRoadMapChordsCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadMap.usf", "RoadMapChordsCS", SF_Compute);
 
+class FCSRoadMapTagCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSRoadMapTagCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSRoadMapTagCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, RoadMapTags)
+		SHADER_PARAMETER(uint32, RoadMapNumTags)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RoadMapRoadsRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	CSROADMAP_SHADER(FCSRoadMapTagCS, 8, RoadMapTagCS)
+};
+IMPLEMENT_GLOBAL_SHADER(FCSRoadMapTagCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadMap.usf", "RoadMapTagCS", SF_Compute);
+
 #undef CSROADMAP_SHADER
 
 namespace CSRoad
@@ -381,6 +397,8 @@ struct FCSRoadMap_Update
 	// Records written as they are (WriteSyntheticForTest): their slots, and RoadMapRoadStride rows each.
 	TArray<uint32> RawSlots;
 	TArray<FVector4f> RawRows;
+	// Roads retagged (Retag), a row each: (slot, flags (RoadMapFlag::Alley, Plots), its spline's low and high 32 bits).
+	TArray<FUintVector4> Tags;
 	uint32 RoadSlots = 0;
 	uint32 NodeSlots = 0;
 	uint32 GridCapacity = 1;
@@ -447,6 +465,17 @@ struct FCSRoadMap_Update
 			const FRDGBufferRef Raw = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, RawRows, TEXT("CSRoadMap.RawRecords"), false, false).Buffer;
 			const uint64 Bytes = uint64(RoadMapRoadStride) * sizeof(FVector4f);
 			for (int32 I = 0; I < RawSlots.Num(); I++) AddCopyBufferPass(GraphBuilder, Roads, uint64(RawSlots[I]) * Bytes, Raw, uint64(I) * Bytes, Bytes);
+		}
+
+		// Roads retagged (Retag): their alley and plots flags and their spline, the rest of each record as it is.
+		if (Tags.Num() > 0)
+		{
+			FCSRoadMapTagCS::FParameters* Params = GraphBuilder.AllocParameters<FCSRoadMapTagCS::FParameters>();
+			Params->RoadMapTags = CSRoadMap_Upload(GraphBuilder, Tags, TEXT("CSRoadMap.Tags"));
+			Params->RoadMapNumTags = uint32(Tags.Num());
+			Params->RoadMapRoadsRW = GraphBuilder.CreateUAV(Roads);
+			TShaderMapRef<FCSRoadMapTagCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSRoadMap.Tag (%d)", Tags.Num()), Shader, Params, CSRoadMap_Groups(uint32(Tags.Num())));
 		}
 
 		// The nodes the roads that came or went end on.
@@ -585,6 +614,13 @@ double FRoadMapMirror::RoadHalfWidth(uint32 Slot) const
 float FRoadMapMirror::RoadDeckBottom(uint32 Slot) const
 {
 	return Slot < RoadSlots ? Roads[int32(Slot * RoadMapRoadStride + RoadMapDeckRow)].X : 0.0f;
+}
+
+uint64 FRoadMapMirror::RoadGroup(uint32 Slot) const
+{
+	if (Slot >= RoadSlots) return 0u;
+	const FVector4f& Deck = Roads[int32(Slot * RoadMapRoadStride + RoadMapDeckRow)];
+	return uint64(CSRoadMap_AsUint(Deck.Y)) | (uint64(CSRoadMap_AsUint(Deck.Z)) << 32);
 }
 
 void FRoadMapMirror::RoadCurve(uint32 Slot, uint32 K, FVector (&Out)[4]) const
@@ -777,6 +813,8 @@ struct FRoadMapGpu::FPending
 	// A write a slot (2 rows: CSRoadMap.usf's RoadMapWrites), the later in place of the earlier; or a record written as it is (tests).
 	TMap<int32, TPair<FUintVector4, FUintVector4>> Writes;
 	TMap<int32, TArray<FVector4f>> Raw;
+	// A retag a slot (CSRoadMap.usf's RoadMapTags; Retag's alone): a slot written or let go in the same update drops it.
+	TMap<int32, FUintVector4> Tags;
 	// Of every slot written: its road's key, and the loose boxes (its own and its nodes') its record has to lie within.
 	TMap<int32, uint64> Keys;
 	TMap<int32, FBox2D> Loose;
@@ -788,7 +826,7 @@ struct FRoadMapGpu::FPending
 
 	bool IsEmpty() const
 	{
-		return !bClear && !bAll && Writes.Num() == 0 && Raw.Num() == 0 && FreedRoads.Num() == 0 && FreedNodes.Num() == 0 && Touched.Num() == 0;
+		return !bClear && !bAll && Writes.Num() == 0 && Raw.Num() == 0 && Tags.Num() == 0 && FreedRoads.Num() == 0 && FreedNodes.Num() == 0 && Touched.Num() == 0;
 	}
 };
 
@@ -857,6 +895,7 @@ void FRoadMapGpu::TakeOut(uint64 Key, FPending& Pending)
 	Pending.FreedRoads.Add(Entry.Slot);
 	Pending.Writes.Remove(Entry.Slot);
 	Pending.Raw.Remove(Entry.Slot);
+	Pending.Tags.Remove(Entry.Slot);
 	Pending.Keys.Remove(Entry.Slot);
 	Pending.Loose.Remove(Entry.Slot);
 	GridCells -= Entry.Cells;
@@ -933,10 +972,13 @@ void FRoadMapGpu::PutIn(const FRoadMapRoad& Road, FPending& Pending)
 		NodeSlotsOf[End] = Node->Slot;
 		Pending.Touched.Add(NodeKey);
 	}
+	Entry->Flags = Road.Flags & (RoadMapFlag::Alley | RoadMapFlag::Plots);
+	Entry->Group = Road.Group;
 	Pending.Writes.Add(Entry->Slot, TPair<FUintVector4, FUintVector4>(
-		FUintVector4(uint32(Entry->Slot), uint32(Road.Entity), Road.Flags & (RoadMapFlag::Alley | RoadMapFlag::Plots), Road.Prefab),
-		FUintVector4(uint32(NodeSlotsOf[0]), uint32(NodeSlotsOf[1]), 0u, 0u)));
+		FUintVector4(uint32(Entry->Slot), uint32(Road.Entity), Entry->Flags, Road.Prefab),
+		FUintVector4(uint32(NodeSlotsOf[0]), uint32(NodeSlotsOf[1]), uint32(Road.Group), uint32(Road.Group >> 32))));
 	Pending.Raw.Remove(Entry->Slot);
+	Pending.Tags.Remove(Entry->Slot);
 	Pending.Keys.Add(Entry->Slot, Road.Key);
 	Pending.Loose.Add(Entry->Slot, Loose);
 	Pending.Boxes.Add(Changed);
@@ -981,6 +1023,24 @@ void FRoadMapGpu::Reset()
 	FPending Pending;
 	Pending.bClear = true;
 	Pending.bAll = true;
+	Submit(MoveTemp(Pending), nullptr, FTransform::Identity);
+}
+
+void FRoadMapGpu::Retag(TConstArrayView<FRoadMapTag> Tags)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSRoad_RoadMapRetag);
+	FPending Pending;
+	for (const FRoadMapTag& Tag : Tags)
+	{
+		FRoadEntry* Entry = Roads.Find(Tag.Key);
+		const uint32 Flags = Tag.Flags & (RoadMapFlag::Alley | RoadMapFlag::Plots);
+		if (!Entry || (Entry->Flags == Flags && Entry->Group == Tag.Group)) continue;
+		Entry->Flags = Flags;
+		Entry->Group = Tag.Group;
+		Pending.Tags.Add(Entry->Slot, FUintVector4(uint32(Entry->Slot), Flags, uint32(Tag.Group), uint32(Tag.Group >> 32)));
+		Pending.Keys.Add(Entry->Slot, Tag.Key);
+	}
+	if (Pending.IsEmpty()) return;
 	Submit(MoveTemp(Pending), nullptr, FTransform::Identity);
 }
 
@@ -1074,6 +1134,15 @@ void FRoadMapGpu::Submit(FPending&& Pending, const FPooledGeometry* Geometry, co
 	{
 		Update.RawSlots.Add(uint32(Slot));
 		Update.RawRows.Append(Pending.Raw.FindChecked(Slot));
+		Wrote(Slot);
+	}
+	// Slots retagged (Retag): their keys for the mirror, no loose box (nothing of where moved).
+	TArray<int32> Tagged;
+	Pending.Tags.GetKeys(Tagged);
+	Tagged.Sort();
+	for (const int32 Slot : Tagged)
+	{
+		Update.Tags.Add(Pending.Tags.FindChecked(Slot));
 		Wrote(Slot);
 	}
 	if (Geometry && Update.Writes.Num() > 0)
@@ -1303,7 +1372,7 @@ TArray<FVector4f> RoadMapSyntheticRecordForTest(const FRoadMapSyntheticRoad& Roa
 	Rows[0] = FVector4f(CSRoadMap_AsFloat(Flags), CSRoadMap_AsFloat(StartNode), CSRoadMap_AsFloat(EndNode), CSRoadMap_AsFloat(Prefab));
 	Rows[1] = FVector4f(Lo.X, Lo.Y, Hi.X, Hi.Y);
 	Rows[2] = FVector4f(Lo.Z, Hi.Z, float(Road.HalfWidth), float((D - A).Size()));
-	Rows[RoadMapDeckRow] = FVector4f(Road.DeckBottom, 0.0f, 0.0f, 0.0f);
+	Rows[RoadMapDeckRow] = FVector4f(Road.DeckBottom, CSRoadMap_AsFloat(uint32(Road.Group)), CSRoadMap_AsFloat(uint32(Road.Group >> 32)), 0.0f);
 	return Rows;
 }
 
@@ -1321,6 +1390,7 @@ void FRoadMapGpu::WriteSyntheticForTest(TConstArrayView<FRoadMapSyntheticRoad> P
 		Entry.EndAt = FVector2D(Road.End);
 		Entry.Flags = Road.Flags;
 		Entry.Prefab = PrefabId(Road.Prefab);
+		Entry.Group = Road.Group;
 		Entry.HalfWidth = Road.HalfWidth;
 		FBox2D Box(ForceInit);
 		Box += FVector2D(Road.Start);

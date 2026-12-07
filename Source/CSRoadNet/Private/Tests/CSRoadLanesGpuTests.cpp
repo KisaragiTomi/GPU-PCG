@@ -17,17 +17,16 @@
 #include "CSRoadTiles.h"
 #include "CSRoadTrafficGpu.h"
 #include "Engine/World.h"
-#include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
-#include "Misc/ScopeExit.h"
 #include "RenderingThread.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // The traffic's lane table on the GPU (CityEditGpu C3 P5, CSRoadLanesGpu.h). Lanes.GpuParity*: the GPU's lanes against FRoadLanes' from the same
 // geometry (the topology exactly, the curves within 1 mm, lengths and arc lengths within 1e-5 relative and 1 mm). Lanes.GpuIncremental: a table
 // kept up to date road by road through edits, as a build in tiles does, bit for bit the table written whole from the network it ends as.
-// Lanes.GpuSlots: slots let go, given again, a node's room changing, the buffers growing. Lanes.GpuSync: what the table refuses. Traffic.LanesGpu,
-// Traffic.LanesRepair: the cars on such a table, and carried over through its updates.
+// Lanes.GpuSlots: slots let go, given again, a node's room changing, the buffers growing. Lanes.GpuSync: what the table refuses.
+// Lanes.GpuNetwork: a network's table as its builds in tiles keep it; Lanes.GpuResync: written whole once edits settle when an update left it
+// out of step (CityEditGpu C3 P7). Traffic.LanesGpu, Traffic.LanesRepair: the cars on such a table, and carried over through its updates.
 
 using namespace CSRoad;
 
@@ -948,8 +947,8 @@ TArray<FGpuLane> CSRoadLanesGpuTests_Lanes(const CSRoadTraffic::FSimulation& Sim
 	return Lanes;
 }
 
-// The traffic's table of the CPU's lanes, as the preview makes it (CSRoadNetworkPreview.cpp:214-269): signal groups, successors (a join's
-// source leads straight to its target), driveable lanes and speed limits.
+// The traffic's table of the CPU's lanes (FLaneTable), as the network's preview made it before its traffic drove on the lane table on the GPU:
+// signal groups, successors (a join's source leads straight to its target), driveable lanes and speed limits.
 CSRoadTraffic::FLaneTable CSRoadLanesGpuTests_CpuTable(const FGraph& Graph, const FRoadLanes& Lanes)
 {
 	TMap<int32, TArray<int32>> Approaches;
@@ -1016,9 +1015,9 @@ bool FCSRoadTrafficLanesGpuTest::RunTest(const FString& Parameters)
 {
 	// Cars on a lane table on the GPU: a grid of 2 x 2 cells (3 x 3 corners) and a stub, 64 cars for 20 s, every tenth step read back and checked;
 	// they go on from lane to lane through the junctions (Transitions: a lane end crossed onto the next lane, a connector's included), turn and
-	// leave at the stub's dead end. How many lane ends they cross is held against the same cars on the CPU's lanes of the same network, as the
-	// preview's table has them: there the spawns go in another order and the random turns are others (CSRoadTrafficGpu.h), the flow through
-	// the junctions (one car on a junction at a time) is the same kind. The table's own checks are clean.
+	// leave at the stub's dead end. How many lane ends they cross is held against the same cars on the CPU's lanes of the same network
+	// (CSRoadLanesGpuTests_CpuTable): there the spawns go in another order and the random turns are others (CSRoadTrafficGpu.h), the flow
+	// through the junctions (one car on a junction at a time) is the same kind. The table's own checks are clean.
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1192,33 +1191,17 @@ bool FCSRoadTrafficLanesRepairTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadLanesGpuNetworkTest, "PCGPlugins.CSRoadNet.Lanes.GpuNetwork",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
-
-bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
+namespace
 {
-	// A network building in tiles with CSRoad.LanesGpu 1 (CSRoadNetworkPreview.h), its cross road dragged step by step, each step's build driven
-	// until its tiles have landed and no further (edits do not settle, the preview is not made again): after each, the traffic's lane table on
-	// the GPU is already the network that build built, lane for lane and bit for bit the table written whole from it, no successor dangling
-	// (the preview writes the table only when it is out of step, so the edit's own update wrote it). The cars drive on, every next lane a
-	// successor of their lane; those on the road apart, which no drag reaches, stay on its lanes (the long roads are split anew at each step,
-	// their cars go and the spawns bring others). Once edits settle the preview leaves the table as it is, the cars go on from lane to lane,
-	// and the network's count of driveable lanes is the table's.
-	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
-	if (!Lib.bLoaded)
-	{
-		AddWarning(Lib.Error + TEXT(" (skipped)"));
-		return true;
-	}
-	IConsoleVariable* LanesGpu = IConsoleManager::Get().FindConsoleVariable(TEXT("CSRoad.LanesGpu"));
-	if (!TestNotNull(TEXT("CSRoad.LanesGpu"), LanesGpu)) return false;
-	const int32 LanesGpuWas = LanesGpu->GetInt();
-	LanesGpu->Set(1, ECVF_SetByCode);
-	ON_SCOPE_EXIT { LanesGpu->Set(LanesGpuWas, ECVF_SetByCode); };
+// Lanes.GpuNetwork's and Lanes.GpuResync's network (CityEditGpu C3 P5, P7), in a new map, building in tiles of 128 m with no markings: a medium
+// road and a small one east to west, crossed north to south by a small road (OutCross), and a small road apart from them all. Null (the test
+// failed) when the map or the network could not be made.
+ACSRoadNetworkActor* CSRoadLanesGpuTests_Network(FAutomationTestBase& Test, ACSRoadSplineActor*& OutCross)
+{
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
-	if (!TestNotNull(TEXT("editor world"), World)) return false;
+	if (!Test.TestNotNull(TEXT("editor world"), World)) return nullptr;
 	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>(FVector(20000.0, -10000.0, 0.0), FRotator(0.0, 20.0, 0.0));
-	if (!TestNotNull(TEXT("network actor"), Network)) return false;
+	if (!Test.TestNotNull(TEXT("network actor"), Network)) return nullptr;
 	Network->bBuildOnLoad = false;
 	Network->bBuildMarkings = false;
 	Network->MinFreeVideoMemory = 0;
@@ -1235,31 +1218,99 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 		return Spline;
 	};
 	Road({ FVector(-30000.0, 0.0, 0.0), FVector(30000.0, 0.0, 0.0) }, TEXT("Medium Road"));
-	ACSRoadSplineActor* Cross = Road({ FVector(0.0, -30000.0, 0.0), FVector(0.0, 30000.0, 0.0) }, TEXT("Small Road"));
+	OutCross = Road({ FVector(0.0, -30000.0, 0.0), FVector(0.0, 30000.0, 0.0) }, TEXT("Small Road"));
 	Road({ FVector(-30000.0, 15000.0, 0.0), FVector(30000.0, 15000.0, 0.0) }, TEXT("Small Road"));
 	// A road of its own, apart from the others (the cross road ends 150 m short of it): Unity z -450 m in the network's space.
 	Road({ FVector(-20000.0, 45000.0, 0.0), FVector(20000.0, 45000.0, 0.0) }, TEXT("Small Road"));
-	// Frames as the editor runs them, 30 a second, the network's tick then the render thread and the game thread's tasks, until the build's
-	// tiles have landed (the preview is not waited for).
-	auto Drive = [&]()
+	return Network;
+}
+
+// Frames as the editor runs them, 30 a second, the network's tick then the render thread and the game thread's tasks, until the build's tiles
+// have landed (edits settling is not waited for).
+void CSRoadLanesGpuTests_Drive(ACSRoadNetworkActor& Network)
+{
+	for (int32 Frame = 0; Frame < 3000; Frame++)
 	{
-		for (int32 Frame = 0; Frame < 3000; Frame++)
-		{
-			Network->Tick(1.0f / 30.0f);
-			if (!Network->IsBuilding() && !Network->IsUpdatePending() && Network->PendingTiles == 0 && CSMeshWrite::MeshWritesInFlight() == 0) break;
-			FlushRenderingCommands();
-			if (!FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread)) FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
-			FPlatformProcess::Sleep(0.002f);
-		}
-	};
-	auto Frames = [&](int32 Count)
+		Network.Tick(1.0f / 30.0f);
+		if (!Network.IsBuilding() && !Network.IsUpdatePending() && Network.PendingTiles == 0 && CSMeshWrite::MeshWritesInFlight() == 0) break;
+		FlushRenderingCommands();
+		if (!FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread)) FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		FPlatformProcess::Sleep(0.002f);
+	}
+}
+
+// Count frames, 30 a second: the network's tick, then the render thread.
+void CSRoadLanesGpuTests_Frames(ACSRoadNetworkActor& Network, int32 Count)
+{
+	for (int32 Frame = 0; Frame < Count; Frame++)
 	{
-		for (int32 Frame = 0; Frame < Count; Frame++)
-		{
-			Network->Tick(1.0f / 30.0f);
-			FlushRenderingCommands();
-		}
-	};
+		Network.Tick(1.0f / 30.0f);
+		FlushRenderingCommands();
+	}
+}
+
+// The network's traffic lane table against the one written whole from the network its last build built, and the cars on it: lane for lane and
+// bit for bit, no successor dangling, every car's next lane a successor of its lane, no rule broken (Lanes.GpuNetwork, Lanes.GpuResync).
+void CSRoadLanesGpuTests_Check(FAutomationTestBase& Test, const FString& Label, const ACSRoadNetworkActor& Network, const FCSRoadNetworkPreview& Preview)
+{
+	FString Error;
+	const FSavedNetwork* Roads = Network.RoadsForTest();
+	if (!Test.TestNotNull(Label + TEXT(": the network built"), Roads)) return;
+	FCSRoadLanesGpuTests_Built Built;
+	if (!Test.TestTrue(Label + TEXT(": the whole network builds"), CSRoadLanesGpuTests_Build(Roads->Roads, Roads->Nodes, Roads->bLeftHandTraffic, CSRoadLanesGpuTests_All(Roads->Roads.Num()),
+		Built, Error)))
+	{
+		Test.AddError(Error);
+		return;
+	}
+	FTileNetwork Tiles;
+	Tiles.Build(Roads->Roads, Roads->Nodes, FTileFrame());
+	FLanesGpu Whole;
+	FLaneUpdate Update;
+	Update.Graph = &Built.Graph;
+	Update.Geometry = Built.Shared;
+	Update.Keys = LaneKeys(Built.Graph, Built.Specs, Tiles);
+	Update.bReplaceAll = true;
+	if (!Test.TestTrue(Label + TEXT(": written whole"), Whole.Update(MoveTemp(Update), Error))) Test.AddError(Error);
+	Test.TestEqual(Label + TEXT(": lanes that differ from the table written whole"), CSRoadLanesGpuTests_Differences(Test, Label, Preview.Lanes, Whole), 0);
+	CSRoadLanesGpuTests_Clean(Test, Label, Preview.Lanes);
+	TArray<uint32> Next;
+	const TArray<FGpuLane> Table = CSRoadLanesGpuTests_Lanes(Preview.Traffic, Next);
+	const TArray<CSRoadTraffic::FGpuCar> Cars = CSRoadLanesGpuTests_Cars(Preview.Traffic);
+	int32 Lost = 0;
+	for (const CSRoadTraffic::FGpuCar& Car : Cars) Lost += CSRoadLanesGpuTests_NextKept(Table, Next, Car) ? 0 : 1;
+	const CSRoadTraffic::FTrafficStats Stats = Preview.Traffic.ReadStatsForTest();
+	Test.AddInfo(FString::Printf(TEXT("%s: %d roads, %d lanes in the table (update %u); %d cars, %d spawned, %d completed, %d lane ends crossed"), *Label, Preview.Lanes.NumRoads(),
+		Table.Num(), Preview.Lanes.GetSerial(), Cars.Num(), Stats.Spawned, Stats.Completed, Stats.Transitions));
+	Test.TestTrue(Label + TEXT(": cars driving"), Cars.Num() > 0);
+	Test.TestEqual(Label + TEXT(": next lanes that are no successor"), Lost, 0);
+	Test.TestEqual(Label + TEXT(": rules broken"), CSRoadLanesGpuTests_Broken(Table, Cars, Preview.Traffic.Gap), 0);
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadLanesGpuNetworkTest, "PCGPlugins.CSRoadNet.Lanes.GpuNetwork",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
+{
+	// A network building in tiles (CSRoadNetworkPreview.h), its cross road dragged step by step, each step's build driven until its tiles have
+	// landed and no further (edits do not settle): after each, the traffic's lane table on the GPU is already the network that build built, lane
+	// for lane and bit for bit the table written whole from it, no successor dangling (the edit's own update wrote it; a table in step is not
+	// written whole once edits settle). The cars drive on, every next lane a successor of their lane; those on the road apart, which no drag
+	// reaches, stay on its lanes (the long roads are split anew at each step, their cars go and the spawns bring others). Once edits settle the
+	// table is left as it is, the cars go on from lane to lane, and the network's count of driveable lanes is the table's.
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddWarning(Lib.Error + TEXT(" (skipped)"));
+		return true;
+	}
+	// The network of both tests (CSRoadLanesGpuTests_Network), its frames until a build's tiles have landed (Drive), and frames as they come.
+	ACSRoadSplineActor* Cross = nullptr;
+	ACSRoadNetworkActor* Network = CSRoadLanesGpuTests_Network(*this, Cross);
+	if (!Network) return false;
+	auto Drive = [&]() { CSRoadLanesGpuTests_Drive(*Network); };
+	auto Frames = [&](int32 Count) { CSRoadLanesGpuTests_Frames(*Network, Count); };
 	Network->Rebuild();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	Drive();
@@ -1271,42 +1322,8 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("built: the table holds the network, in step"), Preview->Lanes.NumRoads() > 0 && !Preview->Lanes.NeedsReplaceAll());
 	Frames(60);
 
-	// The table against the one written whole from the network the last build built, and the cars on it.
-	FString Error;
-	auto Check = [&](const FString& Label)
-	{
-		const FSavedNetwork* Roads = Network->RoadsForTest();
-		if (!TestNotNull(Label + TEXT(": the network built"), Roads)) return;
-		FCSRoadLanesGpuTests_Built Built;
-		if (!TestTrue(Label + TEXT(": the whole network builds"), CSRoadLanesGpuTests_Build(Roads->Roads, Roads->Nodes, Roads->bLeftHandTraffic, CSRoadLanesGpuTests_All(Roads->Roads.Num()),
-			Built, Error)))
-		{
-			AddError(Error);
-			return;
-		}
-		FTileNetwork Tiles;
-		Tiles.Build(Roads->Roads, Roads->Nodes, FTileFrame());
-		FLanesGpu Whole;
-		FLaneUpdate Update;
-		Update.Graph = &Built.Graph;
-		Update.Geometry = Built.Shared;
-		Update.Keys = LaneKeys(Built.Graph, Built.Specs, Tiles);
-		Update.bReplaceAll = true;
-		if (!TestTrue(Label + TEXT(": written whole"), Whole.Update(MoveTemp(Update), Error))) AddError(Error);
-		TestEqual(Label + TEXT(": lanes that differ from the table written whole"), CSRoadLanesGpuTests_Differences(*this, Label, Preview->Lanes, Whole), 0);
-		CSRoadLanesGpuTests_Clean(*this, Label, Preview->Lanes);
-		TArray<uint32> Next;
-		const TArray<FGpuLane> Table = CSRoadLanesGpuTests_Lanes(Preview->Traffic, Next);
-		const TArray<CSRoadTraffic::FGpuCar> Cars = CSRoadLanesGpuTests_Cars(Preview->Traffic);
-		int32 Lost = 0;
-		for (const CSRoadTraffic::FGpuCar& Car : Cars) Lost += CSRoadLanesGpuTests_NextKept(Table, Next, Car) ? 0 : 1;
-		const CSRoadTraffic::FTrafficStats Stats = Preview->Traffic.ReadStatsForTest();
-		AddInfo(FString::Printf(TEXT("%s: %d roads, %d lanes in the table (update %u); %d cars, %d spawned, %d completed, %d lane ends crossed"), *Label, Preview->Lanes.NumRoads(),
-			Table.Num(), Preview->Lanes.GetSerial(), Cars.Num(), Stats.Spawned, Stats.Completed, Stats.Transitions));
-		TestTrue(Label + TEXT(": cars driving"), Cars.Num() > 0);
-		TestEqual(Label + TEXT(": next lanes that are no successor"), Lost, 0);
-		TestEqual(Label + TEXT(": rules broken"), CSRoadLanesGpuTests_Broken(Table, Cars, Preview->Traffic.Gap), 0);
-	};
+	// The table against the one written whole from the network the last build built, and the cars on it (CSRoadLanesGpuTests_Check).
+	auto Check = [&](const FString& Label) { CSRoadLanesGpuTests_Check(*this, Label, *Network, *Preview); };
 	Check(TEXT("built"));
 
 	// The slots of the road apart's lanes in the table.
@@ -1333,7 +1350,7 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 	{
 		const FString Label = FString::Printf(TEXT("dragged %d m"), 3 * Step);
 		const uint32 Before = Preview->Lanes.GetSerial();
-		const int32 Previews = Network->PreviewBuildsForTest();
+		const int32 Resyncs = Network->LaneResyncsForTest();
 		// The cars on the road apart with 40 m or more of their lane ahead (none reaches its end during the step).
 		const TSet<int32> Apart = ApartSlots();
 		TArray<uint32> Staying;
@@ -1349,7 +1366,7 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 		Drive();
 		TestEqual(Label + TEXT(": error"), Network->LastError, FString());
 		TestTrue(Label + TEXT(": the table written as the edit landed, in step"), Preview->Lanes.GetSerial() > Before && !Preview->Lanes.NeedsReplaceAll());
-		Unsettled += Network->IsPreviewPending() && Network->PreviewBuildsForTest() == Previews ? 1 : 0;
+		Unsettled += Network->IsPreviewPending() && Network->LaneResyncsForTest() == Resyncs ? 1 : 0;
 		const TArray<CSRoadTraffic::FGpuCar> Cars = CSRoadLanesGpuTests_Cars(Preview->Traffic);
 		int32 Gone = 0;
 		for (const uint32 Id : Staying) Gone += Cars.ContainsByPredicate([&Apart, Id](const CSRoadTraffic::FGpuCar& Car) { return Car.Id == Id && Apart.Contains(Car.Lane); }) ? 0 : 1;
@@ -1360,14 +1377,14 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("dragged: the table written before edits settled (%d of 4 steps)"), Unsettled), Unsettled > 0);
 	TestTrue(FString::Printf(TEXT("dragged: cars on the road apart watched (%d)"), Watched), Watched > 0);
 
-	// Edits settled: the preview made again leaves the table as it was; the cars go on from lane to lane; the counts are the table's.
+	// Edits settled: the lane table, in step, not written again; the cars go on from lane to lane; the counts are the table's.
 	const uint32 Dragged = Preview->Lanes.GetSerial();
 	for (const double Until = FPlatformTime::Seconds() + 20.0; Network->IsPreviewPending() && FPlatformTime::Seconds() < Until;)
 	{
 		Frames(1);
 		FPlatformProcess::Sleep(0.01f);
 	}
-	TestFalse(TEXT("settled: preview made"), Network->IsPreviewPending());
+	TestFalse(TEXT("settled: edits settled"), Network->IsPreviewPending());
 	TestEqual(TEXT("settled: the table not written again"), Preview->Lanes.GetSerial(), Dragged);
 	const int32 Crossed = Preview->Traffic.ReadStatsForTest().Transitions;
 	Frames(300);
@@ -1376,6 +1393,81 @@ bool FCSRoadLanesGpuNetworkTest::RunTest(const FString& Parameters)
 	for (int32 Frame = 0; Frame < 60 && Network->NumTrafficLanes != Driveable; Frame++) Frames(1);
 	TestTrue(FString::Printf(TEXT("settled: the network counts the table's driveable lanes (%d, the table %d)"), Network->NumTrafficLanes, Driveable), Driveable > 0 && Network->NumTrafficLanes == Driveable);
 	Check(TEXT("settled"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadLanesGpuResyncTest, "PCGPlugins.CSRoadNet.Lanes.GpuResync",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSRoadLanesGpuResyncTest::RunTest(const FString& Parameters)
+{
+	// CityEditGpu C3 P7 (CSRoadNetworkPreview.h): Lanes.GpuNetwork's network, built, its traffic's lane table on the GPU then left out of step
+	// as an update it refused leaves it (BreakLaneTableForTest). Its cross road dragged 3 m: the edit's own update is taken, the table stays out
+	// of step, and once edits settle it is written whole from the network as last built, once (StartLaneResync, LaneResyncsForTest): lane for
+	// lane and bit for bit the table written whole from that network. Dragged 3 m more, the table in step, edits settling leaves it as the
+	// edit's own update wrote it. The cars drive on from lane to lane all along.
+	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
+	if (!Lib.bLoaded)
+	{
+		AddWarning(Lib.Error + TEXT(" (skipped)"));
+		return true;
+	}
+	// The network of both tests (CSRoadLanesGpuTests_Network), its frames until a build's tiles have landed (Drive), and frames as they come.
+	ACSRoadSplineActor* Cross = nullptr;
+	ACSRoadNetworkActor* Network = CSRoadLanesGpuTests_Network(*this, Cross);
+	if (!Network) return false;
+	auto Drive = [&]() { CSRoadLanesGpuTests_Drive(*Network); };
+	auto Frames = [&](int32 Count) { CSRoadLanesGpuTests_Frames(*Network, Count); };
+	// Frames until the build an edit asked for has landed (Drive), then on until edits have settled and what that asked for has landed (20 s at
+	// most).
+	auto Settle = [&](const FString& Label)
+	{
+		Drive();
+		TestEqual(Label + TEXT(": error"), Network->LastError, FString());
+		for (const double Until = FPlatformTime::Seconds() + 20.0; Network->IsPreviewPending() && FPlatformTime::Seconds() < Until;)
+		{
+			Frames(1);
+			FPlatformProcess::Sleep(0.01f);
+		}
+		TestFalse(Label + TEXT(": edits settled"), Network->IsPreviewPending());
+	};
+	Network->Rebuild();
+	Settle(TEXT("built"));
+	const FCSRoadNetworkPreview* Preview = Network->PreviewForTest();
+	if (!TestNotNull(TEXT("built: the preview"), Preview)) return false;
+	// The traffic starts on the table a tick or two later (its first reset, its buffers), and drives two seconds.
+	for (int32 Frame = 0; Frame < 120 && !Preview->Traffic.IsRunning(); Frame++) Frames(1);
+	TestTrue(TEXT("built: the cars drive on the table"), Preview->Traffic.HasLanes() && Preview->Traffic.IsRunning());
+	TestTrue(TEXT("built: the table holds the network, in step"), Preview->Lanes.NumRoads() > 0 && !Preview->Lanes.NeedsReplaceAll());
+	TestEqual(TEXT("built: the table written whole once edits settled"), Network->LaneResyncsForTest(), 0);
+	Frames(60);
+
+	// The table against the one written whole from the network the last build built, and the cars on it (CSRoadLanesGpuTests_Check).
+	auto Check = [&](const FString& Label) { CSRoadLanesGpuTests_Check(*this, Label, *Network, *Preview); };
+	Check(TEXT("built"));
+
+	// Out of step, as an update the table refused leaves it (CSRoadLanesGpu.h): only a whole update puts it right.
+	Network->BreakLaneTableForTest();
+	TestTrue(TEXT("marked: the table out of step"), Preview->Lanes.NeedsReplaceAll());
+	const uint32 Marked = Preview->Lanes.GetSerial();
+	// The cross road's north end dragged east, 3 m a step, as Lanes.GpuNetwork drags it.
+	auto Drag = [&](int32 Step) { Cross->Spline->SetLocationAtSplinePoint(1, FVector(300.0 * Step, 30000.0, 0.0), ESplineCoordinateSpace::Local); };
+	// The edit's own update taken, the table still out of step: written whole once edits settle, from the network as last built.
+	Drag(1);
+	Settle(TEXT("dragged 3 m"));
+	TestEqual(TEXT("dragged 3 m: the table written whole once edits settled"), Network->LaneResyncsForTest(), 1);
+	TestTrue(TEXT("dragged 3 m: the table written since it was marked, in step"), Preview->Lanes.GetSerial() > Marked && !Preview->Lanes.NeedsReplaceAll());
+	Check(TEXT("dragged 3 m"));
+	// In step: edits settling leaves the table as the edit's own update wrote it.
+	Drag(2);
+	Settle(TEXT("dragged 6 m"));
+	TestEqual(TEXT("dragged 6 m: the table written whole once edits settled"), Network->LaneResyncsForTest(), 1);
+	TestFalse(TEXT("dragged 6 m: the table out of step"), Preview->Lanes.NeedsReplaceAll());
+	Check(TEXT("dragged 6 m"));
+	// The cars go on from lane to lane.
+	const int32 Crossed = Preview->Traffic.ReadStatsForTest().Transitions;
+	Frames(300);
+	TestTrue(TEXT("settled: the cars went on from lane to lane"), Preview->Traffic.ReadStatsForTest().Transitions > Crossed);
 	return true;
 }
 

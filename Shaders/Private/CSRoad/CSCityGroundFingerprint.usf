@@ -14,7 +14,7 @@
 //
 // GroundRoadHashCS (CityEditGpu C3, P2; GROUND_FP_ROADS): a thread group a candidate, its road rows as its write would make them from the road
 // map (CSCityGroundRoads.ush), each quad and piece hashed by its place, summed, with their counts: GroundFingerprintCS adds that to the ground's
-// lanes (FpRoadPrints) where the ground takes its roads from the map.
+// lanes (FpRoadPrints): the ground's roads are the map's.
 
 #include "/Engine/Public/Platform.ush"
 
@@ -75,19 +75,14 @@ void GroundRoadHashCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 #define FP_SALT_SEED 22u
 
 StructuredBuffer<uint4> FpCandidates;          // a candidate: its key x, y (int), its slot, its flags
-StructuredBuffer<uint4> FpSlices;              // 3 a candidate: (surfaces first, count, borders first, count), (plots, edges), (paths, 0, 0)
+StructuredBuffer<uint4> FpSlices;              // 2 a candidate: (plots first, count, edges first, count), (paths, 0, 0)
 StructuredBuffer<uint4> FpData0;               // each kind's set (CSCityGroundResident.h): records and values,
 StructuredBuffer<uint4> FpData1;
 StructuredBuffer<uint4> FpData2;
-StructuredBuffer<uint4> FpData3;
-StructuredBuffer<uint4> FpData4;
 StructuredBuffer<uint> FpEntries0;             // and its index: a record's offset an entry
 StructuredBuffer<uint> FpEntries1;
 StructuredBuffer<uint> FpEntries2;
-StructuredBuffer<uint> FpEntries3;
-StructuredBuffer<uint> FpEntries4;
-uint4 FpStrides;                               // each kind's record (uint4s): surfaces, borders, plots, edges
-uint FpStride4;                                // paths
+uint4 FpStrides;                               // each kind's record (uint4s): plots, edges, paths, 0
 StructuredBuffer<uint> FpTerraceTable;         // the terraces' copy (CSCityTerraceGpu.h), as CSCityGroundQuery.ush's GroundTerrace*
 StructuredBuffer<uint> FpTerracePool;
 int4 FpTerracePages;
@@ -111,7 +106,6 @@ RWStructuredBuffer<uint> FpFingerprints;       // 4 a candidate: the ground's la
 RWStructuredBuffer<uint4> FpPayloads;          // a candidate: its window's lowest and highest levels (as int; -32768 none), 0, 0
 
 StructuredBuffer<uint> FpRoadPrints;          // CityEditGpu C3 (P2): 4 a candidate, GroundRoadHashCS's (the lanes, flags, roads)
-uint FpRoadsOn;                                // whether the ground's roads are the map's (else the sets' surfaces and borders)
 
 groupshared uint GsGround[2];
 groupshared uint GsProps[2];
@@ -211,21 +205,20 @@ void GroundFingerprintCS(uint3 GroupId : SV_GroupID, uint GroupThread : SV_Group
 	const int2 Min = Key * FpTileCm;
 	const int2 Max = Min + FpTileCm;
 
-	// Its slices of the inputs kept on the GPU, and their counts.
-	const uint4 S0 = FpSlices[C * 3u];
-	const uint4 S1 = FpSlices[C * 3u + 1u];
-	const uint4 S2 = FpSlices[C * 3u + 2u];
-	Ground += FpKind(0u, FpData0, FpEntries0, S0.x, S0.y, FpStrides.x, Key, GroupThread, true);
-	Ground += FpKind(1u, FpData1, FpEntries1, S0.z, S0.w, FpStrides.y, Key, GroupThread, true);
-	Ground += FpKind(2u, FpData2, FpEntries2, S1.x, S1.y, FpStrides.z, Key, GroupThread, false);
-	Ground += FpKind(3u, FpData3, FpEntries3, S1.z, S1.w, FpStrides.w, Key, GroupThread, true);
-	Ground += FpKind(4u, FpData4, FpEntries4, S2.x, S2.y, FpStride4, Key, GroupThread, true);
+	// Its slices of the inputs kept on the GPU, and their counts: each kind's salt (FP_SALT_KIND and its number) and the counts' term as they
+	// were when the roads' surfaces and borders were kinds 0 and 1 (CityEditGpu C3's P2 step 4a took them out, 12-04; nothing filled them since
+	// step 4b), their counts 0, so that no tile's fingerprint changed.
+	const uint4 S0 = FpSlices[C * 2u];
+	const uint4 S1 = FpSlices[C * 2u + 1u];
+	Ground += FpKind(2u, FpData0, FpEntries0, S0.x, S0.y, FpStrides.x, Key, GroupThread, false);
+	Ground += FpKind(3u, FpData1, FpEntries1, S0.z, S0.w, FpStrides.y, Key, GroupThread, true);
+	Ground += FpKind(4u, FpData2, FpEntries2, S1.x, S1.y, FpStrides.z, Key, GroupThread, true);
 	if (GroupThread == 0u)
 	{
-		Ground += FpMix4(FpMix(FpStart(FP_SALT_COUNT), S2.y), uint4(S0.y, S0.w, S1.y, S1.w));
+		Ground += FpMix4(FpMix(FpStart(FP_SALT_COUNT), S1.y), uint4(0u, 0u, S0.y, S0.w));
 		Ground += FpMix(FpMix(FpStart(FP_SALT_SEED), FpSeeds.x), FpSeeds.y);
 		// CityEditGpu C3 (P2): the road rows the tile's write makes from the map, hashed place by place (GroundRoadHashCS).
-		if (FpRoadsOn != 0u) Ground += uint2(FpRoadPrints[C * 4u], FpRoadPrints[C * 4u + 1u]);
+		Ground += uint2(FpRoadPrints[C * 4u], FpRoadPrints[C * 4u + 1u]);
 	}
 
 	// The terrace cells of its window, as the passes read them (CSCityGroundQuery.ush's GroundTerraceCellTop): the cells over the tile and the
@@ -290,7 +283,7 @@ void GroundFingerprintCS(uint3 GroupId : SV_GroupID, uint GroupThread : SV_Group
 	FpFingerprints[C * 4u + 3u] = PropsPrint.y;
 	const bool bAny = GsLow <= GsHigh;
 	// .z: the road rows' flags (CSCity::GroundRoadFlag), for the write's warnings.
-	FpPayloads[C] = uint4(asuint(bAny ? GsLow : FP_TERRACE_NONE), asuint(bAny ? GsHigh : FP_TERRACE_NONE), FpRoadsOn != 0u ? FpRoadPrints[C * 4u + 2u] : 0u, 0u);
+	FpPayloads[C] = uint4(asuint(bAny ? GsLow : FP_TERRACE_NONE), asuint(bAny ? GsHigh : FP_TERRACE_NONE), FpRoadPrints[C * 4u + 2u], 0u);
 }
 
 #else

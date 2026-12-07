@@ -3,6 +3,7 @@
 #include "ComputeShaderGenerateHelper.h"
 #include "CSCityGpuDirty.h"
 #include "CSCityGpuWrite.h"
+#include "CSRoadMapGpu.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -106,6 +107,12 @@ public:
 	DECLARE_GLOBAL_SHADER(FCSCityAirCandidatesCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityAirCandidatesCS, FGlobalShader);
 
+	// CityEditGpu P8 step 3: 1 reads the roads from the road map (the network's scans), 0 a run's own roads as stretches (StartAirLotsRun). A
+	// permutation, so that the 0 one stays the code it was (a uniform choosing between them let the map's precise reach the block geometry both
+	// share: CSCityAirLots.usf, AirNearRoadMap).
+	class FRoadMapDim : SHADER_PERMUTATION_BOOL("AIR_ROAD_MAP");
+	using FPermutationDomain = TShaderPermutationDomain<FRoadMapDim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, AirAnchors)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, AirAnchorList)
@@ -118,6 +125,12 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, AirBandItems)
 		SHADER_PARAMETER(uint32, AirBandSide)
 		SHADER_PARAMETER(float, AirBandInvCell)
+		// CityEditGpu P8 step 3 (FRoadMapDim 1): the roads from the road map (CSRoadMapGpu.h) in place of the stretches, each prefab's half
+		// width by the map's id (FLotsRoadSource's z), how many there are, the widest.
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSRoadMapParameters, RoadMap)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, AirClearance)
+		SHADER_PARAMETER(uint32, AirNumClearance)
+		SHADER_PARAMETER(float, AirRoadHalfMax)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, AirPieces)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, AirPolygons)
 		SHADER_PARAMETER(uint32, AirNumPieceItems)
@@ -501,16 +514,14 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 		OutItems = GraphBuilder.CreateSRV(ItemsBuffer);
 	};
 
-	// The roads: the caller's, or the run's own binned here.
-	FRDGBufferSRVRef Segments = In.Segments;
-	FRDGBufferSRVRef BandOffsets = In.BandOffsets;
-	FRDGBufferSRVRef BandItems = In.BandItems;
-	uint32 BandSide = In.BandSide;
-	if (!Segments || !BandOffsets || !BandItems)
+	// The roads: the road map's (CityEditGpu P8 step 3: no stretch read, none binned), or the run's own (StartAirLotsRun) binned here.
+	FRDGBufferSRVRef Segments = None4;
+	FRDGBufferSRVRef BandOffsets = None1;
+	FRDGBufferSRVRef BandItems = None1;
+	if (!In.RoadMap)
 	{
 		Segments = CSCityAir_Upload(GraphBuilder, Plan.Roads, TEXT("CSCityAir.Roads"));
 		Bin(CSCityAir_Segments, uint32(Plan.NumRoads), Plan.RoadCells, 2u, Segments, nullptr, nullptr, BandOffsets, BandItems);
-		BandSide = 256;
 	}
 	// What is in the way: the plots' pieces, then the polygons.
 	FRDGBufferSRVRef ObstacleOffsets = nullptr;
@@ -531,8 +542,22 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 		Params->AirSegments = Segments;
 		Params->AirBandOffsets = BandOffsets;
 		Params->AirBandItems = BandItems;
-		Params->AirBandSide = BandSide;
+		// The run's roads are binned in the air grid (CSCityAir_Buckets, the shader's AIR_GRID_SIDE); the road map's 1 permutation reads none.
+		Params->AirBandSide = 256u;
 		Params->AirBandInvCell = InvCell;
+		// CityEditGpu P8 step 3: with a road map the AIR_ROAD_MAP 1 permutation, the map bound by this pass alone and its prefabs' half widths;
+		// with none the 0 one, which reads neither: nothing is bound or uploaded for them.
+		if (In.RoadMap)
+		{
+			CSRoad::SetRoadMapParameters(GraphBuilder, In.RoadMap, Plan.Origin, Params->RoadMap);
+			static const TArray<FVector4f> NoClearance;
+			const TArray<FVector4f>& Clearance = In.Clearance ? *In.Clearance : NoClearance;
+			float HalfMax = 0.0f;
+			for (const FVector4f& Clear : Clearance) HalfMax = FMath::Max(HalfMax, Clear.Z);
+			Params->AirClearance = CSCityAir_Upload(GraphBuilder, Clearance, TEXT("CSCityAir.Clearance"));
+			Params->AirNumClearance = uint32(Clearance.Num());
+			Params->AirRoadHalfMax = HalfMax;
+		}
 		Params->AirPieces = Pieces;
 		Params->AirPolygons = Polygons;
 		Params->AirNumPieceItems = NumPieceItems;
@@ -549,8 +574,10 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 		Params->AirBlocksRW = GraphBuilder.CreateUAV(Blocks);
 		Params->AirCounters = GraphBuilder.CreateUAV(Counters);
 		Params->AirCapacity = Plan.Capacity;
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityAir.Candidates (%d anchors)", Count), TShaderMapRef<FCSCityAirCandidatesCS>(ShaderMap), Params,
-			FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
+		FCSCityAirCandidatesCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityAirCandidatesCS::FRoadMapDim>(In.RoadMap != nullptr);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityAir.Candidates (%d anchors)", Count), TShaderMapRef<FCSCityAirCandidatesCS>(ShaderMap, Permutation),
+			Params, FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
 	}
 
 	// The blocks that came through, binned.

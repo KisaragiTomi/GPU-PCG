@@ -4,7 +4,8 @@
 //  0 AirAnchorWriteCS: the anchors that came or went written into their slots.
 //  1 AirGridCountCS, 2 AirGridScanCS, 3 AirGridFillCS: boxes binned into a hashed grid (the plots and polygons in the way, the blocks that came
 //    through, or a run's own road stretches).
-//  4 AirCandidatesCS: a thread group an anchor: its line, then each of its slots on each side drawn and tried against the roads and the plots.
+//  4 AirCandidatesCS: a thread group an anchor: its line, then each of its slots on each side drawn and tried against the roads (the road
+//    map's in its AIR_ROAD_MAP 1 permutation, CityEditGpu P8 step 3) and the plots.
 //  5 AirResolveCS: a thread a block that came through: dropped where it meets one that goes before it, else listed for its tile with its terms
 //    summed into the tile's fingerprints.
 // Sums and counts only where threads meet, so that the order the atomics list things in never shows (the blocks are told apart by their ids).
@@ -13,6 +14,9 @@
 
 #ifndef AIR_PASS
 #define AIR_PASS 0
+#endif
+#ifndef AIR_ROAD_MAP
+#define AIR_ROAD_MAP 0
 #endif
 
 #define LOTS_FIELD_READS (AIR_PASS == 5)
@@ -290,11 +294,19 @@ StructuredBuffer<float4> AirLinePoints;        // a run's lines, as its anchors 
 RWStructuredBuffer<float4> AirPointsRW;        // each listed anchor's points: xyz, its length along to there
 uint AirNumAnchors;
 uint AirGroupsX;
-StructuredBuffer<uint4> AirSegments;           // the roads' stretches (CSCityLotsGpu.cpp's PutRoad), the grid they are binned in
+StructuredBuffer<uint4> AirSegments;           // a run's own roads' stretches (CSCityLotsGpu.cpp's ForEachRoadStretch), the grid they are binned in
 StructuredBuffer<uint> AirBandOffsets;
 StructuredBuffer<uint> AirBandItems;
 uint AirBandSide;
 float AirBandInvCell;
+#if AIR_ROAD_MAP
+// CityEditGpu P8 step 3 (the network's scans): in this permutation the roads come from the road map (FCSRoadMapParameters; RoadMapOn 0: no
+// road) and no stretch is read; each prefab's half width by the map's id (FLotsRoadSource's z), how many there are, the widest of them.
+#include "CSRoadMap.ush"
+StructuredBuffer<float4> AirClearance;
+uint AirNumClearance;
+float AirRoadHalfMax;
+#endif
 StructuredBuffer<uint4> AirPieces;             // what is in the way, binned (1-3)
 StructuredBuffer<uint4> AirPolygons;
 uint AirNumPieceItems;
@@ -449,6 +461,72 @@ bool AirNearRoad(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine, fl
 	}
 	return false;
 }
+
+#if AIR_ROAD_MAP
+// CityEditGpu P8 step 3 (AIR_ROAD_MAP 1): AirNearRoad with the roads from the road map. Every valid record (bridges and tunnels too, as the
+// stretches) whose spline (RoadMapGroupOf, the deck row's y, z) is not the anchor's own, once (in the first of the map's cells its box shares
+// with the query's); its centre curve as the map's chords; near when a chord comes within its prefab's half width (AirClearance's z; a prefab
+// past the table as wide as the widest, AirRoadHalfMax: kept clear, never missed) and Margin of the block, as a stretch's line does in
+// AirNearRoad (its reach less half its setback). A record's box is its curves' control points', not grown by its width as a stretch's is: the
+// query's box is grown by the widest half width too. At most 8 cells a way and AIR_MAX_VISITS items, as AirNearRoad.
+// A permutation, not a uniform choosing between the two: dxc carries precise (here and in the map's chords) back through every operand, integer
+// ones too, into the block's line and corners that both tests take; in one entry some 90 of those float ops lost their fast-math flags, so the
+// stretches' test (a run's own roads, the 0 permutation) was no longer the code it had been.
+bool AirNearRoadMap(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine, float Margin)
+{
+	if (RoadMapOn == 0u) return false;
+	// The block's box in the map's frame, and as far round it as a road's chord can be and still come near it.
+	precise const float2 BLo = Min + RoadMapShift;
+	precise const float2 BHi = Max + RoadMapShift;
+	const float Pad = Margin + AirRoadHalfMax + 8.0;
+	precise const float2 QLo = BLo - Pad;
+	precise const float2 QHi = BHi + Pad;
+	if (!RoadMapFinite2(QLo) || !RoadMapFinite2(QHi)) return false;
+	precise const float2 FirstAt = QLo * RoadMapInvCell;
+	precise const float2 LastAt = QHi * RoadMapInvCell;
+	const int2 First = RoadMapCellOf(FirstAt);
+	const int2 Last = min(RoadMapCellOf(LastAt), First + int2(7, 7));
+	uint Visits = 0u;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++)
+		{
+			const int2 Cell = int2(X, Y);
+			const uint Bucket = RoadMapBucket(Cell);
+			const uint Begin = RoadMapGridOffsets[Bucket];
+			const uint End = min(RoadMapGridOffsets[Bucket + 1u], RoadMapItems);
+			[loop] for (uint J = Begin; J < End && Visits < AIR_MAX_VISITS; J++)
+			{
+				Visits++;
+				const uint Road = RoadMapGridItems[J];
+				if ((Road & ROADMAP_ITEM_NODE) != 0u) continue;
+				if ((RoadMapFlagsOf(Road) & ROADMAP_VALID) == 0u) continue;
+				const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
+				if (!RoadMapFinite2(Box.xy) || !RoadMapFinite2(Box.zw)) continue;
+				if (any(Box.xy > QHi) || any(Box.zw < QLo)) continue;
+				// Once: in the cell where its box first meets the query's (as RoadMapAt).
+				precise const float2 OwnAt = max(Box.xy, QLo) * RoadMapInvCell;
+				if (any(RoadMapCellOf(OwnAt) != Cell)) continue;
+				// Its own road's parts are no junction.
+				if (all(RoadMapGroupOf(Road) == Mine)) continue;
+				const uint Prefab = RoadMapPrefabOf(Road);
+				const float Near = (Prefab < AirNumClearance ? AirClearance[Prefab].z : AirRoadHalfMax) + Margin;
+				if (any(Box.xy - (Near + 8.0) > BHi) || any(Box.zw + (Near + 8.0) < BLo)) continue;
+				const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+				const uint Steps = RoadMapSteps(K);
+				float2 A = RoadMapChordPoint(K, 0u, Steps).xy - RoadMapShift;
+				[loop] for (uint S = 1u; S <= Steps; S++)
+				{
+					const float2 B = RoadMapChordPoint(K, S, Steps).xy - RoadMapShift;
+					if (AirRectSegment(Q, A, B) < Near) return true;
+					A = B;
+				}
+			}
+		}
+	}
+	return false;
+}
+#endif
 
 // Whether a plot or a polygon in the way overlaps Open (the block's part in front of the building line).
 bool AirHitsObstacle(float2 Open[AIR_MAX_VERTS])
@@ -626,7 +704,11 @@ void AirCandidatesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		AirRect(Middle, Along, Outward, 0.5 * Width, Front, Back, Q);
 		const float2 Min = min(min(Q[0], Q[1]), min(Q[2], Q[3]));
 		const float2 Max = max(max(Q[0], Q[1]), max(Q[2], Q[3]));
+#if AIR_ROAD_MAP
+		if (AirNearRoadMap(Q, Min, Max, Mine, AirSizes2.y)) continue;
+#else
 		if (AirNearRoad(Q, Min, Max, Mine, AirSizes2.y)) continue;
+#endif
 		// Clear of what stands in front of the building line (its embed behind it is meant to go into what stands there).
 		float2 Open[AIR_MAX_VERTS];
 		AirRect(Middle, Along, Outward, 0.5 * Width, Front, max(Front + 1.0, BuildingLine - 10.0), Open);

@@ -15,7 +15,7 @@
 // A road's quads: its strips in order (CSRoadMapCommon.ush), each at the steps RoadMapOnRoad takes it at (RoadMapStripSteps), the chords' points
 // RoadMapChordPoint's (both worked out here as the CPU's twin works them out, GroundRoadKeep); its pieces: its outer edges in order, each at the
 // steps of the strip it is a side of, so a piece is the very side of the quads along it. One is in the tile when its box (relative to the tile's middle) reaches the tile and GroundTileMargin and the road's half width (at
-// most GROUND_ROAD_HALF_MAX) round it, as the ground's inputs took them (CSCityGroundResident.h). Every loop has a bound whatever the data.
+// most GROUND_ROAD_HALF_MAX) round it. Every loop has a bound whatever the data.
 #pragma once
 
 #include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadMap.ush"

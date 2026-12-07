@@ -14,8 +14,6 @@
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
-#include "HAL/IConsoleManager.h"
-#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // CityEditGpu G2 (CSCityGroundResident.h): the ground's inputs kept on the GPU, a set of each kind for the world and an index of it by ground
@@ -25,7 +23,7 @@ namespace
 {
 using namespace CSCity;
 
-const TCHAR* const CSCityGroundResidentTests_Kinds[GroundInputKinds] = { TEXT("surfaces"), TEXT("borders"), TEXT("plots"), TEXT("edges"), TEXT("paths") };
+const TCHAR* const CSCityGroundResidentTests_Kinds[GroundInputKinds] = { TEXT("plots"), TEXT("edges"), TEXT("paths") };
 
 // How many of A's triangles have no triangle of B with the same material whose corners are A's within Tolerance (cm), each of B's taken once.
 // The mesh's passes put its vertices and triangles where atomics do, so two runs on the same pieces differ in their order; since CityEditGpu
@@ -102,22 +100,14 @@ bool CSCityGroundResidentTests_SameRows(const TArray<FVector4f>& A, const TArray
 // terraces painted on it, after each edit: every ground tile's inputs as its passes read them, packed on the GPU from its slices of the sets
 // kept there, are bit for bit, kind by kind, what the CPU's gathering for the tile packs (as the write took them before CityEditGpu G2), the
 // tile's box, cells and step the same; and from either, the same ground: as many instances in each slot, as many pieces, faces and triangles,
-// the triangles where the other's are (to the weld). The sets are uploaded again only when what they are made of changed: a build with nothing
-// changed uploads none; a terrace stroke the edges and not the paths or the roads; a path the paths and not the edges or the roads; a road
-// moved the roads and not the paths or the edges; another tile size every kind.
+// the triangles where the other's are (to the weld); the roads either way the road map's rows (CSCityGroundRoads.h). The sets are uploaded again
+// only when what they are made of changed: a build with nothing changed uploads none; a terrace stroke the edges and not the paths; a path the
+// paths and not the edges; a road moved neither, the map's changes having the tiles by it looked at; another tile size every set.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundResidentTest, "PCGPlugins.CSRoadNet.City.GroundResident",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 {
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -197,6 +187,8 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		Network->GroundHashesForTest().GetKeys(Keys);
 		Keys.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
 		int32 Read[GroundInputKinds] = {};
+		// The road map's quads and pieces the tiles read (CSCityGroundRoads.h).
+		int32 Roads[2] = {};
 		int32 Wrong = 0;
 		int32 Meshes = 0;
 		for (int32 Index = 0; Index < Keys.Num(); Index++)
@@ -232,6 +224,10 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 				AddError(FString::Printf(TEXT("%s: %s: %d rows gathered, %d packed on the GPU, the first that differs %d (%s against %s)"), *Tile, CSCityGroundResidentTests_Kinds[Kind], A.Rows[Kind].Num(),
 					B.Rows[Kind].Num(), First, A.Rows[Kind].IsValidIndex(First) ? *A.Rows[Kind][First].ToString() : TEXT("none"), B.Rows[Kind].IsValidIndex(First) ? *B.Rows[Kind][First].ToString() : TEXT("none")));
 			}
+			// The roads either way the road map's rows made for the tile.
+			Roads[0] += A.Roads[0].Num() / 4;
+			Roads[1] += A.Roads[1].Num() / 2;
+			if ((!CSCityGroundResidentTests_SameRows(A.Roads[0], B.Roads[0]) || !CSCityGroundResidentTests_SameRows(A.Roads[1], B.Roads[1])) && Wrong++ < 6) AddError(Tile + TEXT(": the road map's rows differ"));
 			if (Index % Every != 0) continue;
 			// The ground from either.
 			Meshes++;
@@ -257,17 +253,20 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 					MeshAgain.Positions.Num(), MeshB.Positions.Num(), Again));
 			}
 		}
-		AddInfo(FString::Printf(TEXT("%s: %d tiles (%d meshes made both ways); read %d surfaces, %d borders, %d plots, %d edges, %d paths"), *What, Keys.Num(), Meshes, Read[0], Read[1], Read[2], Read[3], Read[4]));
+		AddInfo(FString::Printf(TEXT("%s: %d tiles (%d meshes made both ways); read %d road quads and %d road pieces (the road map's), %d plots, %d edges, %d paths"), *What, Keys.Num(),
+			Meshes, Roads[0], Roads[1], Read[0], Read[1], Read[2]));
 		TestEqual(What + TEXT(": every tile's inputs and ground the same either way"), Wrong, 0);
 		TArray<int32> Out;
 		Out.Append(Read, GroundInputKinds);
+		Out.Append(Roads, 2);
 		return Out;
 	};
 	auto Uploads = [&]() { return Network->GroundInputUploadsForTest(); };
 	auto Kind = [](EGroundInput Of) { return int32(Of); };
 
 	const TArray<int32> Built = Compare(TEXT("built"), 1);
-	TestTrue(TEXT("built: roads' surfaces and edges read"), Built[Kind(EGroundInput::Surfaces)] > 0 && Built[Kind(EGroundInput::Borders)] > 0);
+	// After each kind's count, the road map's quads and pieces.
+	TestTrue(TEXT("built: the road map's quads and pieces read"), Built[GroundInputKinds] > 0 && Built[GroundInputKinds + 1] > 0);
 	TestTrue(TEXT("built: plots read"), Built[Kind(EGroundInput::Lots)] > 0);
 	TestTrue(TEXT("built: outline edges read"), Built[Kind(EGroundInput::TerraceEdges)] > 0);
 
@@ -277,7 +276,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 	Build();
 	TestTrue(TEXT("unchanged: nothing uploaded"), Uploads() == Settled);
 
-	// A terrace stroke over the first road's side: the outlines' edges again, not the paths or the roads.
+	// A terrace stroke over the first road's side: the outlines' edges again, not the paths.
 	Field->BrushChannel = ECSCityFieldChannel::Terrace;
 	Field->BrushRadius = 4.0f;
 	Field->BrushTerraceLevels = 2;
@@ -289,12 +288,10 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		const TArray<int32> Now = Uploads();
 		TestTrue(TEXT("stroke: the edges uploaded again"), Now[Kind(EGroundInput::TerraceEdges)] > Settled[Kind(EGroundInput::TerraceEdges)]);
 		TestEqual(TEXT("stroke: the paths not"), Now[Kind(EGroundInput::Paths)], Settled[Kind(EGroundInput::Paths)]);
-		TestEqual(TEXT("stroke: the roads' surfaces not"), Now[Kind(EGroundInput::Surfaces)], Settled[Kind(EGroundInput::Surfaces)]);
-		TestEqual(TEXT("stroke: the roads' edges not"), Now[Kind(EGroundInput::Borders)], Settled[Kind(EGroundInput::Borders)]);
 	}
 	Compare(TEXT("stroke"), 2);
 
-	// A path up onto the terrace (stairs in a well): the paths again, not the edges or the roads.
+	// A path up onto the terrace (stairs in a well): the paths again, not the edges.
 	const TArray<int32> BeforePath = Uploads();
 	ACSCityPathActor* Path = World->SpawnActor<ACSCityPathActor>();
 	if (!TestNotNull(TEXT("path"), Path)) return false;
@@ -305,19 +302,19 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 		const TArray<int32> Now = Uploads();
 		TestTrue(TEXT("path: the paths uploaded again"), Now[Kind(EGroundInput::Paths)] > BeforePath[Kind(EGroundInput::Paths)]);
 		TestEqual(TEXT("path: the edges not"), Now[Kind(EGroundInput::TerraceEdges)], BeforePath[Kind(EGroundInput::TerraceEdges)]);
-		TestEqual(TEXT("path: the roads' surfaces not"), Now[Kind(EGroundInput::Surfaces)], BeforePath[Kind(EGroundInput::Surfaces)]);
 	}
 	const TArray<int32> WithPath = Compare(TEXT("path"), 2);
 	TestTrue(TEXT("path: paths read"), WithPath[Kind(EGroundInput::Paths)] > 0);
 
-	// The crossing road moved: the roads again, not the paths or the edges.
+	// The crossing road moved: the road map's changes have the tiles by it looked at (CSCityGroundRoads.h); the paths and the edges not uploaded
+	// again.
 	const TArray<int32> BeforeRoad = Uploads();
+	Network->MarkGroundForTest();
 	Across->Spline->SetSplinePoints({ FVector(10000.0, -7000.0, 0.0), FVector(11500.0, 9000.0, 0.0) }, ESplineCoordinateSpace::World);
 	Build();
 	{
 		const TArray<int32> Now = Uploads();
-		TestTrue(TEXT("road moved: the roads' surfaces uploaded again"), Now[Kind(EGroundInput::Surfaces)] > BeforeRoad[Kind(EGroundInput::Surfaces)]);
-		TestTrue(TEXT("road moved: the roads' edges uploaded again"), Now[Kind(EGroundInput::Borders)] > BeforeRoad[Kind(EGroundInput::Borders)]);
+		TestTrue(TEXT("road moved: the map's changes had tiles looked at"), Network->GroundRoadMapTilesSinceMarkForTest().Num() > 0);
 		TestEqual(TEXT("road moved: the paths not"), Now[Kind(EGroundInput::Paths)], BeforeRoad[Kind(EGroundInput::Paths)]);
 		TestEqual(TEXT("road moved: the edges not"), Now[Kind(EGroundInput::TerraceEdges)], BeforeRoad[Kind(EGroundInput::TerraceEdges)]);
 	}
@@ -329,7 +326,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 	Build();
 	Compare(TEXT("triangle"), 3);
 
-	// Ground tiles of another size: every kind made again for them.
+	// Ground tiles of another size: every set made again for them.
 	const TArray<int32> BeforeSize = Uploads();
 	Network->GroundTileSize = 32.0f;
 	Build();
@@ -339,131 +336,6 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 	}
 	Settle();
 	Compare(TEXT("another tile size"), 4);
-	return true;
-}
-
-// CityEditGpu G3 (CSCityGroundResident.h): the road sets kept by road. On a network of five roads apart (no junctions), the ground filled from
-// them: one road moved uploads only its own records and values (one road taken out and one put in, the others kept, under half of what the
-// sets hold) and the index of the tiles it reached; every tile's roads as the GPU packs them are, bit for bit, the CPU's gathering (in the
-// roads' keys' order); a build with nothing changed uploads none; a road taken away takes its tiles' entries with it.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadSetsTest, "PCGPlugins.CSRoadNet.City.GroundRoadSets",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
-
-bool FCSCityGroundRoadSetsTest::RunTest(const FString& Parameters)
-{
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
-	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
-	if (!Lib.bLoaded)
-	{
-		AddWarning(Lib.Error + TEXT(" (skipped)"));
-		return true;
-	}
-	if (!UCSCityGroundKit::Default())
-	{
-		AddWarning(TEXT("no ground kit: run Scripts/NightCity/MakeNCSimpleModules.py (skipped)"));
-		return true;
-	}
-	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
-	if (!TestNotNull(TEXT("editor world"), World)) return false;
-	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
-	if (!TestNotNull(TEXT("network"), Network)) return false;
-	Network->bLocalUpdate = true;
-	Network->TileSize = 64.0f;
-	Network->bBatchBuildings = true;
-	Network->bBuildGround = true;
-	Network->MaxTilesPerBatch = 0;
-	Network->MinFreeVideoMemory = 0;
-	Network->Lots.Vacancy = 1.0f;
-	TArray<ACSRoadSplineActor*> Roads;
-	for (int32 Index = 0; Index < 5; Index++)
-	{
-		ACSRoadSplineActor* Road = World->SpawnActor<ACSRoadSplineActor>();
-		if (!TestNotNull(TEXT("road"), Road)) return false;
-		Road->AttachToActor(Network, FAttachmentTransformRules::KeepWorldTransform);
-		Road->Spline->Prefab = TEXT("Medium Road");
-		const double Y = Index * 6000.0;
-		Road->Spline->SetSplinePoints({ FVector(0.0, Y, 0.0), FVector(9000.0, Y, 0.0) }, ESplineCoordinateSpace::World);
-		Road->Spline->SetSplinePointType(0, ESplinePointType::Linear, false);
-		Road->Spline->SetSplinePointType(1, ESplinePointType::Linear);
-		Roads.Add(Road);
-	}
-	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
-	if (!TestNotNull(TEXT("field"), Field)) return false;
-	Field->TerraceStep = 75.0f;
-	auto Build = [&]()
-	{
-		Network->Rebuild();
-		Network->FinishWrites();
-	};
-	Build();
-	Network->FillGroundHeightMap();
-	Build();
-	TestEqual(TEXT("built: error"), Network->LastError, FString());
-	if (!TestTrue(TEXT("built: ground tiles"), Network->NumGroundTiles > 1)) return false;
-	const FGroundKitShape Shape = GroundKitShape(*UCSCityGroundKit::Default());
-	// Every tile's roads, packed on the GPU from the sets, against the CPU's gathering.
-	auto SameRoads = [&](const TCHAR* What)
-	{
-		int32 Wrong = 0;
-		int32 Read = 0;
-		for (const TPair<FIntPoint, uint64>& Pair : Network->GroundHashesForTest())
-		{
-			FGroundTile Cpu;
-			FGroundTile Gpu;
-			if (!Network->GroundTileInputsForTest(Pair.Key, false, Cpu) || !Network->GroundTileInputsForTest(Pair.Key, true, Gpu)) continue;
-			const FGroundPackedInputs A = PackGroundInputsForTest(Cpu);
-			const FGroundPackedInputs B = PackGroundInputsForTest(Gpu);
-			for (const EGroundInput Kind : { EGroundInput::Surfaces, EGroundInput::Borders })
-			{
-				Read += A.Rows[int32(Kind)].Num();
-				if (CSCityGroundResidentTests_SameRows(A.Rows[int32(Kind)], B.Rows[int32(Kind)])) continue;
-				if (Wrong++ < 4) AddError(FString::Printf(TEXT("%s: tile (%d, %d): the %s differ (%d rows gathered, %d packed on the GPU)"), What, Pair.Key.X, Pair.Key.Y,
-					CSCityGroundResidentTests_Kinds[int32(Kind)], A.Rows[int32(Kind)].Num(), B.Rows[int32(Kind)].Num()));
-			}
-		}
-		TestEqual(FString::Printf(TEXT("%s: every tile's roads as gathered"), What), Wrong, 0);
-		TestTrue(FString::Printf(TEXT("%s: roads read"), What), Read > 0);
-	};
-	SameRoads(TEXT("built"));
-	const FGroundRoadUpdateStats Surfaces = Network->GroundRoadStatsForTest(0);
-	TestTrue(TEXT("built: the surfaces held"), Surfaces.Rows > 0);
-
-	// Nothing changed: nothing uploaded.
-	const TArray<int32> Settled = Network->GroundInputUploadsForTest();
-	Build();
-	TestTrue(TEXT("unchanged: nothing uploaded"), Network->GroundInputUploadsForTest() == Settled);
-
-	// One road moved a little: it alone taken out and put in again.
-	Roads[2]->Spline->SetSplinePoints({ FVector(0.0, 12000.0, 0.0), FVector(9000.0, 12600.0, 0.0) }, ESplineCoordinateSpace::World);
-	Build();
-	for (int32 Kind = 0; Kind < 2; Kind++)
-	{
-		const FGroundRoadUpdateStats Stats = Network->GroundRoadStatsForTest(Kind);
-		const FString What = FString::Printf(TEXT("one road moved: the %s"), CSCityGroundResidentTests_Kinds[Kind]);
-		AddInfo(FString::Printf(TEXT("%s: %d kept, %d added, %d taken out; %lld of %lld rows uploaded, %lld index words, %d tiles touched"), *What, Stats.Kept, Stats.Added, Stats.Removed,
-			Stats.RowsUploaded, Stats.Rows, Stats.EntriesUploaded, Stats.TilesTouched));
-		TestEqual(What + TEXT(": one road put in"), Stats.Added, 1);
-		TestEqual(What + TEXT(": one taken out"), Stats.Removed, 1);
-		TestEqual(What + TEXT(": the others kept"), Stats.Kept, 4);
-		TestTrue(What + TEXT(": its rows uploaded"), Stats.RowsUploaded > 0);
-		TestTrue(What + TEXT(": under half of what the set holds"), Stats.RowsUploaded * 2 < Stats.Rows);
-		TestTrue(What + TEXT(": the index of the tiles it reaches"), Stats.EntriesUploaded > 0 && Stats.TilesTouched > 0);
-	}
-	SameRoads(TEXT("one road moved"));
-
-	// One road taken away.
-	World->DestroyActor(Roads[4]);
-	Build();
-	TestEqual(TEXT("one road gone: one taken out"), Network->GroundRoadStatsForTest(0).Removed, 1);
-	TestEqual(TEXT("one road gone: none put in"), Network->GroundRoadStatsForTest(0).Added, 0);
-	SameRoads(TEXT("one road gone"));
 	return true;
 }
 

@@ -1046,10 +1046,11 @@ bool FCSRoadMapQueryLimitsTest::RunTest(const FString& Parameters)
 }
 
 // The deck's bottom in every road's record (RoadMapDeckRow; the bridge piers read it): built in tiles and whole, each road's is its own edge
-// composition's FMath::Min(-0.35f, m_HeightRange.min), bit for bit as the bridge preview takes it (CSRoadBridgePiers::Deck), the rest of the
-// row zero. A crossing of a medium and a small road and a road with a stretch 10 m up (elevated: twice CS2's elevation limit of 4 m on both
-// sides, CSRoadComposition.cpp), each record matched to the road of the whole network's graph with its centre curve. A synthetic road keeps
-// the bottom it is given.
+// composition's FMath::Min(-0.35f, m_HeightRange.min), bit for bit as CSRoadBridgePiers::Deck takes it from a build's composition; the row's
+// y, z its spline's id (CityEditGpu P8 step 3: the spec the graph built the road from, FRoadSpec::Spline; the three splines' three), w zero.
+// A crossing of a medium and a small road and a road with a stretch 10 m up (elevated: twice CS2's elevation limit of 4 m on both sides,
+// CSRoadComposition.cpp), each record matched to the road of the whole network's graph with its centre curve. A synthetic road keeps the
+// bottom and the spline it is given.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadMapDeckTest, "PCGPlugins.CSRoadNet.City.RoadMapDeck",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1098,6 +1099,7 @@ bool FCSRoadMapDeckTest::RunTest(const FString& Parameters)
 		int32 Differ = 0;
 		int32 Elevated = 0;
 		TSet<uint32> Bottoms;
+		TSet<uint64> Groups;
 		for (uint32 Slot = 0; Slot < Mirror.RoadSlots; Slot++)
 		{
 			const uint32 Flags = Mirror.RoadFlags(Slot);
@@ -1120,15 +1122,19 @@ bool FCSRoadMapDeckTest::RunTest(const FString& Parameters)
 			}
 			Elevated += (Flags & RoadMapFlag::Elevated) != 0u ? 1 : 0;
 			const float Expected = FMath::Min(-0.35f, Match->EdgeComposition->Data.m_HeightRange.min);
+			const uint64 Group = Built->Roads.IsValidIndex(Match->SpecIndex) ? Built->Roads[Match->SpecIndex].Spline : 0u;
+			Groups.Add(Group);
 			const FVector4f& Row = Mirror.Roads[int32(Slot * RoadMapRoadStride + RoadMapDeckRow)];
 			Bottoms.Add(CSRoadMapUpdateTests_Bits(Row.X));
-			const bool bSame = CSRoadMapUpdateTests_Bits(Row.X) == CSRoadMapUpdateTests_Bits(Expected) && Row.Y == 0.0f && Row.Z == 0.0f && Row.W == 0.0f
-				&& CSRoadMapUpdateTests_Bits(Mirror.RoadDeckBottom(Slot)) == CSRoadMapUpdateTests_Bits(Expected);
-			if (!bSame && Differ++ < 4) AddError(FString::Printf(TEXT("%s: slot %u: its deck's row (%.6f, %g, %g, %g), its composition's bottom %.6f m"), *Case, Slot, Row.X, Row.Y, Row.Z, Row.W, Expected));
+			const bool bSame = CSRoadMapUpdateTests_Bits(Row.X) == CSRoadMapUpdateTests_Bits(Expected) && Group != 0u && Mirror.RoadGroup(Slot) == Group
+				&& CSRoadMapUpdateTests_Bits(Row.W) == 0u && CSRoadMapUpdateTests_Bits(Mirror.RoadDeckBottom(Slot)) == CSRoadMapUpdateTests_Bits(Expected);
+			if (!bSame && Differ++ < 4) AddError(FString::Printf(TEXT("%s: slot %u: its deck's row (%.6f, %08x, %08x, %08x), its composition's bottom %.6f m, its spline %016llx"), *Case, Slot, Row.X,
+				CSRoadMapUpdateTests_Bits(Row.Y), CSRoadMapUpdateTests_Bits(Row.Z), CSRoadMapUpdateTests_Bits(Row.W), Expected, Group));
 		}
 		TestEqual(Case + TEXT(": roads in the map"), Held, Map->NumRoads());
 		TestEqual(Case + TEXT(": records matching no road of the graph"), Unmatched, 0);
-		TestEqual(Case + TEXT(": decks' bottoms not their compositions', bit for bit"), Differ, 0);
+		TestEqual(Case + TEXT(": decks' rows not their compositions' bottoms and their splines, bit for bit"), Differ, 0);
+		TestEqual(Case + TEXT(": splines among the records"), Groups.Num(), 3);
 		TestTrue(Case + TEXT(": an elevated road among them"), Elevated > 0);
 		AddInfo(FString::Printf(TEXT("%s: %d roads, %d elevated, %d bottoms between them"), *Case, Held, Elevated, Bottoms.Num()));
 	};
@@ -1138,7 +1144,7 @@ bool FCSRoadMapDeckTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("whole: error"), Network->LastError, FString());
 	Decks(TEXT("whole"));
 
-	// Synthetic roads: the bottom given, else -0.35 m (the least any deck has).
+	// Synthetic roads: the bottom given, else -0.35 m (the least any deck has); the spline given (its high half a float's NaN), else none.
 	FRoadMapGpu Own(FVector2D(0.0, 0.0));
 	FRoadMapSyntheticRoad Low;
 	Low.Key = 1;
@@ -1153,10 +1159,103 @@ bool FCSRoadMapDeckTest::RunTest(const FString& Parameters)
 	Deep.End = FVector(10000.0, 5000.0, 800.0);
 	Deep.Flags = RoadMapFlag::Elevated;
 	Deep.DeckBottom = -2.5f;
+	Deep.Group = 0xFFC0000112345678ull;
 	Own.WriteSyntheticForTest({ Low, Deep });
 	CSRoadMapUpdateTests_MirrorIsGpu(*this, Own, TEXT("synthetic"));
 	const FRoadMapMirror& OwnMirror = Own.GetMirror();
 	TestTrue(TEXT("synthetic: the bottoms given"), OwnMirror.RoadDeckBottom(uint32(Own.SlotOf(1))) == -0.35f && OwnMirror.RoadDeckBottom(uint32(Own.SlotOf(2))) == -2.5f);
+	TestTrue(TEXT("synthetic: the splines given"), OwnMirror.RoadGroup(uint32(Own.SlotOf(1))) == 0u && OwnMirror.RoadGroup(uint32(Own.SlotOf(2))) == Deep.Group);
+	return true;
+}
+
+// CityEditGpu P8 step 3: Retag (CSRoadMapGpu.h) on synthetic roads of a map of their own, A an alley and B a road with plots, each of its
+// spline. Tags as the map holds them (another flag than alley and plots in one, which Retag leaves out): no update. A given plots for alley
+// and another spline (both its halves a float's NaN, as a spline's id may be), B as it is, a key the map does not hold: one update, its change
+// no box and not everything; the keys in their slots; A's record its flags' two bits and its deck row's y, z changed, every other float of it
+// and all of B's bit for bit as written; the mirror the GPU's, every record within the boxes its update logged. Tagged back: both records as
+// written, bit for bit.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadMapRetagTest, "PCGPlugins.CSRoadNet.City.RoadMapRetag",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSRoadMapRetagTest::RunTest(const FString& Parameters)
+{
+	using namespace CSRoad;
+	FRoadMapGpu Map(FVector2D(-6400.0, 0.0));
+	FRoadMapSyntheticRoad A;
+	A.Key = 1;
+	A.StartNode = 101;
+	A.EndNode = 102;
+	A.End = FVector(10000.0, 0.0, 0.0);
+	A.Flags = RoadMapFlag::Alley;
+	A.Group = 0x0000000500000007ull;
+	FRoadMapSyntheticRoad B = A;
+	B.Key = 2;
+	B.StartNode = 102;
+	B.EndNode = 103;
+	B.Start = FVector(10000.0, 0.0, 0.0);
+	B.End = FVector(10000.0, 8000.0, 0.0);
+	B.Flags = RoadMapFlag::Plots;
+	B.Group = 0x1234567890ABCDEFull;
+	Map.WriteSyntheticForTest({ A, B });
+	if (!CSRoadMapUpdateTests_MirrorIsGpu(*this, Map, TEXT("written"))) return false;
+	const FRoadMapMirror Written = Map.GetMirror();
+	const int32 SlotA = Map.SlotOf(1);
+	const int32 SlotB = Map.SlotOf(2);
+	if (!TestTrue(TEXT("written: both roads"), SlotA != INDEX_NONE && SlotB != INDEX_NONE && Map.NumRoads() == 2)) return false;
+	TestTrue(TEXT("written: the splines given"), Written.RoadGroup(uint32(SlotA)) == A.Group && Written.RoadGroup(uint32(SlotB)) == B.Group);
+	auto Tag = [](uint64 Key, uint32 Flags, uint64 Group)
+	{
+		FRoadMapTag Out;
+		Out.Key = Key;
+		Out.Flags = Flags;
+		Out.Group = Group;
+		return Out;
+	};
+	// Every float of the two records but those a retag of A writes, bit for bit as written.
+	auto Others = [&](const FRoadMapMirror& Now)
+	{
+		int32 Differ = 0;
+		if (Now.Roads.Num() != Written.Roads.Num()) return -1;
+		for (const int32 Slot : { SlotA, SlotB })
+		{
+			for (uint32 Row = 0; Row < RoadMapRoadStride; Row++)
+			{
+				const FVector4f& Was = Written.Roads[int32(uint32(Slot) * RoadMapRoadStride + Row)];
+				const FVector4f& Is = Now.Roads[int32(uint32(Slot) * RoadMapRoadStride + Row)];
+				for (int32 C = 0; C < 4; C++)
+				{
+					const bool bTagged = Slot == SlotA && ((Row == 0u && C == 0) || (Row == RoadMapDeckRow && (C == 1 || C == 2)));
+					if (!bTagged) Differ += CSRoadMapUpdateTests_Bits(Was[C]) == CSRoadMapUpdateTests_Bits(Is[C]) ? 0 : 1;
+				}
+			}
+		}
+		return Differ;
+	};
+
+	const FRoadMapSerial Held = Map.GetSerial();
+	Map.Retag({ Tag(1, RoadMapFlag::Alley, A.Group), Tag(2, RoadMapFlag::Plots | RoadMapFlag::Elevated, B.Group) });
+	TestEqual(TEXT("as held: no update"), Map.GetSerial(), Held);
+
+	const uint64 Other = 0x7FC00003FFC00002ull;
+	Map.Retag({ Tag(1, RoadMapFlag::Plots, Other), Tag(2, RoadMapFlag::Plots, B.Group), Tag(77, RoadMapFlag::Alley, 5u) });
+	TestEqual(TEXT("retagged: one update"), uint32(Map.GetSerial() - Held), 1u);
+	const FRoadMapChanges Changes = Map.ChangesSince(Held);
+	TestTrue(FString::Printf(TEXT("retagged: its change no box (%d), not everything"), Changes.Boxes.Num()), !Changes.bAll && Changes.Boxes.Num() == 0 && Changes.Serial == Map.GetSerial());
+	TestTrue(TEXT("retagged: the keys in their slots, the key not held left out"), Map.SlotOf(1) == SlotA && Map.SlotOf(2) == SlotB && Map.SlotOf(77) == INDEX_NONE && Map.NumRoads() == 2);
+	if (!CSRoadMapUpdateTests_MirrorIsGpu(*this, Map, TEXT("retagged"))) return false;
+	const FRoadMapMirror& Tagged = Map.GetMirror();
+	const uint32 FlagsA = Written.RoadFlags(uint32(SlotA));
+	TestEqual(TEXT("retagged: A's flags, plots for alley and the rest as they were"), Tagged.RoadFlags(uint32(SlotA)), (FlagsA & ~RoadMapFlag::Alley) | RoadMapFlag::Plots);
+	TestEqual(TEXT("retagged: A's spline"), Tagged.RoadGroup(uint32(SlotA)), Other);
+	TestEqual(TEXT("retagged: every other float of the records as written"), Others(Tagged), 0);
+	TestEqual(TEXT("retagged: the change log's boxes held every record"), Map.LooseMissesForTest(), 0);
+
+	Map.Retag({ Tag(1, RoadMapFlag::Alley, A.Group) });
+	TestEqual(TEXT("tagged back: one update"), uint32(Map.GetSerial() - Held), 2u);
+	if (!CSRoadMapUpdateTests_MirrorIsGpu(*this, Map, TEXT("tagged back"))) return false;
+	const FRoadMapMirror& Back = Map.GetMirror();
+	const bool bBack = Back.Roads.Num() == Written.Roads.Num() && FMemory::Memcmp(Back.Roads.GetData(), Written.Roads.GetData(), Written.Roads.Num() * sizeof(FVector4f)) == 0;
+	TestTrue(TEXT("tagged back: the records as written, bit for bit"), bBack);
 	return true;
 }
 

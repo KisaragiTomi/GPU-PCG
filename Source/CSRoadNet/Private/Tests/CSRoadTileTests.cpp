@@ -13,9 +13,9 @@
 #include "CSMesh.h"
 #include "CSMeshRenderComponent.h"
 #include "CSMeshWrite.h"
-#include "CSRoadBridgePiers.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
+#include "CSRoadNetworkPreview.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadSplineNetwork.h"
 #include "CSRoadTestUtils.h"
@@ -32,6 +32,7 @@
 #include "RHICommandList.h"
 #include "StaticMeshResources.h"
 #include "Tests/AutomationEditorCommon.h"
+#include "UObject/UnrealType.h"
 
 namespace
 {
@@ -249,8 +250,9 @@ bool FCSRoadTilesActorTest::RunTest(const FString& Parameters)
 // south, one a medium road. Edits drawn in tiles from sub-graphs come out as a whole build draws them:
 // a short spur added at the north-west corner (sub-graphs well short of the network, and the tiles of a
 // street far east keep their meshes), the westernmost street's north end moved
-// (the whole street tilts), a street removed, a diagonal road added. Once edits settle, the traffic
-// preview is made again for the whole network.
+// (the whole street tilts), a street removed, a diagonal road added. Once edits settle, the traffic's
+// lane count is the lane table's as the edits' own updates wrote it: nothing is made again for the whole network then
+// (CityEditGpu C3 P7).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesSubgraphTest, "PCGPlugins.CSRoadNet.Tiles.Subgraph",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -326,7 +328,7 @@ bool FCSRoadTilesSubgraphTest::RunTest(const FString& Parameters)
 		}
 		AddInfo(FString::Printf(TEXT("%s: %d of %d tiles rebuilt, %d roads graphed of %d"), *Case, Network->TilesRebuilt, Network->NumTiles, Graphed, Roads));
 		const FCSRoadTileTests_Output Edited = CSRoadTileTests_Read(Network);
-		// The traffic preview, stale while edits go on, made again once they settle (its GPU geometry a frame or two later, longer
+		// Edits settled (the lane table written whole first if it was out of step: its GPU geometry a frame or two later, longer
 		// while the GPU is busy: bakes, another editor). Waited for by the clock, not by frames.
 		FPlatformProcess::Sleep(0.35f);
 		Network->Tick(0.0f);
@@ -336,7 +338,17 @@ bool FCSRoadTilesSubgraphTest::RunTest(const FString& Parameters)
 			FPlatformProcess::Sleep(0.002f);
 			Network->Tick(0.0f);
 		}
-		TestFalse(Case + TEXT(": preview made"), Network->IsPreviewPending());
+		TestFalse(Case + TEXT(": edits settled"), Network->IsPreviewPending());
+		// The network's lane count as the table's counts land (TickPreview), a few frames after the edit's own update. Edits settling makes
+		// nothing for a table in step (CityEditGpu C3 P7), so the wait above can end in its first tick.
+		const FCSRoadNetworkPreview* Preview = Network->PreviewForTest();
+		const int32 Driveable = Preview ? Preview->Lanes.ReadStatsForTest().Driveable : 0;
+		for (int32 Frame = 0; Frame < 60 && Network->NumTrafficLanes != Driveable; Frame++)
+		{
+			FlushRenderingCommands();
+			FPlatformProcess::Sleep(0.002f);
+			Network->Tick(0.0f);
+		}
 		const int32 Lanes = Network->NumTrafficLanes;
 		CSRoadTileTests_Compare(*this, Case, Edited, Build(false));
 		TestEqual(Case + TEXT(": traffic lanes once edits settle"), Lanes, Network->NumTrafficLanes);
@@ -696,7 +708,7 @@ bool FCSRoadTilesNaniteHeldTest::RunTest(const FString& Parameters)
 // The network's tick never waits for the render thread or the GPU (no flush through UCSMesh::CountedBlockingFlush, which
 // the network's blocking helpers go through too): edits drawn in tiles, with batch buildings and a city building, and
 // whole; meshes written in place and into new ones (a road added grows its tiles' meshes), a whole build's refinement
-// counts, the preview made again once edits settle. What they draw is what a build that waits draws; the buildings are
+// counts, what edits settling sets off. What they draw is what a build that waits draws; the buildings are
 // the default module's instances through Nanite, with no mesh of their own.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoWaitTest, "PCGPlugins.CSRoadNet.Tiles.NoWait",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
@@ -773,7 +785,7 @@ bool FCSRoadTilesNoWaitTest::RunTest(const FString& Parameters)
 		TestEqual(Case + TEXT(": waits in the edit"), UCSMesh::GetBlockingFlushCount() - BeforeEdit, int64(0));
 		TestEqual(Case + TEXT(": waits in the ticks"), Drive(), int64(0));
 		TestEqual(Case + TEXT(": error"), Network->LastError, FString());
-		TestFalse(Case + TEXT(": preview made"), Network->IsPreviewPending());
+		TestFalse(Case + TEXT(": edits settled"), Network->IsPreviewPending());
 		// The buildings: instances through Nanite, no mesh of their own.
 		int32 Drawn = 0;
 		int32 Buildings = 0;
@@ -881,7 +893,7 @@ bool FCSRoadTilesDragRoomTest::RunTest(const FString& Parameters)
 		}
 		return Out;
 	};
-	// Frames as the editor runs them until the edit's tiles have landed (the preview is not waited for): the network's tick, then the
+	// Frames as the editor runs them until the edit's tiles have landed (edits settling is not waited for): the network's tick, then the
 	// render thread and the game thread's tasks. Returns the ticks' waits.
 	auto Drive = [&]()
 	{
@@ -969,9 +981,10 @@ bool FCSRoadTilesDragRoomTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The whole network's preview with the ground off takes no roads' shapes for the ground (CityEditGpu A8, CSRoadNetworkPreview.h): not
-// when a build that has every road makes it, nor once edits settle, and the traffic lanes are made all the same. Turned on, the preview
-// after the next build takes them; off again, the next one drops them.
+// Builds and edits settling take nothing for the ground (the ground reads the road map, CSCityGroundRoads.h): a build that has every road, and
+// edits settling after an edit, with the ground off or on, leave no ground scan on their way and write no ground, and the traffic lanes are made
+// all the same. (The ground is written with the batch buildings only, off here.) Named for the whole network's preview, which took nothing for
+// the ground either until CityEditGpu C3 P7 took it out (CSRoadNetworkPreview.h).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesPreviewGroundOffTest, "PCGPlugins.CSRoadNet.Tiles.PreviewGroundOff",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -995,53 +1008,59 @@ bool FCSRoadTilesPreviewGroundOffTest::RunTest(const FString& Parameters)
 	// Whatever else holds video memory on the machine.
 	Network->MinFreeVideoMemory = 0;
 	const TArray<ACSRoadSplineActor*> Roads = CSRoadTileTests_Grid(World, Network);
+	// Nothing of the ground since the mark: no scan on its way, none written, no ground tile.
+	auto NoGround = [&](const FString& Case)
+	{
+		TestFalse(Case + TEXT(": no ground scan on its way"), Network->IsGroundScanPendingForTest());
+		TestEqual(Case + TEXT(": no ground written"), Network->GroundWritesSinceMarkForTest(), 0);
+		TestEqual(Case + TEXT(": no ground tile"), Network->NumGroundTiles, 0);
+	};
 
-	// The first build has every road: it makes the preview there and then.
+	// The first build has every road: it writes the lane table whole there and then, and nothing waits for edits to settle.
+	Network->MarkGroundForTest();
 	Network->Rebuild();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
-	TestFalse(TEXT("built: preview made"), Network->IsPreviewPending());
+	TestFalse(TEXT("built: nothing waits for edits to settle"), Network->IsPreviewPending());
 	TestTrue(TEXT("built: traffic lanes"), Network->NumTrafficLanes > 0);
-	TestEqual(TEXT("built, ground off: no shapes taken"), Network->GroundShapeUpdatesForTest(), 0);
-	TestFalse(TEXT("built, ground off: none kept"), Network->HasGroundShapesForTest());
+	NoGround(TEXT("built, ground off"));
 
-	// Frames as the editor runs them, until the build an edit asked for is done and the preview made again once edits settled.
-	auto Settle = [&](const FString& Case)
+	// Frames as the editor runs them, until the build an edit asked for is done (bPreview: and edits settled too; named for the preview made
+	// then until CityEditGpu C3 P7).
+	auto Settle = [&](const FString& Case, bool bPreview)
 	{
 		for (int32 Frame = 0; Frame < 3000; Frame++)
 		{
 			Network->Tick(0.0f);
-			if (!Network->IsBuilding() && !Network->IsUpdatePending() && !Network->IsPreviewPending() && Network->PendingTiles == 0 && CSMeshWrite::MeshWritesInFlight() == 0) break;
+			if (!Network->IsBuilding() && !Network->IsUpdatePending() && (!bPreview || !Network->IsPreviewPending()) && Network->PendingTiles == 0 && CSMeshWrite::MeshWritesInFlight() == 0) break;
 			FlushRenderingCommands();
 			if (!FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread)) FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
 			FPlatformProcess::Sleep(0.002f);
 		}
 		TestEqual(Case + TEXT(": error"), Network->LastError, FString());
-		TestFalse(Case + TEXT(": preview made"), Network->IsPreviewPending());
 	};
-	Roads.Last()->Spline->SetLocationAtSplinePoint(2, FVector(18000.0 + 4000.0, 15000.0, 0.0), ESplineCoordinateSpace::Local);
-	Settle(TEXT("edited"));
-	TestTrue(TEXT("edited: traffic lanes"), Network->NumTrafficLanes > 0);
-	TestEqual(TEXT("edited, ground off: no shapes taken"), Network->GroundShapeUpdatesForTest(), 0);
-	TestFalse(TEXT("edited, ground off: none kept"), Network->HasGroundShapesForTest());
-
+	// An edit (the last road's third point to X, the network's cm): its build, then the ground marked, then edits settling: the traffic lanes
+	// there, and nothing of the ground.
+	auto Edit = [&](const FString& Case, double X)
+	{
+		Roads.Last()->Spline->SetLocationAtSplinePoint(2, FVector(X, 15000.0, 0.0), ESplineCoordinateSpace::Local);
+		Settle(Case, false);
+		Network->MarkGroundForTest();
+		Settle(Case, true);
+		TestFalse(Case + TEXT(": edits settled"), Network->IsPreviewPending());
+		TestTrue(Case + TEXT(": traffic lanes"), Network->NumTrafficLanes > 0);
+		NoGround(Case);
+	};
+	Edit(TEXT("edited, ground off"), 18000.0 + 4000.0);
 	Network->bBuildGround = true;
-	Network->RequestRebuild();
-	Settle(TEXT("ground on"));
-	TestTrue(TEXT("ground on: shapes taken"), Network->GroundShapeUpdatesForTest() > 0);
-	TestTrue(TEXT("ground on: kept"), Network->HasGroundShapesForTest());
-
-	const int32 Taken = Network->GroundShapeUpdatesForTest();
+	Edit(TEXT("edited, ground on"), 18000.0);
 	Network->bBuildGround = false;
-	Network->RequestRebuild();
-	Settle(TEXT("ground off again"));
-	TestEqual(TEXT("ground off again: none taken"), Network->GroundShapeUpdatesForTest(), Taken);
-	TestFalse(TEXT("ground off again: none kept"), Network->HasGroundShapesForTest());
+	Edit(TEXT("edited, ground off again"), 18000.0 + 4000.0);
 	return true;
 }
 
 // Every road taken away (CityEditGpu C3; BuildRoads's Unconverted, CSRoadNetworkActor.cpp): the splines make no road, a build of nothing that
 // succeeds, and what follows the roads goes as after an edit that took the last of them away: no road in the map, no road tile; no traffic
-// lane once edits settle, no preview roads kept and the ground's road shapes none; the batch buildings derived again with no road to cut
+// lane once edits settle, no preview roads kept; the batch buildings derived again with no road to cut
 // them (a road drawn after their base, laid out once that edit settled, taken away with the rest), and once this edit settles (Lots.bReslot,
 // on by default) the street plots of every road gone with them: none left.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoRoadLeftTest, "PCGPlugins.CSRoadNet.Tiles.NoRoadLeft",
@@ -1069,8 +1088,8 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	Network->MinFreeVideoMemory = 0;
 	TArray<ACSRoadSplineActor*> Roads = CSRoadTileTests_Grid(World, Network);
 
-	// Frames as the editor runs them, until the build an edit asked for is done, its plots back, and the preview made again once edits settled;
-	// then the traffic's lane count landed (CSRoad.LanesGpu 1 counts the lanes on the GPU a few frames later).
+	// Frames as the editor runs them, until the build an edit asked for is done, its plots back, and edits have settled;
+	// then the traffic's lane count landed (counted on the GPU a few frames later).
 	auto Settle = [&](int32 Lanes)
 	{
 		for (int32 Frame = 0; Frame < 3000; Frame++)
@@ -1095,8 +1114,6 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 		Vertices.Sort([](const FVector3f& A, const FVector3f& B) { return A.X != B.X ? A.X < B.X : A.Y != B.Y ? A.Y < B.Y : A.Z < B.Z; });
 		return Vertices;
 	};
-	TArray<CSCity::FGroundSurface> Surfaces;
-	TArray<CSCity::FGroundBorder> Borders;
 
 	Network->Rebuild();
 	Settle(1);
@@ -1104,7 +1121,6 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	const TArray<FVector3f> Base = Sorted();
 	TestTrue(TEXT("built: batch buildings"), Base.Num() > 0);
 	TestTrue(TEXT("built: traffic lanes"), Network->NumTrafficLanes > 0);
-	TestTrue(TEXT("built: the roads' shapes for the ground"), Network->GroundShapesForTest(Surfaces, Borders) && Surfaces.Num() > 0);
 
 	// A road drawn after the base: it cuts the plots it crosses, and once the edit settles has plots of its own.
 	Roads.Add(CSRoadTileTests_Road(World, Network, { FVector(-21000.0, -4500.0, 0.0), FVector(21000.0, 4500.0, 0.0) }, TEXT("Small Road")));
@@ -1123,8 +1139,6 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("none left: no road tile (%d tiles, %d roads)"), Network->NumTiles, Network->NumRoads), Network->NumTiles == 0 && Network->NumRoads == 0);
 	TestEqual(TEXT("none left: traffic lanes"), Network->NumTrafficLanes, 0);
 	TestTrue(TEXT("none left: no preview roads kept"), !Network->RoadsForTest() || Network->RoadsForTest()->Roads.Num() == 0);
-	const bool bShapes = Network->GroundShapesForTest(Surfaces, Borders);
-	TestTrue(FString::Printf(TEXT("none left: the roads' shapes for the ground none (%d quads, %d edges)"), Surfaces.Num(), Borders.Num()), bShapes && Surfaces.Num() == 0 && Borders.Num() == 0);
 	// Derived again with no road to cut them (or, the edit settled while this waited, gone already).
 	TestTrue(TEXT("none left: the buildings derived again"), Sorted() != Cut);
 	Network->ReslotLotsForTest();
@@ -1135,11 +1149,12 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The whole network's preview is made again only for what it reads (CityEditGpu, CSRoadNetworkPreview.h). A field stroke, a terrace, and
-// a path drawn and then moved each have the network build (its buildings laid out and its ground written again over the box), and leave
-// the preview as it is: no BuildPreview, none asked for. A road moved has it made again once edits settle, once; so does a pier setting
-// changed with the roads as they were, unless the piers follow the road map (CSRoad.BridgeIslands 1: the preview leaves their settings out,
-// TickBridgePiers takes them), when the preview stays as it is.
+// Edits settling does whole-network work only for a lane table out of step (CSRoadNetworkPreview.h). A field stroke, a terrace, and a path drawn
+// and then moved each have the network build (its buildings laid out and its ground written again over the box), and none has it wait for edits
+// to settle; a road moved does, and its lane table, written as the edit landed, is not written again then; a pier setting with the roads as they
+// were has it wait for nothing either (the piers take it once edits settle, TickBridgePiers). A terrain setting builds nothing and has it wait
+// for nothing: the terrain layer takes the setting itself once it has held a moment (TickTerrain). Named for the whole network's preview, which
+// was made again only for what it read until CityEditGpu C3 P7 took it out.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesPreviewOnlyForRoadsTest, "PCGPlugins.CSRoadNet.Tiles.PreviewOnlyForRoads",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1178,7 +1193,8 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("built: ground tiles"), Network->NumGroundTiles > 0);
 
 	// Frames as the editor runs them, until the build an edit asked for is done and nothing is left to write or settle: whether a build was
-	// asked for or ran on the way, and whether the preview was.
+	// asked for or ran on the way, and whether edits settling was waited for (bPreviewAsked, named for the preview asked for then until
+	// CityEditGpu C3 P7).
 	struct FSettled
 	{
 		bool bBuilt = false;
@@ -1203,18 +1219,18 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 		return Out;
 	};
 	Settle(TEXT("built"));
-	TestTrue(TEXT("built: preview made"), Network->PreviewBuildsForTest() > 0);
+	TestTrue(TEXT("built: the lane table in step"), Network->PreviewForTest() && !Network->PreviewForTest()->Lanes.NeedsReplaceAll());
 	TestTrue(TEXT("built: traffic lanes"), Network->NumTrafficLanes > 0);
 
-	// A change only the buildings and the ground read: the network builds, and the preview stays as it is.
+	// A change only the buildings and the ground read: the network builds, and nothing waits for edits to settle.
 	auto Kept = [&](const FString& Case, TFunctionRef<void()> Change)
 	{
-		const int32 Before = Network->PreviewBuildsForTest();
+		const int32 Before = Network->LaneResyncsForTest();
 		Change();
 		const FSettled Settled = Settle(Case);
 		TestTrue(Case + TEXT(": the network built"), Settled.bBuilt);
-		TestFalse(Case + TEXT(": preview asked for"), Settled.bPreviewAsked);
-		TestEqual(Case + TEXT(": previews made"), Network->PreviewBuildsForTest(), Before);
+		TestFalse(Case + TEXT(": settle asked for"), Settled.bPreviewAsked);
+		TestEqual(Case + TEXT(": the lane table written whole once edits settled"), Network->LaneResyncsForTest(), Before);
 	};
 	// A block of the grid, by the medium road (world cm).
 	const FVector2D Block(Network->GetActorTransform().TransformPosition(FVector(0.0, 4500.0, 0.0)));
@@ -1229,26 +1245,38 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("path"), Path)) return false;
 	Kept(TEXT("path moved"), [&]() { Path->Path->SetLocationAtSplinePoint(1, FVector(Block.X + 3000.0, Block.Y + 1500.0, 0.0), ESplineCoordinateSpace::World); });
 
-	// What the preview reads: made again once edits settle, once.
+	// A road moved: the network waits for edits to settle, and the lane table, written by the edit's own update as it landed and in step, is not
+	// written whole then (Made: named for the preview made again then until CityEditGpu C3 P7).
 	auto Made = [&](const FString& Case, TFunctionRef<void()> Change)
 	{
-		const int32 Before = Network->PreviewBuildsForTest();
+		const int32 Resyncs = Network->LaneResyncsForTest();
+		const uint32 Serial = Network->PreviewForTest() ? Network->PreviewForTest()->Lanes.GetSerial() : 0u;
 		Change();
 		const FSettled Settled = Settle(Case);
-		TestTrue(Case + TEXT(": preview asked for"), Settled.bPreviewAsked);
-		TestEqual(Case + TEXT(": previews made"), Network->PreviewBuildsForTest(), Before + 1);
+		TestTrue(Case + TEXT(": settle asked for"), Settled.bPreviewAsked);
+		TestEqual(Case + TEXT(": the lane table written whole once edits settled"), Network->LaneResyncsForTest(), Resyncs);
+		TestTrue(Case + TEXT(": the lane table written by the edit, in step"), Network->PreviewForTest() && Network->PreviewForTest()->Lanes.GetSerial() > Serial && !Network->PreviewForTest()->Lanes.NeedsReplaceAll());
 		TestTrue(Case + TEXT(": traffic lanes"), Network->NumTrafficLanes > 0);
 	};
 	Made(TEXT("road moved"), [&]() { Roads.Last()->Spline->SetLocationAtSplinePoint(2, FVector(18000.0 + 4000.0, 15000.0, 0.0), ESplineCoordinateSpace::Local); });
-	// A pier setting, the roads as they were: the piers that follow the road map take it once edits settle (TickBridgePiers), and the
-	// preview, which leaves it out (PreviewSignature), stays as it is; else the preview, which lays the piers out, is made again.
+	// A pier setting, the roads as they were: the piers that follow the road map take it once edits settle (TickBridgePiers), and nothing else
+	// waits for edits to settle.
 	auto PierSpacing = [&]()
 	{
 		Network->BridgePierSpacing += 5.0f;
 		Network->RequestRebuild();
 	};
-	if (CSRoadBridgePiers::IslandsOn()) Kept(TEXT("pier spacing, roads as they were"), PierSpacing);
-	else Made(TEXT("pier spacing, roads as they were"), PierSpacing);
+	Kept(TEXT("pier spacing, roads as they were"), PierSpacing);
+	// A terrain setting changed as the details panel changes it, the roads as they were: nothing builds, and nothing waits for edits to settle;
+	// the terrain layer takes the setting itself once it has held a moment (TickTerrain).
+	const int32 ResyncsBeforeTerrain = Network->LaneResyncsForTest();
+	Network->TerrainHeightOffset -= 10.0f;
+	FPropertyChangedEvent TerrainChanged(FindFProperty<FProperty>(ACSRoadNetworkActor::StaticClass(), GET_MEMBER_NAME_CHECKED(ACSRoadNetworkActor, TerrainHeightOffset)), EPropertyChangeType::ValueSet);
+	Network->PostEditChangeProperty(TerrainChanged);
+	const FSettled TerrainSettled = Settle(TEXT("terrain setting, roads as they were"));
+	TestFalse(TEXT("terrain setting, roads as they were: the network built"), TerrainSettled.bBuilt);
+	TestFalse(TEXT("terrain setting, roads as they were: settle asked for"), TerrainSettled.bPreviewAsked);
+	TestEqual(TEXT("terrain setting, roads as they were: the lane table written whole once edits settled"), Network->LaneResyncsForTest(), ResyncsBeforeTerrain);
 	return true;
 }
 

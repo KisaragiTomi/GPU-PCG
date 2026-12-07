@@ -13,9 +13,10 @@
 //  - A road's record is its geometry as the build made it on the GPU (CSRoadGpuGeometry.h: EdgeGeometry, the start and end EdgeNodeGeometry,
 //    its curve), written by a pass from the build's own pooled tables in a graph of its own (the CPU hands out slots): 15 curves (the centre,
 //    its two halves' edges, its share of the junction at each end: two halves and the middle curve), its surface strips and outer edges as
-//    the ground takes them (UpdateGroundShapes: a point is on a road where the ground is cut), the box of its curves' control points, its half
+//    the ground takes them (CSCityGroundRoads.h: a point is on a road where the ground is cut), the box of its curves' control points, its half
 //    width, flags (elevated, tunnel from its composition; alley and plots from its spline), and its deck's bottom as the bridge piers take it
-//    (CSRoadBridgePiers::Deck: its edge composition's FMath::Min(-0.35f, m_HeightRange.min), in the build's metres, bit for bit; RoadMapDeckRow).
+//    (CSRoadBridgePiers::Deck: its edge composition's FMath::Min(-0.35f, m_HeightRange.min), in the build's metres, bit for bit; RoadMapDeckRow)
+//    with its spline's id beside it (FRoadMapRoad::Group: the air blocks look past their own spline's roads, CSCityAirLotsGpu.h).
 //    In the map's frame: world cm relative to Origin (a whole number of 64 m pages, as the plots' and the field's), z the world's.
 //  - The current network (CityEditGpu C3, 11-30): a build in tiles (ACSRoadNetworkActor::AdvanceTiles) updates the map as soon as its
 //    detection's GPU round trip lands, before it writes a tile (Update): every affected road (FTileState::Affected: within two rings of a
@@ -30,12 +31,18 @@
 //    another tile size leaves the map as it is, since nothing in it is a tile's. Splines that make no road (none left) make a build of
 //    nothing, in either mode, which succeeds and starts no job: the map is emptied (Reset), and what the last build drew goes with it (its
 //    road tiles and their decals, the roads they committed: the next build in tiles is one of everything; a whole build's mesh and decals),
-//    and what follows the roads as after an edit that took the last of them away (the batch buildings and the ground, the preview's traffic,
-//    piers, terrain footprint and road shapes, the lanes on the GPU; ACSRoadNetworkActor::BuildRoads; PCGPlugins.CSRoadNet.Tiles.NoRoadLeft).
+//    and what follows the roads as after an edit that took the last of them away (the batch buildings and the ground; the lane table on the GPU
+//    written whole and empty, the bridge piers laid out whole from the emptied map once edits settle, the terrain layer following it;
+//    ACSRoadNetworkActor::BuildRoads; PCGPlugins.CSRoadNet.Tiles.NoRoadLeft).
 //  - A road is kept by its key (FTileRoad::Key: prefab, curve, data and both nodes' data; a whole build's: its index + 1), a node by its
 //    position's key (FTileRoad::StartNode/EndNode; a whole build's: its entity). A key kept keeps its slot (a key whose nodes changed moves
 //    between them); a slot let go may be given again in the next update; Reset (the content destroyed) clears everything. A record let go is
 //    zero in every row (nothing of it stays).
+//  - A key leaves out the road's spline, so a spline whose id, bAlley or bPlots changed alone writes no road again: a build in tiles retags
+//    every road of its network after its batch's update (Retag, CityEditGpu P8 step 3), and only those whose alley and plots flags or spline
+//    differ from what the map holds are written, their flags in row 0 and their spline in the deck row (RoadMapTagCS), the rest of each
+//    record as it is. It is an update like any other (a serial, the mirror's readback) whose change log entry has no box: nothing of where
+//    moved. Replace writes them all.
 //  - A node's record (written after the roads, from their records): where it is, its roads in order of their way out (counter-clockwise from
 //    -X), how far their shares of it reach, its z range. The CPU lists a node's roads (those in the map ending on it); the GPU drops any whose
 //    record is gone or no longer ends there (a slot given to another road), so a node rewritten after only some of its roads is right as far
@@ -58,8 +65,9 @@
 //    points, its half width and 40 m round them, with its nodes' boxes: their place, 60 m and the widest of their roads round it; boxes that
 //    meet are merged), or everything (Replace, Reset, more than RoadMapUpdateBoxes). A reader keeps the serial it last saw and asks
 //    ChangesSince; one older than the log (RoadMapHistoryUpdates updates, RoadMapHistoryBoxes boxes) or not this map's gets everything. The
-//    boxes hold where records changed: a reader widens them by the reach of its own queries, and picks its candidates from them (deciding
-//    what is dirty stays the GPU's). A reader that waits long (until edits settle) asks every tick and keeps the boxes itself.
+//    boxes hold where records changed (but a retag's flags and spline: no box): a reader widens them by the reach of its own queries, and picks
+//    its candidates from them (deciding what is dirty stays the GPU's). A reader that waits long (until edits settle) asks every tick and keeps
+//    the boxes itself.
 //  - The mirror (the user's 11-30: for the terraces' cut's CPU twin, its fallback and the ground height map's fill): every update's graph
 //    copies the slots it wrote or cleared, in runs of slots, into one buffer read back (as FPagePool::ReadStroke); the game thread lands the
 //    readbacks in order and never waits for them (CatchUpMirror does), so the CPU's copy is bit for bit the GPU's at its serial. They land
@@ -76,18 +84,23 @@
 //    thread, then enqueues its graphs, which read the map at that serial or later. A reader whose output follows the map works it out again
 //    where the change log's boxes (grown by its reach) or its own inputs changed, and its fingerprints hash that output, not the map's cells:
 //    a fingerprint of the cells would only have a tile written again from the same stale output.
-//  - An edit's map goes up the tick its detection lands, the tick after the building tiles' scan of the same build was started
-//    (BuildBatchBuildings runs first): a scan reads the roads as they were. The air blocks (CityEditGpu C2) read the plots' road stretches
-//    instead, which go up with the scan's own derive; a building pass that reads the map has to wait for it or be scanned again.
+//  - An edit's map goes up the tick its detection lands, after BuildBatchBuildings ran. The plots' derive and building dirty tile scan of a
+//    build that may change the roads (and a new base's layout) start once the map is written and retagged, and the network's plots and air
+//    blocks (CityEditGpu C2) read their roads from it (CityEditGpu P8, CSCityLotsGpu.h, CSCityAirLotsGpu.h).
 //
-// Numbers (estimates, not measured): 49 float4s (784 B) a road, 10 (160 B) a node; Palmsland ~5.7 k roads and about as many nodes: ~5.4 MB,
+// Numbers (estimates, unless said measured): 49 float4s (784 B) a road, 10 (160 B) a node; Palmsland ~5.7 k roads and about as many nodes: ~5.4 MB,
 // the grid 1 MB of offsets and a few items a road. An update uploads 32 B a road written and 80 B a node, and bins every record again; its
-// readback is the records it touched (an edit: tens of KB; a whole replace: the whole map). The mirror holds as much again on the CPU.
+// readback is the records it touched (an edit: tens of KB; a whole replace: the whole map). The mirror holds as much again on the CPU. A
+// build in tiles' retag looks up every road of its network on the CPU (Palmsland: ~5.7 k finds a batch; measured 2026-12-07, CSRoad_RoadMapRetag
+// about 0.3 ms a build dragging, 0.6 ms at load) and uploads 16 B a road retagged. Measured too: the write's pass about 0.01 ms of GPU a
+// drag's build.
 //
-// Not done: only the tests read it yet (CityEditGpu C3's P2-P4 move the ground, the terraces' cut and the terrain layer onto it; the preview,
-// the plots and the traffic keep their own copies: CSCityLotsGpu.h, CSRoadTrafficGpu.h); paths (ACSCityPathActor) are not in it; the
-// carriageway's own edges are not kept apart from the outer ones; a spline's bPlots changed alone changes no road's key, so the map's
-// ROADMAP_PLOTS of its roads stays as it was until they are written again (nothing reads it yet).
+// Readers (CityEditGpu C3): the ground (P2) and the terraces' cut (P3); the terrain layer (P4); the bridge piers (P6) and the ground height
+// map's fill, from the mirror (CSRoadBridgePiers.h, ACSRoadNetworkActor::FillGroundHeightMap); the network's plots and air blocks (P8,
+// CSCityLotsGpu.h, CSCityAirLotsGpu.h). The traffic's lanes are a table of their own (CSRoadLanesGpu.h), written from
+// the builds' geometry, not from the map; nothing is made again for the whole network once edits stop (P7, CSRoadTiles.h).
+// Not done: paths (ACSCityPathActor) are not in it; the carriageway's own edges are not kept apart from the outer ones; nothing reads
+// ROADMAP_ALLEY or ROADMAP_PLOTS yet.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -116,7 +129,8 @@ struct FPooledGeometry;
 // As CSRoadMapCommon.ush.
 inline constexpr uint32 RoadMapRoadStride = 49;
 // The row of a road's record that holds its deck's bottom (ROADMAP_DECK_ROW): x below its surface, in the build's metres, as the bridge piers
-// take it (CSRoadBridgePiers::Deck: its edge composition's FMath::Min(-0.35f, m_HeightRange.min)), bit for bit; y, z, w reserved (0).
+// take it (CSRoadBridgePiers::Deck: its edge composition's FMath::Min(-0.35f, m_HeightRange.min)), bit for bit; y, z its spline's id
+// (FRoadMapRoad::Group: its low and high 32 bits, as asuint; 0 none); w reserved (0).
 inline constexpr uint32 RoadMapDeckRow = 48;
 inline constexpr uint32 RoadMapNodeStride = 10;
 inline constexpr int32 RoadMapNodeRoads = 16;
@@ -156,8 +170,8 @@ inline constexpr uint32 Plots = 16u;
 }
 
 // A road for the map: its key, its entity in the build's tables, its nodes' keys and where they are (world cm), its flags (RoadMapFlag::Alley,
-// Plots) and prefab (FRoadMapGpu::PrefabId), and a box its outline lies within (world cm: its curve's control points, its half width and a
-// margin; the grid's room is counted from it, and the change log's boxes are made of it).
+// Plots), prefab (FRoadMapGpu::PrefabId) and spline (FSplineRoad::Id; 0 none), and a box its outline lies within (world cm: its curve's
+// control points, its half width and a margin; the grid's room is counted from it, and the change log's boxes are made of it).
 struct FRoadMapRoad
 {
 	uint64 Key = 0;
@@ -168,8 +182,17 @@ struct FRoadMapRoad
 	FVector2D EndAt = FVector2D::ZeroVector;
 	uint32 Flags = 0;
 	uint32 Prefab = 0;
+	uint64 Group = 0;
 	double HalfWidth = 0.0;
 	FBox2D Reach = FBox2D(ForceInit);
+};
+
+// A road held by its key, as Retag takes it: its flags (RoadMapFlag::Alley, Plots; others are left out) and its spline (0 none).
+struct FRoadMapTag
+{
+	uint64 Key = 0;
+	uint32 Flags = 0;
+	uint64 Group = 0;
 };
 
 // A reader's place in a map's updates (the change log, the mirror): the map's id in the high 32 bits, unique in the process, and how many
@@ -198,14 +221,15 @@ struct FRoadMapMirror
 	TArray<uint64> NodeKeys;                // a slot's node key, where its record is valid
 
 	// The records' fields (CSRoadMapCommon.ush): flags (RoadMapFlag, strips, outer edges), its nodes' slots (RoadMapNone: none), its box
-	// (world cm, the valid curves' control points), half width (cm), its deck's bottom (the build's metres, RoadMapDeckRow), curve K's control
-	// points (world cm); a node's place (world cm), how far its roads' shares of it reach, how many roads it lists, its I'th road (a slot |
-	// RoadMapNodeEnd) and that road's way out (radians).
+	// (world cm, the valid curves' control points), half width (cm), its deck's bottom (the build's metres, RoadMapDeckRow), its spline (the
+	// deck row's y, z; 0 none), curve K's control points (world cm); a node's place (world cm), how far its roads' shares of it reach, how many
+	// roads it lists, its I'th road (a slot | RoadMapNodeEnd) and that road's way out (radians).
 	uint32 RoadFlags(uint32 Slot) const;
 	uint32 RoadNode(uint32 Slot, bool bEnd) const;
 	FBox2D RoadBox(uint32 Slot) const;
 	double RoadHalfWidth(uint32 Slot) const;
 	float RoadDeckBottom(uint32 Slot) const;
+	uint64 RoadGroup(uint32 Slot) const;
 	void RoadCurve(uint32 Slot, uint32 K, FVector (&Out)[4]) const;
 	FVector NodeAt(uint32 Slot) const;
 	double NodeReach(uint32 Slot) const;
@@ -229,12 +253,13 @@ struct FRoadMapSyntheticRoad
 	uint32 Flags = 0;
 	FString Prefab = TEXT("Synthetic");     // its id from PrefabId
 	float DeckBottom = -0.35f;              // its deck's bottom (RoadMapDeckRow: the build's metres; -0.35 the least a deck has)
+	uint64 Group = 0;                       // its spline (RoadMapDeckRow's y, z; 0 none)
 };
 
 // Tests: a straight road's record as WriteSyntheticForTest writes it (CSRoadMapCommon.ush's layout, RoadMapRoadStride rows, in the frame of a
 // map whose origin is Origin): its curve, its halves' edges HalfWidth to either side (left as the build's: looking along the curve, z up), no
-// junction shares, its strips and outer edges those of its halves, its deck's bottom DeckBottom; its nodes' slots and prefab id as given
-// (RoadMapNone: none).
+// junction shares, its strips and outer edges those of its halves, its deck's bottom DeckBottom and its spline Group; its nodes' slots and
+// prefab id as given (RoadMapNone: none).
 TArray<FVector4f> RoadMapSyntheticRecordForTest(const FRoadMapSyntheticRoad& Road, const FVector2D& Origin, uint32 StartNode = RoadMapNone, uint32 EndNode = RoadMapNone, uint32 Prefab = 0);
 
 // The map's buffers, render thread only: set by its updates, read by the passes that bind them.
@@ -315,12 +340,17 @@ public:
 	void Replace(TConstArrayView<FRoadMapRoad> Put, const FPooledGeometry* Geometry, const FTransform& NetworkToWorld);
 	// Everything gone (the content destroyed); its change is everything.
 	void Reset();
+	// Roads held whose key did not change but whose flags (RoadMapFlag::Alley, Plots) or spline did (a spline's id, bAlley or bPlots changed
+	// alone): each written where it differs from what the map holds (RoadMapTagCS: row 0's two flags, the deck row's y, z), nothing else of it;
+	// a key not held is left out. Nothing that differs: no update. An update whose change log entry has no box.
+	void Retag(TConstArrayView<FRoadMapTag> Tags);
 	// The keys held (a build whose network was not patched finds the roads that went by them).
 	void ForEachKey(TFunctionRef<void(uint64)> Visit) const;
 
-	// A prefab's id for the records (stable for the map's life), and back.
+	// A prefab's id for the records (stable for the map's life), and back; how many names have one (ids 0 to it).
 	uint32 PrefabId(const FString& Prefab);
 	FString PrefabName(uint32 Id) const;
+	uint32 NumPrefabs() const { return uint32(PrefabNames.Num()); }
 
 	const TSharedRef<FRoadMapGpuData>& GetData() const { return Data; }
 	const FVector2D& GetOrigin() const { return Origin; }
@@ -367,6 +397,9 @@ private:
 		int64 Cells = 0;
 		// Its loose box (world cm): the change log's when it is written again or goes.
 		FBox2D Reach = FBox2D(ForceInit);
+		// Its flags (RoadMapFlag::Alley, Plots) and spline as last written (Retag compares).
+		uint32 Flags = 0;
+		uint64 Group = 0;
 	};
 	struct FNodeEntry
 	{

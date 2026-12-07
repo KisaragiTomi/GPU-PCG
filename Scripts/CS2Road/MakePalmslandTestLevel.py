@@ -132,7 +132,7 @@ def build():
     network.set_editor_property("batch_buildings", True, notify_mode=NEVER)
     network.set_editor_property("build_bridge_piers", True, notify_mode=NEVER)
     # The landscape follows the ground roads through the network's "CS2 Roads" edit layer. The layer is made and
-    # merged when the network first builds its whole preview, which takes ticks: in an editor, not in this script.
+    # follows the road map from the network's first build on, which takes ticks: in an editor, not in this script.
     network.set_editor_property("shape_terrain", True, notify_mode=NEVER)
     # Before the district: the alleys it lays out are cut back to the small roads already there.
     log("small roads put in the small-road tier: {}".format(small_roads_tier(network)))

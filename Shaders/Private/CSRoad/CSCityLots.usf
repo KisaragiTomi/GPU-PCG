@@ -1,9 +1,9 @@
 // The batch buildings' plots on the GPU (CityEditGpu C1, scheme one; CSCityLotsGpu.h has the rules, the layouts and the numbers).
 //
 // LOTS_PASS (set by the C++) picks the entry, each with its own parameters:
-//  0 LotsSegmentWriteCS: the roads' stretches that came or went written into their slots.
-//  1 LotsGridCountCS, 2 LotsGridScanCS, 3 LotsGridFillCS: the stretches binned into the hashed grid (count, offsets, fill).
-//  4 LotsDeriveCS: a thread group a base plot: its obstacles, its columns, its pieces (projected, cut, shape fixed, sited), its tile.
+//  2 LotsGridScanCS: a hashed grid's counts scanned into offsets (the street layer's pieces', 6-7).
+//  4 LotsDeriveCS: a thread group a base plot: its obstacles, its columns, its pieces (projected, cut, shape fixed, sited), its tile. CityEditGpu
+//    P8: its roads from the road map (CSRoadMap.ush; LotsGatherMapRoads).
 //  5 LotsTilePrintCS: a thread group a candidate building tile: its fingerprints (the pieces in it; the field's facade cells round them).
 //  6 LotsStreetCountCS, 7 LotsStreetFillCS (CityEditGpu wave 9 L8): the street layer's pieces as they now stand, each grown by a Gap, binned
 //    into a hashed grid of their own (the offsets by LotsGridScanCS) for the interior layer's rows, which they cut.
@@ -27,7 +27,6 @@
 #define LOTS_BASE_STRIDE 8u
 #define LOTS_AUX_STRIDE 9u
 #define LOTS_PIECE_STRIDE 7u
-#define LOTS_SEGMENT_STRIDE 3u
 #define LOTS_RESERVED_STRIDE 5u
 #define LOTS_PATH_STRIDE 2u
 #define LOTS_GRID_SIDE 512
@@ -36,7 +35,6 @@
 #define LOTS_MAX_VERTS 8u
 #define LOTS_SLOPES 13
 #define LOTS_NONE 1.0e30
-#define LOTS_FLAG_VALID 1u
 #define LOTS_PIECE_BASE 1u
 #define LOTS_PIECE_TERRACE 2u
 #define LOTS_PIECE_CUT 4u
@@ -60,8 +58,8 @@
 #define LOTS_TERRACE_PAGE_UNIFORM 0x80000000u
 #define LOTS_TERRACE_PAGE_SIZE 16384u
 #define LOTS_TERRACE_NONE (-32768)
-// What is looked at at most (the GPU rules of 2026-11-24): a stretch is binned in LOTS_GRID_SIDE cells each way at most, every bucket of its
-// rows (none is lost: the derive tells a stretch's own cells by its whole box); a plot's strip looks at LOTS_MAX_STRIP_CELLS cells each way,
+// What is looked at at most (the GPU rules of 2026-11-24): an item is binned in LOTS_GRID_SIDE cells each way at most, every bucket of its
+// rows (none is lost: the derive tells an item's own cells by its whole box); a plot's strip looks at LOTS_MAX_STRIP_CELLS cells each way,
 // a bucket's first LOTS_MAX_BUCKET items the grid holds, LOTS_MAX_RESERVED reserved plots (past any of them: too many to tell, as past
 // LOTS_MAX_OBSTACLES, counted with them); LOTS_MAX_PATHS paths (FLotsGpu::SetPaths keeps to them); LOTS_MAX_RADIUS tiles round a tile and a
 // tile's first LOTS_MAX_TILE_ROWS rows a fingerprint sums (past them: a term of the cut).
@@ -90,7 +88,7 @@ uint LotsThreadOf(uint3 GroupId, uint GroupIndex)
 	return (GroupId.x + (GroupId.z * LOTS_WRAP + GroupId.y) * LOTS_WRAP) * 64u + GroupIndex;
 }
 
-#if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4 || LOTS_PASS == 6 || LOTS_PASS == 7
+#if LOTS_PASS == 4 || LOTS_PASS == 6 || LOTS_PASS == 7
 
 float LotsInvCell;                             // 1 / the grid's cell (cm)
 
@@ -108,73 +106,9 @@ void LotsBinnedCells(float2 Min, float2 Max, out int2 First, out int2 Last)
 
 #endif
 
-#if LOTS_PASS == 1 || LOTS_PASS == 3 || LOTS_PASS == 4
-
-StructuredBuffer<uint4> LotsSegments;          // LOTS_SEGMENT_STRIDE a slot: four corners, then (extra, flags, 0, 0)
-
-// A slot's corners and the box round them; false for a slot with no stretch.
-bool LotsSegmentAt(uint Slot, out float2 P0, out float2 P1, out float2 P2, out float2 P3, out float2 Min, out float2 Max, out uint4 Head)
-{
-	const uint4 R0 = LotsSegments[Slot * LOTS_SEGMENT_STRIDE];
-	const uint4 R1 = LotsSegments[Slot * LOTS_SEGMENT_STRIDE + 1u];
-	Head = LotsSegments[Slot * LOTS_SEGMENT_STRIDE + 2u];
-	P0 = asfloat(R0.xy);
-	P1 = asfloat(R0.zw);
-	P2 = asfloat(R1.xy);
-	P3 = asfloat(R1.zw);
-	Min = min(min(P0, P1), min(P2, P3));
-	Max = max(max(P0, P1), max(P2, P3));
-	return (Head.y & LOTS_FLAG_VALID) != 0u;
-}
-
-#endif
-
 // ---------------------------------------------------------------------------------------------------------------------
-// 0: the stretches that came or went.
+// 2: a grid's offsets.
 // ---------------------------------------------------------------------------------------------------------------------
-#if LOTS_PASS == 0
-
-StructuredBuffer<uint4> LotsSegmentWrites;     // 4 a write: (slot, 0, 0, 0), then the slot's three rows
-RWStructuredBuffer<uint4> LotsSegmentsRW;
-uint LotsNumWrites;
-
-[numthreads(64, 1, 1)]
-void LotsSegmentWriteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
-{
-	const uint W = LotsThreadOf(GroupId, GroupIndex);
-	if (W >= LotsNumWrites) return;
-	const uint Slot = LotsSegmentWrites[W * 4u].x;
-	for (uint R = 0u; R < LOTS_SEGMENT_STRIDE; R++) LotsSegmentsRW[Slot * LOTS_SEGMENT_STRIDE + R] = LotsSegmentWrites[W * 4u + 1u + R];
-}
-
-#endif
-
-// ---------------------------------------------------------------------------------------------------------------------
-// 1-3: the grid.
-// ---------------------------------------------------------------------------------------------------------------------
-#if LOTS_PASS == 1
-
-uint LotsNumSlots;
-RWStructuredBuffer<uint> LotsGridCounts;
-
-[numthreads(64, 1, 1)]
-void LotsGridCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
-{
-	const uint Slot = LotsThreadOf(GroupId, GroupIndex);
-	if (Slot >= LotsNumSlots) return;
-	float2 P0, P1, P2, P3, Min, Max;
-	uint4 Head;
-	if (!LotsSegmentAt(Slot, P0, P1, P2, P3, Min, Max, Head)) return;
-	int2 First, Last;
-	LotsBinnedCells(Min, Max, First, Last);
-	for (int Y = First.y; Y <= Last.y; Y++)
-	{
-		for (int X = First.x; X <= Last.x; X++) InterlockedAdd(LotsGridCounts[LotsBucket(int2(X, Y))], 1u);
-	}
-}
-
-#endif
-
 #if LOTS_PASS == 2
 
 StructuredBuffer<uint> LotsGridCountsIn;
@@ -205,39 +139,6 @@ void LotsGridScanCS(uint Thread : SV_GroupIndex)
 		Run += LotsGridCountsIn[Thread * Per + J];
 	}
 	if (Thread == 1023u) LotsGridOffsetsRW[LOTS_GRID_BUCKETS] = Run;
-}
-
-#endif
-
-#if LOTS_PASS == 3
-
-uint LotsNumSlots;
-StructuredBuffer<uint> LotsGridOffsets;
-RWStructuredBuffer<uint> LotsGridCursor;
-RWStructuredBuffer<uint> LotsGridItemsRW;
-uint LotsGridCapacity;
-
-[numthreads(64, 1, 1)]
-void LotsGridFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
-{
-	const uint Slot = LotsThreadOf(GroupId, GroupIndex);
-	if (Slot >= LotsNumSlots) return;
-	float2 P0, P1, P2, P3, Min, Max;
-	uint4 Head;
-	if (!LotsSegmentAt(Slot, P0, P1, P2, P3, Min, Max, Head)) return;
-	int2 First, Last;
-	LotsBinnedCells(Min, Max, First, Last);
-	for (int Y = First.y; Y <= Last.y; Y++)
-	{
-		for (int X = First.x; X <= Last.x; X++)
-		{
-			const uint Bucket = LotsBucket(int2(X, Y));
-			uint Index;
-			InterlockedAdd(LotsGridCursor[Bucket], 1u, Index);
-			const uint At = LotsGridOffsets[Bucket] + Index;
-			if (At < LotsGridCapacity) LotsGridItemsRW[At] = Slot;
-		}
-	}
 }
 
 #endif
@@ -373,9 +274,6 @@ StructuredBuffer<uint> LotsCountIn;            // with LotsCountAt above 0, how 
 uint LotsCountAt;
 uint LotsGroupsX;
 uint LotsBaseMode;                             // 1: the base pass (its columns kept) as well; 2: that alone (no pieces, nothing read back)
-StructuredBuffer<uint> LotsGridOffsets;
-StructuredBuffer<uint> LotsGridItems;
-uint LotsGridCapacity;                         // the items the grid holds (past them the fill wrote none)
 StructuredBuffer<uint4> LotsReserved;          // LOTS_RESERVED_STRIDE a plot: (corners, 0, 0, 0), then eight corners
 uint LotsNumReserved;
 StructuredBuffer<uint4> LotsPaths;             // LOTS_PATH_STRIDE a piece: (A, B), (half width, 0, 0, 0)
@@ -402,6 +300,13 @@ StructuredBuffer<uint4> LotsStreetEntries;
 uint LotsStreetCapacity;
 uint LotsStreetOn;
 uint LotsOutBase;
+// CityEditGpu P8 (CSCityLotsGpu.h, Obstacles): the roads come from the road map (FCSRoadMapParameters, the live map or R0's copy; RoadMapOn 0:
+// no road); each prefab's clearance by the map's id (FLotsRoadSource: x the reach round a chord, y half its setback, w 1: its roads no
+// obstacle), how many there are, the most of x.
+#include "CSRoadMap.ush"
+StructuredBuffer<float4> LotsClearance;
+uint LotsNumClearance;
+float LotsRoadReachMax;
 
 groupshared float2 GsV[LOTS_MAX_OBSTACLES * LOTS_MAX_VERTS];
 groupshared uint GsN[LOTS_MAX_OBSTACLES];
@@ -478,6 +383,104 @@ void LotsAppend(float2 F[8], uint Count, float Extra, uint Kind)
 	GsE[Index] = Extra;
 	GsK[Index] = Kind;
 	for (uint I = 0u; I < Count; I++) GsV[Index * LOTS_MAX_VERTS + I] = F[I];
+}
+
+// CityEditGpu P8: how far past its road's record box (CSRoadMap.ush's row 1: its curves' control points, which hold the chords) an obstacle's box
+// can reach for a reach G round its chords: a corner lies G along and G across from a chord's end, within G times the square root of 2 each
+// way; half as much again, and 8 cm for the rounding of the chords and the frames.
+float LotsMapPad(float G)
+{
+	return G * 1.5 + 8.0;
+}
+
+// CityEditGpu P8: the roads over a plot's strip (its box BoxMin..BoxMax, its frame O, X, N, as the street pieces' loop takes them) from the
+// road map: every valid record (bridges and tunnels too) whose box grown by its prefab's reach meets the strip's, once (in the first of the
+// map's cells its box shares with the strip's grown by the widest reach); its centre curve as the map's chords (RoadMapChordPoint), each chord
+// a box as ForEachRoadStretch makes a stretch's (its corners in that order, LotsClearance.x along and across past the chord), summed into the
+// fingerprint and listed with half its setback (LotsClearance.y). Past LOTS_MAX_STRIP_CELLS cells a way, a bucket's
+// LOTS_MAX_BUCKET items or the items the grid holds, or a prefab past the table: too many to tell (bCut). The threads stride over the cells as
+// over the strip's; each chord's sum and box are the same in the base pass and every derive (one entry, the same map bits), so that a plot whose
+// roads did not change is the base's exactly.
+void LotsGatherMapRoads(uint Thread, float2 BoxMin, float2 BoxMax, float2 O, float2 X, float2 N, float HalfW, float Reach, float Back, inout uint2 Print, inout bool bCut)
+{
+	if (RoadMapOn == 0u) return;
+	// The strip's box in the map's frame, and as far round it as a chord's box can reach from its record's.
+	precise const float2 SLo = BoxMin + RoadMapShift;
+	precise const float2 SHi = BoxMax + RoadMapShift;
+	const float Pad = LotsMapPad(LotsRoadReachMax);
+	precise const float2 QLo = SLo - Pad;
+	precise const float2 QHi = SHi + Pad;
+	precise const float2 FirstAt = QLo * RoadMapInvCell;
+	precise const float2 EndAt = QHi * RoadMapInvCell;
+	const int2 First = RoadMapCellOf(FirstAt);
+	const int2 End = RoadMapCellOf(EndAt);
+	const int2 Last = min(End, First + int2(LOTS_MAX_STRIP_CELLS - 1, LOTS_MAX_STRIP_CELLS - 1));
+	if (any(End > Last)) bCut = true;
+	const uint Across = uint(max(Last.x - First.x + 1, 0));
+	const uint Cells = Across * uint(max(Last.y - First.y + 1, 0));
+	[loop] for (uint I = Thread; I < Cells; I += 64u)
+	{
+		const int2 Cell = First + int2(int(I % Across), int(I / Across));
+		const uint Bucket = RoadMapBucket(Cell);
+		const uint Begin = RoadMapGridOffsets[Bucket];
+		const uint Stop = RoadMapGridOffsets[Bucket + 1u];
+		const uint Kept = min(min(Stop, Begin + LOTS_MAX_BUCKET), RoadMapItems);
+		if (Kept < Stop) bCut = true;
+		[loop] for (uint J = Begin; J < Kept; J++)
+		{
+			const uint Road = RoadMapGridItems[J];
+			if ((Road & ROADMAP_ITEM_NODE) != 0u) continue;
+			if ((RoadMapFlagsOf(Road) & ROADMAP_VALID) == 0u) continue;
+			const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
+			if (!RoadMapFinite2(Box.xy) || !RoadMapFinite2(Box.zw)) continue;
+			if (any(Box.xy > QHi) || any(Box.zw < QLo)) continue;
+			// Once: in the cell where its box first meets the query's (as RoadMapAt).
+			precise const float2 OwnAt = max(Box.xy, QLo) * RoadMapInvCell;
+			if (any(RoadMapCellOf(OwnAt) != Cell)) continue;
+			const uint Prefab = RoadMapPrefabOf(Road);
+			if (Prefab >= LotsNumClearance)
+			{
+				bCut = true;
+				continue;
+			}
+			const float4 Clear = LotsClearance[Prefab];
+			if (Clear.w != 0.0) continue;
+			const float G = Clear.x;
+			const float RoadPad = LotsMapPad(G);
+			if (any(Box.xy - RoadPad > SHi) || any(Box.zw + RoadPad < SLo)) continue;
+			const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+			const uint Steps = RoadMapSteps(K);
+			float2 A = RoadMapChordPoint(K, 0u, Steps).xy - RoadMapShift;
+			[loop] for (uint S = 1u; S <= Steps; S++)
+			{
+				const float2 B = RoadMapChordPoint(K, S, Steps).xy - RoadMapShift;
+				const float2 D = B - A;
+				if (dot(D, D) > 1.0e-6)
+				{
+					const float2 Along = normalize(D);
+					const float2 Side = float2(-Along.y, Along.x);
+					float2 P[8];
+					P[0] = A - Along * G - Side * G;
+					P[1] = B + Along * G - Side * G;
+					P[2] = B + Along * G + Side * G;
+					P[3] = A - Along * G + Side * G;
+					P[4] = P[0];
+					P[5] = P[0];
+					P[6] = P[0];
+					P[7] = P[0];
+					const float2 SMin = min(min(P[0], P[1]), min(P[2], P[3]));
+					const float2 SMax = max(max(P[0], P[1]), max(P[2], P[3]));
+					float2 F[8];
+					if (all(SMax >= BoxMin) && all(SMin <= BoxMax) && LotsInFrame(P, 4u, O, X, N, HalfW, Reach, Back, F))
+					{
+						Print += LotsMix(LotsMix4(LotsMix4(LotsStart(LOTS_SALT_ROAD), uint4(asuint(P[0]), asuint(P[1]))), uint4(asuint(P[2]), asuint(P[3]))), asuint(Clear.y));
+						LotsAppend(F, 4u, Clear.y, LOTS_KIND_ROAD);
+					}
+				}
+				A = B;
+			}
+		}
+	}
 }
 
 // Where obstacle O lies along t over the strip Sa..Sb: (lowest, highest), or (LOTS_NONE, -LOTS_NONE) where it misses the strip.
@@ -950,8 +953,9 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float2 BoxMax = max(max(Q0, Q1), max(Q2, Q3));
 
 	// The obstacles whose boxes meet it: summed into its fingerprint (each once, at the first of its cells the box's cells share) and listed.
-	// Its box's cells, LOTS_MAX_STRIP_CELLS at most each way, and of each bucket the first LOTS_MAX_BUCKET items the grid holds: past either
-	// (as past LOTS_MAX_RESERVED reserved plots), too many to tell.
+	// Its box's cells, LOTS_MAX_STRIP_CELLS at most each way, and of each bucket the first LOTS_MAX_BUCKET items the grid holds (the street
+	// layer's pieces'; the road map's cells round it as LotsGatherMapRoads looks at them): past either (as past LOTS_MAX_RESERVED reserved
+	// plots), too many to tell.
 	uint2 Print = uint2(0u, 0u);
 	const int2 CellMin = LotsCellOf(BoxMin);
 	const int2 CellEnd = LotsCellOf(BoxMax);
@@ -963,32 +967,6 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	{
 		const int2 Cell = CellMin + int2(int(I % Across), int(I / Across));
 		const uint Bucket = LotsBucket(Cell);
-		const uint First = LotsGridOffsets[Bucket];
-		const uint End = LotsGridOffsets[Bucket + 1u];
-		const uint Last = min(min(End, First + LOTS_MAX_BUCKET), LotsGridCapacity);
-		if (Last < End) bCut = true;
-		[loop] for (uint J = First; J < Last; J++)
-		{
-			const uint Slot = LotsGridItems[J];
-			float2 P[8];
-			float2 SMin;
-			float2 SMax;
-			uint4 Head;
-			if (!LotsSegmentAt(Slot, P[0], P[1], P[2], P[3], SMin, SMax, Head)) continue;
-			const int2 OMin = LotsCellOf(SMin);
-			const int2 OMax = LotsCellOf(SMax);
-			if (any(Cell < OMin) || any(Cell > OMax)) continue;
-			if (any(Cell != max(OMin, CellMin))) continue;
-			if (any(SMax < BoxMin) || any(SMin > BoxMax)) continue;
-			P[4] = P[0];
-			P[5] = P[0];
-			P[6] = P[0];
-			P[7] = P[0];
-			float2 F[8];
-			if (!LotsInFrame(P, 4u, O, X, N, HalfW, Reach, Back, F)) continue;
-			Print += LotsMix(LotsMix4(LotsMix4(LotsStart(LOTS_SALT_ROAD), uint4(asuint(P[0]), asuint(P[1]))), uint4(asuint(P[2]), asuint(P[3]))), Head.x);
-			LotsAppend(F, 4u, asfloat(Head.x), LOTS_KIND_ROAD);
-		}
 		// An interior row's: the street layer's pieces as they now stand, each grown by a Gap (CityEditGpu wave 9 L8), each once as the roads
 		// are. They are in no base: one over the strip keeps the plot from being the base's as it is.
 		if (!bInterior || LotsStreetOn == 0u) continue;
@@ -1015,6 +993,8 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			LotsAppend(F, Count, 0.0, LOTS_KIND_PIECE);
 		}
 	}
+	// CityEditGpu P8: the roads from the road map, each chord once.
+	LotsGatherMapRoads(Thread, BoxMin, BoxMax, O, X, N, HalfW, Reach, Back, Print, bCut);
 	// The reserved plots: a street's go into the fingerprint, as the base had them; a building's placed by hand into no base pass (the base
 	// never changes with them), and over the strip it keeps the plot from being the base's as it is.
 	const uint NumReserved = min(LotsNumReserved, LOTS_MAX_RESERVED);

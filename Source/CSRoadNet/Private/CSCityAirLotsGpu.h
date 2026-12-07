@@ -8,8 +8,13 @@
 //    a curve the chord between its ends gives its way; it stands at the road's highest along it. Its id and draws are the anchor's id, its slot
 //    and side, hashed (LOTS_SALT_AIR) and salted with the settings' Seed: the same blocks whatever order the anchors come in.
 //  - None comes within a road's half width and JunctionMargin of another road (a junction, a cross street; its own road's other parts, the
-//    anchor's group, do not count): the roads are the plots' stretches (CSCityLotsGpu.h's PutRoad: the lines sampled 2 m apart, within 2 cm of
-//    straight), the true distance from the block to the stretch.
+//    anchor's group, do not count). The network's roads are its road map (CSRoadMapGpu.h; CityEditGpu P8 step 3): every valid record, bridges
+//    and tunnels too, whose spline (its deck row's y, z) is not the anchor's group; its centre curve (curve 0) as the map's chords, the true
+//    distance from the block to each; its half width its prefab's default (the plots' table, FLotsRoadSource's z; past the table the widest).
+//    A record is looked for in the map's grid round the block grown by JunctionMargin, the widest half width and 8 cm, in the first 8 cells
+//    each way and 4096 items in all, once (in the first cell its box shares with that). A spline whose id, bAlley or bPlots alone changed
+//    reaches the map by FRoadMapGpu::Retag before the scan starts. A run's own roads are stretches (CSCityLotsGpu.h's ForEachRoadStretch: its
+//    lines as given, a stretch as long as one keeps within 2 cm of straight), the true distance from the block to the stretch.
 //  - None overlaps a plot or a reserved polygon in front of its building line (a corner plot of a cross street pokes there): the network's
 //    plots as they stand on the GPU (C1's current set) and its reserved plots as the plots keep from them (half a Gap more); a run's own
 //    polygons as given.
@@ -30,10 +35,11 @@
 // Numbers: an anchor is 80 B on the GPU (5k anchors: 400 kB); a scan's scratch is 16 B a point of its anchors (Palmsland, every tile: ~0.5 M
 // points, 8 MB) and 96 B a block that came through, two grids of 64 k buckets (256 kB each) and a few items a box. Not measured yet.
 //
-// Not done: the road map (CSRoadMapGpu.h) is not read; the roads are the plots' stretches, which go up with the scan's own derive. The map is
-// written once a build's detection round trip lands (CityEditGpu C3), frames after BuildBatchBuildings lays the plots out; with
-// CSCity.LotsRoadMap 1 the scan already starts after it (CityEditGpu P8, CSCityLotsGpu.h; the user, 2026-12-03: the buildings wait for the
-// roads, no second scan after it), so a scan that reads it sees the roads as they are.
+// A network's scan reads the road map as the scan was started (FLotsPrintInputs::Roads), written once a build's detection round trip lands
+// (CityEditGpu C3), which the scan waits for (CityEditGpu P8, CSCityLotsGpu.h; the user, 2026-12-03: the buildings wait for the roads, no
+// second scan after it), so that it sees the roads as they are. A run of its own always takes its own roads. The two sources are
+// AirCandidatesCS's two AIR_ROAD_MAP permutations (1 the map, 0 a run's stretches), so that the 0 one's code stays what it was
+// (CSCityAirLots.usf, AirNearRoadMap).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -122,7 +128,7 @@ struct FAirLotsPlan
 	TArray<FUintVector4> List;
 	uint32 Points = 0;
 	uint32 Capacity = 0;
-	// A run's own roads (stretches as PutRoad packs them) and the grid cells they take at most.
+	// A run's own roads (stretches as ForEachRoadStretch packs them) and the grid cells they take at most.
 	TArray<FUintVector4> Roads;
 	int32 NumRoads = 0;
 	int64 RoadCells = 0;
@@ -142,14 +148,13 @@ struct FAirLotsPlan
 	void SetTileFrame(const FLotsTileFrame& Frame);
 };
 
-// What the passes read of the caller's graph: the roads (stretches as PutRoad writes them, binned in BandSide x BandSide buckets of 32 m
-// cells; none: the plan's own Roads, binned here) and the plots' current set (NumPieceItems pieces, LotPieces a plot).
+// What the passes read of the caller's graph: the road map and the plots' current set (NumPieceItems pieces, LotPieces a plot).
 struct FAirLotsGraphInputs
 {
-	FRDGBufferSRVRef Segments = nullptr;
-	FRDGBufferSRVRef BandOffsets = nullptr;
-	FRDGBufferSRVRef BandItems = nullptr;
-	uint32 BandSide = 512;
+	// CityEditGpu P8 step 3: the network's roads from the road map (set: the plan's Roads are not read; none: the plan's own Roads, binned
+	// here), each prefab's half width from Clearance's z (FLotsRoadSource, by the map's prefab id; null: no table, every road's half width 0).
+	const CSRoad::FRoadMapGpuData* RoadMap = nullptr;
+	const TArray<FVector4f>* Clearance = nullptr;
 	FRDGBufferSRVRef Pieces = nullptr;
 	uint32 NumPieceItems = 0;
 	// The field whose cells over each block go into its tile's fingerprint.

@@ -19,22 +19,20 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "RenderingThread.h"
-#include "HAL/IConsoleManager.h"
-#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 #include "UObject/Package.h"
 
-// CityEditGpu wave 6 G6 (CSCityGroundResident.h): the ground's inputs kept by owner (a road, a terrace tile, a building tile, a path), changed
-// only where what they are made of changed, and their index by ground tile written on the GPU.
+// CityEditGpu wave 6 G6 (CSCityGroundResident.h): the ground's inputs kept by owner (a terrace tile, a building tile, a path), changed only
+// where what they are made of changed, and their index by ground tile written on the GPU.
 
 namespace
 {
 using namespace CSCity;
 
-const TCHAR* const CSCityGroundTileIndexTests_Kinds[GroundInputKinds] = { TEXT("surfaces"), TEXT("borders"), TEXT("plots"), TEXT("edges"), TEXT("paths") };
+const TCHAR* const CSCityGroundTileIndexTests_Kinds[GroundInputKinds] = { TEXT("plots"), TEXT("edges"), TEXT("paths") };
 
-// What a network's edits bring on, as the editor's ticks do (its build, its preview, its plots on the GPU, its scans, the writes they make), all
-// landed.
+// What a network's edits bring on, as the editor's ticks do (its build, edits settling, its plots on the GPU, its scans, the writes they make),
+// all landed.
 void CSCityGroundTileIndexTests_Settle(ACSRoadNetworkActor& Network)
 {
 	Network.FinishWrites();
@@ -196,14 +194,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundTileIndexGpuTest, "PCGPlugins.CSRo
 
 bool FCSCityGroundTileIndexGpuTest::RunTest(const FString& Parameters)
 {
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -240,7 +230,8 @@ bool FCSCityGroundTileIndexGpuTest::RunTest(const FString& Parameters)
 	{
 		int32 Entries[GroundInputKinds] = {};
 		const int32 Wrong = CSCityGroundTileIndexTests_Index(*this, *Network, What, Entries);
-		AddInfo(FString::Printf(TEXT("%s: %d surfaces, %d borders, %d plots, %d edges, %d paths in the tiles' runs"), *What, Entries[0], Entries[1], Entries[2], Entries[3], Entries[4]));
+		AddInfo(FString::Printf(TEXT("%s: %d plots, %d edges, %d paths in the tiles' runs"), *What, Entries[int32(EGroundInput::Lots)], Entries[int32(EGroundInput::TerraceEdges)],
+			Entries[int32(EGroundInput::Paths)]));
 		TestEqual(What + TEXT(": every tile's entries as the GPU wrote them, the CPU's tests' entry for entry"), Wrong, 0);
 		return TArray<int32>(Entries, GroundInputKinds);
 	};
@@ -278,14 +269,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEdgesByTerraceTileTest, "PCGPlugin
 
 bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 {
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -341,8 +324,6 @@ bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 		const TArray<int32> Now = Network->GroundInputUploadsForTest();
 		TestTrue(FString::Printf(TEXT("%s: the edges uploaded"), What), Now[int32(EGroundInput::TerraceEdges)] > Before[int32(EGroundInput::TerraceEdges)]);
 		TestEqual(FString::Printf(TEXT("%s: the paths not"), What), Now[int32(EGroundInput::Paths)], Before[int32(EGroundInput::Paths)]);
-		TestEqual(FString::Printf(TEXT("%s: the roads' surfaces not"), What), Now[int32(EGroundInput::Surfaces)], Before[int32(EGroundInput::Surfaces)]);
-		TestEqual(FString::Printf(TEXT("%s: the roads' edges not"), What), Now[int32(EGroundInput::Borders)], Before[int32(EGroundInput::Borders)]);
 		int32 Read = 0;
 		TestEqual(FString::Printf(TEXT("%s: every tile's edges as gathered"), What), CSCityGroundTileIndexTests_Rows(*this, *Network, EGroundInput::TerraceEdges, What, Read), 0);
 		int32 Entries[GroundInputKinds] = {};
@@ -371,14 +352,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundLotsByBuildingTileTest, "PCGPlugin
 
 bool FCSCityGroundLotsByBuildingTileTest::RunTest(const FString& Parameters)
 {
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -436,6 +409,8 @@ bool FCSCityGroundLotsByBuildingTileTest::RunTest(const FString& Parameters)
 		Network->GroundSetTotalsForTest(Kind, &Of);
 		Touched.Append(Of);
 	}
+	// And those the road map's changes had looked at (CSCityGroundRoads.h).
+	Touched.Append(Network->GroundRoadMapTilesSinceMarkForTest());
 	const TSet<FIntPoint> Looked = Network->GroundLookedAtSinceMarkForTest();
 	int32 Off = 0;
 	for (const FIntPoint& Key : Looked) if (!Touched.Contains(Key) && Off++ < 4) AddError(FString::Printf(TEXT("moved: ground tile (%d, %d) looked at, which no update touched"), Key.X, Key.Y));

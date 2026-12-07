@@ -1,17 +1,15 @@
 // The ground's inputs kept on the GPU (CityEditGpu G2; CSCityGroundResident.h): a tile's slice of one kind's set packed into the rows the
-// ground's passes read (CSCityGroundQuery.ush's GroundSurfaces, GroundBorders, GroundLots, GroundTerraceEdges, GroundPaths, as
-// CSCityGround_Inputs lays them out on the CPU), a thread an entry. The values are moved as bits, never worked on: what moves with the tile
-// (x and y relative to its middle) was worked out in double and rounded on the CPU, a value for each column and each row of tiles the element
-// reaches, so the rows are bit for bit those the CPU would pack.
+// ground's passes read (CSCityGroundQuery.ush's GroundLots, GroundTerraceEdges, GroundPaths, as CSCityGround_Inputs lays them out on the CPU), a
+// thread an entry. The values are moved as bits, never worked on: what moves with the tile (x and y relative to its middle) was worked out in
+// double and rounded on the CPU, a value for each column and each row of tiles the element reaches, so the rows are bit for bit those the CPU
+// would pack.
 
 #include "/Engine/Public/Platform.ush"
 
 // As CSCity::EGroundInput.
-#define INPUT_SURFACES 0u
-#define INPUT_BORDERS 1u
-#define INPUT_LOTS 2u
-#define INPUT_TERRACE_EDGES 3u
-#define INPUT_PATHS 4u
+#define INPUT_LOTS 0u
+#define INPUT_TERRACE_EDGES 1u
+#define INPUT_PATHS 2u
 
 // Each entry its own parameters (the C++ sets GROUND_RESIDENT_PATCH for a set's update: 1 the records and values, 2 the index).
 #if !GROUND_RESIDENT_PATCH
@@ -39,22 +37,6 @@ void GroundResidentPackCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const uint4 C0 = InputData[Record + 1u];
 	const uint4 Col = InputData[Head.z + uint(InputTile.x - asint(Head.x))];
 	const uint4 Row = InputData[Head.w + uint(InputTile.y - asint(Head.y))];
-	if (InputKind == INPUT_SURFACES)
-	{
-		// A quad: each corner's x, y relative to the tile's middle, its height, 0.
-		InputOut[I * 4u] = uint4(Col.x, Row.x, C0.x, 0u);
-		InputOut[I * 4u + 1u] = uint4(Col.y, Row.y, C0.y, 0u);
-		InputOut[I * 4u + 2u] = uint4(Col.z, Row.z, C0.z, 0u);
-		InputOut[I * 4u + 3u] = uint4(Col.w, Row.w, C0.w, 0u);
-		return;
-	}
-	if (InputKind == INPUT_BORDERS)
-	{
-		// A piece of outer edge: its ends, as the quads' corners.
-		InputOut[I * 2u] = uint4(Col.x, Row.x, C0.x, 0u);
-		InputOut[I * 2u + 1u] = uint4(Col.y, Row.y, C0.y, 0u);
-		return;
-	}
 	if (InputKind == INPUT_LOTS)
 	{
 		// A plot: its middle, its front's way; its half width and half depth.

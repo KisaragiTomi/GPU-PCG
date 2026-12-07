@@ -25,8 +25,8 @@
 //    fingerprint was never stored is compared as fresh (FTileState::Unstored). A list that could not be read has every candidate changed
 //    and stores none. Tiles left without roads let go of their slots.
 //  - A build of everything (the first, a setting changed) forgets the table first; every tile is a candidate, so the table is full after it.
-//  - The edge and node tables come back only when the tile writes read them: the CPU's lanes and decals (markings on), the preview (a build
-//    of everything). Markings off, an edit's round trip brings back the counts and the list alone.
+//  - The edge and node tables come back only when the tile writes read them: the decals and their CPU lanes (markings on). Markings off, a
+//    round trip brings back the counts and the list alone.
 //
 // Numbers: the list is 4 bytes and 32 a candidate, read back whole, against 864 bytes an entity of the sub-graph for the tables
 // (EdgeGeometry 232 bytes, EdgeNodeGeometry 316, twice); the upload is 24 bytes a candidate, 4 a read and 48 a road; the table, 8 bytes a

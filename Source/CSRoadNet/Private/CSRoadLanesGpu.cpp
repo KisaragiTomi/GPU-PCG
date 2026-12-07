@@ -5,7 +5,6 @@
 #include "CSRoadTiles.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
-#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -14,9 +13,6 @@
 #include "RenderingThread.h"
 #include "RHIGPUReadback.h"
 #include "ShaderParameterStruct.h"
-
-static TAutoConsoleVariable<int32> CVarCSRoadLanesGpu(TEXT("CSRoad.LanesGpu"), 1,
-	TEXT("1 (the default since 12-03): the traffic drives on a lane table on the GPU, updated road by road as edits land (CSRoadLanesGpu.h); 0: on the CPU's lanes, uploaded with the preview."));
 
 // The passes of CSRoadLanes.usf (CSRoadLanesGpu.h), each its own LANES_PASS and its own parameters.
 #define CSROADLANES_SHADER(Pass) \
@@ -1132,10 +1128,5 @@ TArray<uint64> LanesGone(const FTileNetwork& Network, const FLanesGpu& Lanes)
 	}
 	else Lanes.ForEachKey([&Network, &Out](uint64 Key) { if (!Network.ContainsKey(Key)) Out.Add(Key); });
 	return Out;
-}
-
-bool UseGpuLanes()
-{
-	return CVarCSRoadLanesGpu.GetValueOnAnyThread() != 0;
 }
 }

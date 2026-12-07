@@ -8,6 +8,7 @@
 //  3 RoadMapGridCountCS, 4 RoadMapGridScanCS, 5 RoadMapGridFillCS: every road and node binned into the hashed grid again.
 //  6 RoadMapQueryCS: the queries at a list of points (tests).
 //  7 RoadMapChordsCS: the chords of a list of curves (tests).
+//  8 RoadMapTagCS: roads retagged (FRoadMapGpu::Retag): their alley and plots flags and their spline, the rest of each record as it is.
 // Every loop has a bound, whatever the data.
 
 #include "/Engine/Public/Platform.ush"
@@ -21,7 +22,7 @@
 #include "CSRoadTypes.ush"
 #endif
 
-#if ROADMAP_PASS >= 6
+#if ROADMAP_PASS == 6 || ROADMAP_PASS == 7
 #include "CSRoadMap.ush"
 #else
 #include "CSRoadMapCommon.ush"
@@ -62,7 +63,7 @@ void RoadMapClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // ---------------------------------------------------------------------------------------------------------------------
 #if ROADMAP_PASS == 1
 
-StructuredBuffer<uint4> RoadMapWrites;         // 2 a road: (slot, entity, flags (ROADMAP_ALLEY, ROADMAP_PLOTS), prefab), (start node's slot, end node's, 0, 0)
+StructuredBuffer<uint4> RoadMapWrites;         // 2 a road: (slot, entity, flags (ROADMAP_ALLEY, ROADMAP_PLOTS), prefab), (start node's slot, end node's, its spline's low and high 32 bits)
 uint RoadMapNumWrites;
 // The build's space (metres, y up) to the map's (cm, z up): the rows of a 3 x 4 transform; and cm a metre across (for widths and lengths).
 float4 RoadMapToMapX;
@@ -100,14 +101,14 @@ void RoadMapPut(uint Base, uint K, Bezier4x3 Points, bool bCounts, inout float3 
 	}
 }
 
-// A road's share of a junction is there when either half of it is (as UpdateGroundShapes has it).
+// A road's share of a junction is there when either half of it is.
 bool RoadMapHasShare(EdgeNodeGeometry Node)
 {
 	return max(Node.m_Left.m_Length.x, Node.m_Left.m_Length.y) > 0.01 || max(Node.m_Right.m_Length.x, Node.m_Right.m_Length.y) > 0.01;
 }
 
 // Its middle curve runs from half way between its halves' inner curves to where the roads meet; where it is not set (all its points the
-// same) or starts elsewhere, the halves' inner curves meet each other (UpdateGroundShapes).
+// same) or starts elsewhere, the halves' inner curves meet each other.
 bool RoadMapHasMiddle(EdgeNodeGeometry Node)
 {
 	const float3 Inner = (Node.m_Left.m_Right.a + Node.m_Right.m_Left.a) * 0.5;
@@ -166,9 +167,9 @@ void RoadMapWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	RoadMapRoadsRW[Base + 1u] = float4(Lo.xy, Hi.xy);
 	RoadMapRoadsRW[Base + 2u] = float4(Lo.z, Hi.z, Data.m_Width * 0.5 * RoadMapWidthScale, Centre.m_Length * RoadMapWidthScale);
 	// Its deck's bottom as the bridge piers take it (CSRoadBridgePiers::Deck: FMath::Min(-0.35f, its composition's lowest height), the build's
-	// metres), in FMath::Min's own form ((A < B) ? A : B), so that it is the same bits.
+	// metres), in FMath::Min's own form ((A < B) ? A : B), so that it is the same bits; its spline's id beside it, as bits.
 	precise const float DeckBottom = -0.35f < Data.m_HeightRange.min ? -0.35f : Data.m_HeightRange.min;
-	RoadMapRoadsRW[Base + ROADMAP_DECK_ROW] = float4(DeckBottom, 0.0, 0.0, 0.0);
+	RoadMapRoadsRW[Base + ROADMAP_DECK_ROW] = float4(DeckBottom, asfloat(W1.z), asfloat(W1.w), 0.0);
 }
 
 #endif
@@ -500,6 +501,31 @@ void RoadMapChordsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		const float3 Point = S <= Steps ? RoadMapChordPoint(K, S, Steps) : float3(0.0, 0.0, 0.0);
 		RoadMapChordOut[I * (ROADMAP_MAX_STEPS + 1u) + S] = float4(Point, asfloat(Steps));
 	}
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 8: roads retagged.
+// ---------------------------------------------------------------------------------------------------------------------
+#if ROADMAP_PASS == 8
+
+StructuredBuffer<uint4> RoadMapTags;           // a road: (slot, flags (ROADMAP_ALLEY, ROADMAP_PLOTS), its spline's low and high 32 bits)
+uint RoadMapNumTags;
+RWStructuredBuffer<float4> RoadMapRoadsRW;
+
+[numthreads(64, 1, 1)]
+void RoadMapTagCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint I = DispatchThreadId.x;
+	if (I >= RoadMapNumTags) return;
+	const uint4 Tag = RoadMapTags[I];
+	const uint Base = Tag.x * ROADMAP_ROAD_STRIDE;
+	// A record never written (or let go) stays as it is: zero. Only the components retagged are stored (the rest untouched, bit for bit).
+	const uint Flags = asuint(RoadMapRoadsRW[Base].x);
+	if ((Flags & ROADMAP_VALID) == 0u) return;
+	RoadMapRoadsRW[Base].x = asfloat((Flags & ~(ROADMAP_ALLEY | ROADMAP_PLOTS)) | (Tag.y & (ROADMAP_ALLEY | ROADMAP_PLOTS)));
+	RoadMapRoadsRW[Base + ROADMAP_DECK_ROW].yz = asfloat(Tag.zw);
 }
 
 #endif

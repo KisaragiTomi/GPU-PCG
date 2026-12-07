@@ -5,7 +5,6 @@
 #include "CSRoadMapGpu.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
-#include "HAL/IConsoleManager.h"
 #include "RHIGPUReadback.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -63,18 +62,8 @@ namespace CSCity
 {
 namespace
 {
-TAutoConsoleVariable<int32> CVarCSCityGroundRoadMap(TEXT("CSCity.GroundRoadMap"), 1,
-	TEXT("1 (the default since 12-03): the ground takes its roads from the road map (CityEditGpu C3, CSCityGroundRoads.h): rows made on the GPU a tile at a time, its dirty tiles")
-	TEXT(" from the map's change log, its writes after the map's updates, the height map's fill from the map's mirror. 0: from the network's shapes,")
-	TEXT(" kept on the GPU by road (CSCityGroundResident.h), as before. Read as each write starts; switching has every tile looked at again."));
-
 // A tile's rows' groups a row of a dispatch, at the most.
 constexpr int32 CSCityGroundRoads_GroupsX = 65535;
-}
-
-bool GroundRoadMapOn()
-{
-	return CVarCSCityGroundRoadMap.GetValueOnAnyThread() != 0;
 }
 
 FVector4f GroundRoadTile(const FVector2D& Middle, double Size, const FVector2D& MapOrigin)

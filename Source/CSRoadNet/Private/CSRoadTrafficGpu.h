@@ -9,11 +9,11 @@
 //    table's nodes and source; CSRoadLanesGpu.h), the successors, the curves (three float4 a Bezier4x3, Unity metres) and the arc-length tables
 //    (64 entries a curve and one more a lane, FRoadLane::Distances' rule; the record says where each part starts). From one of two sources: a
 //    lane table on the GPU (CityEditGpu C3, CSRoadLanesGpu.h; UseLanes, UpdateLanes), made and kept up to date there road by road, in slots;
-//    or a table of the CPU's lanes (FLaneTable, SetLanes), uploaded whole and packed: the tests' lanes and, while CSRoad.LanesGpu is 0, the
-//    preview's (ACSRoadNetworkActor::BuildPreview). Where a road is split into segments, its lanes meet end to start through a connector
-//    shorter than 1 cm, which is not driveable: there the lane before leads straight on to the lane after, no junction in between. Until the
-//    fix of 2026-11-19 (and in the CPU version) that connector was the lane's only way on, so every car left the network at the end of its
-//    segment and none reached a real junction (Traffic.Network: 54 of 80 connectors, 64 of 74 edge lanes dead ends; now 10).
+//    or a table of the CPU's lanes (FLaneTable, SetLanes), uploaded whole and packed: the tests'. Where a road is split into segments, its lanes
+//    meet end to start through a connector shorter than 1 cm, which is not driveable: there the lane before leads straight on to the lane after,
+//    no junction in between. Until the fix of 2026-11-19 (and in the CPU version) that connector was the lane's only way on, so every car left
+//    the network at the end of its segment and none reached a real junction (Traffic.Network: 54 of 80 connectors, 64 of 74 edge lanes dead
+//    ends; now 10).
 //  - The cars (FGpuCar, 64 bytes): one slot each, at most 4,096 (capacity: the vehicle count rounded up to 64); id, lane, next lane, distance,
 //    speed and up to four tails. Only the GPU holds them; tests read them back.
 //  - The instances: two pairs of instance rows and counters (CSGpuSharedLayout.ush, five float4 a slot; the counter is the capacity, an empty
@@ -60,7 +60,7 @@
 // and the spawns of the next seconds fill the count (256 at 10 s). Random choices hash the car's id, the step, the lane and the seed (PCG): a car turns the
 // same way whichever thread runs it.
 //
-// Lanes rebuilt. A table of the CPU's (a new preview, FSimulation::SetLanes): a lane is known by a hash of its curves, length and flags
+// Lanes rebuilt. A table of the CPU's (the tests', FSimulation::SetLanes): a lane is known by a hash of its curves, length and flags
 // (FLaneTable::Keys). With the same settings the cars are carried over: a car on a lane whose key is still there keeps its place, speed and id on
 // that lane's new index, its next lane while that is still a successor (else it chooses again) and its tails on unchanged lanes; a car on a
 // changed lane goes, and the next spawn fills the count up again. Otherwise (first time, settings changed) the traffic starts afresh. A lane
@@ -135,7 +135,7 @@ struct FLane
 	TArray<int32, TInlineAllocator<4>> Next;
 };
 
-// The lanes as uploaded, in the preview's order.
+// The lanes as uploaded, in the order of the CPU's lanes (FRoadLanes).
 class FLaneTable
 {
 public:
@@ -213,7 +213,7 @@ public:
 	// CityEditGpu C3: Lanes updated (FLanesGpu::Update) and, in the same graph, the cars driving on it carried over (TrafficRepairCS) and drawn
 	// again; then UseLanes. False: Lanes refused the update (nothing changed; OutError says why).
 	bool UpdateLanes(CSRoad::FLanesGpu& Lanes, CSRoad::FLaneUpdate&& Update, FString& OutError);
-	// The lanes are gone (the network's preview is being made again): nothing drives or shows until SetLanes, the cars are kept for it.
+	// The lanes are gone (the network's content destroyed): nothing drives or shows until UseLanes or SetLanes; the cars are kept for it.
 	void RetireLanes();
 	// Every car gone and Count placed afresh (at most MaxCars), the clock at 0. The first has the buffers made, for MaxCars, on the render thread
 	// (EnsureBuffers); after it a count only changes the slots the passes use.

@@ -14,8 +14,8 @@
 
 // The ground's roads from a road map (CityEditGpu C3, P2; CSCityGroundRoads.h), on synthetic maps (FRoadMapGpu::WriteSyntheticForTest): the rows
 // the GPU makes for a tile are the CPU twin's bit for bit, leave bridges and tunnels out, never depend on the map's slots and say when their room
-// was short; the ground made from them is the ground made from the same road given as pieces, is not cut under a bridge, and comes out the same
-// when its count had to run again for room.
+// was short; the ground made from them is cut at the road's surface and faced along its edges, is not cut under a bridge, and comes out the
+// same when its count had to run again for room.
 
 namespace
 {
@@ -124,19 +124,6 @@ FGroundTile CSCityGroundRoadsTests_SceneTile(UWorld* World)
 	const double Cells = FMath::CeilToDouble(Tile.Size / GridCellCm) * GridCellCm;
 	GroundTerracesAndPaths(World, FBox2D(Tile.Min, Tile.Min + FVector2D(Cells)).ExpandBy(GroundTileMargin), Tile);
 	return Tile;
-}
-
-// The scene's road as pieces of 8 m, the ground's surfaces and outer edges made of them on the CPU (the old way).
-void CSCityGroundRoadsTests_Pieces(FGroundTile& Tile, double Slope)
-{
-	for (double X = -6000.0; X < 18000.0; X += 800.0)
-	{
-		FGroundRoad& Piece = Tile.Roads.AddDefaulted_GetRef();
-		Piece.A = FVector(X, CSCityGroundRoadsTests_RoadY, X * Slope);
-		Piece.B = FVector(X + 800.0, CSCityGroundRoadsTests_RoadY, (X + 800.0) * Slope);
-		Piece.HalfWidth = CSCityGroundRoadsTests_HalfWidth;
-	}
-	GroundSurfacesOfPieces(Tile.Roads, Tile.Surfaces, Tile.Borders);
 }
 
 // The scene's road on a road map of its own, and Extra besides (the map's data outlives the map, the tile holding it).
@@ -319,13 +306,14 @@ bool FCSCityGroundRoadRowsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The ground made from the road map's rows and from the same road given as pieces (the old way): the same tops, at the same heights, the same
-// length of faces each way, on a level all over and over a sloping road; and the ground whose count ran again for room (one row of room to
-// start with) the same, piece for piece, as with room enough.
-IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadRowsMatchPiecesTest, "PCGPlugins.CSRoadNet.City.GroundRoadRowsMatchPieces",
+// The ground made from the road map's rows, on a level all over and over a sloping road: a top at the level off the road and none on it,
+// faces along it; and the ground whose count ran again for room (one row of room to start with) the same, piece for piece, as with room
+// enough. (City.GroundRoadRowsMatchPieces until CityEditGpu C3's P2 step 4a, 12-04, which matched it against the same road given as
+// pieces, the old way, gone with it.)
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadRowsAgainTest, "PCGPlugins.CSRoadNet.City.GroundRoadRowsAgain",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
-bool FCSCityGroundRoadRowsMatchPiecesTest::RunTest(const FString& Parameters)
+bool FCSCityGroundRoadRowsAgainTest::RunTest(const FString& Parameters)
 {
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -342,16 +330,13 @@ bool FCSCityGroundRoadRowsMatchPiecesTest::RunTest(const FString& Parameters)
 	for (const FScene& Scene : { FScene{ TEXT("level"), 150.0f, 0.0 }, FScene{ TEXT("sloping road"), 300.0f, 0.05 } })
 	{
 		Field->SetTerraceInBox(CSCityGroundRoadsTests_PaintMin, CSCityGroundRoadsTests_PaintMax, Scene.Level);
-		FGroundTile Old = CSCityGroundRoadsTests_SceneTile(World);
-		CSCityGroundRoadsTests_Pieces(Old, Scene.Slope);
-		FGroundTile New = CSCityGroundRoadsTests_SceneTile(World);
-		CSCityGroundRoadsTests_OnMap(New, Scene.Slope);
-		FGroundTile Again = New;
+		FGroundTile Tile = CSCityGroundRoadsTests_SceneTile(World);
+		CSCityGroundRoadsTests_OnMap(Tile, Scene.Slope);
+		FGroundTile Again = Tile;
 		Again.RoadRoom = FUintVector2(1u, 1u);
-		const FGroundLayout A = LayoutGround(Kit, Old);
-		const FGroundLayout B = LayoutGround(Kit, New);
-		const FGroundLayout C = LayoutGround(Kit, Again);
-		AddInfo(FString::Printf(TEXT("%s: as pieces %u tops, %d faces; from the map %u tops, %d faces"), Scene.Name, A.Tops(), A.EdgeWalls.Num(), B.Tops(), B.EdgeWalls.Num()));
+		const FGroundLayout Layout = LayoutGround(Kit, Tile);
+		const FGroundLayout LayoutAgain = LayoutGround(Kit, Again);
+		AddInfo(FString::Printf(TEXT("%s: %u tops, %d faces"), Scene.Name, Layout.Tops(), Layout.EdgeWalls.Num()));
 		int32 Points = 0;
 		int32 Differ = 0;
 		FString First;
@@ -360,22 +345,20 @@ bool FCSCityGroundRoadRowsMatchPiecesTest::RunTest(const FString& Parameters)
 			for (double X = 75.0; X < 12000.0; X += 150.0)
 			{
 				const FVector2D P(X, Y);
-				if (FMath::Abs(CSCityGroundRoadsTests_RoadDist(P)) < 2.0) continue;
+				const double Dist = CSCityGroundRoadsTests_RoadDist(P);
+				if (FMath::Abs(Dist) < 2.0) continue;
 				Points++;
-				const TOptional<double> TopA = CSCityGroundRoadsTests_TopIn(A, P);
-				const TOptional<double> TopB = CSCityGroundRoadsTests_TopIn(B, P);
-				if (TopA.IsSet() == TopB.IsSet() && (!TopA.IsSet() || FMath::IsNearlyEqual(TopA.GetValue(), TopB.GetValue(), 0.01))) continue;
-				if (Differ++ == 0) First = FString::Printf(TEXT("(%.0f, %.0f): %s against %s"), X, Y, TopA.IsSet() ? *FString::Printf(TEXT("%.2f"), TopA.GetValue()) : TEXT("none"),
-					TopB.IsSet() ? *FString::Printf(TEXT("%.2f"), TopB.GetValue()) : TEXT("none"));
+				const TOptional<double> Top = CSCityGroundRoadsTests_TopIn(Layout, P);
+				const bool bRight = Dist < 0.0 ? !Top.IsSet() : (Top.IsSet() && FMath::IsNearlyEqual(Top.GetValue(), double(Scene.Level), 0.5));
+				if (bRight) continue;
+				if (Differ++ == 0) First = FString::Printf(TEXT("(%.0f, %.0f): %s"), X, Y, Top.IsSet() ? *FString::Printf(TEXT("%.2f"), Top.GetValue()) : TEXT("none"));
 			}
 		}
-		TestEqual(FString::Printf(TEXT("%s: tops otherwise at %d points %s"), Scene.Name, Points, *First), Differ, 0);
-		const FVector2D LengthA = CSCityGroundRoadsTests_WallLength(A);
-		const FVector2D LengthB = CSCityGroundRoadsTests_WallLength(B);
-		TestTrue(FString::Printf(TEXT("%s: faces as long (%.1f, %.1f facing the road; %.1f, %.1f)"), Scene.Name, LengthA.X, LengthA.Y, LengthB.X, LengthB.Y),
-			FMath::Abs(LengthA.X - LengthB.X) < 1.0 && FMath::Abs(LengthA.Y - LengthB.Y) < 1.0 && LengthB.X > 1000.0);
-		TestTrue(FString::Printf(TEXT("%s: counted again for room, the same pieces (%u tops, %d faces)"), Scene.Name, C.Tops(), C.EdgeWalls.Num()),
-			CSCityGroundRoadsTests_Sorted(B) == CSCityGroundRoadsTests_Sorted(C));
+		TestEqual(FString::Printf(TEXT("%s: a top at the level off the road and none on it, otherwise at %d points %s"), Scene.Name, Points, *First), Differ, 0);
+		const FVector2D Length = CSCityGroundRoadsTests_WallLength(Layout);
+		TestTrue(FString::Printf(TEXT("%s: faces along the road (%.1f cm, %.1f of it facing the road)"), Scene.Name, Length.X, Length.Y), Length.X > 1000.0);
+		TestTrue(FString::Printf(TEXT("%s: counted again for room, the same pieces (%u tops, %d faces)"), Scene.Name, LayoutAgain.Tops(), LayoutAgain.EdgeWalls.Num()),
+			CSCityGroundRoadsTests_Sorted(Layout) == CSCityGroundRoadsTests_Sorted(LayoutAgain));
 	}
 	return true;
 }

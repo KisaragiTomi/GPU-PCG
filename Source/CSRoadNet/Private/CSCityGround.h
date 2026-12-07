@@ -1,7 +1,7 @@
 // The city's ground on the GPU, a tile at a time (Shaders/Private/CSRoad/CSCityGround.usf): the user's height map and nothing else
 // (CSCityGround.h). The map is the field's terraces (ACSCityFieldActor): 0.5 m cells, each an absolute height, a whole number of
 // TerraceStep, or none. The CPU gives a tile the map's edges round it and the window of its cells in the field's copy of them on the GPU, the
-// roads' surfaces and outer edges, the plots and the paths;
+// plots and the paths, and the road map, whose roads' surfaces and outer edges the GPU makes for it;
 // the passes fill the tile with the map's levels where it has any, cut at the roads' surfaces, put walls where the levels step and where the
 // map's ground stands off a road's edge, stairs where paths cross a step (cut into the higher side, in a walled well) and paving along paths;
 // what else stands on the ground is the ground props' (CSCityGroundProps.h), written on their own. The stairs are listed first; then one
@@ -61,27 +61,29 @@
 //    CSCityTerraceGpu.h), read only within the tile's window (its box and GroundTileMargin round it: past it a cell reads as none), no longer
 //    a copy of the window uploaded with the tile. CityEditGpu G3: the window is every cell over that box (GroundTileWindow), with nothing summed
 //    up on the CPU first (a window with no terrace in it reads as none either way); its levels' range for the tile's bounds is the GPU scan's.
-//  - What else a tile reads (CityEditGpu G2, 2026-11-18): the roads' surfaces and outer edges, the plots, the outlines' edges and the paths
-//    are kept on the GPU, each kind one set for the world with an index by ground tile, changed only where what it is made from changed (by
-//    owner since CityEditGpu wave 6 G6: a road, a building tile's plots, a terrace tile's edges, a path; the index written by the GPU;
-//    CSCityGroundResident.h). A network's tile (FGroundTile::Inputs) takes its slices of them: a pass packs them, bit for bit as
-//    CSCityGround_Inputs packs what the CPU gathered, and the CPU no longer gathers anything for a tile it writes. The CPU's gathering
-//    (GatherGroundTerraces, GroundTerracesAndPaths, the network's for the roads and plots) stays for tests and is what the sets are
-//    compared with (City.GroundResident); it takes the paths by GroundPathKey and the plots by building tile, row by row, as the sets do.
+//  - What else a tile reads (CityEditGpu G2, 2026-11-18): the plots, the outlines' edges and the paths are kept on the GPU (the roads' surfaces
+//    and outer edges too until CityEditGpu C3's P2 step 4a, 12-04; the road map's rows since (below)), each kind one set for the world with an
+//    index by ground tile, changed only where what it is made from changed (by owner since CityEditGpu wave 6 G6: a building tile's plots, a
+//    terrace tile's edges, a path; the index written by the GPU; CSCityGroundResident.h). A network's tile (FGroundTile::Inputs) takes its
+//    slices of them: a pass packs them, bit for bit as CSCityGround_Inputs packs what the CPU gathered, and the CPU no longer gathers anything
+//    for a tile it writes. The CPU's gathering (GatherGroundTerraces, GroundTerracesAndPaths, the network's for the plots) stays for tests and
+//    is what the sets are compared with (City.GroundResident); it takes the paths by GroundPathKey and the plots by building tile, row by row,
+//    as the sets do.
 //  - Which tiles to write (CityEditGpu G3, 2026-11-19; the user's ruling of 2026-11-18, the dirty system is the GPU's): the GPU says. Each
 //    network keeps, on the GPU, each tile's last fingerprint of what its passes read and of what its props read (CSCityGroundFingerprint.h;
 //    CSCityGpuDirty.h has the table, the scan and the compaction, for any consumer). A write lists the tiles (where the map is painted),
 //    makes the inputs on the GPU what they are, and starts a scan of the tiles a change may have reached: those the boxes of the changes since
-//    reach (the field's, a terrace's, a path's: FieldChanged), those the roads, plots, paths and edges changed in (their sets kept by owner:
-//    CityEditGpu G3, wave 6 G6; before wave 6 every tile when the plots were laid out again, which with C1 every road dragged beside batch
-//    buildings did) and those the terrace tiles that came out different reach (CityEditGpu B4, wave 4 W: CSCityGroundResident.h); every tile
-//    when the field cannot say which terrace tiles changed (a new cache of them, another step), when the kit, the tile size, the terrace step,
-//    the props' set or the field changed, and when nothing was scanned yet (a load, ground switched on); and any tile never written. A thread group a tile sums its fingerprint, compares it with the table's and lists it if it changed; only the list comes
-//    back, without waiting, and the tiles on it are written then (GroundScanLanded), a batch at most, the rest by the next builds. The CPU
-//    hashes nothing of a tile, compares nothing (ACSRoadNetworkActor::GroundWrittenUnlistedForTest: no ground written that no list named).
-//    Since B4's wiring the outlines are worked out a terrace tile at a time (ACSCityFieldActor, CSCityTerraceTiles.h): a stroke changes only
-//    the outlines of the tiles it touched and the ring round them, so it no longer has every tile looked at (it did: 11-19, on L_NCCornerTest
-//    a stroke had all 58 tiles looked at and 39 written). A prop stroke scans only its tiles' props.
+//    reach (the field's, a terrace's, a path's: FieldChanged), those the plots, paths and edges changed in (their sets kept by owner: wave 6 G6;
+//    before it every tile when the plots were laid out again, which with C1 every road dragged beside batch buildings did), those the road map's
+//    changes reach (below) and those the terrace tiles that came out different reach (CityEditGpu B4, wave 4 W: CSCityGroundResident.h); every
+//    tile when the field cannot say which terrace tiles changed (a new cache of them, another step), when the kit, the tile size, the terrace
+//    step, the props' set or the field changed, and when nothing was scanned yet (a load, ground switched on); and any tile never written. A
+//    thread group a tile sums its fingerprint, compares it with the table's and lists it if it changed; only the list comes back, without
+//    waiting, and the tiles on it are written then (GroundScanLanded), a batch at most, the rest by the next builds. The CPU hashes nothing of a
+//    tile, compares nothing (ACSRoadNetworkActor::GroundWrittenUnlistedForTest: no ground written that no list named). Since B4's wiring the
+//    outlines are worked out a terrace tile at a time (ACSCityFieldActor, CSCityTerraceTiles.h): a stroke changes only the outlines of the tiles
+//    it touched and the ring round them, so it no longer has every tile looked at (it did: 11-19, on L_NCCornerTest a stroke had all 58 tiles
+//    looked at and 39 written). A prop stroke scans only its tiles' props.
 //  - CityEditGpu B4 (wave 4 W): an outline across a terrace tile's border is a stretch in each tile, ending at one point on the border; the
 //    edges there take their ways before and after (FGroundTerraceEdge::Prev, Next) from the stretch that goes on across it, where exactly one
 //    ends and one starts there parting the same two levels (GatherGroundTerraces), so that GroundTerraceAt decides a point near the crossing by
@@ -93,19 +95,20 @@
 //    a side is the same list whatever order it is found in; every triangle slot taken is written. And the stairs are put in order once listed
 //    (GroundStairSortCS), since the cells' cuts take them in the list's order. City.GroundResident's one stray triangle (11-19) was the fan's:
 //    a sliver piece whose apex came round again left the last of its slots unwritten, holding whatever the buffer held before.
-//  - The roads from the road map (CityEditGpu C3, P2, 2026-11-30; CSCityGroundRoads.h; CSCity.GroundRoadMap, 0 until the switch): a tile's
+//  - The roads from the road map (CityEditGpu C3, P2, 2026-11-30; CSCityGroundRoads.h; the ground's only roads since step 4, 12-03): a tile's
 //    road surfaces and outer edges are made on the GPU from the network's road map (CSRoadMapGpu.h) when the tile is written, in the graph that
 //    counts, and kept for the one that writes (the map may change between them; too little room: counted again, twice at most). Every road
 //    whose box comes within the tile, GroundTileMargin and its half width (at most GroundRoadHalfWidthMax), 512 a tile at most (more: cut,
 //    counted, warned), its strips' quads and its outer edges' pieces at the map's own steps (RoadMapChordPoint), the roads in order of where
 //    they are, never of the map's slots. The user's rulings (2026-11-30): bridges and tunnels (ROADMAP_ELEVATED | ROADMAP_TUNNEL) do not cut
 //    the ground; the ground does not wait for the map's pending tiles: the map is the network as it is, and the ground follows it each round
-//    (its write waits only for that round's map update). Which tiles: the boxes of the map's change log (ChangesSince) round the margin and
-//    the widest half width; the fingerprint hashes the very rows the write makes (GROUND_FP_ROADS). With it on the ground's own copies of the
-//    roads (the network's ground shapes, the inputs' road sets, FGroundTile::Surfaces and Borders) are not read.
-//  - The fill (the user, 2026-11-30): it keeps the roads' 1/d^4 weighting; with CSCity.GroundRoadMap on it takes the roads from the road map's
-//    CPU mirror (CatchUpMirror; GroundFillPieces: the six driving strips the ground shapes' stretches were made of, a piece a chord along
-//    their middle at their lower side's height; bridges and tunnels left out) and needs nothing but a road map (no ground written first).
+//    (its write waits only for that round's map update, so an edit writes the ground once: ACSRoadNetworkActor::AwaitRoadMapForGround).
+//    Which tiles: the boxes of the map's change log (ChangesSince) round the margin and the widest half width; the fingerprint hashes the
+//    very rows the write makes (GROUND_FP_ROADS). The network no longer makes the roads for the ground from its geometry (step 4b, 12-03),
+//    nor keeps them in the inputs (step 4a, 12-04: the road sets and FGroundTile::Surfaces and Borders gone).
+//  - The fill (the user, 2026-11-30): it keeps the roads' 1/d^4 weighting and takes the roads from the road map's CPU mirror (CatchUpMirror;
+//    GroundFillPieces: the six driving strips, a piece a chord along their middle at their lower side's height; bridges and tunnels left out),
+//    and needs nothing but a road map (no ground written first).
 // ---------------------------------------------------------------------------------------------------------------------
 
 #include "CoreMinimal.h"
@@ -178,41 +181,15 @@ inline double GroundTileCm(double NetworkTileCm) { return GridTileCm(NetworkTile
 // How far past a tile what bears on it is looked for: its cells look half a cell out, its walls and stairs a little more.
 inline constexpr double GroundTileMargin = 1500.0;
 
-// A road's curve as the network keeps it (its own space), and what tells it from any other: tiles it bears on are only written again if that changes.
-struct FGroundCurve
-{
-	uint64 Key = 0;
-	FVector3d Curve[4];
-	double HalfWidth = 0.0;
-	// The road's shape as its mesh is, if the network has it (FCSRoadGroundShapes); else the curve as wide as HalfWidth.
-	uint64 Shape = 0;
-};
-
-// A straight piece of road: world cm, along its middle at the road's height. Not for the ground drawn (that only knows the roads' surfaces),
-// but for finding the roads near a tile and for the height map's fill, which takes the roads' heights from it. Grade: how steep the road it is a
-// piece of gets along its curve (rise over run), which says how far apart the fill's levels are by it (UCSCityGroundKit::StepSlope); -1: not
-// known, the piece's own.
+// A straight piece of road: world cm, along its middle at the road's height. Not for the ground drawn (that only knows the roads' surfaces), but
+// for the height map's fill, which takes the roads' heights from it (GroundFillPieces). Grade: how steep the road it is a piece of gets along
+// its curve (rise over run), which says how far apart the fill's levels are by it (UCSCityGroundKit::StepSlope); -1: not known, the piece's own.
 struct FGroundRoad
 {
 	FVector A = FVector::ZeroVector;
 	FVector B = FVector::ZeroVector;
 	double HalfWidth = 0.0;
 	double Grade = -1.0;
-};
-
-// A piece of a road's surface as its mesh lies (CSCityGround.h): a quad, its corners round it, at the surface's heights. A point in
-// any is under a road, and the ground is cut there.
-struct FGroundSurface
-{
-	FVector P[4] = { FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector };
-};
-
-// A piece of a road surface's outer edge, where the ground meets it, its ends at the edge's heights: how far a point is from the roads, and
-// where the map's ground stands off it, a wall.
-struct FGroundBorder
-{
-	FVector A = FVector::ZeroVector;
-	FVector B = FVector::ZeroVector;
 };
 
 // What stands on a rectangle of ground: stairs are not cut into it, and the ground props keep their type's BuildingClearance from it.
@@ -267,10 +244,6 @@ struct FGroundTile
 {
 	FVector2D Min = FVector2D::ZeroVector;
 	double Size = 0.0;
-	TArray<FGroundRoad> Roads;
-	// The roads' surfaces and their outer edges, exactly: all the ground knows of the roads (a test's roads made of Roads by GroundSurfacesOfPieces).
-	TArray<FGroundSurface> Surfaces;
-	TArray<FGroundBorder> Borders;
 	TArray<FGroundLot> Lots;
 	TArray<FGroundTerraceEdge> TerraceEdges;
 	// The terrace cells round it: the field's copy on the GPU (ACSCityFieldActor::GpuTerraces), read only within the window.
@@ -278,14 +251,14 @@ struct FGroundTile
 	TSharedPtr<FTerraceFieldGpu> Terraces;
 	double TerraceStep = 75.0;
 	TArray<FGroundPath> Paths;
-	// CityEditGpu G2: the inputs kept on the GPU (CSCityGroundResident.h), the tile's key among the sets' ground tiles (Min is it times
-	// Size, Size the sets' tile size): with them, Surfaces, Borders, Lots, TerraceEdges and Paths are left empty and the passes take the
-	// tile's slices of the sets instead, packed on the GPU as CSCityGround_Inputs packs those arrays. Roads are not read by the passes.
+	// CityEditGpu G2: the inputs kept on the GPU (CSCityGroundResident.h), the tile's key among the sets' ground tiles (Min is it times Size,
+	// Size the sets' tile size): with them, Lots, TerraceEdges and Paths are left empty and the passes take the tile's slices of the sets
+	// instead, packed on the GPU as CSCityGround_Inputs packs those arrays.
 	TSharedPtr<const FGroundInputsSnapshot> Inputs;
 	FIntPoint InputsKey = FIntPoint::ZeroValue;
-	// CityEditGpu C3 (P2): the roads from a road map (CSCityGroundRoads.h): its data, the tile's quads and pieces made from it on the GPU when the
-	// tile is written (Surfaces, Borders and the inputs' road sets then not read); RoadRoom, the room those rows start with (0: the first room);
-	// RoadRoomSink, the owner's, told how many the write found (null: told nothing).
+	// CityEditGpu C3 (P2): the roads, from a road map (CSCityGroundRoads.h): its data, the tile's quads and pieces made from it on the GPU when
+	// the tile is written (none without it); RoadRoom, the room those rows start with (0: the first room); RoadRoomSink, the owner's, told how
+	// many the write found (null: told nothing).
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
 	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
 	TSharedPtr<FGroundRoadRoom> RoadRoomSink;
@@ -327,10 +300,6 @@ void GroundTerracesAndPaths(const FGroundTerraceSource& Source, const FBox2D& Bo
 void GroundTerracesAndPaths(const UWorld* World, const FBox2D& Box, FGroundTile& Tile);
 // The lowest and highest tops of the cells a tile reads (cm) folded into InOutLow and InOutHigh; left as they are with none.
 void GroundTerraceRange(const FGroundTile& Tile, double& InOutLow, double& InOutHigh);
-
-// Roads known only as pieces (a test's, a road taken as its curve): each a rectangle as wide as it, its sides outer edges, and its ends too
-// where no other piece goes on from there, at the piece's height.
-void GroundSurfacesOfPieces(TConstArrayView<FGroundRoad> Pieces, TArray<FGroundSurface>& OutSurfaces, TArray<FGroundBorder>& OutBorders);
 
 // What a building on the ground is to be built on among a world's paths and terraces (the rule every one keeps; it is the GPU's,
 // CSCitySiteGpu.h): on the ground, wholly on a terrace (its top the ground), or not built (a path on or within its half width and

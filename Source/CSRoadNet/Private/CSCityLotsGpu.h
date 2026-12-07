@@ -40,11 +40,18 @@
 //
 // Edits: only the plots near what changed are derived again, from the base against the obstacles as they are now (LotsDeriveCS, a thread
 // group a plot), and stay on the GPU as the current set:
-//  - Obstacles: every road with references, as its centre line sampled about 2 m apart (as LayoutLots takes Roads) and merged into stretches
-//    as long as it keeps within 2 cm of straight, each stretch a box as wide as the road and half its setback each side and as far past its
-//    ends (FLotsGpu::PutRoad, by the road's input key; kept on the GPU by slot, a hashed grid of 32 m cells, 512 x 512 buckets, rebuilt on the
-//    GPU whenever a road comes or goes: count, scan, fill; each with its spline, the group the air blocks along it look past, CSCityAirLotsGpu.h);
-//    every reserved plot grown by half a Gap (more than eight corners: its smallest box), of its kind (ELotsReserved).
+//  - Obstacles: the roads, from the network's road map (CityEditGpu P8, the user's rulings of 2026-12-03; CSRoadMapGpu.h; SetRoadSource,
+//    FLotsRoadSource): every valid record, bridges and tunnels too (they still block plots), its centre curve (curve 0) as the map's chords
+//    (the ground's and the terraces' chords, within 2 cm of the curve), each chord a box as far round it (across it and past its ends) as its
+//    prefab's default half width and half its setback (the table by the map's prefab ids; a prefab the road assets do not know is no
+//    obstacle, one past the table makes the plot too many to tell). A road the map does not hold (no composition) is none. A record is
+//    looked for in the map's grid (32 m cells, 512 x 512 buckets) round the plot's strip grown by as far as a chord's box can reach past its
+//    record's box (half as much again as the widest reach, and 8 cm), once (in the first cell its box shares with that). The base pass,
+//    every derive and R0 (the map's records copied when the street layer is packed, with the grid the map had then) read the map alike, so
+//    that a plot whose roads did not change is the base's exactly. NoteRoad keeps each road's box by its input key (what changed round it,
+//    for the next reslot); the air blocks read the map too (CityEditGpu P8 step 3, CSCityAirLotsGpu.h). A prefab's entry of the table that
+//    changed lays the base out afresh. Then every reserved plot grown by half a Gap (more than eight corners: its smallest box), of its kind
+//    (ELotsReserved).
 //    Paths are not obstacles: they only site plots.
 //  - Reserved plots only cut (CityEditGpu wave 8 L8; the user's ruling of 2026-11-20 for buildings placed by hand): no plot's front faces one.
 //    The projection below (the chain over a column's front, the first obstacle in front, the next one behind and what is behind a cut) is of
@@ -92,13 +99,17 @@
 // rule): a style, overhang or gap stroke derives the plots there again and they come out the same; only the field lane differs, so the
 // tile's facade is written again and no plot changes, and nothing is laid out on the CPU.
 //
-// What the CPU still does per edit: keeps the roads' input keys and boxes (FCSRoadBuildingInputs, as before), samples the roads that came,
-// packs their stretches (48 B each), turns the boxes of what changed into candidate tiles, lists the base plots in them, and starts the
-// derive and the scan. With CSCity.LotsRoadMap 1 (CityEditGpu P8; the user, 2026-12-03: the buildings wait for the roads, no second scan
-// after the map), a build that may change the roads starts them once its road map is written (CSRoadMapGpu.h: a build in tiles' batch
-// stage, a whole build's replace, the splines making no road): what starts meanwhile (a new base's derive of every plot, a relayout's
-// rows) is held and merged, the rows and tiles each once, and goes as one derive and one scan with the latest build's inputs. A build
-// that fails before its map leaves them held for the next one that writes it; a new base drops them (its own derive covers every plot).
+// What the CPU still does per edit: keeps the roads' input keys and boxes (FCSRoadBuildingInputs, as before), samples the roads that came
+// (their boxes, NoteRoad), turns the boxes of what changed into candidate tiles, lists the base plots in them, and starts the derive and the
+// scan. CityEditGpu P8 (the user, 2026-12-03: the buildings wait for the roads, no second scan after the map): a build that may change the
+// roads starts them once its road map is written (CSRoadMapGpu.h: a build in tiles' batch stage, a whole build's replace, the splines making
+// no road): what starts meanwhile (a new base's derive of every plot, a relayout's rows) is held and merged, the rows and tiles each once,
+// and goes as one derive and one scan with the latest build's inputs. A build that fails before its map leaves them held for the next one
+// that writes it; a new base drops them (its own derive covers every plot). The plots read their roads from that map (above, Obstacles), so
+// a new base's layout waits too (made with its build, started when the map is written: its base pass and R0 read it); a build that comes
+// while one waits lays the base out afresh from its own inputs (the one held never starts: the map it would read may not hold the roads it
+// was packed from). Every build hands the plots its map and the prefabs' table, each prefab of the network given its id by the map first.
+// The air blocks read the same map (step 3: the scan takes it with its inputs, FLotsPrintInputs::Roads).
 // While they wait no reslot starts (it keeps the roads as R0) and the ground is not written (it follows the plots). A whole build that
 // changes no road does not wait; a build in tiles that changes none comes to its batch stage at once. When both have landed (in order):
 // the plots that came back replace what it held of those base plots, the tiles the scan listed are written from them (their CPU plots,
@@ -108,19 +119,26 @@
 //
 // Numbers (Palmsland: ~23 k plots, ~6.2 k roads): a row (a candidate address; more rows than plots: room for the maps' slots) 128 B of base,
 // 144 B of its columns, 3 x 112 B of the current set, and what a relayout reads (CSCityLotsLayoutGpu.h) 48 B of slot, 144 B of candidate and
-// 16 B of registry; the stretches 48 B a slot (a straight road is one; 190 k at most, 2 m apart), the grid 1 MB of offsets and a few items a
-// stretch, twice (R0); the layout's inputs and their grids besides. A road drag derives the few hundred plots within reach (a thread group
-// each, 16 of its threads a column each), reads back about 336 B a plot asked for, and scans the tiles round them; a map stroke lays out again
-// the sides within reach and reads back 16 B a row that changed. Not measured yet (Palmsland's total is to be measured on the machine);
-// nothing in it blocks. With CSCity.LotsRoadMap 1 an edit's derive and scan start once its road map is written (above): in tiles 1 to 3
-// frames after the edit (its detection's round trip), in a whole build once its geometry is back, at once when no road changed.
+// 16 B of registry; R0, a copy of the road map's records (784 B a road: Palmsland ~4.7 MB, copied at each packing) and the grid the map had
+// then (~1-1.5 MB, held until the next packing); the layout's inputs and their grids besides. A road drag derives the few hundred plots
+// within reach (a thread group each, 16 of its threads a column each), reads back about 336 B a plot asked for, and scans the tiles round
+// them; a map stroke lays out again the sides within reach and reads back 16 B a row that changed. Measured on Palmsland (2026-12-07, the
+// road map read against the stretches it replaced, three sessions each): R0 4.7 MB (the stretches, their grid and their R0 were 9.9 MB); a
+// drag's build about 0.07 ms of derive on the GPU, the base pass 0.05 ms, the scan 0.02 ms, the map's write 0.01 ms (the stretches' upload
+// and regrid, 0.6 ms a build, gone); a drag's latency the same (about 0.5 s); at load about 0.8 ms more of derive and base pass, once.
+// Nothing in it blocks. An edit's derive and scan start once its road map is written (above): in tiles 1 to
+// 3 frames after the edit (its detection's round trip), in a whole build once its geometry is back, at once when no road changed; a new
+// base's layout too. A derive works out the chords of the few records round each plot itself (no table of them), the prefabs' table (16 B
+// a prefab) going up with it (the air blocks' candidates work out the chords of the records round each block themselves).
 //
 // Limits and pitfalls:
 //  - At most LotsMaxObstacles obstacles over a plot's strip: past it, the plot stays as the base has it (counted, FLotsDerived::Overflows,
 //    and logged). So too past what the derive looks at (CSCityLots.usf's LOTS_MAX_*, the GPU rules of 2026-11-24): its strip's first 16
-//    cells each way, a bucket's first 8192 items the grid holds, 65536 reserved plots. The first LotsMaxPaths paths (SetPaths, logged);
+//    cells each way (and of an interior row's, a bucket's first 8192 items the street pieces' grid holds), 65536 reserved plots; the first
+//    16 of the road map's cells each way round the strip grown by the reach, a bucket's first 8192 items the map's grid holds, a record's
+//    prefab in the table. The first LotsMaxPaths paths (SetPaths, logged);
 //    LotsMaxRadius tiles round a tile and a tile's first 65536 rows a fingerprint sums (past them a term of the cut; the radius logged). A
-//    stretch is binned in 512 cells each way at most: every bucket of its rows, none lost. 1D dispatches wrap past 65535 groups.
+//    street piece is binned in 512 cells each way at most: every bucket of its rows, none lost. 1D dispatches wrap past 65535 groups.
 //  - Float on the GPU: positions relative to Origin (a whole number of 64 m pages, so that terrace and field cells line up exactly);
 //    the plots that come back are within about a millimetre of the CPU's doubles. The base itself is written from what came back too.
 //  - The table is kept through a new base (only a new tile size resets it): a scan of every tile then writes only what changed. A derive or
@@ -135,13 +153,17 @@
 
 class FRDGBuilder;
 
+namespace CSRoad
+{
+class FRoadMapGpuData;
+}
+
 namespace CSCity
 {
 class FTerraceFieldGpu;
 class FFacadeFieldGpu;
 class FBuildingMapsGpu;
 class FLotsGpuData;
-struct FLotsUpload;
 struct FGroundPath;
 struct FAirLotsPlan;
 
@@ -268,6 +290,18 @@ struct FLotsDerived
 	int32 Overflows = 0;
 };
 
+// CityEditGpu P8: where the plots take their roads from (at the top of this file, Obstacles): the road map's records (CSRoadMapGpu.h), each
+// road's centre curve as the map's chords; Clearance by the map's prefab id: x how far an obstacle's box reaches round its chord (half the
+// prefab's default width and half its setback), y half its setback (in the obstacle's fingerprint, and what a front with none in front in the
+// base keeps from it), z half its default width, w 1 for a prefab the road assets do not know (no obstacle; else 0); ReachMax the most of x.
+// No map: no road.
+struct FLotsRoadSource
+{
+	TSharedPtr<const CSRoad::FRoadMapGpuData> Map;
+	TArray<FVector4f> Clearance;
+	float ReachMax = 0.0f;
+};
+
 // What a scan's pass reads (the current set, the base's tile index, the field), as the game thread had it when the scan started.
 struct FLotsPrintInputs
 {
@@ -283,11 +317,13 @@ struct FLotsPrintInputs
 	FLotsGpuSettings Settings;
 	TArray<FUintVector4> Reserved;
 	TSharedPtr<FManualLotsGpu::FRender, ESPMode::ThreadSafe> Manual;
+	// CityEditGpu P8 step 3: the roads' source as the scan started (FLotsGpu::SetRoadSource): the air blocks read its map.
+	FLotsRoadSource Roads;
 };
 
-// A road's line (world cm) as the plots' obstacles take it (PutRoad): stretches as long as it keeps within 2 cm of straight, each a box as
-// wide as the road and half its setback each side and as far past its ends: its corners (relative to Origin) and (half the setback, flags 1,
-// Group's two words), with the box round it.
+// A road's line (world cm) as a street's own run of air blocks takes it (StartAirLotsRun, CSCityAirLotsGpu.h): stretches as long as it keeps
+// within 2 cm of straight, each a box as wide as the road and half its setback each side and as far past its ends: its corners (relative to
+// Origin) and (half the setback, flags 1, Group's two words), with the box round it.
 void ForEachRoadStretch(TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group, const FVector2D& Origin,
 	TFunctionRef<void(const FUintVector4& Row0, const FUintVector4& Row1, const FUintVector4& Head, const FVector2D& RelMin, const FVector2D& RelMax)> Each);
 // A polygon (world) grown by GrowBy as the plots' reserved rows have it (LOTS_RESERVED_STRIDE rows: the corners' count and Kind (an
@@ -296,9 +332,6 @@ void ForEachRoadStretch(TConstArrayView<FVector> Points, double HalfWidth, doubl
 bool PackPolygonRows(const FPolygon& Polygon, double GrowBy, const FVector2D& Origin, TArray<FUintVector4>& Out, FVector2D& OutRelMin, FVector2D& OutRelMax, uint32 Kind = 0);
 // The cells (LotsGridCellCm) a box relative to the origin takes, a bound: one more each way than its cells.
 int32 LotsGridCells(const FVector2D& RelMin, const FVector2D& RelMax);
-// CSCity.LotsRoadMap (CityEditGpu P8; 0 until the main session makes it the default): an edit's derive and scan wait for its road map (above,
-// what the CPU does per edit). Read as each build starts.
-bool LotsRoadMapOn();
 
 // One network's plots on the GPU (above). Game thread, but for what its commands do on the render thread.
 class FLotsGpu
@@ -307,14 +340,16 @@ public:
 	FLotsGpu(const FLotsTileFrame& Frame, const FLotsGpuSettings& Settings);
 	~FLotsGpu();
 
-	// The base laid out on the GPU from Inputs (CSCityLotsLayoutGpu.h, packed with room for the maps' slots; the roads and reserved plots put
-	// first, which its base pass keeps each plot's columns among) and the building maps Maps (null: none painted): Inputs.NumAddresses rows,
+	// The base laid out on the GPU from Inputs (CSCityLotsLayoutGpu.h, packed with room for the maps' slots; the road source and reserved plots
+	// set first, which its base pass keeps each plot's columns among) and the building maps Maps (null: none painted): Inputs.NumAddresses rows,
 	// each a plot or none, the rows by tile within TileRect (the base tiles the anchors' inputs reach, inclusive; a plot past it is listed under
 	// the nearest edge tile). Once, right after this is made. Landed (game thread) gets each row's base tile; LandLayout then takes them in.
 	// CityEditGpu wave 9 L8: with Interior (PackInteriorLayout, CSCityLotsInterior.h), the interior layer's rows come first (its NumAddresses of
-	// them: NumInteriorRows) and the street layer's after them, each laid out on its own into the one base.
+	// them: NumInteriorRows) and the street layer's after them, each laid out on its own into the one base. CityEditGpu P8: OutStart given, the
+	// job is made now (with what goes up with it and what it is laid out from) and its start (its render command and the city's writes) handed
+	// back for the caller to make (a base that reads the road map starts once the map has its build's roads).
 	void LayOut(const TSharedRef<FLotsLayoutInputs>& Inputs, const TSharedPtr<FLotsLayoutInputs>& Interior, const FIntRect& TileRect, const TSharedPtr<FBuildingMapsGpu>& Maps,
-		TFunction<void(FLotsLaidOut&&)> Landed);
+		TFunction<void(FLotsLaidOut&&)> Landed, TFunction<void()>* OutStart = nullptr);
 	// CityEditGpu wave 9 L8: the street layer as LayOut's Inputs was packed (PackLotsLayout's OutPlaces): each anchor's input key, line and place
 	// in the order they were packed, PackedAddresses of the addresses they took (Inputs.NumAddresses has room past them for anchors to come), and
 	// what they were packed with. What Reslot lays out again from. Right after LayOut.
@@ -359,12 +394,11 @@ public:
 	// started: whoever reads the current set on the GPU after a change reads it again (the plots' handles, CSCityLotHandles.h).
 	uint32 CurrentSerial() const { return CurrentWrites; }
 
-	// The obstacles: a road (its input key; its centre line, world cm; its spline, which the air blocks along it look past) put, or put again,
-	// or taken away; the reserved plots (each of its kind) and the paths, all of them, each derive. Each road and street's reserved plot that
-	// came or went is what changed round it for the next reslot (Reslot).
-	void PutRoad(uint64 Key, TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group);
+	// The obstacles: a road (its input key; its centre line, world cm) noted, or noted again, or taken away: its box alone is kept (the roads
+	// themselves come from the road map, SetRoadSource); the reserved plots (each of its kind) and the paths, all of them, each derive. Each
+	// road and street's reserved plot that came or went is what changed round it for the next reslot (Reslot).
+	void NoteRoad(uint64 Key, TConstArrayView<FVector> Points);
 	void RemoveRoad(uint64 Key);
-	bool HasRoad(uint64 Key) const { return RoadSlots.Contains(Key); }
 	void SetReserved(TConstArrayView<FPolygon> Plots, TConstArrayView<ELotsReserved> Kinds);
 	void SetPaths(TConstArrayView<FGroundPath> Paths);
 	// CityLotEdit: the field's manual buildings (CSCityManualLots.h; null: none), which every derive and the air blocks' passes read on the GPU as
@@ -372,10 +406,13 @@ public:
 	// Gap as PackPolygonRows grows the CPU's): nothing the CPU packs or hashes for them. What changed comes as the boxes the field tells
 	// (ACSCityFieldActor::ManualLotsChanged, a FieldChanged's).
 	void SetManual(const TSharedPtr<FManualLotsGpu>& InManual) { Manual = InManual; }
+	// CityEditGpu P8: where the jobs started from now on take the roads from (FLotsRoadSource; every build sets it). A base's table only grows
+	// (an entry that changed lays the base out afresh).
+	void SetRoadSource(FLotsRoadSource&& Source);
 
 	// Derives the base plots Lots (rows) again (bBase: with the base pass, which also keeps each plot's columns and fingerprint; LayOut's
 	// keeps them), sited on Terraces (TerraceStep cm a level), their heights from the storeys BuildingMaps give them (StoreyHeight cm a storey;
-	// null: none painted). What changed of the obstacles goes up first. The street layer's rows first, then the interior layer's (cut by the
+	// null: none painted), among the obstacles as they are now. The street layer's rows first, then the interior layer's (cut by the
 	// street pieces as they then stand); what comes back lists them in that order. Landed (game thread) gets what came back; with no plots it is
 	// called before this returns.
 	void Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerraceFieldGpu>& Terraces, double TerraceStep, const TSharedPtr<FBuildingMapsGpu>& BuildingMaps,
@@ -438,34 +475,28 @@ private:
 	double StreetSizeCap = 0.0;
 	uint32 ReslotSerial = 0;
 	// CityEditGpu wave 9 L8: what changed since the street layer was last packed (world boxes; past 64, the box round them all), for the next
-	// reslot to lay out again round: each road put or taken away (each road's box by input key) and each street's reserved plot that came or
+	// reslot to lay out again round: each road noted or taken away (each road's box by input key) and each street's reserved plot that came or
 	// went (the streets' as last set: each one's corners' hash, sorted, and box).
 	TArray<FBox2D> ChangedSincePack;
 	TMap<uint64, FBox2D> RoadBoxes;
 	TArray<TPair<uint64, FBox2D>> StreetReserved;
 	void NoteChanged(const FBox2D& Box);
-	// The stretches' slots by road, those let go, past the highest given, and the grid cells each slot's box takes (a bound).
-	TMap<uint64, TArray<int32>> RoadSlots;
-	TArray<int32> FreeSlots;
-	int32 HighWater = 0;
-	TArray<int32> SlotCells;
-	int64 Cells = 0;
 	// The reserved plots and the paths as the derives take them (packed); the field's manual buildings (SetManual).
 	TArray<FUintVector4> ReservedRows;
 	int32 NumReserved = 0;
 	TSharedPtr<FManualLotsGpu> Manual;
 	TArray<FUintVector4> PathRows;
 	int32 NumPaths = 0;
-	// What goes up with the next derive (CSCityLotsGpu.cpp).
-	TSharedPtr<FLotsUpload> Pending;
-	FLotsUpload& Next();
+	// CityEditGpu P8: the roads' source (SetRoadSource).
+	FLotsRoadSource RoadSource;
 };
 
 // Render thread, in a scan's graph (FGpuDirtyScanDesc::AddPass): the building tiles' fingerprints and payloads (the pieces in each).
 void AddLotsPrintPass(FRDGBuilder& GraphBuilder, const FLotsPrintInputs& In, TConstArrayView<FGpuDirtyCandidate> Candidates, const FGpuDirtyPassBuffers& Buffers);
 
-// Render thread, in a scan's graph before AddLotsPrintPass: the air blocks of the tiles scanned (CSCityAirLotsGpu.h) against the roads'
-// stretches and the current set, summed into the tiles' fingerprints, their list read back with the scan's (Buffers.ExtraOut).
+// Render thread, in a scan's graph before AddLotsPrintPass: the air blocks of the tiles scanned (CSCityAirLotsGpu.h) against the roads (In.Roads'
+// road map, CityEditGpu P8 step 3) and the current set, summed into the tiles' fingerprints, their list read back with the scan's
+// (Buffers.ExtraOut).
 void AddLotsAirPasses(FRDGBuilder& GraphBuilder, const FLotsPrintInputs& In, const FAirLotsPlan& Plan, TConstArrayView<FGpuDirtyCandidate> Candidates,
 	const FGpuDirtyPassBuffers& Buffers);
 }

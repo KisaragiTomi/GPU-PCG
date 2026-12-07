@@ -20,7 +20,7 @@ FGroundRoadRowsRdg FGroundGpuInputs::MakeRoadRows(FRDGBuilder& GraphBuilder)
 {
 	if (!RoadMap)
 	{
-		BorderThreads = NumBorders();
+		BorderThreads = 0u;
 		return FGroundRoadRowsRdg();
 	}
 	const FVector4f Tile = GroundRoadTile(FVector2D(Origin), double(TileSize), RoadMap->Origin);
@@ -35,7 +35,7 @@ FGroundRoadRowsRdg FGroundGpuInputs::KeptRoadRows(FRDGBuilder& GraphBuilder)
 	FGroundRoadRowsRdg Rows;
 	if (!RoadMap || !RoadRows.Surfaces || !RoadRows.Borders || !RoadRows.Info)
 	{
-		BorderThreads = RoadMap ? 0u : NumBorders();
+		BorderThreads = 0u;
 		return Rows;
 	}
 	Rows.Surfaces = GraphBuilder.RegisterExternalBuffer(RoadRows.Surfaces, TEXT("CSCityGroundRoads.Surfaces"));
@@ -82,7 +82,7 @@ void FGroundGpuInputs::FillCommon(FRDGBuilder& GraphBuilder, const FGroundRoadRo
 		if (const FRDGBufferRef Packed = Set ? PackGroundInput(GraphBuilder, *Set, ResidentKey) : nullptr) return GraphBuilder.CreateSRV(Packed);
 		return CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, !Resident && InRows.Num() > 0 ? InRows : None, Name, false, true).SRV;
 	};
-	// CityEditGpu C3 (P2): the roads the road map's rows (their counts in their info), else the rows above and their counts uploaded.
+	// CityEditGpu C3 (P2): the roads the road map's rows (their counts in their info); none without them (no road map, or no rows kept).
 	if (Rows.Surfaces && Rows.Borders && Rows.Info)
 	{
 		Out.GroundSurfaces = GraphBuilder.CreateSRV(Rows.Surfaces);
@@ -91,12 +91,10 @@ void FGroundGpuInputs::FillCommon(FRDGBuilder& GraphBuilder, const FGroundRoadRo
 	}
 	else
 	{
-		Out.GroundSurfaces = InputRows(EGroundInput::Surfaces, RoadSurfaces, NoQuads, TEXT("CSCityGround.Surfaces"));
-		Out.GroundBorders = InputRows(EGroundInput::Borders, RoadBorders, NoPairs, TEXT("CSCityGround.Borders"));
+		Out.GroundSurfaces = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, NoQuads, TEXT("CSCityGround.Surfaces"), false, true).SRV;
+		Out.GroundBorders = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, NoPairs, TEXT("CSCityGround.Borders"), false, true).SRV;
 		TArray<uint32> Info;
 		Info.SetNumZeroed(int32(GroundRoadInfoWords));
-		Info[0] = Info[2] = RoadMap ? 0u : NumSurfaces();
-		Info[1] = Info[3] = RoadMap ? 0u : NumBorders();
 		Out.GroundRoadInfo = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Info, TEXT("CSCityGround.RoadInfo"), false, true).SRV;
 	}
 	Out.GroundLots = InputRows(EGroundInput::Lots, Lots, NoPairs, TEXT("CSCityGround.Lots"));
@@ -146,17 +144,6 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 	Job.TileMin = FVector2f(FVector2D(-Tile.Size * 0.5));
 	Job.TileSize = float(Tile.Size);
 	Job.NumX = uint32(FMath::Max(FMath::CeilToInt32(Tile.Size / CSCityGround_CellCm), 1));
-	// The roads' surfaces as they lie, and their outer edges (CSCityGround.h): all the shader knows of them.
-	const TArray<FGroundSurface>& Surfaces = Tile.Surfaces;
-	const TArray<FGroundBorder>& Borders = Tile.Borders;
-	Job.RoadSurfaces.Reserve(Surfaces.Num() * 4);
-	for (const FGroundSurface& Surface : Surfaces) for (const FVector& P : Surface.P) Job.RoadSurfaces.Add(FVector4f(FVector3f(P - Job.Origin), 0.0f));
-	Job.RoadBorders.Reserve(Borders.Num() * 2);
-	for (const FGroundBorder& Border : Borders)
-	{
-		Job.RoadBorders.Add(FVector4f(FVector3f(Border.A - Job.Origin), 0.0f));
-		Job.RoadBorders.Add(FVector4f(FVector3f(Border.B - Job.Origin), 0.0f));
-	}
 	Job.Lots.Reserve(Tile.Lots.Num() * 2);
 	for (const FGroundLot& Lot : Tile.Lots)
 	{
@@ -174,7 +161,7 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 		Job.TerraceEdges.Add(FVector4f(float(Edge.Prev.X), float(Edge.Prev.Y), float(Edge.Next.X), float(Edge.Next.Y)));
 		Job.TerraceEdges.Add(FVector4f(Edge.bLeft ? float(Edge.Left) : CSCityGround_NoTerrace, Edge.bRight ? float(Edge.Right) : CSCityGround_NoTerrace, 0.0f, 0.0f));
 	}
-	// CityEditGpu C3 (P2): the roads from the map, made on the GPU (the rows above stay empty).
+	// CityEditGpu C3 (P2): the roads, from the map, made on the GPU.
 	Job.RoadMap = Tile.RoadMap;
 	Job.RoadRoom = Tile.RoadRoom;
 	Job.RoomSink = Tile.RoadRoomSink;
@@ -201,8 +188,6 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 		for (int32 Kind = 0; Kind < GroundInputKinds; Kind++) Job.InputCounts[Kind] = Tile.Inputs->Slice(EGroundInput(Kind), Tile.InputsKey).Count;
 		return;
 	}
-	Job.InputCounts[int32(EGroundInput::Surfaces)] = uint32(Job.RoadSurfaces.Num() / 4);
-	Job.InputCounts[int32(EGroundInput::Borders)] = uint32(Job.RoadBorders.Num() / 2);
 	Job.InputCounts[int32(EGroundInput::Lots)] = uint32(Job.Lots.Num() / 2);
 	Job.InputCounts[int32(EGroundInput::TerraceEdges)] = uint32(Job.TerraceEdges.Num() / 3);
 	Job.InputCounts[int32(EGroundInput::Paths)] = uint32(Job.Paths.Num() / 2);

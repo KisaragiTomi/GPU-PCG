@@ -19,16 +19,16 @@
 #include "RenderingThread.h"
 #include "Tests/AutomationEditorCommon.h"
 
-// The ground on a network taking its roads from the road map (CityEditGpu C3, P2; CSCity.GroundRoadMap 1, which these tests set and put back
-// until the main session makes it the default): its cut at a junction's small corners, an edit's one write after the map's update, which tiles
-// the map's changes have looked at, the height map's fill from the map's mirror, and the rows against the map.
+// The ground on a network, which takes its roads from the road map (CityEditGpu C3, P2; its only roads since step 4, 12-03): its cut at a
+// junction's small corners, an edit's one write after the map's update, which tiles the map's changes have looked at, the height map's fill from
+// the map's mirror, and the rows against the map.
 
 namespace
 {
 using namespace CSCity;
 
-// A console variable set for a test, as it was after: CSCity.GroundRoadMap 1 for every test here; the terraces' cut by the roads off where a
-// test counts the ground's writes (a cut that moves cells has the tiles over them written again, CSCityGround.h).
+// A console variable set for a test, as it was after: the terraces' cut by the roads off where a test counts the ground's writes (a cut that
+// moves cells has the tiles over them written again, CSCityGround.h).
 struct FCSCityGroundRoadMapTests_Switch
 {
 	IConsoleVariable* Var = nullptr;
@@ -226,13 +226,17 @@ FString CSCityGroundRoadMapTests_RowsDiff(const FGroundRoadRowsRead& A, const FG
 	return Out;
 }
 
-// Ticks as the editor runs them until the build, the plots, the ground's scans and the writes are done, and the preview too with bPreview.
+// Ticks as the editor runs them until the build, the plots and the ground's scans are done; with bPreview until the writes are done and edits
+// have settled too (named for the preview made then until CityEditGpu C3 P7). Without it no tick comes once the scans have landed: the writes
+// they started land in the caller's FinishWrites, which ticks nothing. An edit's writes here take about a second on the GPU, and a tick 0.3 s
+// after the build (edits settled) starts the plots' reslot, whose ground write (nothing looked at) belongs to edits settling: a tick while the
+// writes landed in two goes counted it with the edit's.
 void CSCityGroundRoadMapTests_Tick(ACSRoadNetworkActor* Network, bool bPreview)
 {
 	for (int32 Frame = 0; Frame < 3000; Frame++)
 	{
-		const bool bBusy = Network->IsBuilding() || Network->IsUpdatePending() || Network->IsGroundScanPendingForTest() || Network->IsLotsPendingForTest() || CSMeshWrite::MeshWritesInFlight() > 0
-			|| (bPreview && Network->IsPreviewPending());
+		const bool bBusy = Network->IsBuilding() || Network->IsUpdatePending() || Network->IsGroundScanPendingForTest() || Network->IsLotsPendingForTest()
+			|| (bPreview && (CSMeshWrite::MeshWritesInFlight() > 0 || Network->IsPreviewPending()));
 		if (!bBusy) break;
 		Network->Tick(0.0f);
 		FTSTicker::GetCoreTicker().Tick(0.0f);
@@ -252,7 +256,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRowsMatchMapTest, "PCGPlugins.CSRo
 bool FCSCityGroundRowsMatchMapTest::RunTest(const FString& Parameters)
 {
 	using namespace CSRoad;
-	const FCSCityGroundRoadMapTests_Switch On(TEXT("CSCity.GroundRoadMap"), 1);
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -378,7 +381,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundCutCornerTest, "PCGPlugins.CSRoadN
 
 bool FCSCityGroundCutCornerTest::RunTest(const FString& Parameters)
 {
-	const FCSCityGroundRoadMapTests_Switch On(TEXT("CSCity.GroundRoadMap"), 1);
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -443,7 +445,7 @@ bool FCSCityGroundCutCornerTest::RunTest(const FString& Parameters)
 }
 
 // An edit ticked as the editor runs it: the crossing road moved 3 m, the build's road map updated, and the ground written once, after that, with
-// the roads as the map has them (tops exactly where the map has no road, faces on its outer edges); the preview made after it writes nothing and
+// the roads as the map has them (tops exactly where the map has no road, faces on its outer edges); edits settling after it writes nothing and
 // has nothing looked at; a look at every tile then finds nothing to write (what was written is the map's ground); a build that waits writes once
 // too.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundFollowsRoadMapTest, "PCGPlugins.CSRoadNet.City.GroundFollowsRoadMap",
@@ -451,7 +453,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundFollowsRoadMapTest, "PCGPlugins.CS
 
 bool FCSCityGroundFollowsRoadMapTest::RunTest(const FString& Parameters)
 {
-	const FCSCityGroundRoadMapTests_Switch On(TEXT("CSCity.GroundRoadMap"), 1);
 	const FCSCityGroundRoadMapTests_Switch NoCut(TEXT("CSCity.TerraceRoadCut"), 0);
 	const FCSCityGroundRoadMapTests_Switch NoSquare(TEXT("CSCity.TerraceRoadSquare"), 0);
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
@@ -530,14 +531,14 @@ bool FCSCityGroundFollowsRoadMapTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("edit: faces' ends by the moved road more than 2 cm off its outer edges"), Off, 0);
 	}
 
-	// The preview, once edits settle: nothing written, nothing looked at.
+	// Edits settling (the plots laid out again): nothing written, nothing looked at.
 	const TSet<FIntPoint> Looked = Network->GroundLookedAtSinceMarkForTest();
 	const TMap<FIntPoint, uint64> Hashes = Network->GroundHashesForTest();
 	CSCityGroundRoadMapTests_Tick(Network, true);
 	Network->FinishWrites();
-	TestFalse(TEXT("preview: made"), Network->IsPreviewPending());
-	TestEqual(TEXT("preview: no tile looked at more"), Network->GroundLookedAtSinceMarkForTest().Num(), Looked.Num());
-	TestTrue(TEXT("preview: none written"), Network->GroundHashesForTest().OrderIndependentCompareEqual(Hashes));
+	TestFalse(TEXT("settled: edits settled"), Network->IsPreviewPending());
+	TestEqual(TEXT("settled: no tile looked at more"), Network->GroundLookedAtSinceMarkForTest().Num(), Looked.Num());
+	TestTrue(TEXT("settled: none written"), Network->GroundHashesForTest().OrderIndependentCompareEqual(Hashes));
 
 	// What was written is the map's ground: a look at every tile writes none.
 	Network->ForgetGroundFieldPartsForTest();
@@ -565,7 +566,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadMapDirtyTest, "PCGPlugins.CSRo
 
 bool FCSCityGroundRoadMapDirtyTest::RunTest(const FString& Parameters)
 {
-	const FCSCityGroundRoadMapTests_Switch On(TEXT("CSCity.GroundRoadMap"), 1);
 	const FCSCityGroundRoadMapTests_Switch NoCut(TEXT("CSCity.TerraceRoadCut"), 0);
 	const FCSCityGroundRoadMapTests_Switch NoSquare(TEXT("CSCity.TerraceRoadSquare"), 0);
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
@@ -682,14 +682,12 @@ bool FCSCityGroundRoadMapDirtyTest::RunTest(const FString& Parameters)
 
 // The height map's fill from the road map's mirror: with no ground ever written (Build Ground off), a road rising 5 %: the cells by it painted at
 // its height in whole levels, none past the kit's reach; the road moved and the button pressed at once, the cells by where it is now painted (the
-// mirror caught up); and with the ground built, the fill from the map against the fill from the ground's shapes (CSCity.GroundRoadMap 0), cell
-// for cell: a level apart at most, where any differ (counted).
+// mirror caught up); and with the ground built, the fill from the map all the same: cells painted over the road and its reach.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundFillFromMirrorTest, "PCGPlugins.CSRoadNet.City.GroundFillFromMirror",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityGroundFillFromMirrorTest::RunTest(const FString& Parameters)
 {
-	const FCSCityGroundRoadMapTests_Switch On(TEXT("CSCity.GroundRoadMap"), 1);
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -732,47 +730,19 @@ bool FCSCityGroundFillFromMirrorTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("moved: error"), Network->LastError, FString());
 	if (TestTrue(TEXT("moved: by where the road is now"), Field->TerraceAt(Moved, Top))) TestTrue(FString::Printf(TEXT("moved: at its height (%.0f, %.0f)"), Top, Expected), FMath::IsNearlyEqual(double(Top), Expected, 0.5));
 
-	// Against the fill from the ground's shapes, the ground built: cell for cell over the road and its reach.
+	// The ground built too: the fill takes the roads from the map all the same, over the road and its reach.
 	Network->bBuildGround = true;
 	Network->Rebuild();
 	Network->FinishWrites();
 	const FVector2D Low(-3000.0, 36000.0);
 	const FVector2D High(15000.0, 44000.0);
-	auto Snapshot = [&]()
-	{
-		TArray<float> Out;
-		for (double Y = Low.Y + 25.0; Y < High.Y; Y += 50.0)
-		{
-			for (double X = Low.X + 25.0; X < High.X; X += 50.0)
-			{
-				float Level = 0.0f;
-				Out.Add(Field->TerraceAt(FVector2D(X, Y), Level) ? Level : -1.0e9f);
-			}
-		}
-		return Out;
-	};
 	Field->ClearTerraceInBox(Low - FVector2D(10000.0), High + FVector2D(10000.0));
 	Network->FillGroundHeightMap();
-	const TArray<float> FromMap = Snapshot();
-	Field->ClearTerraceInBox(Low - FVector2D(10000.0), High + FVector2D(10000.0));
-	On.Set(0);
-	Network->FillGroundHeightMap();
-	const TArray<float> FromShapes = Snapshot();
-	On.Set(1);
-	TestEqual(TEXT("compared: error"), Network->LastError, FString());
+	TestEqual(TEXT("ground built: error"), Network->LastError, FString());
 	int32 Painted = 0;
-	int32 Differ = 0;
-	int32 Far = 0;
-	for (int32 I = 0; I < FromMap.Num() && I < FromShapes.Num(); I++)
-	{
-		Painted += FromMap[I] > -1.0e8f ? 1 : 0;
-		if (FromMap[I] == FromShapes[I]) continue;
-		Differ++;
-		if (FromMap[I] < -1.0e8f || FromShapes[I] < -1.0e8f || FMath::Abs(FromMap[I] - FromShapes[I]) > Step + 0.5) Far++;
-	}
-	AddInfo(FString::Printf(TEXT("compared: %d cells painted from the map, %d of them otherwise than from the ground's shapes"), Painted, Differ));
-	TestTrue(TEXT("compared: cells painted"), Painted > 100);
-	TestEqual(TEXT("compared: cells more than a level apart, or painted by one fill only"), Far, 0);
+	for (double Y = Low.Y + 25.0; Y < High.Y; Y += 50.0) for (double X = Low.X + 25.0; X < High.X; X += 50.0) Painted += Field->TerraceAt(FVector2D(X, Y), Top) ? 1 : 0;
+	AddInfo(FString::Printf(TEXT("ground built: %d cells painted from the map"), Painted));
+	TestTrue(TEXT("ground built: cells painted"), Painted > 100);
 	return true;
 }
 

@@ -229,22 +229,30 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text x="36.0" y="880.0" class="n">Palmsland 是大图（约 6,230 条路、783 个路面 tile、23,358 栋楼），和 L_RoadTierMini 不能直接比，只看各段占比。</text>
 <rect x="940.0" y="556.0" width="440.0" height="336.0" rx="6" class="box"/>
 <text x="956.0" y="584.0" class="pt">③ 松手以后</text>
-<text x="956.0" y="610.0" class="s">停手 0.3 s 后算一次整网预览（11-19 起只在路变了时算）。</text>
-<text x="956.0" y="629.0" class="s">下面是预览那一帧的游戏线程时间，同一根轴：</text>
-<text x="956.0" y="664.0" class="s">L_RoadTierMini，地面关</text>
-<rect x="956.0" y="672.0" width="13.2" height="14" rx="4" class="bld"/>
-<text x="975.2" y="684.0" class="v">11.7 ms</text>
-<text x="956.0" y="710.0" class="s">L_RoadTierMini，地面开</text>
-<rect x="956.0" y="718.0" width="23.5" height="14" rx="4" class="bld"/>
-<text x="985.5" y="730.0" class="v">20.9 ms</text>
-<text x="956.0" y="756.0" class="s">Palmsland（11-17）</text>
-<rect x="956.0" y="764.0" width="220.5" height="14" rx="4" class="bld"/>
-<rect x="1178.5" y="764.0" width="122.9" height="14" rx="4" fill="#86b6ef"/>
-<text x="964.0" y="775.5" class="v" fill="#ffffff" style="fill:#ffffff">196–307 ms</text>
-<text x="956.0" y="812.0" class="s">地面开时多出约 6.8 ms：UpdateGroundShapes 4.1、</text>
-<text x="956.0" y="831.0" class="s">WriteGroundTiles 1.5、路面常驻输入 1.2。</text>
-<text x="956.0" y="850.0" class="s">停手到全部落定 3.3–3.5 s：路面 tile 烘 Nanite，</text>
-<text x="956.0" y="869.0" class="s">单个 tick 最多 13.5 ms。</text>
+<text x="956.0" y="610.0" class="s">停手 0.3 s 后：11-17 时算一次整网预览，</text>
+<text x="956.0" y="629.0" class="s">12-06 起（C3）只在车道表失步时整写一次。</text>
+<text x="956.0" y="656.0" class="s">停手那帧的游戏线程时间，Palmsland，同一根轴：</text>
+<text x="956.0" y="684.0" class="s">11-17，整网预览</text>
+<rect x="956.0" y="692.0" width="220.5" height="14" rx="4" class="bld"/>
+<rect x="1178.5" y="692.0" width="122.9" height="14" rx="4" fill="#86b6ef"/>
+<text x="964.0" y="703.5" class="v" style="fill:#ffffff">196–307 ms</text>
+<text x="956.0" y="730.0" class="s">12-06，S4 前（旧路径还在）</text>
+<rect x="956.0" y="738.0" width="20.3" height="14" rx="3" class="bld"/>
+<rect x="977.8" y="738.0" width="21.4" height="14" rx="3" class="net"/>
+<rect x="1000.7" y="738.0" width="3.9" height="14" rx="1.5" class="oth"/>
+<text x="1012.6" y="750.0" class="v">37–43 ms</text>
+<text x="956.0" y="776.0" class="s">12-06，S4 后</text>
+<rect x="956.0" y="784.0" width="22.5" height="14" rx="3" class="bld"/>
+<rect x="980.0" y="784.0" width="3.9" height="14" rx="1.5" class="oth"/>
+<text x="991.9" y="796.0" class="v">19–29 ms</text>
+<rect x="956.0" y="812.0" width="11" height="11" rx="3" class="bld"/>
+<text x="972.0" y="822.0" class="s">沿街楼块重排</text>
+<rect x="1062.0" y="812.0" width="11" height="11" rx="3" class="net"/>
+<text x="1078.0" y="822.0" class="s">整网预览</text>
+<rect x="1146.0" y="812.0" width="11" height="11" rx="3" class="oth"/>
+<text x="1162.0" y="822.0" class="s">其余</text>
+<text x="956.0" y="848.0" class="s">帧 B（+0.38 s 地形带碰撞重混）17–25 ms，只出报告。</text>
+<text x="956.0" y="867.0" class="n">依据 Saved/CityEditGpu_Wave10/P7/measure_1206.md</text>
 <rect x="20.0" y="908.0" width="1360.0" height="214.0" rx="6" class="box"/>
 <text x="36.0" y="936.0" class="pt">④ 计划里接下来能省掉的</text>
 <rect x="36.0" y="950.0" width="432.0" height="76.0" rx="5" class="card"/>
@@ -264,13 +272,9 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text x="48.0" y="1080.0" class="s">去掉每个 tile 走整个子图建贴花</text>
 <text x="48.0" y="1099.0" class="s">→ 落地那 tick（Palmsland 15.8 ms）</text>
 <rect x="484.0" y="1036.0" width="432.0" height="76.0" rx="5" class="card"/>
-<text x="496.0" y="1058.0" class="t">C3：整网预览按 tile 增量</text>
-<text x="496.0" y="1080.0" class="s">只算受影响的子图</text>
-<text x="496.0" y="1099.0" class="s">→ Palmsland 松手后一帧 196–307 ms</text>
-<rect x="932.0" y="1036.0" width="432.0" height="76.0" rx="5" class="card"/>
-<text x="944.0" y="1058.0" class="t">路面细分的 GPU 长帧</text>
-<text x="944.0" y="1080.0" class="s">每 4 帧一帧 85–106 ms</text>
-<text x="944.0" y="1099.0" class="s">已知，还没排进计划</text>
+<text x="496.0" y="1058.0" class="t">路面细分的 GPU 长帧</text>
+<text x="496.0" y="1080.0" class="s">每 4 帧一帧 85–106 ms</text>
+<text x="496.0" y="1099.0" class="s">已知，还没排进计划</text>
 </g>
 <text x="20.0" y="1162.0" class="n">依据：Saved/CityEditGpu_Wave3/Measure/drag_1/drag_analysis.txt（11-19 地面关那一次拖动，Insights）；11-18 数字见计划第 5 节；Palmsland 数字见计划第 2 节（11-16/17 日志）。</text>
 </svg>

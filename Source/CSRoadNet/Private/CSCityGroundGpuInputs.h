@@ -61,9 +61,6 @@ struct FGroundGpuInputs
 	FVector2f TileMin = FVector2f::ZeroVector;
 	float TileSize = 0.0f;
 	uint32 NumX = 0;
-	// The roads' surfaces, 4 float4s a quad (its corners round it), and their outer edges, 2 a piece (its ends).
-	TArray<FVector4f> RoadSurfaces;
-	TArray<FVector4f> RoadBorders;
 	TArray<FVector4f> Lots;
 	TArray<FVector4f> TerraceEdges;
 	// The terrace cells it reads: the field's copy on the GPU (CityEditGpu A1, CSCityTerraceGpu.h) within the window (first cell, how many
@@ -76,15 +73,15 @@ struct FGroundGpuInputs
 	// The field's copy on the GPU: only the props' passes set it (their building styles); a ground write leaves it null.
 	TSharedPtr<FFacadeFieldGpu> Field;
 	// CityEditGpu G2: the inputs kept on the GPU (FGroundTile::Inputs, CSCityGroundResident.h) and the tile's key among them: with them the
-	// five arrays of rows above stay empty and FillCommon packs the tile's slices on the GPU instead. How many elements of each kind
+	// three arrays of rows above stay empty and FillCommon packs the tile's slices on the GPU instead. How many elements of each kind
 	// (EGroundInput) the passes read, either way.
 	TSharedPtr<const FGroundInputsSnapshot> Resident;
 	FIntPoint ResidentKey = FIntPoint::ZeroValue;
 	uint32 InputCounts[GroundInputKinds] = {};
-	// CityEditGpu C3 (P2): the roads from a road map (CSCityGroundRoads.h; null: the rows above, or the sets'): made for the tile on the GPU in
-	// the graph that counts (MakeRoadRows), kept for the one that writes (KeptRoadRows). RoadRoom: the room they are made with; RoomSink: the
-	// network's, told what they took; RoadInfo: theirs as it came back with the counts; RoadRetries: counts run again for want of room;
-	// BorderThreads: the edge passes' threads for the outer edges' pieces (the room while counting, as many as were written when writing).
+	// CityEditGpu C3 (P2): the roads, from a road map (CSCityGroundRoads.h; null: none): made for the tile on the GPU in the graph that counts
+	// (MakeRoadRows), kept for the one that writes (KeptRoadRows). RoadRoom: the room they are made with; RoomSink: the network's, told what
+	// they took; RoadInfo: theirs as it came back with the counts; RoadRetries: counts run again for want of room; BorderThreads: the edge
+	// passes' threads for the outer edges' pieces (the room while counting, as many as were written when writing; none without a road map).
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
 	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
 	TSharedPtr<FGroundRoadRoom> RoomSink;
@@ -95,8 +92,6 @@ struct FGroundGpuInputs
 
 	// The cells' threads (GroundCellCS): CSCityGround_CellJobs a cell.
 	uint32 Threads() const { return NumX * NumX * CSCityGround_CellJobs; }
-	uint32 NumSurfaces() const { return InputCounts[int32(EGroundInput::Surfaces)]; }
-	uint32 NumBorders() const { return InputCounts[int32(EGroundInput::Borders)]; }
 	uint32 NumLots() const { return InputCounts[int32(EGroundInput::Lots)]; }
 	bool HasTerraces() const { return NumTerraceEdges() > 0 || bTerraceCells; }
 	uint32 NumTerraceEdges() const { return InputCounts[int32(EGroundInput::TerraceEdges)]; }
@@ -106,7 +101,7 @@ struct FGroundGpuInputs
 	uint32 EdgeThreads() const { return NumTerraceEdges() + BorderThreads + NumPaths() + StairThreads(); }
 
 	// Render thread. The rows of the road map's the passes read: made into GraphBuilder and kept (the graph that counts), or those kept (the
-	// graph that writes); none (all null) without a road map, when FillCommon takes the rows above. Each sets BorderThreads.
+	// graph that writes); none (all null) without a road map, when FillCommon binds no roads. Each sets BorderThreads.
 	FGroundRoadRowsRdg MakeRoadRows(FRDGBuilder& GraphBuilder);
 	FGroundRoadRowsRdg KeptRoadRows(FRDGBuilder& GraphBuilder);
 	// Render thread, RoadInfo back: whether the rows had too little room and the count is to run again with the room they need (twice at the
@@ -115,7 +110,7 @@ struct FGroundGpuInputs
 	// The written pieces' lowest and highest z as RoadInfo has them (false: none, or no road map).
 	bool RoadRowsZ(double& OutLow, double& OutHigh) const;
 
-	// FCSCityGroundCommon for these inputs, uploaded into GraphBuilder, the roads Rows' (null: the rows above): no stairs listed in it yet
+	// FCSCityGroundCommon for these inputs, uploaded into GraphBuilder, the roads Rows' (null: none): no stairs listed in it yet
 	// (FGroundJob::ListStairs, CSCityGround.cpp).
 	void FillCommon(FRDGBuilder& GraphBuilder, const FGroundRoadRowsRdg& Rows, FCSCityGroundCommon& Out) const;
 };

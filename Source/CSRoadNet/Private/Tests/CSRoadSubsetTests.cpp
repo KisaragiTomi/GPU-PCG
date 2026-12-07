@@ -465,7 +465,7 @@ bool FCSRoadTilesBorderDragTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("lone road, step %d (middle at x %d m): tile components destroyed or made since the first crossing:%s"), Step, Step % 2 ? 70 : 60, *Churn), Gone + Made, 0);
 	}
 	const int32 Kept = Crossed.Num();
-	// Edits settled (no build for longer than the preview waits): the tile left empty goes with its component.
+	// Edits settled (no build for longer than CSRoad::EditsSettleSeconds): the tile left empty goes with its component.
 	FPlatformProcess::Sleep(0.35f);
 	Network->Tick(0.0f);
 	const TMap<FString, UCSMeshRenderComponent*> Settled = CSRoadSubsetTests_TileComponents(Network);

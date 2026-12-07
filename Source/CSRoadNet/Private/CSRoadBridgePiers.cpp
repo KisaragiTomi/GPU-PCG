@@ -11,9 +11,6 @@
 #include "HAL/PlatformTime.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
-static TAutoConsoleVariable<int32> CVarCSRoadBridgeIslands(TEXT("CSRoad.BridgeIslands"), 1,
-	TEXT("1 (the default since 12-03): the bridge piers follow the road map, laid out again island by island once edits settle (CSRoadBridgePiers.h); 0: the whole network's preview lays them all out (BuildPreview)."));
-
 static TAutoConsoleVariable<int32> CVarCSRoadBridgeIslandsVerify(TEXT("CSRoad.BridgeIslands.Verify"), 0,
 	TEXT("1: after each Apply of the piers that follow the road map, every road held is laid out again at once (Build, the ground traced again) and compared pier for pier; what differs is logged."));
 
@@ -98,11 +95,6 @@ bool CSRoadBridgePiers_SameBits(float A, float B)
 
 namespace CSRoadBridgePiers
 {
-bool IslandsOn()
-{
-	return CVarCSRoadBridgeIslands.GetValueOnGameThread() != 0;
-}
-
 CSRoadBridge::FDeck DeckOfHalves(const CSRoad::Bezier4x3 (&Halves)[4], float Width, float Bottom, bool bElevated)
 {
 	CSRoadBridge::FDeck Out;

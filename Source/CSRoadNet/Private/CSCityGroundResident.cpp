@@ -93,12 +93,12 @@ namespace CSCity
 namespace
 {
 // Each kind's rows and constants (CSCityGroundResident.h), in EGroundInput's order.
-constexpr uint32 CSCityGroundResident_Rows[GroundInputKinds] = { 4u, 2u, 2u, 3u, 2u };
-constexpr uint32 CSCityGroundResident_Consts[GroundInputKinds] = { 1u, 1u, 1u, 2u, 1u };
+constexpr uint32 CSCityGroundResident_Rows[GroundInputKinds] = { 2u, 3u, 2u };
+constexpr uint32 CSCityGroundResident_Consts[GroundInputKinds] = { 1u, 2u, 1u };
 // As CSCityGroundGpuInputs.cpp's: a side of an outline edge with no terrace (the shader's TERRACE_NONE).
 constexpr float CSCityGroundResident_NoTerrace = -1e9f;
-const TCHAR* const CSCityGroundResident_Names[GroundInputKinds] = { TEXT("CSCityGroundResident.Surfaces"), TEXT("CSCityGroundResident.Borders"), TEXT("CSCityGroundResident.Lots"),
-	TEXT("CSCityGroundResident.TerraceEdges"), TEXT("CSCityGroundResident.Paths") };
+const TCHAR* const CSCityGroundResident_Names[GroundInputKinds] = { TEXT("CSCityGroundResident.Lots"), TEXT("CSCityGroundResident.TerraceEdges"),
+	TEXT("CSCityGroundResident.Paths") };
 // CityEditGpu wave 6 G6: a descriptor's flag (the shader's INDEX_SEGMENT): within its columns, only the rows given a column reach it.
 constexpr uint32 CSCityGroundResident_Segment = 1u;
 // The plots' owner of the reserved blocks: after every building tile.
@@ -140,20 +140,13 @@ void CSCityGroundResident_Span(double Lo, double Hi, double TileCm, double Reach
 	OutLast = Last;
 }
 
-// The tiles a box reaches with Reach round each tile (as a tile's gathering tests a piece of road or of path), within Within if given: a box of
-// tiles, both corners in (none: Max < Min).
-FIntRect CSCityGroundResident_RectOf(const FBox2D& Box, double TileCm, double Reach, const FIntRect* Within)
+// The tiles a box reaches with Reach round each tile (as a tile's gathering tests a piece of path): a box of tiles, both corners in
+// (none: Max < Min).
+FIntRect CSCityGroundResident_RectOf(const FBox2D& Box, double TileCm, double Reach)
 {
 	int32 X0, X1, Y0, Y1;
 	CSCityGroundResident_Span(Box.Min.X, Box.Max.X, TileCm, Reach, X0, X1);
 	CSCityGroundResident_Span(Box.Min.Y, Box.Max.Y, TileCm, Reach, Y0, Y1);
-	if (Within)
-	{
-		X0 = FMath::Max(X0, Within->Min.X);
-		Y0 = FMath::Max(Y0, Within->Min.Y);
-		X1 = FMath::Min(X1, Within->Max.X);
-		Y1 = FMath::Min(Y1, Within->Max.Y);
-	}
 	return FIntRect(X0, Y0, X1, Y1);
 }
 
@@ -233,7 +226,7 @@ private:
 
 // CityEditGpu G3, wave 6 G6: an element as its owner gives it: its constants, its points (world cm), the tiles it reaches (a box, both corners in;
 // none: Max < Min; and a segment's rows a column of it, the first and the last: none, the first past the last), its ends (a segment's, for
-// the tests' reference) and its heights (borders); a road's piece's box round its points.
+// the tests' reference).
 struct FCSCityGroundResident_Element
 {
 	FUintVector4 Consts[2] = { FUintVector4(0u, 0u, 0u, 0u), FUintVector4(0u, 0u, 0u, 0u) };
@@ -245,9 +238,6 @@ struct FCSCityGroundResident_Element
 	TArray<FIntPoint, TInlineAllocator<4>> Rows;
 	FVector2D A = FVector2D::ZeroVector;
 	FVector2D B = FVector2D::ZeroVector;
-	double ZLow = 0.0;
-	double ZHigh = 0.0;
-	FBox2D Box = FBox2D(ForceInit);
 
 	bool HasTiles() const { return Tiles.Min.X <= Tiles.Max.X && Tiles.Min.Y <= Tiles.Max.Y; }
 	bool Reaches(int32 X, int32 Y) const
@@ -291,46 +281,6 @@ void CSCityGroundResident_SegmentTiles(const FVector2D& A, const FVector2D& B, d
 	if (Box.Min.X > Box.Max.X) return;
 	Out.Tiles = Box;
 	for (int32 X = Box.Min.X; X <= Box.Max.X; X++) Out.Rows.Add(Runs[X - (X0 - 1)]);
-}
-
-// A road's surface quads or outer edges as the road sets take them, each with the tiles its box reaches with the road's reach round each, of
-// those the road's control points reach.
-void CSCityGroundResident_RoadElements(EGroundInput Kind, const FGroundResidentRoad& Road, double TileCm, TArray<FCSCityGroundResident_Element>& Out)
-{
-	Out.Reset();
-	if (Kind == EGroundInput::Surfaces && Road.Surfaces)
-	{
-		for (const FGroundSurface& Surface : *Road.Surfaces)
-		{
-			FCSCityGroundResident_Element& One = Out.AddDefaulted_GetRef();
-			for (int32 P = 0; P < 4; P++)
-			{
-				One.Xs[P] = Surface.P[P].X;
-				One.Ys[P] = Surface.P[P].Y;
-				One.Box += FVector2D(Surface.P[P]);
-			}
-			One.NumPoints = 4;
-			One.Consts[0] = CSCityGroundResident_Floats(float(Surface.P[0].Z), float(Surface.P[1].Z), float(Surface.P[2].Z), float(Surface.P[3].Z));
-		}
-	}
-	if (Kind == EGroundInput::Borders && Road.Borders)
-	{
-		for (const FGroundBorder& Border : *Road.Borders)
-		{
-			FCSCityGroundResident_Element& One = Out.AddDefaulted_GetRef();
-			One.Xs[0] = Border.A.X;
-			One.Ys[0] = Border.A.Y;
-			One.Xs[1] = Border.B.X;
-			One.Ys[1] = Border.B.Y;
-			One.NumPoints = 2;
-			One.Box += FVector2D(Border.A);
-			One.Box += FVector2D(Border.B);
-			One.Consts[0] = CSCityGroundResident_Floats(float(Border.A.Z), float(Border.B.Z), 0.0f, 0.0f);
-			One.ZLow = FMath::Min(Border.A.Z, Border.B.Z);
-			One.ZHigh = FMath::Max(Border.A.Z, Border.B.Z);
-		}
-	}
-	for (FCSCityGroundResident_Element& One : Out) One.Tiles = CSCityGroundResident_RectOf(One.Box, TileCm, Road.Reach, &Road.Tiles);
 }
 
 // An outline's edges: their ways before and after, the tops either side, taken by the tiles their segments pass through.
@@ -377,7 +327,7 @@ void CSCityGroundResident_PathElements(TConstArrayView<FGroundPath> Pieces, doub
 		FBox2D Around(ForceInit);
 		Around += Piece.A;
 		Around += Piece.B;
-		One.Tiles = CSCityGroundResident_RectOf(Around.ExpandBy(Piece.HalfWidth), TileCm, GroundTileMargin, nullptr);
+		One.Tiles = CSCityGroundResident_RectOf(Around.ExpandBy(Piece.HalfWidth), TileCm, GroundTileMargin);
 		One.Consts[0] = CSCityGroundResident_Floats(float(Piece.HalfWidth), 0.0f, 0.0f, 0.0f);
 		One.Xs[0] = Piece.A.X;
 		One.Ys[0] = Piece.A.Y;
@@ -419,7 +369,7 @@ FRDGBufferRef CSCityGroundResident_Grow(FRDGBuilder& GraphBuilder, const TRefCou
 }
 }
 
-// CityEditGpu G3 (the roads), wave 6 G6 (every kind): one kind's set kept by owner (CSCityGroundResident.h). An owner's elements are a block of
+// CityEditGpu G3, wave 6 G6: one kind's set kept by owner (CSCityGroundResident.h). An owner's elements are a block of
 // their own: their descriptors (a uint4 each: its record, the columns and rows of tiles its values cover, its flags), then each element's record
 // and its columns' and rows' values right after it, and a segment's rows a column after those. A tile's entries are a run of their own, the
 // owners that reach it in the order of their keys, each owner's elements in theirs; the GPU writes them (GroundResidentIndexCS) from the work
@@ -438,12 +388,10 @@ public:
 	bool bAnew = true;
 	TSharedRef<FGroundInputSetGpu> Gpu = MakeShared<FGroundInputSetGpu>();
 
-	// How many of an owner's elements reach a tile, and their heights (borders).
+	// How many of an owner's elements reach a tile.
 	struct FOwnerTile
 	{
 		uint32 Count = 0;
-		double ZLow = 0.0;
-		double ZHigh = 0.0;
 	};
 	// An element as the tests' reference index takes it: its record, its tiles, and a segment's ends (where they are in its owner's Ends).
 	struct FRef
@@ -466,14 +414,11 @@ public:
 		TArray<FVector2D> Ends;
 	};
 	TMap<uint64, FOwner> Owners;
-	// A tile: its owners in the order of their keys (how many of each one's elements reach it, their heights), how many in all, its run in the
-	// index, its heights.
+	// A tile: its owners in the order of their keys (how many of each one's elements reach it), how many in all, its run in the index.
 	struct FTileOwner
 	{
 		uint64 Owner = 0;
 		uint32 Count = 0;
-		double ZLow = 0.0;
-		double ZHigh = 0.0;
 	};
 	struct FTile
 	{
@@ -481,7 +426,6 @@ public:
 		uint32 Count = 0;
 		uint32 Block = 0;
 		uint32 Size = 0;
-		FVector2D Heights = FVector2D::ZeroVector;
 	};
 	TMap<FIntPoint, FTile> Tiles;
 	FCSCityGroundResident_Blocks Data;
@@ -632,17 +576,7 @@ public:
 				DataAt.Add(After + uint32(C));
 				DataValues.Add(FUintVector4(uint32(One.Rows[C].X), uint32(One.Rows[C].Y), 0u, 0u));
 			}
-			for (int32 Y = Box.Min.Y; Y <= Box.Max.Y; Y++)
-			{
-				for (int32 X = Box.Min.X; X <= Box.Max.X; X++)
-				{
-					if (!One.Reaches(X, Y)) continue;
-					FOwnerTile& Here = Into.Tiles.FindOrAdd(FIntPoint(X, Y));
-					Here.ZLow = Here.Count == 0 ? One.ZLow : FMath::Min(Here.ZLow, One.ZLow);
-					Here.ZHigh = Here.Count == 0 ? One.ZHigh : FMath::Max(Here.ZHigh, One.ZHigh);
-					Here.Count++;
-				}
-			}
+			for (int32 Y = Box.Min.Y; Y <= Box.Max.Y; Y++) for (int32 X = Box.Min.X; X <= Box.Max.X; X++) if (One.Reaches(X, Y)) Into.Tiles.FindOrAdd(FIntPoint(X, Y)).Count++;
 			FRef& Ref = Into.Refs.AddDefaulted_GetRef();
 			Ref.Record = At;
 			Ref.Tiles = Box;
@@ -661,7 +595,7 @@ public:
 		{
 			FTile& Of = Tiles.FindOrAdd(Pair.Key);
 			const int32 Place = Algo::LowerBoundBy(Of.Owners, Key, &FTileOwner::Owner);
-			Of.Owners.Insert(FTileOwner{ Key, Pair.Value.Count, Pair.Value.ZLow, Pair.Value.ZHigh }, Place);
+			Of.Owners.Insert(FTileOwner{ Key, Pair.Value.Count }, Place);
 			Of.Count += Pair.Value.Count;
 			Touched.Add(Pair.Key);
 		}
@@ -680,7 +614,6 @@ public:
 			return;
 		}
 		Of->Block = Index.Allocate(Of->Count, Of->Size);
-		Of->Heights = FVector2D(Of->Owners[0].ZLow, Of->Owners[0].ZHigh);
 		uint32 At = Of->Block;
 		for (const FTileOwner& One : Of->Owners)
 		{
@@ -688,8 +621,6 @@ public:
 			Work.Add(FUintVector4(Owner.Block, Owner.Elements, At, One.Count));
 			Work.Add(FUintVector4(uint32(Key.X), uint32(Key.Y), 0u, 0u));
 			At += One.Count;
-			Of->Heights.X = FMath::Min(Of->Heights.X, One.ZLow);
-			Of->Heights.Y = FMath::Max(Of->Heights.Y, One.ZHigh);
 		}
 		Stats.EntriesUploaded += Of->Count;
 		Stats.WorkItems += Of->Owners.Num();
@@ -720,11 +651,7 @@ public:
 		Set->NumElements = NumElements;
 		Set->Gpu = Gpu;
 		Set->Tiles.Reserve(Tiles.Num());
-		for (const TPair<FIntPoint, FTile>& Pair : Tiles)
-		{
-			Set->Tiles.Add(Pair.Key, FGroundInputSlice{ Pair.Value.Block, Pair.Value.Count });
-			if (Kind == EGroundInput::Borders) Set->Heights.Add(Pair.Key, Pair.Value.Heights);
-		}
+		for (const TPair<FIntPoint, FTile>& Pair : Tiles) Set->Tiles.Add(Pair.Key, FGroundInputSlice{ Pair.Value.Block, Pair.Value.Count });
 		Made.Add({ InVersion, Set });
 		return Set;
 	}
@@ -793,16 +720,6 @@ FGroundInputSlice FGroundInputsSnapshot::Slice(EGroundInput Kind, const FIntPoin
 {
 	const FGroundInputSet* Of = Set(Kind);
 	return Of ? Of->Slice(Key) : FGroundInputSlice();
-}
-
-bool FGroundInputsSnapshot::BorderHeights(const FIntPoint& Key, double& OutLow, double& OutHigh) const
-{
-	const FGroundInputSet* Borders = Set(EGroundInput::Borders);
-	const FVector2D* Range = Borders ? Borders->Heights.Find(Key) : nullptr;
-	if (!Range) return false;
-	OutLow = Range->X;
-	OutHigh = Range->Y;
-	return true;
 }
 
 FBox2D GroundTileRound(const FIntPoint& Key, double TileCm)
@@ -977,7 +894,7 @@ bool FGroundInputsResident::UpdateTerraceEdges(const ACSCityFieldActor* Field, d
 	{
 		for (const FIntPoint& Tile : Changed)
 		{
-			const FIntRect Reached = CSCityGroundResident_RectOf(TerraceTileBox(Tile, Cells).ExpandBy(TerraceTileReach * TerraceCellCm), InTileCm, GroundTileMargin, nullptr);
+			const FIntRect Reached = CSCityGroundResident_RectOf(TerraceTileBox(Tile, Cells).ExpandBy(TerraceTileReach * TerraceCellCm), InTileCm, GroundTileMargin);
 			for (int32 Y = Reached.Min.Y; Y <= Reached.Max.Y; Y++) for (int32 X = Reached.Min.X; X <= Reached.Max.X; X++) OutTiles->Add(FIntPoint(X, Y));
 		}
 	}
@@ -1056,47 +973,6 @@ bool FGroundInputsResident::UpdateLots(const TMap<FIntPoint, TArray<FGroundLot>>
 	for (const TPair<FIntPoint, TArray<FGroundLot>>& Pair : ByTile) Put(GroundTileOwnerKey(Pair.Key), Pair.Value);
 	if (Reserved.Num() > 0) Put(CSCityGroundResident_Reserved, Reserved);
 	return Finish(EGroundInput::Lots, OutTiles);
-}
-
-bool FGroundInputsResident::UpdateRoads(TConstArrayView<FGroundResidentRoad> Roads, double InTileCm, TSet<FIntPoint>& OutTiles)
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE(CSCityGroundResident_Roads);
-	TMap<uint64, const FGroundResidentRoad*> ByKey;
-	ByKey.Reserve(Roads.Num());
-	for (const FGroundResidentRoad& Road : Roads) ByKey.Add(Road.Key, &Road);
-	bool bChanged = false;
-	TArray<FCSCityGroundResident_Element> Elements;
-	for (int32 K = 0; K < 2; K++)
-	{
-		const EGroundInput Kind = K == 0 ? EGroundInput::Surfaces : EGroundInput::Borders;
-		FGroundKeyedSetLive& Set = LiveOf(Kind);
-		// Another tile size: every road taken anew (the versions still held keep their buffers).
-		if (!Set.bMade || Set.TileCm != InTileCm) Set.Reset(InTileCm);
-		Set.Begin();
-		// Gone or changed: taken out.
-		TArray<uint64> Out;
-		for (const TPair<uint64, FGroundKeyedSetLive::FOwner>& Pair : Set.Owners)
-		{
-			const FGroundResidentRoad* const* Now = ByKey.Find(Pair.Key);
-			if (!Now || (*Now)->bChanged) Out.Add(Pair.Key);
-		}
-		for (const uint64 Key : Out) Set.Remove(Key);
-		// New or changed: put in.
-		for (const FGroundResidentRoad& Road : Roads)
-		{
-			if (Set.Owners.Contains(Road.Key))
-			{
-				Set.Stats.Kept++;
-				continue;
-			}
-			CSCityGroundResident_RoadElements(Kind, Road, InTileCm, Elements);
-			Set.Add(Road.Key, Elements, TArray<uint8>());
-		}
-		if (!Finish(Kind, &OutTiles)) continue;
-		bChanged = true;
-		RoadStats[K] = Stats[int32(Kind)];
-	}
-	return bChanged;
 }
 
 TSharedRef<const FGroundInputsSnapshot> FGroundInputsResident::Snapshot()
@@ -1193,18 +1069,16 @@ FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile)
 	FGroundPackedInputs Out;
 	FGroundGpuInputs Job;
 	CSCityGround_Inputs(FGroundKitShape(), Tile, Job);
-	// CityEditGpu C3 (P2): with a road map the roads' rows the passes read are the map's, made for the tile on the GPU (read back here).
+	// CityEditGpu C3 (P2): the roads' rows the passes read are the road map's, made for the tile on the GPU (read back here).
 	auto MapRoads = [&Tile](FGroundPackedInputs& Into)
 	{
 		if (!Tile.RoadMap) return;
 		FGroundRoadRowsRead Roads = ReadGroundRoadRowsForTest(Tile.RoadMap, Tile.Min + FVector2D(Tile.Size * 0.5), Tile.Size);
-		Into.Rows[int32(EGroundInput::Surfaces)] = MoveTemp(Roads.Surfaces);
-		Into.Rows[int32(EGroundInput::Borders)] = MoveTemp(Roads.Borders);
+		Into.Roads[0] = MoveTemp(Roads.Surfaces);
+		Into.Roads[1] = MoveTemp(Roads.Borders);
 	};
 	if (!Job.Resident)
 	{
-		Out.Rows[int32(EGroundInput::Surfaces)] = Job.RoadSurfaces;
-		Out.Rows[int32(EGroundInput::Borders)] = Job.RoadBorders;
 		Out.Rows[int32(EGroundInput::Lots)] = Job.Lots;
 		Out.Rows[int32(EGroundInput::TerraceEdges)] = Job.TerraceEdges;
 		Out.Rows[int32(EGroundInput::Paths)] = Job.Paths;

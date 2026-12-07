@@ -3,15 +3,15 @@
 // it is (Shaders/Private/CSRoad/CSCityGroundRoads.ush does the work):
 //  - Which roads: those the map holds but bridges, viaducts and tunnels (ROADMAP_ELEVATED | ROADMAP_TUNNEL, the user's 11-30). A quad or a piece is
 //    the tile's when its box (relative to the tile's middle) reaches the tile and GroundTileMargin and the road's half width (at most
-//    GroundRoadHalfWidthMax) round it, as the ground's inputs took a road's (CSCityGroundResident.h, G2).
+//    GroundRoadHalfWidthMax) round it.
 //  - Their chords: a strip at the steps RoadMapOnRoad takes it at (RoadMapStripSteps), an outer edge at the steps of the strip it is a side of, so
 //    that the pieces lie on the quads' very sides; the points RoadMapChordPoint's. The shader works both out itself, each operation kept apart
 //    from the next (GroundRoadKeep): NVIDIA's compiler fused products into the sums after them despite precise DXIL, and the rows came out up to 8
 //    ulps off the CPU's twin (2026-11-30). So the CPU's twin (GroundRoadRowsCpu) and the fingerprint's hash (GroundRoadHashCS) take the very same
 //    bits as the rows, on any GPU.
 //  - Their order: the roads by their centre curve's start and end (x, y), then their slots (which slot a road holds never shows); a road's quads
-//    strip by strip, its pieces edge by edge, each by its steps. Quads 4 float4s (L0, R0, R1, L1), pieces 2 (A, B), as CSCity::FGroundSurface and
-//    FGroundBorder are laid out for the passes (CSCityGroundGpuInputs.h).
+//    strip by strip, its pieces edge by edge, each by its steps. Quads 4 float4s (L0, R0, R1, L1), pieces 2 (A, B), as the passes read
+//    GroundSurfaces and GroundBorders (CSCityGroundQuery.ush: xyz, relative to the tile's origin).
 //  - A write makes them in the graph that counts and keeps them for the graph that writes (the map may change between the two), the ground's and
 //    the ground props' each their own. Their room is the network's guess (FGroundRoadRoom); when it was short the count runs again on the render
 //    thread with what they need (twice at the most; then they are cut, and the write tells).
@@ -57,9 +57,6 @@ inline constexpr uint32 NotFinite = 16u;
 }
 // What the rows are made by, for the ground's fingerprints' seed (another rule, every tile looked at again).
 inline constexpr uint64 GroundRoadRowsRule = 0x4333503230313131ull;
-
-// CSCity.GroundRoadMap: the ground takes its roads from the road map (1), or from the network's shapes in the inputs kept on the GPU (0).
-bool GroundRoadMapOn();
 
 // A tile as the passes take it: its middle less the map's origin (float: exact for tiles of whole cm), half its size, 0. The 0 has to stay 0:
 // the shaders take it for the zero that keeps the chords' operations apart (CSCityGroundRoads.ush, GroundRoadKeep).

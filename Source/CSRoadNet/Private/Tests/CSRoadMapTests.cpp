@@ -3,7 +3,6 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Components/SplineComponent.h"
-#include "CSCityGround.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -159,13 +158,11 @@ bool FCSRoadMapTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// On two T junctions (one of a curved road), a skewed crossing and the roads between, at every point of a 2 m grid over them and of 0.5 m
-// grids round the junctions:
-//  - against the map's own curves (read back, taken on the CPU at 256 steps and refined): whether the point is on a road and how far the
-//    nearest outer edge is, within 2.5 cm (the shader's chords are within 2 cm of the curves). A point off the roads on the GPU and on them
-//    here is wrong wherever it is but within that of an outer edge, so a crack between two strips that share a curve shows.
-//  - against the ground's take on the roads (UpdateGroundShapes: the same strips and edges, a metre a sample, merged within 2 cm of straight):
-//    the same, within 7 cm (a metre's chord of a 3 m corner arc stands off it by 4 cm), the CPU's quads allowed their own cracks.
+// On two T junctions (one of a curved road), a skewed crossing and the roads between, at every point of a 2 m grid over them and of 0.5 m grids
+// round the junctions, against the map's own curves (read back, taken on the CPU at 256 steps and refined): whether the point is on a road and
+// how far the nearest outer edge is, within 2.5 cm (the shader's chords are within 2 cm of the curves). A point off the roads on the GPU and on
+// them here is wrong wherever it is but within that of an outer edge, so a crack between two strips that share a curve shows. (What the ground
+// makes of the map, its rows, is City.GroundRowsMatchMap's.)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadMapGroundTest, "PCGPlugins.CSRoadNet.City.RoadMapGround",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -211,9 +208,6 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 	const FRoadMapGpu* Map = Network->GetRoadMap();
 	if (!TestNotNull(TEXT("road map"), Map)) return false;
 	TestEqual(TEXT("the map's roads"), Map->NumRoads(), Network->NumRoads);
-	TArray<CSCity::FGroundSurface> Surfaces;
-	TArray<CSCity::FGroundBorder> Borders;
-	if (!TestTrue(TEXT("the ground's road shapes"), Network->GroundShapesForTest(Surfaces, Borders)) || !TestTrue(TEXT("some"), Surfaces.Num() > 0 && Borders.Num() > 0)) return false;
 
 	TArray<FVector2D> Points;
 	for (double X = -1000.0; X <= 21000.0; X += 200.0) for (double Y = -9000.0; Y <= 9000.0; Y += 200.0) Points.Add(FVector2D(X, Y));
@@ -232,17 +226,6 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 		const double U = (V2.X * V1.Y - V1.X * V2.Y) / Den;
 		const double V = (V0.X * V2.Y - V2.X * V0.Y) / Den;
 		return U >= -1e-5 && V >= -1e-5 && U + V <= 1.0 + 1e-5;
-	};
-	auto OnRoad = [&](const FVector2D& P)
-	{
-		for (const CSCity::FGroundSurface& S : Surfaces) if (InTriangle(P, S.P[0], S.P[1], S.P[2]) || InTriangle(P, S.P[0], S.P[2], S.P[3])) return true;
-		return false;
-	};
-	auto EdgeDist = [&](const FVector2D& P)
-	{
-		double Best = 1e9;
-		for (const CSCity::FGroundBorder& B : Borders) Best = FMath::Min(Best, FVector2D::Distance(P, FMath::ClosestPointOnSegment2D(P, FVector2D(B.A), FVector2D(B.B))));
-		return Best;
 	};
 	constexpr double Reach = 3000.0;
 	TArray<FRoadMapQuery> Queries;
@@ -370,25 +353,12 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 		}
 		return false;
 	};
-	// How near a point is to any edge of the ground's quads (their own seams, where their chords may leave cracks).
-	auto GroundSeam = [&](const FVector2D& P)
-	{
-		double Best = 1e9;
-		for (const CSCity::FGroundSurface& S : Surfaces)
-		{
-			for (int32 K = 0; K < 4; K++) Best = FMath::Min(Best, FVector2D::Distance(P, FMath::ClosestPointOnSegment2D(P, FVector2D(S.P[K]), FVector2D(S.P[(K + 1) % 4]))));
-		}
-		return Best;
-	};
 
 	int32 On = 0;
 	int32 Compared = 0;
 	int32 ExactSide = 0;
 	int32 ExactDist = 0;
-	int32 GroundSide = 0;
-	int32 GroundDist = 0;
 	double ExactMax = 0.0;
-	double GroundMax = 0.0;
 	TArray<FString> Odd;
 	for (int32 I = 0; I < Points.Num(); I++)
 	{
@@ -397,8 +367,6 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 		const double Gpu = A[I].Road == RoadMapNone ? 1e9 : FMath::Abs(A[I].Dist);
 		const double ExactNear = ExactEdge(P);
 		const bool bExactOn = ExactOn(P);
-		const double GroundNear = EdgeDist(P);
-		const bool bGroundOn = OnRoad(P);
 		On += bExactOn ? 1 : 0;
 		bool bOdd = false;
 		if (bExactOn != bGpuOn && ExactNear > 2.5)
@@ -417,35 +385,14 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 				if (ExactDist++ < 8) AddError(FString::Printf(TEXT("(%.0f, %.0f): the nearest outer edge %.2f cm away by the map's curves, %.2f on the GPU"), P.X, P.Y, ExactNear, Gpu));
 			}
 		}
-		// The ground's quads on and the GPU off: wrong but at an outer edge. The other way: the ground's own cracks, along its quads' seams.
-		const bool bGroundWrong = bGroundOn != bGpuOn && GroundNear > 7.0 && (bGroundOn || GroundSeam(P) > 7.0);
-		if (bGroundWrong)
-		{
-			bOdd = true;
-			if (GroundSide++ < 8) AddError(FString::Printf(TEXT("(%.0f, %.0f): on a road %d by the ground's quads, %d on the GPU, %.2f cm from an outer edge"), P.X, P.Y, bGroundOn, bGpuOn, GroundNear));
-		}
-		if (GroundNear < Reach - 100.0)
-		{
-			const double Error = FMath::Abs(Gpu - GroundNear);
-			GroundMax = FMath::Max(GroundMax, Error);
-			if (Error > 7.0)
-			{
-				bOdd = true;
-				if (GroundDist++ < 8) AddError(FString::Printf(TEXT("(%.0f, %.0f): the nearest outer edge %.2f cm away by the ground's edges, %.2f on the GPU"), P.X, P.Y, GroundNear, Gpu));
-			}
-		}
-		if (bOdd) Odd.Add(FString::Printf(TEXT("point,%.2f,%.2f,%d,%d,%d,%.2f,%.2f,%.2f,%d"), P.X, P.Y, bExactOn, bGroundOn, bGpuOn, ExactNear, GroundNear, Gpu, int32(A[I].OnRoad)));
+		if (bOdd) Odd.Add(FString::Printf(TEXT("point,%.2f,%.2f,%d,%d,%.2f,%.2f,%d"), P.X, P.Y, bExactOn, bGpuOn, ExactNear, Gpu, int32(A[I].OnRoad)));
 	}
 	TestEqual(TEXT("points on the other side of a road's edge than the map's curves have them"), ExactSide, 0);
 	TestEqual(TEXT("points with another distance to the roads' edges than the map's curves give"), ExactDist, 0);
-	TestEqual(TEXT("points on the other side of a road's edge than the ground's quads have them"), GroundSide, 0);
-	TestEqual(TEXT("points with another distance to the roads' edges than the ground's edges give"), GroundDist, 0);
-	// What went wrong, for a look: the ground's quads and edges, the map's curves (world cm) and the points that differ.
+	// What went wrong, for a look: the map's curves (world cm) and the points that differ.
 	if (Odd.Num() > 0)
 	{
 		FString Dump;
-		for (const CSCity::FGroundSurface& S : Surfaces) Dump += FString::Printf(TEXT("quad,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n"), S.P[0].X, S.P[0].Y, S.P[1].X, S.P[1].Y, S.P[2].X, S.P[2].Y, S.P[3].X, S.P[3].Y);
-		for (const CSCity::FGroundBorder& B : Borders) Dump += FString::Printf(TEXT("border,%.2f,%.2f,%.2f,%.2f\n"), B.A.X, B.A.Y, B.B.X, B.B.Y);
 		for (int32 R = 0; R < Exact.Num(); R++)
 		{
 			Dump += FString::Printf(TEXT("road,%d,%u"), R, Exact[R].Flags);
@@ -458,8 +405,8 @@ bool FCSRoadMapGroundTest::RunTest(const FString& Parameters)
 		AddInfo(FString::Printf(TEXT("dumped to %s"), *FPaths::ConvertRelativePathToFull(Path)));
 	}
 	TestTrue(TEXT("some points on roads"), On > 1000);
-	AddInfo(FString::Printf(TEXT("%d points, %d on roads, %d within reach of an edge: largest difference %.2f cm from the map's curves, %.2f from the ground's edges; %d surface quads and %d edge pieces on the CPU; %d roads, %d nodes in the map"),
-		Points.Num(), On, Compared, ExactMax, GroundMax, Surfaces.Num(), Borders.Num(), Map->NumRoads(), Map->NumNodes()));
+	AddInfo(FString::Printf(TEXT("%d points, %d on roads, %d within reach of an edge: largest difference %.2f cm from the map's curves; %d roads, %d nodes in the map"),
+		Points.Num(), On, Compared, ExactMax, Map->NumRoads(), Map->NumNodes()));
 
 	// The T (the small road ending on the first: three roads), the skewed crossing (four, where the line from (130, -80) m to (190, 70) m
 	// meets y = 0) and the curved road's T.

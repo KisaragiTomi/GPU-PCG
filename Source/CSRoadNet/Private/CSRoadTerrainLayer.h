@@ -2,7 +2,7 @@
 // takes the ground under the ground roads to their surface, a shoulder blending it into the terrain around
 // (Shaders/Private/CSRoad/CSRoadTerrain.usf). Bridges, viaducts and tunnels leave the ground alone.
 //
-// Rules (CityEditGpu C3, 2026-11-30; CSRoad.TerrainRoadMap 1, which becomes the default once measured):
+// Rules (CityEditGpu C3, 2026-11-30):
 //  - What it draws is the network's road map (CSRoadMapGpu.h), asked texel by texel on the GPU (RoadMapCS). A texel on a road's surface, or
 //    within TerrainMargin of a road's outer edge, is flat at the lowest of those surfaces and edge points; past that it takes the nearest outer
 //    edge's height (the lower at a tie), falling off to nothing over TerrainShoulder. Every choice is a minimum over the roads in reach, never
@@ -26,15 +26,7 @@
 //    they followed only settled edits before too); once edits settle, the components merged meanwhile merge again with them. Where the
 //    ground's heights and collision changed is handed on (ACSRoadNetworkActor::TakeTerrainGroundChanges: the bridge piers' ForgetGround).
 //  - The terrain under the layer stays as it was, so turning the layer off (or deleting it) puts it back.
-//  - The network's stat TerrainRoads counts the map's roads the layer reads (the user, 11-30: in place of TerrainPieces, the footprint's
-//    ~4 m pieces, which goes with the footprint).
-//
-// Until then (CSRoad.TerrainRoadMap 0): each time the network builds the whole network's preview (its first build, then whenever edits
-// settle) it hands the renderer the roads' footprint (MakeTerrainFootprint: ~4 m pieces of their centre lines, MainCS). When the footprint
-// changed, the landscape merges again (on the GPU) the components within reach of the pieces in only one of the old and new footprints: a
-// texel takes only its own merged height and the pieces whose reach covers it, so the others would come out as they are. A layer the
-// renderer has not drawn before (a new one, or the first build after a load) and other settings merge every component, as does
-// CSRoad.TerrainFullMerge 1 always.
+//  - The network's stat TerrainRoads counts the map's roads the layer reads (the user, 11-30).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -51,42 +43,7 @@ class UTexture2D;
 
 namespace CSRoad
 {
-class FGraph;
-struct FGpuGeometryResult;
 struct FSavedNetwork;
-struct FSavedTerrain;
-
-// The ground roads' centre lines in short pieces of world space, and where to find them.
-struct FTerrainFootprint
-{
-	// Per piece: its ends in the ground plane (cm: A.xy, B.xy), their heights (cm), and the half width it holds the
-	// ground flat over (cm: the road's, sidewalks included, and the margin).
-	TArray<FVector4f> Ends;
-	TArray<FVector4f> Heights;
-	// The pieces whose reach (half width and shoulder) may cover a square of the ground plane: square S (row-major
-	// from GridOrigin) holds CellPieces[CellStart[S] .. CellStart[S + 1]).
-	FVector2f GridOrigin = FVector2f::ZeroVector;
-	float CellSize = 1600.0f;
-	FIntPoint GridSize = FIntPoint(1, 1);
-	TArray<uint32> CellStart;
-	TArray<uint32> CellPieces;
-	// The world ground plane the pieces reach.
-	FBox2D Bounds = FBox2D(ForceInit);
-	float Shoulder = 0.0f;
-	// Of the pieces and the shoulder: equal hashes, the same ground.
-	uint64 Hash = 0;
-};
-
-// The footprint of the ground roads of a built graph, from its GPU geometry (network space, Unity metres; Terrain:
-// the snapshot's ground, or null), placed by NetworkToWorld. Margin: how far past a road's edge the ground stays
-// flat; Shoulder: how far beyond it blends back (cm).
-TSharedRef<const FTerrainFootprint> MakeTerrainFootprint(const FGraph& Graph, const FGpuGeometryResult& Geometry, const FSavedTerrain* Terrain, const FTransform& NetworkToWorld, float Margin,
-	float Shoulder);
-
-// Where the ground drawn can differ between two footprints of one shoulder (null: no pieces): the reach of each piece
-// in only one of them, as the box the grid files it by (world cm). Pieces compare by their ends and heights (what the
-// shader reads of them), bit for bit, wherever they stand in the lists.
-void ChangedTerrainReach(const FTerrainFootprint* Before, const FTerrainFootprint* After, TArray<FBox2D>& OutBoxes);
 
 // The terrain layer's settings as the network has them (CS2 Road|Terrain), Margin + Shoulder within TerrainMaxReach.
 struct FTerrainLayerSettings
@@ -101,9 +58,6 @@ struct FTerrainLayerSettings
 
 // The most a road reaches into the terrain past its outer edge, Margin + Shoulder (cm): the road map's queries reach 4 cells, 128 m.
 inline constexpr float TerrainMaxReach = 12800.0f;
-
-// Whether the terrain layer follows the road map (CSRoad.TerrainRoadMap 1) rather than the whole preview's footprint.
-bool TerrainLayerReadsRoadMap();
 
 // Box (world cm) into Boxes, merged with every one it meets until it meets none; past 256 boxes, Boxes become their union.
 void AddTerrainBox(TArray<FBox2D>& Boxes, FBox2D Box);
@@ -137,30 +91,19 @@ public:
 #endif
 };
 
-/** What draws a network's terrain layer in the merge: the road map (Follow), or the preview's footprint, uploaded to the GPU once each (Set). */
+/** What draws a network's terrain layer in the merge: the network's road map (Follow). */
 UCLASS(Transient)
 class UCSRoadTerrainRenderer : public UObject, public ILandscapeEditLayerRenderer
 {
 	GENERATED_BODY()
 
 public:
-	// CSRoad.TerrainRoadMap 0. The footprint drawn from now on (null: nothing), and how, as the layer InLayerGuid of InLandscape. Uploads it
-	// when it is another one, and when the ground drawn changes asks the landscape to merge again what the change reaches (the file's head).
-	void Set(const TSharedPtr<const CSRoad::FTerrainFootprint>& InFootprint, ALandscape* InLandscape, const FGuid& InLayerGuid, float InInfluence, float InHeightOffset);
-	// Whether it draws that ground (the footprint by its hash) as asked already: the landscape need not merge again.
-	bool Draws(const CSRoad::FTerrainFootprint* InFootprint, float InInfluence, float InHeightOffset) const
-	{
-		return !bFollowing && Footprint.IsValid() == (InFootprint != nullptr) && (!InFootprint || Footprint->Hash == InFootprint->Hash) && Influence == InInfluence && HeightOffset == InHeightOffset;
-	}
-	// The hash of the footprint it draws (0: none).
-	uint64 GetFootprintHash() const { return Footprint ? Footprint->Hash : 0; }
-
-	// CSRoad.TerrainRoadMap 1, game thread, every tick of the owning network (the file's head): draws InMap's ground roads (null: none) with
-	// InSettings, keeping to InSnapshot's terrain (null: no departure rule), placed by InNetworkToWorld, as the layer InLayerGuid of
-	// InLandscape, and asks the landscape to merge again what changed since its last ask. bSettled: no build on or asked for, none for 0.3 s.
+	// Game thread, every tick of the owning network (the file's head): draws InMap's ground roads (null: none) with InSettings, keeping to
+	// InSnapshot's terrain (null: no departure rule), placed by InNetworkToWorld, as the layer InLayerGuid of InLandscape, and asks the
+	// landscape to merge again what changed since its last ask. bSettled: no build on or asked for, none for 0.3 s.
 	void Follow(const TSharedPtr<CSRoad::FRoadMapGpu>& InMap, const TSharedPtr<const CSRoad::FSavedNetwork>& InSnapshot, const FTransform& InNetworkToWorld,
 		const CSRoad::FTerrainLayerSettings& InSettings, ALandscape& InLandscape, const FGuid& InLayerGuid, bool bSettled);
-	// Following the map: nothing left to ask, nothing waiting for its collision or landing, the landscape up to date. Always when not.
+	// Nothing left to ask, nothing waiting for its collision or landing, the landscape up to date.
 	bool IsTerrainUpToDate() const;
 	// Where the ground's heights and collision changed since the last take (world cm, merged into OutBoxes; bOutAll: anywhere). False with none.
 	bool TakeGroundChanges(TArray<FBox2D>& OutBoxes, bool& bOutAll);
@@ -194,23 +137,18 @@ public:
 #endif
 
 private:
-	TSharedPtr<const CSRoad::FTerrainFootprint> Footprint;
 	TWeakObjectPtr<ALandscape> Landscape;
-	float Influence = 1.0f;
-	float HeightOffset = 0.0f;
-	// The layer it draws as (none before the first Set or Follow: what the landscape holds is not known to be its drawing).
+	// The layer it draws as (none before the first Follow: what the landscape holds is not known to be its drawing).
 	FGuid LayerGuid;
 	int32 MergedComponents = 0;
 	int32 LandscapeComponents = 0;
 	bool bWholeMerge = false;
 
-	// Following the road map (Follow), not drawing a footprint (Set).
-	bool bFollowing = false;
 	TWeakPtr<CSRoad::FRoadMapGpu> Map;
 	TSharedPtr<const CSRoad::FSavedNetwork> Snapshot;
 	FTransform NetworkToWorld;
 	// The settings drawn, the map's serial taken in, the one the last partial ask took in (for the log); a whole ask made since it began
-	// following as this layer.
+	// drawing as this layer.
 	CSRoad::FTerrainLayerSettings Settings;
 	CSRoad::FRoadMapSerial Seen = 0;
 	CSRoad::FRoadMapSerial AskedSeen = 0;
@@ -238,28 +176,13 @@ private:
 	bool bWholeAskedForTest = false;
 
 #if WITH_EDITOR
-	// Asks InLandscape to merge again where the ground drawn changes from Before to After: every component when bWhole
-	// (or CSRoad.TerrainFullMerge is on), else those within reach of a piece in only one of them.
-	void RequestMerge(ALandscape& InLandscape, const CSRoad::FTerrainFootprint* Before, const CSRoad::FTerrainFootprint* After, bool bWhole);
-	// Following the map: every component (with collision and clients); the components within reach of Boxes, with their collision or
-	// without it (then asked again once edits settle); the components merged without it, with it.
+	// Every component (with collision and clients); the components within reach of Boxes, with their collision or without it (then asked again
+	// once edits settle); the components merged without it, with it.
 	void AskWhole(ALandscape& InLandscape, const TCHAR* Why);
 	void AskComponents(ALandscape& InLandscape, const TArray<FBox2D>& Boxes, bool bCollision);
 	void AskCollision(ALandscape& InLandscape);
-	// The road map's pass (RoadMapCS) for a render area.
-	bool RenderRoadMap(UE::Landscape::EditLayers::FRenderParams& RenderParams, UE::Landscape::FRDGBuilderRecorder& RDGBuilderRecorder);
 #endif
 
-	// The footprint's buffers, filled on the render thread by the upload Set enqueues; the merge's passes, enqueued
-	// after it, register them.
-	struct FGpu
-	{
-		TRefCountPtr<FRDGPooledBuffer> Ends;
-		TRefCountPtr<FRDGPooledBuffer> Heights;
-		TRefCountPtr<FRDGPooledBuffer> CellStart;
-		TRefCountPtr<FRDGPooledBuffer> CellPieces;
-	};
-	TSharedPtr<FGpu, ESPMode::ThreadSafe> Gpu;
 	// The road map pass's counters (TerrainStats: texels past a budget, texels not finite), made on the render thread the first time.
 	struct FMapGpu
 	{

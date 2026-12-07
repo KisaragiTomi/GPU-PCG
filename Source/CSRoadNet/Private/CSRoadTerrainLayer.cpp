@@ -1,11 +1,10 @@
 #include "CSRoadTerrainLayer.h"
 
-#include "CSRoadCurves.h"
 #include "CSRoadGpuGeometry.h"
-#include "CSRoadGraph.h"
 #include "CSRoadNet.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadNetworkFile.h"
+#include "CSRoadTiles.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "EngineUtils.h"
 #include "GlobalShader.h"
@@ -34,76 +33,31 @@
 
 namespace
 {
-// A piece's reach (its segment widened by its flat half width and the shoulder: a capsule), taken as its box (world cm).
-FBox2D CSRoadTerrain_Reach(const CSRoad::FTerrainFootprint& Footprint, int32 I)
-{
-	const FVector4f& E = Footprint.Ends[I];
-	const double R = Footprint.Heights[I].Z + Footprint.Shoulder;
-	return FBox2D(FVector2D(FMath::Min(E.X, E.Z) - R, FMath::Min(E.Y, E.W) - R), FVector2D(FMath::Max(E.X, E.Z) + R, FMath::Max(E.Y, E.W) + R));
-}
-
-// A piece as the shader reads it (its ends and heights, 32 bytes), hashed, with its index in its footprint.
-struct FCSRoadTerrain_Key
-{
-	uint64 Hash = 0;
-	int32 Index = 0;
-};
-
-TArray<FCSRoadTerrain_Key> CSRoadTerrain_Keys(const CSRoad::FTerrainFootprint* Footprint)
-{
-	TArray<FCSRoadTerrain_Key> Keys;
-	if (!Footprint) return Keys;
-	Keys.SetNumUninitialized(Footprint->Ends.Num());
-	for (int32 I = 0; I < Keys.Num(); I++)
-	{
-		const FVector4f Piece[2] = { Footprint->Ends[I], Footprint->Heights[I] };
-		Keys[I].Hash = FXxHash64::HashBuffer(Piece, sizeof(Piece)).Hash;
-		Keys[I].Index = I;
-	}
-	Keys.Sort([](const FCSRoadTerrain_Key& A, const FCSRoadTerrain_Key& B) { return A.Hash < B.Hash; });
-	return Keys;
-}
-
-bool CSRoadTerrain_Same(const CSRoad::FTerrainFootprint& A, int32 IA, const CSRoad::FTerrainFootprint& B, int32 IB)
-{
-	return FMemory::Memcmp(&A.Ends[IA], &B.Ends[IB], sizeof(FVector4f)) == 0 && FMemory::Memcmp(&A.Heights[IA], &B.Heights[IB], sizeof(FVector4f)) == 0;
-}
-
 // Boxes kept apart at most (AddTerrainBox): past them, their union.
 constexpr int32 CSRoadTerrain_MaxBoxes = 256;
-// How long edits, settings and a snapshot hold before what waits for them goes (as the preview waits, ACSRoadNetworkActor::TickWork).
-constexpr double CSRoadTerrain_SettleSeconds = 0.3;
+// How long edits, settings and a snapshot hold before what waits for them goes (as edits settle, ACSRoadNetworkActor::EditsSettled).
+constexpr double CSRoadTerrain_SettleSeconds = CSRoad::EditsSettleSeconds;
 }
-
-static TAutoConsoleVariable<int32> CVarCSRoadTerrainRoadMap(TEXT("CSRoad.TerrainRoadMap"), 0,
-	TEXT("1: the road network's terrain layer follows the road map (CSRoadMapGpu.h): each edit's components merged again as soon as its roads are\n")
-	TEXT("in the map, the departure rule texel by texel. 0: it draws the footprint the whole preview makes once edits settle (CSRoadTerrainLayer.h)."),
-	ECVF_Default);
 
 #if WITH_EDITOR
 static TAutoConsoleVariable<int32> CVarCSRoadTerrainFullMerge(TEXT("CSRoad.TerrainFullMerge"), 0,
 	TEXT("1: whenever the ground the road network's terrain layer draws changes, the landscape merges every component again (what the\n")
-	TEXT("merge of only the components within reach of the changed road pieces, 0, is checked against)."),
+	TEXT("merge of only the components within reach of the changed roads, 0, is checked against)."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarCSRoadTerrainDeferCollision(TEXT("CSRoad.TerrainDeferCollision"), 1,
-	TEXT("1: while edits go on, the terrain layer's merges (CSRoad.TerrainRoadMap 1) leave the landscape's collision, navigation and foliage as\n")
+	TEXT("1: while edits go on, the terrain layer's merges leave the landscape's collision, navigation and foliage as\n")
 	TEXT("they were; once edits settle, the components merged meanwhile merge again with them. 0: every merge brings them along."),
 	ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarCSRoadTerrainMergeInterval(TEXT("CSRoad.TerrainMergeInterval"), 0.0f,
-	TEXT("The least time (ms) between two of the terrain layer's merges of the components an edit reaches (CSRoad.TerrainRoadMap 1); the edits\n")
+	TEXT("The least time (ms) between two of the terrain layer's merges of the components an edit reaches; the edits\n")
 	TEXT("meanwhile go with the next one. 0: as soon as the landscape has landed the last."),
 	ECVF_Default);
 #endif
 
 namespace CSRoad
 {
-bool TerrainLayerReadsRoadMap()
-{
-	return CVarCSRoadTerrainRoadMap.GetValueOnGameThread() != 0;
-}
-
 void AddTerrainBox(TArray<FBox2D>& Boxes, FBox2D Box)
 {
 	if (!Box.bIsValid) return;
@@ -124,125 +78,6 @@ void AddTerrainBox(TArray<FBox2D>& Boxes, FBox2D Box)
 	FBox2D All(ForceInit);
 	for (const FBox2D& One : Boxes) All += One;
 	Boxes = { All };
-}
-
-TSharedRef<const FTerrainFootprint> MakeTerrainFootprint(const FGraph& Graph, const FGpuGeometryResult& Geometry, const FSavedTerrain* Terrain, const FTransform& NetworkToWorld, float Margin, float Shoulder)
-{
-	TSharedRef<FTerrainFootprint> Out = MakeShared<FTerrainFootprint>();
-	Out->Shoulder = Shoulder;
-	auto World = [&NetworkToWorld](const float3& P) { return NetworkToWorld.TransformPosition(FVector(P.x * 100.0, -P.z * 100.0, P.y * 100.0)); };
-	// A stretch of road surface between its two borders (the GPU geometry's, at the heights the road is drawn at),
-	// in pieces of about 4 m along its middle, each as wide as the borders there are apart. Pieces more than
-	// MaxDeparture above or below the snapshot's ground (ramps CS2 does not call elevated) leave it alone.
-	constexpr float MaxDeparture = 4.0f;
-	auto AddStretch = [&](const Segment& Stretch)
-	{
-		const float Length = FMath::Max(Stretch.m_Length.x, Stretch.m_Length.y);
-		if (!(Length > 0.01f)) return;
-		const int32 Pieces = FMath::Clamp(FMath::CeilToInt32(Length / 4.0f), 1, 64);
-		FVector From;
-		float FromHalf = 0.0f;
-		bool bFromOn = false;
-		for (int32 K = 0; K <= Pieces; K++)
-		{
-			const float T = float(K) / Pieces;
-			const float3 Left = MathUtils::Position(Stretch.m_Left, T);
-			const float3 Right = MathUtils::Position(Stretch.m_Right, T);
-			const float3 Middle = (Left + Right) * 0.5f;
-			const bool bOn = !Terrain || FMath::Abs(Middle.y - Terrain->Sample(Middle)) <= MaxDeparture;
-			const FVector To = World(Middle);
-			const float Half = float(FVector2D::Distance(FVector2D(World(Left)), FVector2D(World(Right)))) * 0.5f + Margin;
-			if (K > 0 && bOn && bFromOn)
-			{
-				Out->Ends.Add(FVector4f(From.X, From.Y, To.X, To.Y));
-				Out->Heights.Add(FVector4f(From.Z, To.Z, FMath::Max(FromHalf, Half), 0.0f));
-			}
-			From = To;
-			FromHalf = Half;
-			bFromOn = bOn;
-		}
-	};
-	for (const FRoadInstance& Road : Graph.Roads)
-	{
-		if (!Road.EdgeComposition || !Geometry.Edges.IsValidIndex(Road.Entity)) continue;
-		// Bridges, viaducts and tunnels leave the ground alone.
-		if (Road.EdgeComposition->Data.m_Flags.m_General & (CompositionFlags_General_Elevated | CompositionFlags_General_Tunnel)) continue;
-		// The road's own stretch, then its share of the junctions at its ends.
-		AddStretch(Geometry.Edges[Road.Entity].m_Start);
-		AddStretch(Geometry.Edges[Road.Entity].m_End);
-		for (const TArray<EdgeNodeGeometry>* Ends : { &Geometry.StartNodes, &Geometry.EndNodes })
-		{
-			if (!Ends->IsValidIndex(Road.Entity)) continue;
-			AddStretch((*Ends)[Road.Entity].m_Left);
-			AddStretch((*Ends)[Road.Entity].m_Right);
-		}
-	}
-	const int32 Count = Out->Ends.Num();
-	if (Count == 0) return Out;
-
-	// Each piece in the squares its reach (a capsule, taken as its box) may cover.
-	auto Reach = [&Out](int32 I) { return CSRoadTerrain_Reach(*Out, I); };
-	for (int32 I = 0; I < Count; I++) Out->Bounds += Reach(I);
-	Out->GridOrigin = FVector2f(Out->Bounds.Min);
-	const FVector2D Extent = Out->Bounds.GetSize();
-	Out->GridSize = FIntPoint(FMath::Max(1, FMath::CeilToInt32(Extent.X / Out->CellSize)), FMath::Max(1, FMath::CeilToInt32(Extent.Y / Out->CellSize)));
-	auto Squares = [&Out, &Reach](int32 I)
-	{
-		const FBox2D Box = Reach(I);
-		auto Square = [&Out](const FVector2D& P) { return FIntPoint(FMath::Clamp(FMath::FloorToInt32((P.X - Out->GridOrigin.X) / Out->CellSize), 0, Out->GridSize.X - 1), FMath::Clamp(FMath::FloorToInt32((P.Y - Out->GridOrigin.Y) / Out->CellSize), 0, Out->GridSize.Y - 1)); };
-		return FIntRect(Square(Box.Min), Square(Box.Max));
-	};
-	Out->CellStart.SetNumZeroed(Out->GridSize.X * Out->GridSize.Y + 1);
-	for (int32 I = 0; I < Count; I++)
-	{
-		const FIntRect Rect = Squares(I);
-		for (int32 Y = Rect.Min.Y; Y <= Rect.Max.Y; Y++) for (int32 X = Rect.Min.X; X <= Rect.Max.X; X++) Out->CellStart[Y * Out->GridSize.X + X + 1]++;
-	}
-	for (int32 S = 1; S < Out->CellStart.Num(); S++) Out->CellStart[S] += Out->CellStart[S - 1];
-	Out->CellPieces.SetNumUninitialized(Out->CellStart.Last());
-	TArray<uint32> Next = Out->CellStart;
-	for (int32 I = 0; I < Count; I++)
-	{
-		const FIntRect Rect = Squares(I);
-		for (int32 Y = Rect.Min.Y; Y <= Rect.Max.Y; Y++) for (int32 X = Rect.Min.X; X <= Rect.Max.X; X++) Out->CellPieces[Next[Y * Out->GridSize.X + X]++] = uint32(I);
-	}
-
-	FXxHash64Builder Hash;
-	Hash.Update(Out->Ends.GetData(), Out->Ends.Num() * sizeof(FVector4f));
-	Hash.Update(Out->Heights.GetData(), Out->Heights.Num() * sizeof(FVector4f));
-	Hash.Update(&Shoulder, sizeof(Shoulder));
-	Out->Hash = Hash.Finalize().Hash;
-	return Out;
-}
-
-void ChangedTerrainReach(const FTerrainFootprint* Before, const FTerrainFootprint* After, TArray<FBox2D>& OutBoxes)
-{
-	OutBoxes.Reset();
-	// Both lists by hash, walked side by side: a piece met in one only (or, at equal hashes, not the same bits) is a change.
-	const TArray<FCSRoadTerrain_Key> Was = CSRoadTerrain_Keys(Before);
-	const TArray<FCSRoadTerrain_Key> Now = CSRoadTerrain_Keys(After);
-	int32 A = 0;
-	int32 B = 0;
-	while (A < Was.Num() || B < Now.Num())
-	{
-		if (B == Now.Num() || (A < Was.Num() && Was[A].Hash < Now[B].Hash))
-		{
-			OutBoxes.Add(CSRoadTerrain_Reach(*Before, Was[A++].Index));
-			continue;
-		}
-		if (A == Was.Num() || Now[B].Hash < Was[A].Hash)
-		{
-			OutBoxes.Add(CSRoadTerrain_Reach(*After, Now[B++].Index));
-			continue;
-		}
-		if (!CSRoadTerrain_Same(*Before, Was[A].Index, *After, Now[B].Index))
-		{
-			OutBoxes.Add(CSRoadTerrain_Reach(*Before, Was[A].Index));
-			OutBoxes.Add(CSRoadTerrain_Reach(*After, Now[B].Index));
-		}
-		A++;
-		B++;
-	}
 }
 
 #if WITH_EDITOR
@@ -380,38 +215,7 @@ static FAutoConsoleCommandWithWorldAndArgs GCSRoadTerrainHashCommand(TEXT("CSRoa
 	TEXT("Logs a hash of each landscape's heightmaps (every mip, as merged and read back), once its edit layer updates have landed. Argument: a label for the line."),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic(&CSRoadTerrain_HashCommand));
 
-class FCSRoadTerrainCS : public FGlobalShader
-{
-public:
-	DECLARE_GLOBAL_SHADER(FCSRoadTerrainCS);
-	SHADER_USE_PARAMETER_STRUCT(FCSRoadTerrainCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, Input)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, Output)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Ends)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, Heights)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CellStart)
-		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CellPieces)
-		SHADER_PARAMETER(FVector3f, Origin)
-		SHADER_PARAMETER(FVector3f, AxisX)
-		SHADER_PARAMETER(FVector3f, AxisY)
-		SHADER_PARAMETER(FVector2f, GridOrigin)
-		SHADER_PARAMETER(float, CellSize)
-		SHADER_PARAMETER(FIntPoint, GridSize)
-		SHADER_PARAMETER(FIntPoint, Size)
-		SHADER_PARAMETER(float, LandscapeZScale)
-		SHADER_PARAMETER(float, LandscapeZOffset)
-		SHADER_PARAMETER(float, Influence)
-		SHADER_PARAMETER(float, HeightOffset)
-		SHADER_PARAMETER(float, Shoulder)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-};
-IMPLEMENT_GLOBAL_SHADER(FCSRoadTerrainCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadTerrain.usf", "MainCS", SF_Compute);
-
-// The road map's pass (CSRoadTerrain.usf, RoadMapCS): 2 UAVs (Output, TerrainStats).
+// The terrain layer's pass (CSRoadTerrain.usf, RoadMapCS): 2 UAVs (Output, TerrainStats).
 class FCSRoadTerrainMapCS : public FGlobalShader
 {
 public:
@@ -447,11 +251,6 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("CSROAD_TERRAIN_ROADMAP"), 1);
-	}
 };
 IMPLEMENT_GLOBAL_SHADER(FCSRoadTerrainMapCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadTerrain.usf", "RoadMapCS", SF_Compute);
 
@@ -470,50 +269,14 @@ TArray<UE::Landscape::EditLayers::FEditLayerRendererState> UCSRoadTerrainLayer::
 }
 #endif
 
-void UCSRoadTerrainRenderer::Set(const TSharedPtr<const CSRoad::FTerrainFootprint>& InFootprint, ALandscape* InLandscape, const FGuid& InLayerGuid, float InInfluence, float InHeightOffset)
-{
-#if WITH_EDITOR
-	// A layer not drawn before (or drawn from the road map until now) and other settings change the ground under every piece, a shoulder of
-	// another width every piece's reach: those merge every component.
-	const bool bNewLayer = InLayerGuid != LayerGuid || bFollowing;
-	const bool bWhole = bNewLayer || InInfluence != Influence || InHeightOffset != HeightOffset || (Footprint && InFootprint && Footprint->Shoulder != InFootprint->Shoulder);
-	if (InLandscape && (bNewLayer || !Draws(InFootprint.Get(), InInfluence, InHeightOffset))) RequestMerge(*InLandscape, Footprint.Get(), InFootprint.Get(), bWhole);
-#endif
-	bFollowing = false;
-	LayerGuid = InLayerGuid;
-	Landscape = InLandscape;
-	Influence = InInfluence;
-	HeightOffset = InHeightOffset;
-	if (Footprint == InFootprint) return;
-	Footprint = InFootprint;
-	Gpu = MakeShared<FGpu, ESPMode::ThreadSafe>();
-	if (!Footprint || Footprint->Ends.Num() == 0) return;
-	ENQUEUE_RENDER_COMMAND(CSRoadTerrainUpload)([Into = Gpu, From = Footprint](FRHICommandListImmediate& RHICmdList)
-	{
-		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSRoadTerrainUpload"));
-		auto Upload = [&GraphBuilder](const TCHAR* Name, uint32 Stride, const void* Data, int32 Num)
-		{
-			return GraphBuilder.ConvertToExternalBuffer(CreateStructuredBuffer(GraphBuilder, Name, Stride, uint32(Num), Data, uint64(Stride) * uint64(Num)));
-		};
-		Into->Ends = Upload(TEXT("CSRoadTerrain.Ends"), sizeof(FVector4f), From->Ends.GetData(), From->Ends.Num());
-		Into->Heights = Upload(TEXT("CSRoadTerrain.Heights"), sizeof(FVector4f), From->Heights.GetData(), From->Heights.Num());
-		Into->CellStart = Upload(TEXT("CSRoadTerrain.CellStart"), sizeof(uint32), From->CellStart.GetData(), From->CellStart.Num());
-		Into->CellPieces = Upload(TEXT("CSRoadTerrain.CellPieces"), sizeof(uint32), From->CellPieces.GetData(), FMath::Max(From->CellPieces.Num(), 1));
-		GraphBuilder.Execute();
-	});
-}
-
 void UCSRoadTerrainRenderer::Follow(const TSharedPtr<CSRoad::FRoadMapGpu>& InMap, const TSharedPtr<const CSRoad::FSavedNetwork>& InSnapshot, const FTransform& InNetworkToWorld,
 	const CSRoad::FTerrainLayerSettings& InSettings, ALandscape& InLandscape, const FGuid& InLayerGuid, bool bSettled)
 {
 #if WITH_EDITOR
 	const double Now = FPlatformTime::Seconds();
-	// From the footprint (Set), or as another layer: nothing it draws is known to be on the landscape.
-	if (!bFollowing || InLayerGuid != LayerGuid)
+	// The first time, or as another layer: nothing it draws is known to be on the landscape.
+	if (InLayerGuid != LayerGuid)
 	{
-		bFollowing = true;
-		Footprint.Reset();
-		Gpu.Reset();
 		bDrawn = false;
 		Seen = 0;
 		AskedSeen = 0;
@@ -604,7 +367,6 @@ void UCSRoadTerrainRenderer::Follow(const TSharedPtr<CSRoad::FRoadMapGpu>& InMap
 bool UCSRoadTerrainRenderer::IsTerrainUpToDate() const
 {
 #if WITH_EDITOR
-	if (!bFollowing) return true;
 	const TSharedPtr<CSRoad::FRoadMapGpu> Pinned = Map.Pin();
 	const bool bTakenIn = Pinned ? Pinned->GetSerial() == Seen : Seen == 0;
 	const bool bAsked = bDrawn || !(Pinned && Pinned->NumRoads() > 0);
@@ -627,7 +389,7 @@ bool UCSRoadTerrainRenderer::TakeGroundChanges(TArray<FBox2D>& OutBoxes, bool& b
 
 bool UCSRoadTerrainRenderer::Draws(CSRoad::FRoadMapSerial InSerial, const CSRoad::FTerrainLayerSettings& InSettings) const
 {
-	return bFollowing && bDrawn && Seen == InSerial && Settings == InSettings && !bPendingAll && Pending.Num() == 0;
+	return bDrawn && Seen == InSerial && Settings == InSettings && !bPendingAll && Pending.Num() == 0;
 }
 
 void UCSRoadTerrainRenderer::ResetAsksForTest()
@@ -665,51 +427,6 @@ FUintVector2 UCSRoadTerrainRenderer::ReadStatsForTest() const
 }
 
 #if WITH_EDITOR
-void UCSRoadTerrainRenderer::RequestMerge(ALandscape& InLandscape, const CSRoad::FTerrainFootprint* Before, const CSRoad::FTerrainFootprint* After, bool bWhole)
-{
-	TArray<ULandscapeComponent*> Components;
-	if (const ULandscapeInfo* Info = InLandscape.GetLandscapeInfo())
-	{
-		Info->ForEachLandscapeProxy([&Components](ALandscapeProxy* Proxy)
-		{
-			for (ULandscapeComponent* Component : Proxy->LandscapeComponents) if (Component) Components.Add(Component);
-			return true;
-		});
-	}
-	LandscapeComponents = Components.Num();
-	bWholeMerge = bWhole || CVarCSRoadTerrainFullMerge.GetValueOnGameThread() != 0;
-	FString Why;
-	if (bWholeMerge)
-	{
-		// Heights and weights of every component, with their collision, as a new layer's first merge.
-		InLandscape.RequestLayersContentUpdateForceAll(ELandscapeLayerUpdateMode::Update_All);
-		MergedComponents = LandscapeComponents;
-		Why = bWhole ? TEXT("every one: a layer not drawn before, or other settings") : TEXT("every one: CSRoad.TerrainFullMerge");
-	}
-	else
-	{
-		TArray<FBox2D> Changed;
-		CSRoad::ChangedTerrainReach(Before, After, Changed);
-		FBox2D Union(ForceInit);
-		for (const FBox2D& Box : Changed) Union += Box;
-		MergedComponents = 0;
-		for (ULandscapeComponent* Component : Components)
-		{
-			// Its quads and one more all round: a vertex's normal takes the heights of the vertices next to it.
-			const double Quads = Component->ComponentSizeQuads;
-			const FBox Grown = FBox(FVector(-1.0, -1.0, 0.0), FVector(Quads + 1.0, Quads + 1.0, 0.0)).TransformBy(Component->GetComponentTransform());
-			const FBox2D Area(FVector2D(Grown.Min), FVector2D(Grown.Max));
-			if (!Union.bIsValid || !Area.Intersect(Union) || !Changed.ContainsByPredicate([&Area](const FBox2D& Box) { return Area.Intersect(Box); })) continue;
-			// Not bUpdateAll: it asks the whole landscape for Update_Heightmap_All, which turns the partial merge off (every
-			// component merges again). The component's own flags come out as a whole merge sets them (collision and clients).
-			Component->RequestHeightmapUpdate(false, true);
-			MergedComponents++;
-		}
-		Why = FString::Printf(TEXT("%d pieces changed"), Changed.Num());
-	}
-	UE_LOG(LogCSRoadNet, Log, TEXT("%s: terrain layer: %d of %d landscape components merged again (%s)"), *GetNameSafe(GetOuter()), MergedComponents, LandscapeComponents, *Why);
-}
-
 void UCSRoadTerrainRenderer::AskWhole(ALandscape& InLandscape, const TCHAR* Why)
 {
 	// Heights and weights of every component, with their collision and clients, as a new layer's first merge.
@@ -801,14 +518,9 @@ void UCSRoadTerrainRenderer::GetRendererStateInfo(const UE::Landscape::EditLayer
 	UE::Landscape::EditLayers::FEditLayerTargetTypeState& OutEnabledTargetTypeState, TArray<UE::Landscape::EditLayers::FTargetLayerGroup>& OutTargetLayerGroups) const
 {
 	OutSupportedTargetTypeState.AddTargetTypeMask(ELandscapeToolTargetTypeFlags::Heightmap);
-	if (bFollowing)
-	{
-		// Following the map: drawn while it holds a road (none: the ground under the layer as it is).
-		const TSharedPtr<CSRoad::FRoadMapGpu> Pinned = Map.Pin();
-		if (Pinned && Pinned->NumRoads() > 0) OutEnabledTargetTypeState.AddTargetTypeMask(ELandscapeToolTargetTypeFlags::Heightmap);
-		return;
-	}
-	if (Footprint && Footprint->Ends.Num() > 0) OutEnabledTargetTypeState.AddTargetTypeMask(ELandscapeToolTargetTypeFlags::Heightmap);
+	// Drawn while the map holds a road (none: the ground under the layer as it is).
+	const TSharedPtr<CSRoad::FRoadMapGpu> Pinned = Map.Pin();
+	if (Pinned && Pinned->NumRoads() > 0) OutEnabledTargetTypeState.AddTargetTypeMask(ELandscapeToolTargetTypeFlags::Heightmap);
 }
 
 TArray<UE::Landscape::EditLayers::FEditLayerRenderItem> UCSRoadTerrainRenderer::GetRenderItems(const UE::Landscape::EditLayers::FMergeContext* InMergeContext) const
@@ -825,69 +537,6 @@ UE::Landscape::EditLayers::ERenderFlags UCSRoadTerrainRenderer::GetRenderFlags(c
 }
 
 bool UCSRoadTerrainRenderer::RenderLayer(UE::Landscape::EditLayers::FRenderParams& RenderParams, UE::Landscape::FRDGBuilderRecorder& RDGBuilderRecorder)
-{
-	if (bFollowing) return RenderRoadMap(RenderParams, RDGBuilderRecorder);
-	if (!RenderParams.MergeRenderContext->IsHeightmapMerge() || !Footprint || Footprint->Ends.Num() == 0 || !Gpu) return false;
-	RenderParams.MergeRenderContext->CycleBlendRenderTargets(RDGBuilderRecorder);
-	ULandscapeScratchRenderTarget* WriteRT = RenderParams.MergeRenderContext->GetBlendRenderTargetWrite();
-	ULandscapeScratchRenderTarget* ReadRT = RenderParams.MergeRenderContext->GetBlendRenderTargetRead();
-	WriteRT->TransitionTo(ERHIAccess::RTV, RDGBuilderRecorder);
-	ReadRT->TransitionTo(ERHIAccess::SRVMask, RDGBuilderRecorder);
-	FTextureRenderTargetResource* Read = ReadRT->GetRenderTarget2D()->GameThread_GetRenderTargetResource();
-	FTextureRenderTargetResource* Write = WriteRT->GetRenderTarget2D()->GameThread_GetRenderTargetResource();
-	if (!Read || !Write) return false;
-
-	// A texel of the render area is a landscape vertex: the area's transform takes (x, y) to it.
-	const FTransform& Area = RenderParams.RenderAreaWorldTransform;
-	const FIntPoint Size = RenderParams.RenderAreaSectionRect.Size();
-	const FVector3f Origin(Area.TransformPosition(FVector::ZeroVector));
-	const FVector3f AxisX(Area.TransformVector(FVector::ForwardVector));
-	const FVector3f AxisY(Area.TransformVector(FVector::RightVector));
-	const ALandscape* Ground = Landscape.Get();
-	const float ZScale = Ground ? float(Ground->GetActorScale3D().Z) : 1.0f;
-	const float ZOffset = Ground ? float(Ground->GetActorLocation().Z) : 0.0f;
-	const TSharedPtr<const CSRoad::FTerrainFootprint> Drawn = Footprint;
-	const TSharedPtr<FGpu, ESPMode::ThreadSafe> Buffers = Gpu;
-	const float CapturedInfluence = FMath::Clamp(Influence, 0.0f, 1.0f);
-	const float CapturedOffset = HeightOffset;
-	auto Command = [=](FRDGBuilder& GraphBuilder)
-	{
-		if (!Buffers->Ends) return;
-		FRDGTextureRef Input = RegisterExternalTexture(GraphBuilder, Read->GetRenderTargetTexture(), TEXT("CSRoadTerrain.Input"));
-		FRDGTextureRef Blended = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(Size, PF_FloatRGBA, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV), TEXT("CSRoadTerrain.Blended"));
-		FCSRoadTerrainCS::FParameters* Parameters = GraphBuilder.AllocParameters<FCSRoadTerrainCS::FParameters>();
-		Parameters->Input = Input;
-		Parameters->Output = GraphBuilder.CreateUAV(Blended);
-		Parameters->Ends = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Buffers->Ends));
-		Parameters->Heights = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Buffers->Heights));
-		Parameters->CellStart = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Buffers->CellStart));
-		Parameters->CellPieces = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Buffers->CellPieces));
-		Parameters->Origin = Origin;
-		Parameters->AxisX = AxisX;
-		Parameters->AxisY = AxisY;
-		Parameters->GridOrigin = Drawn->GridOrigin;
-		Parameters->CellSize = Drawn->CellSize;
-		Parameters->GridSize = Drawn->GridSize;
-		Parameters->Size = Size;
-		Parameters->LandscapeZScale = ZScale;
-		Parameters->LandscapeZOffset = ZOffset;
-		Parameters->Influence = CapturedInfluence;
-		Parameters->HeightOffset = CapturedOffset;
-		Parameters->Shoulder = Drawn->Shoulder;
-		TShaderMapRef<FCSRoadTerrainCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSRoadTerrain"), Shader, Parameters, FComputeShaderUtils::GetGroupCount(Size, 8));
-		FRDGTextureRef Output = RegisterExternalTexture(GraphBuilder, Write->GetRenderTargetTexture(), TEXT("CSRoadTerrain.Output"));
-		FRDGDrawTextureInfo DrawInfo;
-		DrawInfo.Size = Size;
-		AddDrawTexturePass(GraphBuilder, GetGlobalShaderMap(GMaxRHIFeatureLevel), Blended, Output, DrawInfo);
-	};
-	using FExternalAccess = UE::Landscape::FRDGBuilderRecorder::FRDGExternalTextureAccessFinal;
-	const TArray<FExternalAccess> Accesses = { { Read, ERHIAccess::SRVMask }, { Write, ERHIAccess::RTV } };
-	RDGBuilderRecorder.EnqueueRDGCommand(MoveTemp(Command), Accesses);
-	return true;
-}
-
-bool UCSRoadTerrainRenderer::RenderRoadMap(UE::Landscape::EditLayers::FRenderParams& RenderParams, UE::Landscape::FRDGBuilderRecorder& RDGBuilderRecorder)
 {
 	const TSharedPtr<CSRoad::FRoadMapGpu> Pinned = Map.Pin();
 	const ALandscape* Merged = RenderParams.MergeRenderContext->GetLandscape();

@@ -1,51 +1,49 @@
-// The ground's inputs kept on the GPU (CityEditGpu G2, 2026-11-18; CSCityGround.h): the roads' surfaces and their outer edges, the plots (and
-// what the city buildings and streets keep), the terraces' outline edges and the paths. Each kind is one set for the whole world and an index
-// of it by ground tile, changed and uploaded only where what it is made from changed. A tile's passes take their inputs from there: a pass
-// (CSCityGroundResident.usf) packs the tile's slice of each set into the rows the passes read, on the GPU, instead of the CPU gathering what
-// reaches each tile it writes and uploading it with the write.
+// The ground's inputs kept on the GPU (CityEditGpu G2, 2026-11-18; CSCityGround.h): the plots (and what the city buildings and streets keep),
+// the terraces' outline edges and the paths (the roads' surfaces and outer edges too until CityEditGpu C3's P2 step 4a, 2026-12-04; the ground
+// has taken them from the road map since: CSCityGroundRoads.h). Each kind is one set for the whole world and an index of it by ground tile,
+// changed and uploaded only where what it is made from changed. A tile's passes take their inputs from there: a pass (CSCityGroundResident.usf)
+// packs the tile's slice of each set into the rows the passes read, on the GPU, instead of the CPU gathering what reaches each tile it writes
+// and uploading it with the write.
 //
 // Rules and numbers (what is implemented):
 //  - A set is a record an element (a header: the first column and row of tiles it reaches, where its columns' and rows' values are; then
 //    its constants, float4s), then the values of its columns and rows of tiles, a uint4 each: the x (y) of its points relative to the middle
 //    of each column (row) of tiles it reaches, worked out in double and rounded to float on the CPU exactly as CSCityGround_Inputs rounds
 //    them for a tile. The pass only moves those bits, so a tile's rows are bit for bit what the CPU's gathering packed (City.GroundResident).
-//    Rows an element packs into, constants it keeps: surfaces 4, 1 (the corners' heights); borders 2, 1 (the ends' heights); plots 2, 1
-//    (front, half width, half depth); edges 3, 2 (the ways before and after it; the tops either side); paths 2, 1 (half width).
+//    Rows an element packs into, constants it keeps: plots 2, 1 (front, half width, half depth); edges 3, 2 (the ways before and after it; the
+//    tops either side); paths 2, 1 (half width).
 //  - The index is by ground tile (GroundTileCm squares of the world, 32 m cells times a power of two; made again when that size changes):
 //    each tile's entries are the elements the CPU's gathering took for it, in its order, by its own tests in double: an outline edge whose
 //    segment passes through the tile's box and GroundTileMargin round it (CSCityGround_SegmentInBox); a piece of path whose box and half
-//    width reach that box; a plot over the tiles GroundLotTiles gives (TilesAround: its middle with its radius and GroundLotReach, 10 m);
-//    a road's surface quad or outer edge whose box reaches the tile's box and GroundTileMargin plus the road's half
-//    width, of a road whose control points' box reaches as far (TilesAround). An entry is where its element's record is in the set's buffer
-//    (an offset, uint4s; CityEditGpu G3).
-//  - What a write takes of the CPU is a tile's slices (first entry, count) and, of the borders, the lowest and highest end over it (for its
-//    bounds): kept with the index, so no counts come back from the GPU and the passes' parameters are as before.
+//    width reach that box; a plot over the tiles GroundLotTiles gives (TilesAround: its middle with its radius and GroundLotReach, 10 m).
+//    An entry is where its element's record is in the set's buffer (an offset, uint4s; CityEditGpu G3).
+//  - What a write takes of the CPU is a tile's slices (first entry, count): kept with the index, so no counts come back from the GPU and the
+//    passes' parameters are as before.
 //  - The sets are what the ground's GPU fingerprints hash (CSCityGroundFingerprint.h): a tile's slices, by place, constants and the values
 //    the pack moves; record offsets are not in it. The CPU keeps no copies of what the sets hold for a hash of its own.
-//  - Every kind is kept by owner (the roads since CityEditGpu G3, the rest since wave 6 G6, 2026-11-21; FGroundKeyedSetLive in
-//    CSCityGroundResident.cpp): a road by its key (the surfaces, the borders); a terrace tile (the edges); a building tile, and the reserved
-//    blocks as one owner after them (the plots); a path actor, by GroundPathKey (its pieces). An owner's elements are a block of their own in
-//    the set's buffer (their descriptors first, then each element's record and values); a tile's entries a run of their own in the index:
-//    the owners that reach it in the order of their keys, each owner's elements in their order. That is the CPU gathering's order: the roads
-//    by key (CSRoadNetworkActor's gathering for tests takes them so), the terrace tiles row by row as TerraceChains lists their chains
-//    (GatherGroundTerraces), the building tiles row by row (the network's gathering for tests takes them so since wave 6 G6; the passes and
-//    the fingerprint take the nearest plot, so the plots' order is no input), the paths by GroundPathKey (GatherGroundTerraces sorts them so
-//    since wave 6 G6: TActorRange's order is a hash set's, and one path more could reorder all). Blocks and runs come from free lists, a power
-//    of two long (at least 4). An update takes out the owners gone or changed (their blocks let go, their counts taken off their tiles), puts
-//    in the new ones (blocks given, records and values written), makes every tile that took or lost one a new run, and uploads only what
-//    changed: the new blocks' words (GroundResidentPatchCS) and the index's work items (below), the buffers grown first (doubling, what they
-//    held copied). Each update is a version of the set (a new FGroundInputSet, its slices a copy, its buffers shared); a block or run let go
-//    is given again only once no version older than the one that let it go is still held (by a write or a scan on its way), so a write on its
-//    way always reads what it was made from. Counted for tests: owners kept, put in and taken out, uint4s uploaded and held, entries written,
-//    work items, tiles touched (Stats; and, since MarkForTest, Totals).
-//  - What changes an owner (wave 6 G6): a road the network says is new or changed (bChanged: its curve or its shape's hash); a terrace tile the
-//    field logs as come out different since the set was made (ACSCityFieldActor::TerraceTilesChangedSince, which also logs each tile across a
-//    crossing whose end there changed way), its edges made again from the field's tiles (GroundTerraceTileEdges: the tile's chains in their
-//    order, the ways at a crossing from the tile and the eight round it, which hold every end on its border); a building tile whose plots
-//    differ from those it was made of (compared as FGroundLot bits), the reserved blocks the same; a path whose pieces differ, looked at only
-//    when the paths' revision (PathsChanged, ACSCityPathActor::Changed) or their actors changed. Made anew (every owner put in again): another
-//    tile size; another plots' reach; the paths of another world; the edges when the field cannot say (a new cache,
-//    another step, the log past 64 revisions), or they were made for another field, step or terrace tile size, or with none.
+//  - Every kind is kept by owner (since wave 6 G6, 2026-11-21; FGroundKeyedSetLive in CSCityGroundResident.cpp): a terrace tile (the edges); a
+//    building tile, and the reserved blocks as one owner after them (the plots); a path actor, by GroundPathKey (its pieces). An owner's
+//    elements are a block of their own in the set's buffer (their descriptors first, then each element's record and values); a tile's entries a
+//    run of their own in the index: the owners that reach it in the order of their keys, each owner's elements in their order. That is the CPU
+//    gathering's order: the terrace tiles row by row as TerraceChains lists their chains (GatherGroundTerraces), the building tiles row by row
+//    (the network's gathering for tests takes them so since wave 6 G6; the passes and the fingerprint take the nearest plot, so the plots' order
+//    is no input), the paths by GroundPathKey (GatherGroundTerraces sorts them so since wave 6 G6: TActorRange's order is a hash set's, and one
+//    path more could reorder all). Blocks and runs come from free lists, a power of two long (at least 4). An update takes out the owners gone
+//    or changed (their blocks let go, their counts taken off their tiles), puts in the new ones (blocks given, records and values written),
+//    makes every tile that took or lost one a new run, and uploads only what changed: the new blocks' words (GroundResidentPatchCS) and the
+//    index's work items (below), the buffers grown first (doubling, what they held copied). Each update is a version of the set (a new
+//    FGroundInputSet, its slices a copy, its buffers shared); a block or run let go is given again only once no version older than the one that
+//    let it go is still held (by a write or a scan on its way), so a write on its way always reads what it was made from. Counted for tests:
+//    owners kept, put in and taken out, uint4s uploaded and held, entries written, work items, tiles touched (Stats; and, since MarkForTest,
+//    Totals).
+//  - What changes an owner (wave 6 G6): a terrace tile the field logs as come out different since the set was made
+//    (ACSCityFieldActor::TerraceTilesChangedSince, which also logs each tile across a crossing whose end there changed way), its edges made
+//    again from the field's tiles (GroundTerraceTileEdges: the tile's chains in their order, the ways at a crossing from the tile and the eight
+//    round it, which hold every end on its border); a building tile whose plots differ from those it was made of (compared as FGroundLot bits),
+//    the reserved blocks the same; a path whose pieces differ, looked at only when the paths' revision (PathsChanged, ACSCityPathActor::Changed)
+//    or their actors changed. Made anew (every owner put in again): another tile size; another plots' reach; the paths of another world; the
+//    edges when the field cannot say (a new cache, another step, the log past 64 revisions), or they were made for another field, step or
+//    terrace tile size, or with none.
 //  - Which ground tiles the network's GPU scan looks at for them (ACSRoadNetworkActor::WriteGroundTiles): the tiles whose runs an update made
 //    again (their slices are all a tile's passes read of these inputs, so these are exact); for the edges also those the changed terrace
 //    tiles' boxes reach with TerraceTileReach (4 cells, 2 m) round them, for the cells their cuts moved (CityEditGpu B4, wave 4 W: a tile's
@@ -85,8 +83,8 @@ class UWorld;
 namespace CSCity
 {
 // The kinds kept, as the shader's INPUT_*.
-enum class EGroundInput : uint8 { Surfaces, Borders, Lots, TerraceEdges, Paths };
-inline constexpr int32 GroundInputKinds = 5;
+enum class EGroundInput : uint8 { Lots, TerraceEdges, Paths };
+inline constexpr int32 GroundInputKinds = 3;
 // The float4s an element of a kind packs into (CSCityGround_Inputs' layout), and the float4 constants its record keeps.
 uint32 GroundInputRows(EGroundInput Kind);
 uint32 GroundInputConsts(EGroundInput Kind);
@@ -111,13 +109,11 @@ struct FGroundInputSlice
 class FGroundInputSet
 {
 public:
-	EGroundInput Kind = EGroundInput::Surfaces;
+	EGroundInput Kind = EGroundInput::Lots;
 	double TileCm = 0.0;
 	int32 NumElements = 0;
 	// Where each tile's entries are in the index (only the GPU has the entries: CityEditGpu wave 6 G6).
 	TMap<FIntPoint, FGroundInputSlice> Tiles;
-	// Borders only: the lowest and highest ends over each tile (cm).
-	TMap<FIntPoint, FVector2D> Heights;
 	// Shared by the versions of the set (it is written where they do not read).
 	TSharedRef<FGroundInputSetGpu> Gpu = MakeShared<FGroundInputSetGpu>();
 
@@ -133,25 +129,10 @@ public:
 
 	const FGroundInputSet* Set(EGroundInput Kind) const { return Sets[int32(Kind)].Get(); }
 	FGroundInputSlice Slice(EGroundInput Kind, const FIntPoint& Key) const;
-	// The borders' ends over a tile, lowest and highest (cm): false with none.
-	bool BorderHeights(const FIntPoint& Key, double& OutLow, double& OutHigh) const;
 };
 
-// A road as the road sets take it: its key (FGroundCurve::Key), its surface quads and outer edges in the world, the tiles its control points'
-// box reaches with Reach round it (as the network's TilesAround has them), and Reach: how far past a tile's box its pieces are looked for
-// (GroundTileMargin and its half width). bChanged: new, or its pieces changed since the last update (CityEditGpu G3).
-struct FGroundResidentRoad
-{
-	uint64 Key = 0;
-	const TArray<FGroundSurface>* Surfaces = nullptr;
-	const TArray<FGroundBorder>* Borders = nullptr;
-	FIntRect Tiles;
-	double Reach = 0.0;
-	bool bChanged = true;
-};
-
-// What an update did to a kind's set (CityEditGpu G3, the roads'; wave 6 G6, every kind's): tests. As Totals (since MarkForTest), Kept is how
-// many updates changed the set, the rest summed (bWhole: any made it anew; Owners and Rows as the set stands).
+// What an update did to a kind's set (CityEditGpu G3, wave 6 G6): tests. As Totals (since MarkForTest), Kept is how many updates changed the
+// set, the rest summed (bWhole: any made it anew; Owners and Rows as the set stands).
 struct FGroundRoadUpdateStats
 {
 	int32 Kept = 0;
@@ -203,9 +184,6 @@ public:
 	// CityEditGpu wave 6 G6: the plots by building tile as the network lists them (what stands), then the reserved blocks, with how far past a
 	// plot's radius its tiles are taken (GroundLotReach; GroundLotTiles).
 	bool UpdateLots(const TMap<FIntPoint, TArray<FGroundLot>>& ByTile, TConstArrayView<FGroundLot> Reserved, double LotReach, double TileCm, TSet<FIntPoint>* OutTiles = nullptr);
-	// CityEditGpu G3: the roads, by road (at the top of this file): those not given taken out, those new or changed put in, the rest kept; every
-	// road anew with another tile size. True when the sets changed; the tiles they changed in are added to OutTiles.
-	bool UpdateRoads(TConstArrayView<FGroundResidentRoad> Roads, double TileCm, TSet<FIntPoint>& OutTiles);
 	// CityEditGpu wave 6 G6: the edges' way in, a terrace tile at a time (B4 ②): each of Tiles taken out and put in again with the edges EdgesOf
 	// gives it, in their order (none: it has no outline). UpdateTerraceEdges takes the CPU's outlines in by it; the GPU's (B4's GPU half, X6) are
 	// to come in by it too. The set must have been made for the field, its step and its tiles' size as they are (UpdateTerraceEdges).
@@ -214,10 +192,9 @@ public:
 	TSharedRef<const FGroundInputsSnapshot> Snapshot();
 	void Reset();
 
-	// Tests: the uploads of each kind (EGroundInput) so far; what the last update that changed each kind did (the roads' two as before); what
-	// the updates of each kind did since MarkForTest, and the tiles they touched.
+	// Tests: the uploads of each kind (EGroundInput) so far; what the last update that changed each kind did; what the updates of each kind did
+	// since MarkForTest, and the tiles they touched.
 	int32 Uploads[GroundInputKinds] = {};
-	FGroundRoadUpdateStats RoadStats[2];
 	FGroundRoadUpdateStats Stats[GroundInputKinds];
 	FGroundRoadUpdateStats Totals[GroundInputKinds];
 	TSet<FIntPoint> TotalTouched[GroundInputKinds];
@@ -256,10 +233,12 @@ private:
 FRDGBufferRef PackGroundInput(FRDGBuilder& GraphBuilder, const FGroundInputSet& Set, const FIntPoint& Key, bool bReadable = false);
 
 // Tests: the rows a tile's passes would read of each kind, as CSCityGround_Inputs packs them on the CPU or, with the tile's inputs kept on the
-// GPU (FGroundTile::Inputs), as the pass packs them there (read back, waiting for the GPU).
+// GPU (FGroundTile::Inputs), as the pass packs them there (read back, waiting for the GPU); and of the roads, the road map's made for the tile
+// (CSCityGroundRoads.h; read back too; none without a map): its quads' rows, its pieces'.
 struct FGroundPackedInputs
 {
 	TArray<FVector4f> Rows[GroundInputKinds];
+	TArray<FVector4f> Roads[2];
 };
 FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile);
 }

@@ -486,8 +486,8 @@ bool FCSCityTerraceRoadMapBridgesTest::RunTest(const FString& Parameters)
 }
 
 // A road network over a terrace (as City.TerraceRoadCutField), its cut read from its road map: the road moved a step, built once, the cut
-// worked out and taken (no time passing, the preview not made, tiles left pending) is the twin's over the map as it is now, the pieces the
-// moved road's as built; once edits settle (the preview made, the pending tiles written) no run more and the same cells.
+// worked out and taken (no time passing, edits not settled, tiles left pending) is the twin's over the map as it is now, the pieces the
+// moved road's as built; once edits settle (the pending tiles written) no run more and the same cells.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceRoadMapDragRoundTest, "PCGPlugins.CSRoadNet.City.TerraceRoadMapDragRound",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -578,14 +578,14 @@ bool FCSCityTerraceRoadMapDragRoundTest::RunTest(const FString& Parameters)
 	Lay(Moved);
 	Build();
 	Field->SettleTerracesForTest();
-	TestTrue(TEXT("moved: the preview not made yet"), Network->IsPreviewPending());
+	TestTrue(TEXT("moved: edits not settled yet"), Network->IsPreviewPending());
 	if (Network->PendingTiles == 0) AddWarning(TEXT("moved: no road tile left pending (the pending case is not covered)"));
 	TestEqual(TEXT("moved: the south piece at the ground's level"), TopAt(11000.0, -3700.0), 0.0);
 	TestEqual(TEXT("moved: the north piece kept"), TopAt(11000.0, 1700.0), 150.0);
 	CSCityTerraceRoadMapTests_FieldSame(*this, TEXT("moved, this round"), *Field, Nets());
 	TestFalse(TEXT("moved: the cut is not stale"), Field->CutStaleForTest());
 
-	// Edits settle: the preview made, the pending tiles written; no run of the cut more, the same cells.
+	// Edits settle, the pending tiles written: no run of the cut more, the same cells.
 	const uint32 Runs = Field->OutlineRunsForTest();
 	const TMap<FIntPoint, int16> Cut = Field->TerraceCutCellsForTest();
 	const double Start = FPlatformTime::Seconds();
@@ -598,7 +598,7 @@ bool FCSCityTerraceRoadMapDragRoundTest::RunTest(const FString& Parameters)
 	}
 	Network->FinishWrites();
 	Field->SettleTerracesForTest();
-	TestFalse(TEXT("settled: the preview made"), Network->IsPreviewPending());
+	TestFalse(TEXT("settled: edits settled"), Network->IsPreviewPending());
 	TestEqual(TEXT("settled: no run of the cut more"), Field->OutlineRunsForTest(), Runs);
 	TestTrue(TEXT("settled: the same cells"), Field->TerraceCutCellsForTest().OrderIndependentCompareEqual(Cut));
 	CSCityTerraceRoadMapTests_FieldSame(*this, TEXT("settled"), *Field, Nets());

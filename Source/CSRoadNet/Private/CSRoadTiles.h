@@ -35,8 +35,8 @@
 //  - A tile an edit's build leaves without roads keeps its component (and its bake's) while edits go on, drawing nothing: its GPU mesh, bake
 //    and decals let go (UCSMeshRenderComponent::ReleaseContent), its key in FTileState::Parked. A road dragged back over the border draws in
 //    it again, into a GPU mesh made on the render thread as for any tile coming out of a bake; one dragged on over it draws in the next tile's
-//    component, kept too. ACSRoadNetworkActor::ReleaseOldTiles lets the empty ones go once edits settle (no build on or asked for, none for
-//    0.3 s, as the preview waits). A build of everything, or one that waits (Rebuild), removes them. NumTiles counts the tiles that draw.
+//    component, kept too. ACSRoadNetworkActor::ReleaseOldTiles lets the empty ones go once edits settle (EditsSettled, below). A build of
+//    everything, or one that waits (Rebuild), removes them. NumTiles counts the tiles that draw.
 //    Test Tiles.BorderDrag.
 #pragma once
 
@@ -44,9 +44,16 @@
 // Design and measurements (LocalUpdateSystem_Plan.md and Docs/CS2RoadsGpu.md, folded in here and deleted on 2026-11-12):
 //  - The user's rulings (2026-10-25): the alley layout is generated once and never again (ACSCityAlleyRegion stores it as
 //    Tier = Alley splines); main roads only cut and join alleys (ClipAlleys, derived at every build with CS2's own T and
-//    cross junctions, alley splines untouched); reserved plots are left before generation; updates go tile by tile. Traffic
-//    preview and bridge piers need the whole lane graph: they keep their old look while editing and are rebuilt for the whole
-//    network 0.3 s after the edits stop (user, 10-28).
+//    cross junctions, alley splines untouched); reserved plots are left before generation; updates go tile by tile. Nothing is
+//    made again for the whole network once edits stop (CityEditGpu C3 P7, 2026-12; until then the traffic preview and the
+//    bridge piers were, 0.3 s after the edits stopped, user 10-28). What follows the roads takes each edit as its detection
+//    lands: the road map (CSRoadMapGpu.h), the traffic's lane table road by road (CSRoadLanesGpu.h) and the terrain layer, from
+//    the map (CSRoadTerrainLayer.h); the bridge piers keep their place while editing (user 10-28, kept 11-30) and are laid out
+//    again island by island once edits settle (CSRoadBridgePiers.h). The one piece of whole-network work left then is the lane
+//    table written whole when an edit's update left it out of step (ACSRoadNetworkActor::StartLaneResync). Edits settle when no
+//    build is on or asked for and none has been for EditsSettleSeconds (ACSRoadNetworkActor::EditsSettled): the piers, the lane
+//    resync, the street plots' reslot, the road tiles left empty, and the terrain layer's whole merges and deferred collision
+//    wait for it.
 //  - Roads and nodes carry no ids: snapshot ids become indices on load and owners were removed (10-29), so an edit does not
 //    renumber the rest. A batch writes at most MaxTilesPerBatch tiles (default 16; buildings have their own cap); an edit
 //    writes only the tiles it and earlier edits dirtied, the backlog follows a batch a frame, nearest the camera first.
@@ -78,6 +85,9 @@ namespace CSRoad
 {
 struct FSplineNetworkDiff;
 struct FSavedNetwork;
+// Edits settle once no build has been on or asked for this long, in seconds (ACSRoadNetworkActor::EditsSettled; the rules above): what waits for
+// edits to stop goes then.
+inline constexpr double EditsSettleSeconds = 0.3;
 // One road as the tiles see it, taken from its spec and nodes alone.
 struct FTileRoad
 {

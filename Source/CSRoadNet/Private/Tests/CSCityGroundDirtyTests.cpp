@@ -19,8 +19,6 @@
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
 #include "Engine/World.h"
-#include "HAL/IConsoleManager.h"
-#include "Misc/ScopeExit.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // CityEditGpu G3 (CSCityGpuDirty.h, CSCityGroundFingerprint.h): which ground tiles are written is the GPU's to say. After each edit the tiles
@@ -31,21 +29,22 @@ namespace
 {
 using namespace CSCity;
 
-// What a ground tile's passes read, taken apart: its inputs' rows as the GPU packs them and the terrace cells of its window (as its fingerprint
-// takes them; nothing else of the field).
+// What a ground tile's passes read, taken apart: its inputs' rows as the GPU packs them, the road map's rows made for it, and the terrace cells
+// of its window (as its fingerprint takes them; nothing else of the field).
 struct FCSCityGroundDirtyTests_Read
 {
-	TArray<FVector4f> Rows[GroundInputKinds];
+	FGroundPackedInputs Packed;
 	TArray<int16> Cells;
+
+	static bool SameRows(const TArray<FVector4f>& A, const TArray<FVector4f>& B)
+	{
+		return A.Num() == B.Num() && (A.Num() == 0 || FMemory::Memcmp(A.GetData(), B.GetData(), A.Num() * sizeof(FVector4f)) == 0);
+	}
 
 	bool Same(const FCSCityGroundDirtyTests_Read& Other) const
 	{
-		for (int32 Kind = 0; Kind < GroundInputKinds; Kind++)
-		{
-			if (Rows[Kind].Num() != Other.Rows[Kind].Num()) return false;
-			if (Rows[Kind].Num() > 0 && FMemory::Memcmp(Rows[Kind].GetData(), Other.Rows[Kind].GetData(), Rows[Kind].Num() * sizeof(FVector4f)) != 0) return false;
-		}
-		return Cells == Other.Cells;
+		for (int32 Kind = 0; Kind < GroundInputKinds; Kind++) if (!SameRows(Packed.Rows[Kind], Other.Packed.Rows[Kind])) return false;
+		return SameRows(Packed.Roads[0], Other.Packed.Roads[0]) && SameRows(Packed.Roads[1], Other.Packed.Roads[1]) && Cells == Other.Cells;
 	}
 };
 
@@ -64,8 +63,7 @@ TMap<FIntPoint, FCSCityGroundDirtyTests_Read> CSCityGroundDirtyTests_ReadAll(con
 			bPages = true;
 		}
 		FCSCityGroundDirtyTests_Read& One = Out.Add(Pair.Key);
-		const FGroundPackedInputs Packed = PackGroundInputsForTest(Tile);
-		for (int32 Kind = 0; Kind < GroundInputKinds; Kind++) One.Rows[Kind] = Packed.Rows[Kind];
+		One.Packed = PackGroundInputsForTest(Tile);
 		const FGroundTerraceWindow& Window = Tile.TerraceWindow;
 		for (int32 Y = 0; Y < Window.Size.Y; Y++)
 		{
@@ -91,14 +89,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundDirtyGpuTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 {
-	// CityEditGpu C3 (P2): the road sets hold the ground's roads only with CSCity.GroundRoadMap 0 (until step 4a takes them out).
-	IConsoleVariable* RoadMapSwitch = IConsoleManager::Get().FindConsoleVariable(TEXT("CSCity.GroundRoadMap"));
-	const int32 RoadMapWas = RoadMapSwitch ? RoadMapSwitch->GetInt() : 0;
-	if (RoadMapSwitch) RoadMapSwitch->Set(0, ECVF_SetByCode);
-	ON_SCOPE_EXIT
-	{
-		if (RoadMapSwitch) RoadMapSwitch->Set(RoadMapWas, ECVF_SetByCode);
-	};
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -218,8 +208,8 @@ bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 		Build();
 	});
 
-	// The moved road is drawn as built once the preview is made again (edits settling): that, and the scan it brings, done before the next
-	// check, whose list (GroundDirtyTilesForTest) is the last scan's only.
+	// Edits settling (the plots laid out again; nothing is made for the whole network: CSRoadNetworkPreview.h), and any scan that brings, done
+	// before the next check, whose list (GroundDirtyTilesForTest) is the last scan's only.
 	for (int32 Frame = 0; Frame < 3000 && (Network->IsBuilding() || Network->IsPreviewPending() || Network->IsUpdatePending() || Network->IsGroundScanPendingForTest() || CSMeshWrite::MeshWritesInFlight() > 0); Frame++)
 	{
 		Network->Tick(0.0f);

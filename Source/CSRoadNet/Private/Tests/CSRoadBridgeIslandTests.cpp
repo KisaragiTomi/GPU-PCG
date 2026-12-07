@@ -19,7 +19,6 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
-#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "MaterialDomain.h"
@@ -39,7 +38,7 @@
 // the ground asked once, settings, decks that are not sound), follow a road map's mirror (records made here as the map writes them) and
 // write a real instanced component. Bridge.IslandsPalmsland: Palmsland's decks from its GPU geometry, laid out both ways, and what the road
 // map's decks (their deck row's bottom with them) change against the build's. Bridge.IslandsNetwork: a road network laying them out so
-// (CSRoad.BridgeIslands 1, CSRoadNetworkPreview.h) while a viaduct is dragged and once edits settle.
+// (CSRoadNetworkPreview.h) while a viaduct is dragged and once edits settle.
 
 // What Build, BuildPreview's deck and its instances were on 11-30, before CityEditGpu C3 P6 cut them into shared steps.
 namespace CSRoadBridgeIslandTests_Legacy
@@ -1573,8 +1572,8 @@ bool FCSRoadBridgeIslandsRoadMapTest::RunTest(const FString& Parameters)
 }
 
 // Palmsland: every road's deck from the whole network's GPU geometry (its terrain the ground). The layout against Build of its decks pier for
-// pier, and against the build's own order as BuildPreview lays it out; 20 viaducts moved one at a time, each against Build; and what the road
-// map's records change: decks out of them (their bottom the deck row's) against the build's, and the piers laid out from them.
+// pier, and against Build in the build's own order; 20 viaducts moved one at a time, each against Build; and what the road map's records change:
+// decks out of them (their bottom the deck row's) against the build's, and the piers laid out from them.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadBridgeIslandsPalmslandTest, "PCGPlugins.CSRoadNet.Bridge.IslandsPalmsland",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1609,7 +1608,7 @@ bool FCSRoadBridgeIslandsPalmslandTest::RunTest(const FString& Parameters)
 	const FLayout::FGroundAt TerrainGround = TerrainAt;
 	const FSettings Settings = CSRoadBridgePiers::Settings(30.0f, 3.0f, 1.5f);
 
-	// As BuildPreview lays them out: the build's order.
+	// Every road's deck in the build's order (CSRoadBridgePiers::Deck), each against its frozen copy; Build lays them all out at once.
 	std::vector<FDeck> Decks;
 	int32 DecksDiffer = 0;
 	for (const CSRoad::FRoadInstance& Instance : Graph.Roads)
@@ -1763,25 +1762,6 @@ bool FCSRoadBridgeIslandsPalmslandTest::RunTest(const FString& Parameters)
 
 namespace CSRoadBridgeIslandTests
 {
-// A console variable set for a test's time, then as it was.
-struct FScopedCVar
-{
-	IConsoleVariable* Variable = nullptr;
-	FString Was;
-
-	FScopedCVar(const TCHAR* Name, const TCHAR* Value)
-		: Variable(IConsoleManager::Get().FindConsoleVariable(Name))
-	{
-		if (!Variable) return;
-		Was = Variable->GetString();
-		Variable->Set(Value, ECVF_SetByConsole);
-	}
-	~FScopedCVar()
-	{
-		if (Variable) Variable->Set(*Was, ECVF_SetByConsole);
-	}
-};
-
 // Frames as the editor runs them, at least one, until Busy says the network is done (3000 at most).
 void Frames(ACSRoadNetworkActor& Network, TFunctionRef<bool()> Busy)
 {
@@ -1810,14 +1790,14 @@ ACSRoadSplineActor* SplineRoad(UWorld& World, ACSRoadNetworkActor& Network, cons
 }
 }
 
-// A road network building in tiles lays its piers out from its road map (CSRoad.BridgeIslands 1, CSRoadNetworkPreview.h; the network turned
-// and moved): a ground road, two viaducts across it 10 and 12 m up and 120 m apart, a slab of ground 2 m high under one. The other viaduct
-// dragged sideways over three edits without edits settling in between, to where its piers and the first's join and the first's deck stands
-// in its way, then left to settle; then over two edits more, apart again, and left to settle. While dragged the piers stay as they were and
-// each edit's roads are noted; settled, every note is taken, fewer places are traced than a whole Rebuild traces, and the piers are those a
-// whole Rebuild from the map lays out (pier for pier, instance for instance) and those Build lays out from every deck at once on the same
-// ground. Then the spacing changed, the material set (on the component at once), the piers turned off (none) and on again (all of them),
-// and the Reground button (the same piers, every place traced again): each against a whole Rebuild.
+// A road network building in tiles lays its piers out from its road map (CSRoadNetworkPreview.h; the network turned and moved): a ground road,
+// two viaducts across it 10 and 12 m up and 120 m apart, a slab of ground 2 m high under one. The other viaduct dragged sideways over three
+// edits without edits settling in between, to where its piers and the first's join and the first's deck stands in its way, then left to settle;
+// then over two edits more, apart again, and left to settle. While dragged the piers stay as they were and each edit's roads are noted; settled,
+// every note is taken, fewer places are traced than a whole Rebuild traces, and the piers are those a whole Rebuild from the map lays out (pier
+// for pier, instance for instance) and those Build lays out from every deck at once on the same ground. Then the spacing changed, the material
+// set (on the component at once), the piers turned off (none) and on again (all of them), and the Reground button (the same piers, every place
+// traced again): each against a whole Rebuild.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadBridgeIslandsNetworkTest, "PCGPlugins.CSRoadNet.Bridge.IslandsNetwork",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1830,7 +1810,6 @@ bool FCSRoadBridgeIslandsNetworkTest::RunTest(const FString& Parameters)
 		AddWarning(Lib.Error + TEXT(" (skipped)"));
 		return true;
 	}
-	const FScopedCVar Switch(TEXT("CSRoad.BridgeIslands"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	const FTransform Placement(FRotator(0.0, 15.0, 0.0), FVector(40000.0, -20000.0, 0.0));

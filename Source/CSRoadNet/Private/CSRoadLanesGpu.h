@@ -34,7 +34,7 @@
 //    directions. Only FitCurve's acos and tan are Cephes' (the CPU rounds double ones): they move a connector's control point along its exact
 //    direction by an ulp of its coordinates at most. That much matters: FitCurve takes a connector's direction from points ~2 km out, so a
 //    unit tangent one ulp off turned it by an ulp of those coordinates, 1.95 mm at a control point 16 m on (11-30). Lanes.GpuParity compares
-//    within 1 mm and 1e-5 relative, the topology exactly.
+//    within 1 mm and 1e-5 relative, the topology exactly: it is what keeps the cars' lanes and the decals' (FRoadLanes) from drifting apart.
 //  - The render thread runs updates and the traffic's steps in the order they were enqueued: a step enqueued after an update drives on the
 //    new table. An update waits for nothing; the stats come back without waiting (RequestStats, GetStats).
 //
@@ -244,6 +244,8 @@ public:
 	TArray<uint64> RoadKeysForTest() const;
 	TArray<uint64> NodeKeysForTest() const;
 	void SetMinCapacityForTest(uint32 InLanes, uint32 InNodes);
+	// Tests: marked out of step, as an update it refused leaves it (only a whole update puts it right).
+	void MarkOutOfStepForTest() { bOutOfStep = true; }
 
 private:
 	struct FRoadEntry
@@ -289,6 +291,4 @@ TArray<FLaneRoadKeys> LaneKeys(const FGraph& Graph, TConstArrayView<int32> Specs
 // The roads gone since Lanes was written: those Network's patch replaced that it no longer has, or, not patched, every key Lanes holds that
 // Network has not.
 TArray<uint64> LanesGone(const FTileNetwork& Network, const FLanesGpu& Lanes);
-// CSRoad.LanesGpu: 1, the traffic drives on a lane table on the GPU (FLanesGpu); 0, on the CPU's FRoadLanes uploaded with the preview.
-bool UseGpuLanes();
 }

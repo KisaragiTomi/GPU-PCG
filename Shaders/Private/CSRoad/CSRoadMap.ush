@@ -61,6 +61,12 @@ float RoadMapDeckBottomOf(uint Road)
 	return RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + ROADMAP_DECK_ROW].x;
 }
 
+// Its spline's id (CSRoadMapCommon.ush, ROADMAP_DECK_ROW: its low and high 32 bits; 0, 0 none).
+uint2 RoadMapGroupOf(uint Road)
+{
+	return asuint(RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + ROADMAP_DECK_ROW].yz);
+}
+
 FRoadMapCurve RoadMapCurveOf(uint Road, uint K)
 {
 	const uint Base = Road * ROADMAP_ROAD_STRIDE + 3u + K * 3u;

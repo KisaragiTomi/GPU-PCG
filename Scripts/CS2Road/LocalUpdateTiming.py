@@ -13,9 +13,11 @@ times warm rebuilds: whole; in tiles with batch buildings from scratch, one rebu
 MaxTilesPerBatch tiles) per frame until nothing is pending; with nothing changed; and after moving
 one spline point near the middle of the network 5 m and back, three times. The network's own tick
 is off, so a frame holds exactly one batch. Last, the tick is turned on and edits left to settle:
-the network makes its traffic and bridge preview again for the whole network, logging the time it
-took. CS2ROAD_NETWORK overrides the snapshot, CS2ROAD_TILE the tile size in metres (256),
-CS2ROAD_BATCH the tiles per batch (16).
+the street plots laid out again, the bridge piers island by island and, only if an edit left it
+out of step, the traffic's lane table written whole (nothing else is made for the whole network
+since CityEditGpu C3 P7); the traffic lanes and piers are logged before and after, under the
+preview's old keys. CS2ROAD_NETWORK overrides the snapshot, CS2ROAD_TILE the tile size in metres
+(256), CS2ROAD_BATCH the tiles per batch (16).
 
 Output: CS2LOCALTIMING log lines and Saved/CS2LocalUpdateTiming_<tile>_<batch>.json.
 """
@@ -119,7 +121,7 @@ def tick(delta):
         spline.set_location_at_spline_point(0, point + unreal.Vector(dx, 0.0, 0.0), unreal.SplineCoordinateSpace.LOCAL, True)
         timed("point moved {:+.0f} m, {} left".format(dx / 100.0, len(STATE["moves"])))
         return
-    # Edits settle: 0.3 s after the last build the network's tick makes the preview again.
+    # Edits settle 0.3 s after the last build: the street plots' reslot, the bridge piers' islands and, if out of step, the lane table.
     if "settled" not in STATE:
         results["preview while editing"] = {k: network.get_editor_property(k) for k in PREVIEW_KEYS}
         network.set_actor_tick_enabled(True)

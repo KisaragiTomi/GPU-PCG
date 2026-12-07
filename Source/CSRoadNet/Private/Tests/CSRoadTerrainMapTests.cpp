@@ -17,10 +17,10 @@
 #include "RenderingThread.h"
 #include "Tests/AutomationEditorCommon.h"
 
-// The terrain layer following the road map (CSRoad.TerrainRoadMap 1, CSRoadTerrainLayer.h): a junction's corners flat along its real outer
-// edges, bridges and tunnels left out, the lowest of overlapping roads whatever their slots, a road moved back making the ground it made, the
-// snapshot's 4 m rule taken at the road's point, the ground following an edit while tiles still wait, and one ask at a time, the collision
-// once edits settle, and where the ground changed handed on.
+// The terrain layer following the road map (CSRoadTerrainLayer.h): a junction's corners flat along its real outer edges, bridges and tunnels
+// left out, the lowest of overlapping roads whatever their slots, a road moved back making the ground it made, the snapshot's 4 m rule taken at
+// the road's point, the ground following an edit while tiles still wait, and one ask at a time, the collision once edits settle, and where the
+// ground changed handed on.
 
 namespace
 {
@@ -175,7 +175,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTerrainMapBridgesTest, "PCGPlugins.CSRoa
 
 bool FCSRoadTerrainMapBridgesTest::RunTest(const FString& Parameters)
 {
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ALandscape* Landscape = MakeLandscape(*this, World, 2, 63, [](int32, int32) { return CSRoadTerrainMapTests_Low; });
@@ -212,7 +211,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTerrainMapLowestTest, "PCGPlugins.CSRoad
 
 bool FCSRoadTerrainMapLowestTest::RunTest(const FString& Parameters)
 {
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ALandscape* Landscape = MakeLandscape(*this, World, 2, 63, [](int32, int32) { return CSRoadTerrainMapTests_Low; });
@@ -260,7 +258,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTerrainMapMoveBackTest, "PCGPlugins.CSRo
 
 bool FCSRoadTerrainMapMoveBackTest::RunTest(const FString& Parameters)
 {
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	const FCSRoadTerrainMapTests_CVar FullMerge(TEXT("CSRoad.TerrainFullMerge"), TEXT("0"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
@@ -309,7 +306,6 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTerrainMapDepartureTest, "PCGPlugins.CSR
 
 bool FCSRoadTerrainMapDepartureTest::RunTest(const FString& Parameters)
 {
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ALandscape* Landscape = MakeLandscape(*this, World, 2, 63, [](int32, int32) { return CSRoadTerrainMapTests_Low; });
@@ -378,7 +374,6 @@ bool FCSRoadTerrainMapCornersTest::RunTest(const FString& Parameters)
 		AddWarning(Lib.Error + TEXT(" (skipped)"));
 		return true;
 	}
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ALandscape* Landscape = MakeLandscape(*this, World, 2, 63, [](int32, int32) { return CSRoadTerrainMapTests_Lower; });
@@ -469,7 +464,6 @@ bool FCSRoadTerrainMapFollowsPendingTest::RunTest(const FString& Parameters)
 		AddWarning(Lib.Error + TEXT(" (skipped)"));
 		return true;
 	}
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ALandscape* Landscape = MakeLandscape(*this, World, 2, 63, [](int32, int32) { return CSRoadTerrainMapTests_Lower; });
@@ -530,7 +524,6 @@ bool FCSRoadTerrainMapThrottleTest::RunTest(const FString& Parameters)
 		AddWarning(Lib.Error + TEXT(" (skipped)"));
 		return true;
 	}
-	const FCSRoadTerrainMapTests_CVar RoadMap(TEXT("CSRoad.TerrainRoadMap"), TEXT("1"));
 	const FCSRoadTerrainMapTests_CVar Defer(TEXT("CSRoad.TerrainDeferCollision"), TEXT("1"));
 	const FCSRoadTerrainMapTests_CVar Interval(TEXT("CSRoad.TerrainMergeInterval"), TEXT("0"));
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();

@@ -84,10 +84,10 @@ AreaUpTo       float       同一 Zone 内的面积累计，按面积抽样用
 
 ## 5. 怎么生成（GPU）
 
-CPU 只收集该 tile 的输入（地面 data 现在已经在收集同类东西：`FGroundTile` 的 `Borders`、`Lots`、`TerraceEdges`、`Paths`），其余都在 GPU 上：
+CPU 只收集该 tile 的输入（地面 data 现在已经在收集同类东西：`FGroundTile` 的 `Lots`、`TerraceEdges`、`Paths`；路由 GPU 从路图现做），其余都在 GPU 上：
 
 1. **输入**
-   - 路的外缘曲线：`ACSRoadNetworkActor::UpdateGroundShapes` 从 CS2 几何取的 `Edges[].m_Left/m_Right` 和路口外缘曲线，每条带上这一侧的人行道宽度和高度；高架路的桥面也收。
+   - 路的外缘曲线：从路图（`CSRoadMapGpu.h`）取，每条路记录里的路面条带和外缘（地面切路用的同一套，见 `CSRoadMapCommon.ush`），每条还要带上这一侧的人行道宽度和高度；高架路的桥面也收（记录带高架标记和桥面底高）。
    - 楼块正面（楼线）、门和车库门。
    - 台地边（`FGroundTerraceEdge`：两侧高度、前后边方向）和台阶。
    - 悬空体量、挑出楼层的脚印，只用来标 `Sheltered`。

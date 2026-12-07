@@ -4,16 +4,16 @@
 //
 // Rules (what is implemented):
 //  - A deck is the centre line of a road's two halves (the middle of their left and right edges, 65 points each), its width, the bottom of
-//    its deck (its edge composition's lowest, at least 0.35 m below the road) and whether it is elevated and not a tunnel. BuildPreview takes
-//    it from the build's EdgeGeometry and composition (Deck). FPiers takes it from the road map's record (DeckOfRecord): the halves' edges are
-//    its curves 1-4, out of the map's frame into the network's; the width is its half width; the flags are the record's; the bottom is its
-//    deck row (CSRoad::RoadMapDeckRow, written from the same composition, bit for bit as Deck's). The two decks differ by the rounding of the
-//    frames alone (on Palmsland about a millimetre, Bridge.IslandsPalmsland).
+//    its deck (its edge composition's lowest, at least 0.35 m below the road) and whether it is elevated and not a tunnel. Deck takes it from a
+//    build's EdgeGeometry and composition (the tests' whole layout, CSRoadBridge::Build). FPiers takes it from the road map's record
+//    (DeckOfRecord): the halves' edges are its curves 1-4, out of the map's frame into the network's; the width is its half width; the flags are
+//    the record's; the bottom is its deck row (CSRoad::RoadMapDeckRow, written from the same composition, bit for bit as Deck's). The two decks
+//    differ by the rounding of the frames alone (on Palmsland about a millimetre, Bridge.IslandsPalmsland).
 //  - FPiers' order, the layout's: a road's centre curve's control points in the network's space, A, D, B then C (the order the spline network
 //    keeps its edges in, CSRoadSplineNetwork_RecordBefore), then its key. It is read from the record, so it never waits for the network's
 //    index, which a build may already have moved past what the mirror holds.
 //  - When (user 10-28, kept 11-30): edits do not move the piers. After each build's detection has landed, the roads it affected and those
-//    that went are noted by key (Note); once edits settle (no build for 0.3 s, as RefreshPreview waits) and the mirror has caught up with
+//    that went are noted by key (Note); once edits settle (ACSRoadNetworkActor::EditsSettled) and the mirror has caught up with
 //    the map, Apply takes the noted roads from it and lays out again only the islands they reach. A whole build (a build of everything, or
 //    the whole network built at once) takes every road from the mirror once it has caught up with its Replace, and lays everything out again,
 //    the ground traced afresh (Rebuild).
@@ -23,7 +23,7 @@
 //    traced again (user 11-30: accepted; the terrain layer forgets the boxes it changes, and a button forgets everything).
 //  - The instances: three a pier (column, cap, footing), a pier's side by side, kept dense (a pier that goes takes the last pier into its
 //    place). Apply moves only the instances of piers that changed (UpdateInstanceTransform without making the render state again: the
-//    instance data manager sends just those); Rebuild, another component or other widths write them all, as BuildPreview writes them.
+//    instance data manager sends just those); Rebuild, another component or other widths write them all (WriteAll).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -44,10 +44,7 @@ struct FSavedTerrain;
 
 namespace CSRoadBridgePiers
 {
-// CSRoad.BridgeIslands: the piers follow the road map (FPiers) instead of the whole network's preview (BuildPreview).
-bool IslandsOn();
-
-// The deck BuildPreview takes of a road of the build.
+// A road's deck from a build's geometry and composition (tests; FPiers takes it from the map's record).
 CSRoadBridge::FDeck Deck(const CSRoad::FRoadInstance& Road, const CSRoad::EdgeGeometry& Edge);
 // A deck from its halves' edges (the start half's left and right, the end half's; the network's space, metres).
 CSRoadBridge::FDeck DeckOfHalves(const CSRoad::Bezier4x3 (&Halves)[4], float Width, float Bottom, bool bElevated);
@@ -58,7 +55,7 @@ CSRoadBridge::FSettings Settings(float Spacing, float MinHeight, float PierWidth
 FVector Position(CSRoadBridge::FPoint Point);
 // A pier's column, cap and footing in the network's frame, its column Column wide.
 void Instances(const CSRoadBridge::FPier& Pier, float Column, float Footprint, FTransform (&Out)[3]);
-// The component made to draw Transforms, all of them (BuildPreview's write).
+// The component made to draw Transforms, all of them (Rebuild's write).
 void WriteAll(UInstancedStaticMeshComponent& Component, const TArray<FTransform>& Transforms);
 
 // The ground under a point of the network's space: the snapshot's terrain (0 without), and with bTrace the world's static collision below
