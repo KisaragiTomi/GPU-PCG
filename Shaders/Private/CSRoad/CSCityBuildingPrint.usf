@@ -4,6 +4,9 @@
 //    round it. Sums only (LotsFieldTerms), so that the order the cells are read in never shows.
 //  - Lane 1: whether it can be built where it stands (CSCitySite.ush): the paths shared out among the group's threads, then thread 0 the
 //    terraces under it. The site itself is the candidate's payload: (0 not built, 1 the ground, 2 a terrace; the terrace's top).
+//    A candidate may bring a second outline, which the paths are kept off in its hull's stead (CityEditGpu wave 12 W2: a building placed by
+//    hand widened to its kit's least size keeps the paths off its outline as drawn, the user's 2026-12-11 「手放楼放大后压到小路时 让它压上去
+//    就行」; its widened hull still keeps off a terrace's side).
 
 #include "/Engine/Public/Platform.ush"
 
@@ -21,7 +24,8 @@ groupshared uint GsTouched;
 #define PRINT_SALT_SITE 0x5173u
 
 StructuredBuffer<float4> PrintBoxes;            // a candidate's hull's box (frame cm, the frame's origin LotsOriginFieldCell): min xy, max xy
-StructuredBuffer<uint2> PrintHulls;             // a candidate's first corner in PrintCorners and how many (at most SITE_MAX_CORNERS)
+StructuredBuffer<uint2> PrintHulls;             // a candidate's first corner in PrintCorners; its hull's corners (low half, at most
+                                                // SITE_MAX_CORNERS), then its second outline's after them (high half: 0, none)
 StructuredBuffer<float2> PrintCorners;          // the hulls' corners (frame cm), counter-clockwise
 uint PrintNumCandidates;
 float PrintMaxSide;                             // the most a box reaches a side (cm), and how far from the frame's origin it may start
@@ -35,24 +39,36 @@ void BuildingPrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const uint C = GroupId.x;
 	if (C >= PrintNumCandidates) return;
 	const uint2 Hull = PrintHulls[C];
-	const uint Count = min(Hull.y, SITE_MAX_CORNERS);
+	const uint Own = Hull.y & 0xFFFFu;
+	const uint Second = Hull.y >> 16u;
+	const uint Count = min(Own, SITE_MAX_CORNERS);
+	// The outline the paths are kept off: its second where it has one (its corners after its hull's), else its hull.
+	const uint KeptFirst = Second > 0u ? Hull.x + Own : Hull.x;
+	const uint Kept = min(Second > 0u ? Second : Own, SITE_MAX_CORNERS);
 	// Its corners, a thread each (one not finite as the origin: such a hull is not built, below).
 	if (Thread == 0u) GsTouched = 0u;
-	if (Thread < Count)
+	if (Thread < Kept)
 	{
-		const float2 P = PrintCorners[Hull.x + Thread];
+		const float2 P = PrintCorners[KeptFirst + Thread];
 		GsCorners[Thread] = SiteFinite(P.x) && SiteFinite(P.y) ? P : float2(0.0, 0.0);
 	}
 	GroupMemoryBarrierWithGroupSync();
 	// The paths, a sixty-fourth of them a thread.
 	float2 HullMin = float2(0.0, 0.0);
 	float2 HullMax = float2(0.0, 0.0);
-	[loop] for (uint I = 0u; I < Count; I++)
+	[loop] for (uint I = 0u; I < Kept; I++)
 	{
 		HullMin = I == 0u ? GsCorners[I] : min(HullMin, GsCorners[I]);
 		HullMax = I == 0u ? GsCorners[I] : max(HullMax, GsCorners[I]);
 	}
-	if (SitePathsTouch(Count, HullMin, HullMax, Thread, 64u)) InterlockedOr(GsTouched, 1u);
+	if (SitePathsTouch(Kept, HullMin, HullMax, Thread, 64u)) InterlockedOr(GsTouched, 1u);
+	GroupMemoryBarrierWithGroupSync();
+	// Its hull for the terraces where the paths read its second outline (every thread meets the barrier: Second is the group's).
+	if (Second > 0u && Thread < Count)
+	{
+		const float2 P = PrintCorners[Hull.x + Thread];
+		GsCorners[Thread] = SiteFinite(P.x) && SiteFinite(P.y) ? P : float2(0.0, 0.0);
+	}
 	GroupMemoryBarrierWithGroupSync();
 	if (Thread != 0u) return;
 
@@ -73,10 +89,15 @@ void BuildingPrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 
 	// Lane 1 and the payload: where it stands. A hull of fewer than three corners stands on the ground (as the CPU's rule had it); one with a
 	// corner not finite, or of more corners than the rule reads, is not built.
-	bool bSound = Hull.y <= SITE_MAX_CORNERS;
+	bool bSound = Own <= SITE_MAX_CORNERS && Second <= SITE_MAX_CORNERS;
 	[loop] for (uint J = 0u; J < Count; J++)
 	{
 		const float2 P = PrintCorners[Hull.x + J];
+		bSound = bSound && SiteFinite(P.x) && SiteFinite(P.y);
+	}
+	[loop] for (uint K = 0u; K < (Second > 0u ? Kept : 0u); K++)
+	{
+		const float2 P = PrintCorners[KeptFirst + K];
 		bSound = bSound && SiteFinite(P.x) && SiteFinite(P.y);
 	}
 	float Top = 0.0;

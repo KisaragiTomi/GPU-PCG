@@ -1073,7 +1073,7 @@ FGroundPackedInputs PackGroundInputsForTest(const FGroundTile& Tile)
 	auto MapRoads = [&Tile](FGroundPackedInputs& Into)
 	{
 		if (!Tile.RoadMap) return;
-		FGroundRoadRowsRead Roads = ReadGroundRoadRowsForTest(Tile.RoadMap, Tile.Min + FVector2D(Tile.Size * 0.5), Tile.Size);
+		FGroundRoadRowsRead Roads = ReadGroundRoadRowsForTest(Tile.RoadMap, Tile.Min + FVector2D(Tile.Size * 0.5), Tile.Size, FUintVector2(GroundRoadRowsMax, GroundRoadRowsMax), Tile.Enclosure);
 		Into.Roads[0] = MoveTemp(Roads.Surfaces);
 		Into.Roads[1] = MoveTemp(Roads.Borders);
 	};

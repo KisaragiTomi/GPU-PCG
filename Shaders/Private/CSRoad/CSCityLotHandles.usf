@@ -4,10 +4,21 @@
 // HANDLES_PASS (set by the C++) picks the entry:
 //  0 HandleIndexPiecesCS: a thread a piece of a road network's current set (CSCityLots.usf's LotsWritePiece): a plot into the index.
 //  1 HandleIndexManualCS: a thread a slot of the field's manual table (CSCityManualLots.usf): a manual building into the index.
-//  2 HandleSelectCS: a thread a record of the index: one within reach of the camera, or of the point the view looks at, into the short list.
+//  2 HandleSelectCS: a thread a record looked at: one within reach of the camera, or of the point the view looks at, into the short list.
+//    HandleGridMode 0 looks at every record of the index; 1 at those of the grid's buckets the C++ listed (a thread a record of theirs: the
+//    listed buckets' runs one after another, HandleVisitPrefix telling whose run a thread is in). The test is the same.
+//  3 HandleGridCountCS: a thread a record of the index (made with the grid): its bucket's count.
+//  4 HandleGridStartCS: one group: where each bucket's run starts in the index sorted by bucket (the counts summed).
+//  5 HandleGridFillCS: a thread a record of the index: copied into its bucket's run of the sorted index.
+//  6 HandleGridVisitCS: one group: the listed buckets' runs summed (where each starts among them), and the select's dispatch.
 //
 // A record, HANDLE_RECORD uint4: (middle x, middle y, top, half its footprint's diagonal or the reach's share), (source, address, id low, id
 // high); world cm. Sums only (atomics give the order, which the CPU sorts away).
+//
+// The grid: square cells HANDLE_GRID_CELL cm a side (a power of two, so that a middle's cell is exact), folded onto HANDLE_GRID_SIDE^2
+// buckets (a cell's x and y modulo the side: any world fits), and one bucket more (HANDLE_GRID_SPECIAL) for what no cell takes: a middle or a
+// top not finite, or a middle past the cells' range. Every listed scan visits that one too: a record there is kept or not by the same test as
+// in a scan of every record (one whose top is not a number is never found past the camera's reach, wherever it stands).
 
 #include "/Engine/Public/Platform.ush"
 
@@ -19,6 +30,19 @@
 // As CSCityLots.usf and CSCityManualLots.usf.
 #define HANDLE_PIECE_STRIDE 7u
 #define HANDLE_MANUAL_STRIDE 9u
+// The grid (as CSCityLotHandles.cpp's): the buckets a side, the one for what no cell takes, all of them; a cell's side (cm) and its inverse;
+// the cells' range; the threads of the one group that sums the buckets and the buckets each sums; the buckets a scan lists at most; the
+// select's groups a row in a listed scan.
+#define HANDLE_GRID_SIDE 128u
+#define HANDLE_GRID_SPECIAL (HANDLE_GRID_SIDE * HANDLE_GRID_SIDE)
+#define HANDLE_GRID_BUCKETS (HANDLE_GRID_SPECIAL + 1u)
+#define HANDLE_GRID_CELL 16384.0
+#define HANDLE_GRID_INV_CELL (1.0 / HANDLE_GRID_CELL)
+#define HANDLE_GRID_RANGE 1073741824.0
+#define HANDLE_GRID_THREADS 1024u
+#define HANDLE_GRID_SPAN ((HANDLE_GRID_BUCKETS + HANDLE_GRID_THREADS - 1u) / HANDLE_GRID_THREADS)
+#define HANDLE_VISIT_MOST 1024u
+#define HANDLE_SELECT_GROUPS_X 65535u
 
 #if HANDLES_PASS == 0 || HANDLES_PASS == 1
 
@@ -37,6 +61,26 @@ void HandleAppend(float2 Middle, float Top, float Half, uint Address, uint2 Id)
 	if (Slot >= HandleCapacity) return;
 	HandleIndexRW[Slot * HANDLE_RECORD] = uint4(asuint(Middle.x), asuint(Middle.y), asuint(Top), asuint(Half));
 	HandleIndexRW[Slot * HANDLE_RECORD + 1u] = uint4(HandleSource, Address, Id.x, Id.y);
+}
+
+#endif
+
+#if HANDLES_PASS == 3 || HANDLES_PASS == 5
+
+StructuredBuffer<uint4> HandleIndex;
+StructuredBuffer<uint> HandleCount;
+uint HandleCapacity;
+uint HandleGroupsX;
+
+// A record's bucket: its middle's cell folded onto the grid, or the special one.
+uint HandleBucketOf(uint4 R0)
+{
+	const float3 Place = asfloat(R0.xyz);
+	if (!all(isfinite(Place))) return HANDLE_GRID_SPECIAL;
+	const float2 Cell = floor(Place.xy * HANDLE_GRID_INV_CELL);
+	if (any(abs(Cell) >= HANDLE_GRID_RANGE)) return HANDLE_GRID_SPECIAL;
+	const int2 C = int2(Cell);
+	return (uint(C.x) & (HANDLE_GRID_SIDE - 1u)) + (uint(C.y) & (HANDLE_GRID_SIDE - 1u)) * HANDLE_GRID_SIDE;
 }
 
 #endif
@@ -89,12 +133,32 @@ float HandleFocusReach;
 uint HandleMostOut;
 RWStructuredBuffer<uint4> HandleOutRW;
 RWStructuredBuffer<uint> HandleOutCountRW;
+uint HandleGridMode;                           // 0: every record of the index; 1: the listed buckets' records
+uint HandleNumVisit;                           // the buckets listed (1..HANDLE_VISIT_MOST)
+StructuredBuffer<uint> HandleGridStart;        // where each bucket's run starts in the sorted index; [HANDLE_GRID_BUCKETS]: its records
+StructuredBuffer<uint> HandleVisit;            // the buckets listed, each once
+StructuredBuffer<uint> HandleVisitPrefix;      // where each listed bucket's run starts among them; [HandleNumVisit]: all of them
 
 [numthreads(64, 1, 1)]
 void HandleSelectCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
 {
-	const uint Record = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
-	if (Record >= min(HandleCount[0], HandleCapacity)) return;
+	uint Record = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (HandleGridMode != 0u)
+	{
+		// The listed runs' Record-th record: in the last listed bucket whose run starts at or before it (a binary search; an empty run starts
+		// where the next does, so it is never the one).
+		if (Record >= HandleVisitPrefix[HandleNumVisit]) return;
+		uint Lo = 0u;
+		uint Hi = HandleNumVisit;
+		for (uint Step = 0u; Step < 11u && Hi - Lo > 1u; Step++)
+		{
+			const uint Mid = (Lo + Hi) >> 1u;
+			if (HandleVisitPrefix[Mid] <= Record) Lo = Mid;
+			else Hi = Mid;
+		}
+		Record = HandleGridStart[min(HandleVisit[Lo], HANDLE_GRID_BUCKETS - 1u)] + (Record - HandleVisitPrefix[Lo]);
+	}
+	else if (Record >= min(HandleCount[0], HandleCapacity)) return;
 	const float4 R0 = asfloat(HandleIndex[Record * HANDLE_RECORD]);
 	const uint4 R1 = HandleIndex[Record * HANDLE_RECORD + 1u];
 	// Either near enough: the camera to its top's middle, the point the view looks at to its footprint's middle.
@@ -107,6 +171,113 @@ void HandleSelectCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
 	if (Slot >= HandleMostOut) return;
 	HandleOutRW[Slot * HANDLE_RECORD] = uint4(asuint(R0.x), asuint(R0.y), asuint(R0.z), asuint(Key));
 	HandleOutRW[Slot * HANDLE_RECORD + 1u] = R1;
+}
+
+#elif HANDLES_PASS == 3
+
+RWStructuredBuffer<uint> HandleGridCountRW;    // a bucket's records
+
+[numthreads(64, 1, 1)]
+void HandleGridCountCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Record = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (Record >= min(HandleCount[0], HandleCapacity)) return;
+	InterlockedAdd(HandleGridCountRW[HandleBucketOf(HandleIndex[Record * HANDLE_RECORD])], 1u);
+}
+
+#elif HANDLES_PASS == 4
+
+StructuredBuffer<uint> HandleGridCount;        // a bucket's records
+RWStructuredBuffer<uint> HandleGridStartRW;    // where each bucket's run starts; [HANDLE_GRID_BUCKETS]: every record
+
+groupshared uint HandleSums[HANDLE_GRID_THREADS];
+
+[numthreads(HANDLE_GRID_THREADS, 1, 1)]
+void HandleGridStartCS(uint Thread : SV_GroupIndex)
+{
+	const uint First = Thread * HANDLE_GRID_SPAN;
+	uint Sum = 0u;
+	for (uint I = 0u; I < HANDLE_GRID_SPAN; I++) if (First + I < HANDLE_GRID_BUCKETS) Sum += HandleGridCount[First + I];
+	// The threads' sums summed up to each (inclusive), every record's in the last.
+	HandleSums[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint Step = 1u; Step < HANDLE_GRID_THREADS; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? HandleSums[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		HandleSums[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	uint Start = HandleSums[Thread] - Sum;
+	for (uint J = 0u; J < HANDLE_GRID_SPAN; J++)
+	{
+		const uint Bucket = First + J;
+		if (Bucket < HANDLE_GRID_BUCKETS)
+		{
+			HandleGridStartRW[Bucket] = Start;
+			Start += HandleGridCount[Bucket];
+		}
+	}
+	if (Thread == HANDLE_GRID_THREADS - 1u) HandleGridStartRW[HANDLE_GRID_BUCKETS] = HandleSums[Thread];
+}
+
+#elif HANDLES_PASS == 5
+
+StructuredBuffer<uint> HandleGridStart;        // where each bucket's run starts
+RWStructuredBuffer<uint> HandleGridFillRW;     // a bucket's records placed so far
+RWStructuredBuffer<uint4> HandleSortedRW;      // the index sorted by bucket
+
+[numthreads(64, 1, 1)]
+void HandleGridFillCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Record = (Group.y * HandleGroupsX + Group.x) * 64u + Thread;
+	if (Record >= min(HandleCount[0], HandleCapacity)) return;
+	const uint4 R0 = HandleIndex[Record * HANDLE_RECORD];
+	const uint Bucket = HandleBucketOf(R0);
+	uint Within;
+	InterlockedAdd(HandleGridFillRW[Bucket], 1u, Within);
+	const uint Slot = HandleGridStart[Bucket] + Within;
+	if (Slot >= HandleCapacity) return;
+	HandleSortedRW[Slot * HANDLE_RECORD] = R0;
+	HandleSortedRW[Slot * HANDLE_RECORD + 1u] = HandleIndex[Record * HANDLE_RECORD + 1u];
+}
+
+#elif HANDLES_PASS == 6
+
+StructuredBuffer<uint> HandleGridStart;        // where each bucket's run starts
+StructuredBuffer<uint> HandleVisit;            // the buckets listed, each once
+uint HandleNumVisit;                           // how many (1..HANDLE_VISIT_MOST)
+RWStructuredBuffer<uint> HandleVisitPrefixRW;  // where each listed bucket's run starts among them; [HandleNumVisit]: all of them
+RWBuffer<uint> HandleSelectArgsRW;             // the select's dispatch: a thread a record of theirs, HANDLE_SELECT_GROUPS_X groups a row
+
+groupshared uint HandleVisitSums[HANDLE_VISIT_MOST];
+
+[numthreads(HANDLE_VISIT_MOST, 1, 1)]
+void HandleGridVisitCS(uint Thread : SV_GroupIndex)
+{
+	uint Size = 0u;
+	if (Thread < HandleNumVisit)
+	{
+		const uint Bucket = min(HandleVisit[Thread], HANDLE_GRID_BUCKETS - 1u);
+		Size = HandleGridStart[Bucket + 1u] - HandleGridStart[Bucket];
+	}
+	HandleVisitSums[Thread] = Size;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint Step = 1u; Step < HANDLE_VISIT_MOST; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? HandleVisitSums[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		HandleVisitSums[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (Thread < HandleNumVisit) HandleVisitPrefixRW[Thread] = HandleVisitSums[Thread] - Size;
+	if (Thread != 0u) return;
+	const uint Visited = HandleVisitSums[HANDLE_VISIT_MOST - 1u];
+	HandleVisitPrefixRW[HandleNumVisit] = Visited;
+	const uint Groups = max(Visited / 64u + ((Visited & 63u) != 0u ? 1u : 0u), 1u);
+	HandleSelectArgsRW[0] = min(Groups, HANDLE_SELECT_GROUPS_X);
+	HandleSelectArgsRW[1] = (Groups + HANDLE_SELECT_GROUPS_X - 1u) / HANDLE_SELECT_GROUPS_X;
+	HandleSelectArgsRW[2] = 1u;
 }
 
 #endif

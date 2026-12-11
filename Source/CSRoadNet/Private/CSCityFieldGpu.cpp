@@ -955,21 +955,25 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 		const int32 PoolIndex = bProps || Kind == EPageKind::Building ? 0 : Layer;
 		const bool bPool = Buffers && Buffers->Layers.IsValidIndex(PoolIndex) && Buffers->Layers[PoolIndex].IsValid();
 		FRDGBufferRef PoolLayer = bPool ? GraphBuilder.RegisterExternalBuffer(Buffers->Layers[PoolIndex]) : nullptr;
-		const bool bAny = NumPages > 0 && bPool && Palette.Num() > 0;
+		// The fills where the map has colours for the kind (none for the terraces, whose levels the map does not fill: ACSCityFieldActor::
+		// MapSets), the edges for the terraces: each on its own, so that the terraces' empty palette leaves their edges drawn.
+		const bool bPages = NumPages > 0 && bPool;
+		const bool bFills = bPages && Palette.Num() > 0;
+		const bool bEdges = bPages && Kind == EPageKind::Terrace;
 		FRDGBufferSRVRef PagesSRV = nullptr;
 		FRDGBufferSRVRef SlotsSRV = nullptr;
 		FRDGBufferSRVRef PaletteSRV = nullptr;
 		FRDGBufferSRVRef WhiteSRV = nullptr;
 		FRDGBufferSRVRef PoolSRV = nullptr;
 		FRDGBufferSRVRef PropCellsSRV = nullptr;
-		if (bAny)
+		if (bFills || bEdges)
 		{
 			static const TArray<uint32> NoWords = { 0u };
 			static const TArray<FVector4f> NoCells = { FVector4f(-1.0f, -1.0f, -1.0f, 0.0f) };
 			static const TArray<uint32> White = { FColor::White.DWColor() };
 			PagesSRV = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Pages, TEXT("CSCityFieldMap.Pages"), false, true).SRV;
 			SlotsSRV = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Slots.Num() > 0 ? Slots : NoWords, TEXT("CSCityFieldMap.Slots"), false, true).SRV;
-			PaletteSRV = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Colors, TEXT("CSCityFieldMap.Palette"), false, true).SRV;
+			PaletteSRV = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Colors.Num() > 0 ? Colors : NoWords, TEXT("CSCityFieldMap.Palette"), false, true).SRV;
 			WhiteSRV = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, White, TEXT("CSCityFieldMap.White"), false, true).SRV;
 			PoolSRV = bProps ? CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, NoWords, TEXT("CSCityFieldMap.NoPool"), false, true).SRV : GraphBuilder.CreateSRV(FRDGBufferSRVDesc(PoolLayer));
 			PropCellsSRV = bProps ? GraphBuilder.CreateSRV(FRDGBufferSRVDesc(PoolLayer)) : CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, NoCells, TEXT("CSCityFieldMap.NoPropCells"), false, true).SRV;
@@ -1037,13 +1041,13 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 			GraphBuilder.SetBufferAccessFinal(Args, ERHIAccess::IndirectArgs);
 			for (const FRDGBufferRef Stream : { Positions, Tangents, TexCoords, VertexColors }) GraphBuilder.SetBufferAccessFinal(Stream, ERHIAccess::SRVMask);
 		};
-		Write(*Fills, false, bAny ? uint32(Palette.Num()) : 0u);
-		if (Edges) Write(*Edges, true, bAny && Kind == EPageKind::Terrace ? 1u : 0u);
+		Write(*Fills, false, bFills ? uint32(Palette.Num()) : 0u);
+		if (Edges) Write(*Edges, true, bEdges ? 1u : 0u);
 		if (PoolLayer) GraphBuilder.SetBufferAccessFinal(PoolLayer, ERHIAccess::SRVMask);
 		GraphBuilder.Execute();
-		Fills->Palette = bAny ? Palette : TArray<FColor>();
-		if (Edges) Edges->Palette = bAny && Kind == EPageKind::Terrace ? TArray<FColor>({ FColor::White }) : TArray<FColor>();
-		Gpu->bDrawn = bAny;
+		Fills->Palette = bFills ? Palette : TArray<FColor>();
+		if (Edges) Edges->Palette = bEdges ? TArray<FColor>({ FColor::White }) : TArray<FColor>();
+		Gpu->bDrawn = bFills || (bEdges && Edges != nullptr);
 	});
 }
 

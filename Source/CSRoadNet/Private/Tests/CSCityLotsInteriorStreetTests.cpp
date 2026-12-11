@@ -6,6 +6,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -140,13 +141,16 @@ void CSCityLotsInteriorStreetTests_Split(const ACSRoadNetworkActor* Network, TAr
 }
 
 // The interior on beside a street: the street's plots stand as they do with no interior layer, bit for bit; every interior plot keeps a Gap
-// from every one of them and stays out of the street's clearance. The street moved 6 m south (its north plots come forward to it, its south
-// ones are cut by it): the same, as they now stand. Moved back: every plot as before, bit for bit, the base laid out no more.
+// from every one of them and stays out of the street's clearance. The street moved 6 m south (its north plots stay where they were, bit for
+// bit: no plot comes forward of its base front, CityEditGpu wave 11 L; its south ones are cut by it): the same, as they now stand. Moved
+// back: every plot as before, bit for bit, the base laid out no more.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsInteriorStreetTest, "PCGPlugins.CSRoadNet.City.LotsInteriorStreet",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotsInteriorStreetTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -217,7 +221,28 @@ bool FCSCityLotsInteriorStreetTest::RunTest(const FString& Parameters)
 	Network->Rebuild();
 	TestEqual(TEXT("moved: error"), Network->LastError, FString());
 	CSCityLotsInteriorStreetTests_Split(Network, StreetLots, InteriorLots);
-	TestFalse(TEXT("moved: the street's plots follow it"), CSCityLotsInteriorStreetTests_Same(StreetLots, StreetBefore, Why));
+	// Its north plots where they were, its south ones cut by it.
+	int32 North = 0;
+	int32 NorthSame = 0;
+	int32 SouthCut = 0;
+	FString NorthWhy;
+	for (const CSCity::FLot& Was : StreetBefore)
+	{
+		const CSCity::FLot* Now = StreetLots.FindByPredicate([&Was](const CSCity::FLot& Lot) { return Lot.Id == Was.Id; });
+		FString One;
+		const bool bSameLot = Now && CSCityLotsInteriorStreetTests_SameLot(*Now, Was, One);
+		if (Was.Centre.Y < 0.0)
+		{
+			SouthCut += bSameLot ? 0 : 1;
+			continue;
+		}
+		North++;
+		NorthSame += bSameLot ? 1 : 0;
+		if (!bSameLot && NorthWhy.IsEmpty()) NorthWhy = Now ? One : FString::Printf(TEXT("plot %llx gone"), Was.Id);
+	}
+	TestTrue(FString::Printf(TEXT("moved: the street's north plots (%d)"), North), North >= 8);
+	TestEqual(FString::Printf(TEXT("moved: the street's north plots where they were, not come forward to it (%s)"), *NorthWhy), NorthSame, North);
+	TestTrue(FString::Printf(TEXT("moved: the street's south plots cut by it (%d)"), SouthCut), SouthCut > 0);
 	Check(StreetLots, InteriorLots, From + Down, To + Down, TEXT("moved"));
 
 	// Moved back: every plot as before.

@@ -193,7 +193,12 @@ bool FCSCityFacadeAttachmentsTest::RunTest(const FString& Parameters)
 	UStaticMesh* Solid = LoadObject<UStaticMesh>(nullptr, TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/SM_NC_CornerRoundSolid_R300_H400.SM_NC_CornerRoundSolid_R300_H400"));
 	if (!TestTrue(TEXT("the round kit and its solid corner"), RoundKit && Solid)) return false;
 	RoundKit->Corner.Mesh = Solid;
-	const FFacadeLayout Round = LayoutFacade(KitShape(*RoundKit), Building);
+	// 12 m deep: on 9 m its corners, a bay each, would leave the sides a bay of wall, and the box would take the plain corner instead
+	// (CityEditGpu wave 12 W2).
+	FFacadeBuilding Rounded = Building;
+	Rounded.Block.Depth = 1200.0;
+	const FFacadeLayout Round = LayoutFacade(KitShape(*RoundKit), Rounded);
+	TestEqual(TEXT("round: its own corners"), Round.Massing.CornerFallback, int32(INDEX_NONE));
 	int32 OnCorners = 0;
 	for (const FFacadeAttachmentPlaced& Placed : Round.Attachments) OnCorners += FMath::Abs(Placed.Out.X) < 0.99 && FMath::Abs(Placed.Out.Y) < 0.99 ? 1 : 0;
 	AddInfo(FString::Printf(TEXT("round: %d pieces, %d on the corners"), Round.Attachments.Num(), OnCorners));

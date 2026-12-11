@@ -11,10 +11,18 @@
 //    that a drag rewrites nothing. Its cold key goes once the hot page has landed; back cold, the hot page goes once its cold key has landed:
 //    there is no frame without it either way.
 //  - A kit still loading (FindKitBanks): the building is written once it is in.
-// Tests: City.ManualFacades.
+//  - Residency (CityEditGpu wave 11 U; CSCityFacade.h, "Residency"): a cold page far from every view is unloaded (its components and rows let
+//    go; the buildings in it still in PageOfLot) by a core ticker of its own (the field's runs only while something is on its way), and written
+//    again from the field's table as the CPU has it (PeekManualLot) once a view comes near, not while a readback of the table is on its way.
+//    A building written into an unloaded page meanwhile is only kept there. The pages are weighed and limited as a road network's are (its
+//    pool, a few a tick). A hot page is never unloaded (the user has it in hand), nor a cold page a building cooling waits on; a building
+//    cooling into a page unloaded, or not decided on yet, has it drawn at once, whatever the tick's limits: its hot page goes only once its
+//    cold key has landed.
+// Tests: City.ManualFacades, City.FacadeResidencyManual.
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Containers/Ticker.h"
 #include "UObject/WeakObjectPtr.h"
 
 class ACSCityFieldActor;
@@ -42,7 +50,7 @@ public:
 	explicit FManualFacades(ACSCityFieldActor& InField);
 	~FManualFacades();
 
-	// Game thread. Written (again) where it now stands; hot, into its hot page.
+	// Game thread. Written (again) where it now stands; hot, into its hot page; into a cold page unloaded, only kept there.
 	void Write(const FCSCityManualLot& Lot);
 	// Every one held but those of Keep gone (a load, an undo: those kept are written again after their scans).
 	void Prune(const TSet<int64>& Keep);
@@ -70,6 +78,8 @@ public:
 	int32 PagesForTest() const { return Pages.Num(); }
 	TSharedPtr<FFacadePage> PageForTest(const FIntPoint& Page) const;
 	TSharedPtr<FFacadePage> HotPageForTest(int64 Id) const;
+	// Tests: the cold pages unloaded.
+	const TSet<FIntPoint>& UnloadedForTest() const { return Unloaded; }
 
 private:
 	TWeakObjectPtr<ACSCityFieldActor> Field;
@@ -91,10 +101,23 @@ private:
 	};
 	TMap<int64, FHot> Hot;
 	TSet<int64> WaitingForKits;
+	// The cold pages unloaded, each with a building in PageOfLot (none of them in Pages); and the ticker that unloads and swaps them in.
+	TSet<FIntPoint> Unloaded;
+	FTSTicker::FDelegateHandle ResidencyTicker;
 	// Written into Into (cold: its key in its page; hot: the hot page's one key); false while its kits load.
 	bool WriteInto(const FCSCityManualLot& Lot, FFacadePage& Into, bool bHot);
 	FFacadePage& ColdPage(const FIntPoint& Key);
 	void DropCold(int64 Id);
 	void Publish();
+	// Whether a building is in a cold page (PageOfLot).
+	bool HasLots(const FIntPoint& Key) const;
+	// Whether a cold page no one decided on yet starts resident (with no ticker, always).
+	bool StartsResident(const FIntPoint& Key) const;
+	// The residency, from the ticker; false once the field is gone (the ticker stops).
+	bool TickResidency();
+	// A cold page's components destroyed and its rows let go now; kept as unloaded while a building is in it.
+	void UnloadPage(const FIntPoint& Key);
+	// A cold page made again (if there is none) and each building in it written, those hot aside.
+	void SwapInPage(const FIntPoint& Key);
 };
 }

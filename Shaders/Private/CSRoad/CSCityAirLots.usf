@@ -670,8 +670,10 @@ void AirCandidatesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	// From the road's middle: its building line, and the back of a block a little behind it.
 	const float BuildingLine = asfloat(A1.x) + asfloat(A1.y);
 	const float Back = BuildingLine + AirSizes2.x;
+	// No block shallower than the least bays deep (user ruling 12-10: two bays and what the kit's corners take, AirLotSettings): a road too
+	// narrow for that has none.
 	const int MostDepth = min(AirCounts.w, int(floor((Back - 0.5 * AirSizes.w) / Bay + 1e-4)));
-	if (MostDepth < 1) return;
+	if (MostDepth < max(AirCounts.z, 1)) return;
 	const int MostBays = int(floor((Frontage - Gap) / Bay + 1e-4));
 	const uint Slots = min(uint(max(floor(GsLength / Frontage), 0.0)), Listed.w / 2u);
 	const uint Sides = A1.z & 3u;
@@ -685,8 +687,9 @@ void AirCandidatesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		if ((Sides & (bRight ? 1u : 2u)) == 0u) continue;
 		const uint2 Id = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_AIR), AnchorId.x), AnchorId.y), Slot * 2u + (bRight ? 1u : 0u));
 		if (AirUnit(Id, 0u) >= AirSizes.z) continue;
+		// Nor narrower than the least bays along (a slot too short for them, which AirLotSettings widens, has none).
 		const int Bays = min(AirRange(Id, 1u, AirCounts.x, AirCounts.y), MostBays);
-		if (Bays < 1) continue;
+		if (Bays < max(AirCounts.x, 1)) continue;
 		const int DepthBays = AirRange(Id, 2u, min(AirCounts.z, MostDepth), MostDepth);
 		const float Width = float(Bays) * Bay;
 		const float Depth = float(DepthBays) * Bay;

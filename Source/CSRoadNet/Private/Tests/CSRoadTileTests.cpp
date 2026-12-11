@@ -732,6 +732,7 @@ bool FCSRoadTilesNoWaitTest::RunTest(const FString& Parameters)
 	// Whatever else holds video memory on the machine.
 	Network->MinFreeVideoMemory = 0;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 600.0f; // the default base box (a square about the roads) only as wide as these roads need
 	const TArray<ACSRoadSplineActor*> Roads = CSRoadTileTests_Grid(World, Network);
 	ACSCityBuildingActor* Special = World->SpawnActor<ACSCityBuildingActor>(Network->GetActorTransform().TransformPosition(FVector(-12000.0, 4500.0, 0.0)), Network->GetActorRotation());
 	if (!TestNotNull(TEXT("city building"), Special)) return false;
@@ -1060,9 +1061,10 @@ bool FCSRoadTilesPreviewGroundOffTest::RunTest(const FString& Parameters)
 
 // Every road taken away (CityEditGpu C3; BuildRoads's Unconverted, CSRoadNetworkActor.cpp): the splines make no road, a build of nothing that
 // succeeds, and what follows the roads goes as after an edit that took the last of them away: no road in the map, no road tile; no traffic
-// lane once edits settle, no preview roads kept; the batch buildings derived again with no road to cut
-// them (a road drawn after their base, laid out once that edit settled, taken away with the rest), and once this edit settles (Lots.bReslot,
-// on by default) the street plots of every road gone with them: none left.
+// lane once edits settle, no preview roads kept; the batch buildings derived again with no road to cut them (a road drawn after their base
+// cut them, taken away with the rest). The base has nothing to do with the roads (the network's default base box, a square about the roads it had at
+// its first build, which it keeps: CityEditGpu wave 12 D, the user's ruling of 2026-12-11): once this edit settles every base plot stands as
+// the base has it.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoRoadLeftTest, "PCGPlugins.CSRoadNet.Tiles.NoRoadLeft",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1084,6 +1086,7 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	Network->bBakeNanite = false;
 	Network->bBuildGround = true;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 600.0f; // the default base box (a square about the roads) only as wide as these roads need
 	// Whatever else holds video memory on the machine.
 	Network->MinFreeVideoMemory = 0;
 	TArray<ACSRoadSplineActor*> Roads = CSRoadTileTests_Grid(World, Network);
@@ -1144,8 +1147,11 @@ bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 	Network->ReslotLotsForTest();
 	Settle(0);
 	TestEqual(TEXT("settled: error"), Network->LastError, FString());
-	TestEqual(TEXT("settled: no plot"), Network->LotsForTest().Num(), 0);
-	TestEqual(TEXT("settled: no batch building"), Sorted().Num(), 0);
+	TestTrue(TEXT("settled: the default base box kept"), Network->Lots.BaseArea.bIsValid);
+	const int32 BasePlots = Network->BaseLotsForTest().Num();
+	TestTrue(FString::Printf(TEXT("settled: base plots (%d)"), BasePlots), BasePlots > 0);
+	TestEqual(TEXT("settled: every base plot standing"), Network->LotsForTest().Num(), BasePlots);
+	TestTrue(TEXT("settled: batch buildings"), Sorted().Num() > 0);
 	return true;
 }
 
@@ -1178,6 +1184,7 @@ bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 	Network->bBakeNanite = false;
 	// What reads the field, the terraces and the paths: the batch buildings and the ground.
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 600.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	// Whatever else holds video memory on the machine.
 	Network->MinFreeVideoMemory = 0;

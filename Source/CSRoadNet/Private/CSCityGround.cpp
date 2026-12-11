@@ -947,6 +947,12 @@ bool GroundSegmentReachesBox(const FVector2D& A, const FVector2D& B, const FBox2
 
 void GroundTerraceRange(const FGroundTile& Tile, double& InOutLow, double& InOutHigh)
 {
+	// CityEditGpu wave 11 T: with the enclosures bound, unpainted ground may read as level 0 (CSCityGround.h), painted cells or none.
+	if (Tile.Enclosure)
+	{
+		InOutLow = FMath::Min(InOutLow, 0.0);
+		InOutHigh = FMath::Max(InOutHigh, 0.0);
+	}
 	const FGroundTerraceWindow& Window = Tile.TerraceWindow;
 	if (!Window.HasCells() || Window.Low == TerraceNone) return;
 	const double A = double(Window.Low) * Tile.TerraceStep;

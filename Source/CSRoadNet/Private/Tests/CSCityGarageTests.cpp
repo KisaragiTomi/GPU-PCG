@@ -235,6 +235,7 @@ bool FCSCityGarageNetworkTest::RunTest(const FString& Parameters)
 
 	// Batch buildings: along the road, none on the driveway (within its half width and a metre), none along it.
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->Rebuild();
 	Network->FinishWrites();
 	TestEqual(TEXT("buildings: error"), Network->LastError, FString());

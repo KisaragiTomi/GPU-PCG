@@ -2,8 +2,9 @@
 //
 // The rules (as the CPU's LayoutAirLots had them, which this replaces):
 //  - Each anchor (a spline's segment with plots; a street's own line) has a slot every Frontage along it, from its start; on each side it has
-//    plots on, a slot gets a block at odds Chance: Bays (MinBays..MaxBays, no more than Frontage less Gap takes) of Bay along, centred in its
-//    slot, DepthBays out (MinDepthBays..MaxDepthBays, no more than the side's air holds: from Embed behind the building line, HalfWidth plus
+//    plots on, a slot gets a block at odds Chance: Bays (MinBays..MaxBays, no more than Frontage less Gap takes; none for fewer than MinBays,
+//    CityEditGpu wave 12 W2) of Bay along, centred in its slot, DepthBays out (MinDepthBays..MaxDepthBays, none where the side's air holds
+//    fewer than MinDepthBays, no more than it holds: from Embed behind the building line, HalfWidth plus
 //    Setback out from the middle, to half CentreGap short of the middle), MinStoreys..MaxStoreys tall from the kit's storey FirstStorey up. On
 //    a curve the chord between its ends gives its way; it stands at the road's highest along it. Its id and draws are the anchor's id, its slot
 //    and side, hashed (LOTS_SALT_AIR) and salted with the settings' Seed: the same blocks whatever order the anchors come in.

@@ -5,6 +5,11 @@
 //  0 InteriorWaveCS: the placeholder field's points (FWaveInteriorField), a thread a point: x and y relative to the origin.
 //  1 InteriorPieceCS: a thread group a piece: its points' ground and running length, its anchor's rows, its segments' rows, all as
 //    CSCityLotsLayoutGpu.cpp's PackLotsLayout packs a road's (the anchors' and segments' layouts there).
+//  2 InteriorFacingCS (CityEditGpu wave 12 D3, the facing layer: CSCityLotsInterior.h's FFacingInteriorLayout): a thread group a tile of the
+//    world's 256 m squares: the building maps' facing round it as the direction field, the axis it faces, the pieces of the lines whose
+//    middles lie in it traced through the field (a thread a line), their points (ground and running length too) and their anchors' rows
+//    (no segment: the layout reads its virtual roads off the points). CityEditGpu wave 12 D7: a line back on its place as laid past what bends
+//    it, every piece whole, its running length and pitch as laid, its steps bent or blocked marked (InteriorStep, InteriorMark).
 
 #include "/Engine/Public/Platform.ush"
 
@@ -68,6 +73,85 @@ float InteriorGap;
 
 groupshared float GsRun[INTERIOR_PIECE_STEPS];
 
+#endif
+
+#if INTERIOR_PASS == 2
+
+// The facing map read as the field (CSCityLotsCommon.ush's building maps), the ground under the points.
+#define LOTS_BUILDING_READS 1
+#include "CSCityLotsCommon.ush"
+#include "CSCityLotsTerrain.ush"
+
+// As CSCityLotsInterior.h (InteriorStepCm, InteriorPieceCm, InteriorFacing*) and CSCityLotsLayoutGpu.h (ELotsLayoutStat::Cut): a step along a
+// line, a piece, a tile (cm; its 4 m cells), how far past its tile a line is traced (cm: 40 cells), the cells either way of a point's the field
+// is smoothed over.
+#define INTERIOR_STEP_CM 400.0
+#define INTERIOR_PIECE_CM 25600.0
+#define INTERIOR_TILE_CM 25600.0
+#define INTERIOR_TILE_CELLS 64
+#define INTERIOR_MARGIN 16000.0
+#define INTERIOR_WINDOW 5
+// The facing bytes cached round a tile: its cells and 46 more each way (the margin's 40, one for a step's midpoint past a point, the window's
+// 5), four a word.
+#define INTERIOR_CACHE_RIM 46
+#define INTERIOR_CACHE_SIDE 156
+#define INTERIOR_CACHE_WORDS 6084u
+// The steps traced each way from a line's seed at most: a piece's middle lies in the tile, so its points lie within the tile's half diagonal and
+// half a piece of the tile's middle along its line (309 m: 78 steps). The lines a tile looks at, a thread each (they cross its diagonal, 362 m,
+// 2 m apart at the least, and a line more either side: 184), the pieces of a line it tries (two owned at most, a line crossing a tile in less
+// than two pieces' length). The axes its facing is taken to (15 degrees apart over 180), each direction's rows, the anchors a tile has at most.
+#define INTERIOR_TRACE_STEPS 80
+#define INTERIOR_LINES 256u
+#define INTERIOR_TRIES 5
+#define INTERIOR_AXES 12u
+#define INTERIOR_DIR_ROWS 3u
+#define INTERIOR_MAX_PER_TILE 1024u
+#define INTERIOR_NO_ANCHOR 0xFFFFFFFFu
+#define INTERIOR_STAT_CUT 9u
+// A field facing no more than a degree off its tile's facing (tan 2 degrees: of the doubled angles) runs a line straight: the facing map's bytes
+// are 360 / 255 degrees apart, so a facing painted on a tile's step reads back up to 0.71 degrees off it (their cos and sin in 1/1024 a little
+// more). A tile painted all one way on its step has its lines straight on its seeds, as an unpainted one, meeting the next tile's at the seams.
+#define INTERIOR_STRAIGHT 0.034920769
+// CityEditGpu wave 12 D7 (the user's ruling of 2026-12-10: a stroke changes only the plots near it): an anchor's points and, after them, its
+// marks row (CSCityLotsInterior.h's InteriorFacingPointStride: the steps bent off its line as laid, those blocked; CSCityLotsLayout.usf's
+// LAYOUT_FACING_MARKS); how far a line off its place on the lattice comes back a step where the field runs it straight (of the step: a slope of
+// 1/2, 27 degrees), onto it exactly once within that.
+#define INTERIOR_FACING_STRIDE 66u
+#define INTERIOR_RETURN 0.5
+
+StructuredBuffer<int4> InteriorFacingTiles;      // a tile of the layer: its world tile x, y (256 m), 0, 0; its anchors from its place x InteriorPerTile
+StructuredBuffer<uint> InteriorFacingList;       // the tiles traced: their places in InteriorFacingTiles
+// A direction f of the 24 the tiles face (FieldAngle + 90 + 15 f degrees), INTERIOR_DIR_ROWS rows: (its line's tangent t, the way its plots face
+// d); (where the origin lies along t within a piece, along d within a spacing, the doubled axis' cos and sin); as ints, (the origin's piece along
+// t, its line along d, the doubled axis' cos and sin in 1/1024, as InteriorFacingBytes has the default facing's when f is 0 or 12).
+StructuredBuffer<uint4> InteriorFacingDirs;
+// A facing byte's (0: unpainted, the default facing) doubled angle's and angle's cos and sin in 1/1024, each an int16 pair (cos low).
+StructuredBuffer<uint2> InteriorFacingBytes;
+RWStructuredBuffer<float4> InteriorPointsRW;     // INTERIOR_FACING_STRIDE an anchor: x, y, the ground's world z, the running length; its marks
+RWStructuredBuffer<uint4> InteriorAnchorsRW;     // INTERIOR_ANCHOR_STRIDE an anchor
+RWStructuredBuffer<uint> InteriorStatsRW;        // the layout's counts: pieces past their tile's room, Cut
+uint InteriorNumListed;
+uint InteriorGroupsX;
+uint InteriorPerTile;                            // a tile's anchors
+uint InteriorRoom;                               // an anchor's addresses (its one side's)
+uint InteriorSerial;                             // into the anchors' A2.z (a relayout's, never 0; 0 laying all of it out)
+uint InteriorTerrainOn;                          // the snapshot's terrain under the points (else the network's plane)
+float InteriorSpacing;                           // between two lines: InteriorDepth and a Gap
+float InteriorGap;
+float4 InteriorAnchor;                           // the front's offset off the line, the setback, the least slot width, the frontage
+int2 InteriorOriginTile;                         // the world tile the origin lies in, and where in it (cm: a whole number of 64 m pages)
+float2 InteriorOriginRem;
+
+groupshared uint GsCache[INTERIOR_CACHE_WORDS];
+groupshared uint2 GsBytes[256];
+groupshared uint GsScan[INTERIOR_LINES];
+groupshared int GsSums[4];
+groupshared uint GsPainted;
+
+#endif
+
+#if INTERIOR_PASS == 1 || INTERIOR_PASS == 2
+
 // The ground's world z under a point (relative to the origin).
 float InteriorGround(float2 P)
 {
@@ -92,6 +176,10 @@ uint InteriorCeil(float X, float Unit, uint Most)
 	else if (N < Most && float(N) * Unit < X) N++;
 	return N;
 }
+
+#endif
+
+#if INTERIOR_PASS == 1
 
 [numthreads(64, 1, 1)]
 void InteriorPieceCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
@@ -135,6 +223,394 @@ void InteriorPieceCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	InteriorAnchorsRW[Anchor + 1u] = asuint(InteriorAnchor);
 	InteriorAnchorsRW[Anchor + 2u] = uint4(First, INTERIOR_PIECE_POINTS, 3u, Slots);
 	InteriorAnchorsRW[Anchor + 3u] = uint4(asuint(Pitch), asuint(Total), Head.z, Room);
+}
+
+#endif
+
+#if INTERIOR_PASS == 2
+
+// As CSCityLotsLayoutGpu.h's LotsAnchorSerialShift: where an anchor row's A2.z keeps the serial of the relayout that laid it out last.
+#define INTERIOR_ANCHOR_SERIAL_SHIFT 8u
+
+// 64-bit words as (low, high): splitmix64, as CSCityLotsLayout.usf's LayoutMix64.
+uint2 InteriorMul32(uint A, uint B)
+{
+	const uint A0 = A & 0xFFFFu;
+	const uint A1 = A >> 16u;
+	const uint B0 = B & 0xFFFFu;
+	const uint B1 = B >> 16u;
+	const uint P00 = A0 * B0;
+	const uint P01 = A0 * B1;
+	const uint P10 = A1 * B0;
+	const uint P11 = A1 * B1;
+	const uint Mid = (P00 >> 16u) + (P01 & 0xFFFFu) + (P10 & 0xFFFFu);
+	return uint2((P00 & 0xFFFFu) | (Mid << 16u), P11 + (P01 >> 16u) + (P10 >> 16u) + (Mid >> 16u));
+}
+
+uint2 InteriorMul64(uint2 A, uint2 B)
+{
+	uint2 P = InteriorMul32(A.x, B.x);
+	P.y += A.y * B.x + A.x * B.y;
+	return P;
+}
+
+uint2 InteriorAdd64(uint2 A, uint2 B)
+{
+	const uint Low = A.x + B.x;
+	return uint2(Low, A.y + B.y + (Low < A.x ? 1u : 0u));
+}
+
+// Shifted right by N, 0 < N < 32.
+uint2 InteriorShr64(uint2 A, uint N)
+{
+	return uint2((A.x >> N) | (A.y << (32u - N)), A.y >> N);
+}
+
+uint2 InteriorMix64(uint2 X)
+{
+	X = InteriorAdd64(X, uint2(0x7F4A7C15u, 0x9E3779B9u));
+	X = InteriorMul64(X ^ InteriorShr64(X, 30u), uint2(0x1CE4E5B9u, 0xBF58476Du));
+	X = InteriorMul64(X ^ InteriorShr64(X, 27u), uint2(0x133111EBu, 0x94D049BBu));
+	return X ^ InteriorShr64(X, 31u);
+}
+
+// An int16 pair's values (the low one first).
+int2 InteriorUnpack(uint Word)
+{
+	return int2(int(Word << 16u) >> 16, int(Word) >> 16);
+}
+
+// A cached cell's facing byte (its place in the cache, kept to it).
+uint InteriorCached(int2 Cell)
+{
+	const int2 At = clamp(Cell, int2(0, 0), int2(INTERIOR_CACHE_SIDE - 1, INTERIOR_CACHE_SIDE - 1));
+	const uint Index = uint(At.y * INTERIOR_CACHE_SIDE + At.x);
+	return (GsCache[Index >> 2u] >> ((Index & 3u) * 8u)) & 255u;
+}
+
+// The slope (dv / du: v along the tile's facing d, u along its tangent t) of the field's streamline through P (relative to the origin): the
+// facing bytes' doubled angles summed over the window round P's cell, exactly (integers; a window summing to none: the default facing's), turned
+// to the tile's doubled axis (Axis, in 1/1024 as the bytes), the half angle's tangent with its sign turned (t is d a right angle anticlockwise,
+// so a facing turned anticlockwise turns the line from t towards -d); none within a degree of it (INTERIOR_STRAIGHT). False where the field
+// faces more than 60 degrees off the tile's axis: the line stops there.
+bool InteriorSlope(float2 P, int2 CacheFirst, int2 Axis, out float Slope)
+{
+	Slope = 0.0;
+	// Nothing painted round the tile: every cell the default facing, the tile's axis the default's (InteriorFacingCS), the line exactly straight.
+	if (GsPainted == 0u) return true;
+	const int2 Low = int2(INTERIOR_WINDOW, INTERIOR_WINDOW);
+	const int2 High = int2(INTERIOR_CACHE_SIDE - 1 - INTERIOR_WINDOW, INTERIOR_CACHE_SIDE - 1 - INTERIOR_WINDOW);
+	const int2 Cell = clamp(LotsBuildingCellOf(P) - CacheFirst, Low, High);
+	int2 Sum = int2(0, 0);
+	for (int Y = -INTERIOR_WINDOW; Y <= INTERIOR_WINDOW; Y++)
+	{
+		for (int X = -INTERIOR_WINDOW; X <= INTERIOR_WINDOW; X++) Sum += InteriorUnpack(GsBytes[InteriorCached(Cell + int2(X, Y))].x);
+	}
+	if (all(Sum == int2(0, 0))) Sum = InteriorUnpack(GsBytes[0].x);
+	// 121 cells of 1024 by an axis of 1024, twice: well within an int.
+	const int C = Axis.x * Sum.x + Axis.y * Sum.y;
+	const int S = Axis.x * Sum.y - Axis.y * Sum.x;
+	precise const float Length = sqrt(float(C) * float(C) + float(S) * float(S));
+	if (!(Length > 0.0) || float(C) < -0.5 * Length) return false;
+	if (abs(float(S)) <= float(C) * INTERIOR_STRAIGHT) return true;
+	precise const float Half = float(S) / (Length + float(C));
+	Slope = -Half;
+	return true;
+}
+
+// Where along t a line's point G lies: G steps on from the start of the origin's piece (Ou, the origin past it).
+float InteriorAlong(int G, float Ou)
+{
+	precise const float U = float(G) * INTERIOR_STEP_CM - Ou;
+	return U;
+}
+
+// Whether a point (relative to the origin) lies within the margin round the tile.
+bool InteriorNear(float2 P, float2 TileMin)
+{
+	return all(P >= TileMin - INTERIOR_MARGIN) && all(P <= TileMin + (INTERIOR_TILE_CM + INTERIOR_MARGIN));
+}
+
+// From a line's point (U along t, V along d) a step of H along t: V there (Next). Where the field bends the line, by the midpoint rule. CityEditGpu
+// wave 12 D7: where it runs it straight (both slopes exactly 0, as all over an unpainted tile), back towards Home (the line's place as laid) by
+// INTERIOR_RETURN of the step at most, onto it exactly within that (on it, it stays, bit for bit); where the field stops it (more than 60
+// degrees off the tile's axis) or the point lies past the margin, back towards Home too, and false: the step blocked (it bears no plot), the
+// line going on (it stopped there before, and every slot of its piece moved with its length).
+bool InteriorStep(float U, float V, float H, float2 T, float2 D, int2 CacheFirst, int2 Axis, float Home, float2 TileMin, out float Next)
+{
+	precise const float2 P = T * U + D * V;
+	float K1 = 0.0;
+	float K2 = 0.0;
+	bool bOn = InteriorNear(P, TileMin) && InteriorSlope(P, CacheFirst, Axis, K1);
+	if (bOn)
+	{
+		precise const float VMiddle = V + 0.5 * H * K1;
+		precise const float2 Middle = T * (U + 0.5 * H) + D * VMiddle;
+		bOn = InteriorSlope(Middle, CacheFirst, Axis, K2);
+	}
+	if (bOn && (K1 != 0.0 || K2 != 0.0))
+	{
+		precise const float Moved = V + H * K2;
+		Next = Moved;
+		return true;
+	}
+	const float Most = INTERIOR_RETURN * abs(H);
+	precise const float Off = V - Home;
+	precise const float Back = Off > 0.0 ? V - Most : V + Most;
+	Next = abs(Off) <= Most ? Home : Back;
+	return bOn;
+}
+
+// A line's point G (x, y) written into each owned piece it is a point of (a piece's last is the next one's first): Piece0 and Piece1 the
+// pieces' first points, Anchor0 and Anchor1 their anchors (INTERIOR_NO_ANCHOR: none).
+void InteriorPut(int G, float2 P, int Piece0, uint Anchor0, int Piece1, uint Anchor1)
+{
+	if (Anchor0 != INTERIOR_NO_ANCHOR && G >= Piece0 && G <= Piece0 + int(INTERIOR_PIECE_STEPS)) InteriorPointsRW[Anchor0 * INTERIOR_FACING_STRIDE + uint(G - Piece0)] = float4(P, 0.0, 0.0);
+	if (Anchor1 != INTERIOR_NO_ANCHOR && G >= Piece1 && G <= Piece1 + int(INTERIOR_PIECE_STEPS)) InteriorPointsRW[Anchor1 * INTERIOR_FACING_STRIDE + uint(G - Piece1)] = float4(P, 0.0, 0.0);
+}
+
+// CityEditGpu wave 12 D7: a line's step from its point G to G + 1 marked in each owned piece it is a step of (Marks0, Marks1: as the marks row,
+// from each piece's first point): bent off the line as laid (a point of it off its place), blocked.
+void InteriorMark(inout uint4 Marks0, inout uint4 Marks1, int G, int Piece0, int Piece1, bool bBent, bool bBlocked)
+{
+	[unroll] for (uint Which = 0u; Which < 2u; Which++)
+	{
+		const int Index = G - (Which == 0u ? Piece0 : Piece1);
+		if (Index < 0 || Index >= int(INTERIOR_PIECE_STEPS)) continue;
+		const uint Bit = 1u << (uint(Index) & 31u);
+		const uint Bent = bBent ? Bit : 0u;
+		const uint Blocked = bBlocked ? Bit : 0u;
+		uint4 Add = uint4(0u, Bent, 0u, Blocked);
+		if (Index < 32) Add = uint4(Bent, 0u, Blocked, 0u);
+		if (Which == 0u) Marks0 |= Add;
+		else Marks1 |= Add;
+	}
+}
+
+// An anchor's rows, as pass 1 writes a piece's: its one side (A2.z bit 0) and the relayout's serial; its addresses Room from Anchor x Room.
+void InteriorPutAnchor(uint Anchor, uint2 Id, uint2 Group, uint First, uint Count, uint Slots, float Pitch, float Total, uint Room)
+{
+	const uint Row = Anchor * INTERIOR_ANCHOR_STRIDE;
+	InteriorAnchorsRW[Row] = uint4(Id, Group);
+	InteriorAnchorsRW[Row + 1u] = asuint(InteriorAnchor);
+	InteriorAnchorsRW[Row + 2u] = uint4(First, Count, 1u | (InteriorSerial << INTERIOR_ANCHOR_SERIAL_SHIFT), Slots);
+	InteriorAnchorsRW[Row + 3u] = uint4(asuint(Pitch), asuint(Total), Anchor * Room, Room);
+}
+
+[numthreads(INTERIOR_LINES, 1, 1)]
+void InteriorFacingCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Listed = GroupId.y * InteriorGroupsX + GroupId.x;
+	if (Listed >= InteriorNumListed) return;
+	const uint Place = InteriorFacingList[Listed];
+	const int2 Tile = InteriorFacingTiles[Place].xy;
+	const int2 CacheFirst = Tile * INTERIOR_TILE_CELLS - INTERIOR_CACHE_RIM;
+
+	// The byte table, the facing bytes round the tile.
+	if (Thread == 0u)
+	{
+		[unroll] for (uint I = 0u; I < 4u; I++) GsSums[I] = 0;
+		GsPainted = 0u;
+	}
+	GsBytes[Thread] = InteriorFacingBytes[Thread];
+	uint Painted = 0u;
+	for (uint W = Thread; W < INTERIOR_CACHE_WORDS; W += INTERIOR_LINES)
+	{
+		uint Word = 0u;
+		[unroll] for (uint B = 0u; B < 4u; B++)
+		{
+			const uint Cell = W * 4u + B;
+			const int2 At = CacheFirst + int2(int(Cell % uint(INTERIOR_CACHE_SIDE)), int(Cell / uint(INTERIOR_CACHE_SIDE)));
+			Word |= LotsBuildingByte(LotsBuildingWord(At), LOTS_MAP_FACING) << (B * 8u);
+		}
+		GsCache[W] = Word;
+		Painted |= Word;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (Painted != 0u) InterlockedOr(GsPainted, 1u);
+	// The tile's own cells' doubled angles and angles summed (integers: the same in any order).
+	int4 Own = int4(0, 0, 0, 0);
+	for (uint I = Thread; I < uint(INTERIOR_TILE_CELLS * INTERIOR_TILE_CELLS); I += INTERIOR_LINES)
+	{
+		const int2 Cell = int2(INTERIOR_CACHE_RIM + int(I % uint(INTERIOR_TILE_CELLS)), INTERIOR_CACHE_RIM + int(I / uint(INTERIOR_TILE_CELLS)));
+		const uint2 Entry = GsBytes[InteriorCached(Cell)];
+		Own += int4(InteriorUnpack(Entry.x), InteriorUnpack(Entry.y));
+	}
+	InterlockedAdd(GsSums[0], Own.x);
+	InterlockedAdd(GsSums[1], Own.y);
+	InterlockedAdd(GsSums[2], Own.z);
+	InterlockedAdd(GsSums[3], Own.w);
+	GroupMemoryBarrierWithGroupSync();
+
+	// The tile's direction: the axis of the 12 (15 degrees apart from the default facing's) its doubled angles' sum lies nearest (the first of two
+	// as near), the way along it its angles' sum leans (the axis' own on a tie). Nothing painted: the default facing's (Dir 0).
+	const float2 Doubled = float2(int2(GsSums[0], GsSums[1]));
+	const float2 Single = float2(int2(GsSums[2], GsSums[3]));
+	uint Q = 0u;
+	float Best = -3.0e38;
+	for (uint A = 0u; A < INTERIOR_AXES; A++)
+	{
+		const float2 Axis2 = asfloat(InteriorFacingDirs[A * INTERIOR_DIR_ROWS + 1u].zw);
+		precise const float Near = Doubled.x * Axis2.x + Doubled.y * Axis2.y;
+		if (Near > Best)
+		{
+			Best = Near;
+			Q = A;
+		}
+	}
+	const float2 QFacing = asfloat(InteriorFacingDirs[Q * INTERIOR_DIR_ROWS].zw);
+	precise const float Lean = Single.x * QFacing.x + Single.y * QFacing.y;
+	const uint Dir = Lean >= 0.0 ? Q : Q + INTERIOR_AXES;
+	const float4 Frame = asfloat(InteriorFacingDirs[Dir * INTERIOR_DIR_ROWS]);
+	const float4 Phase = asfloat(InteriorFacingDirs[Dir * INTERIOR_DIR_ROWS + 1u]);
+	const int4 Whole = asint(InteriorFacingDirs[Dir * INTERIOR_DIR_ROWS + 2u]);
+	const float2 T = Frame.xy;
+	const float2 D = Frame.zw;
+	const int2 Axis = Whole.zw;
+
+	// The tile relative to the origin (exactly: whole numbers of 64 m), its corners' ranges along t and d.
+	precise const float2 TileMin = float2(Tile - InteriorOriginTile) * INTERIOR_TILE_CM - InteriorOriginRem;
+	precise const float2 TileMax = TileMin + INTERIOR_TILE_CM;
+	float2 RangeU = float2(3.0e38, -3.0e38);
+	float2 RangeV = RangeU;
+	[unroll] for (uint C = 0u; C < 4u; C++)
+	{
+		const float2 Corner = float2((C & 1u) != 0u ? TileMax.x : TileMin.x, (C & 2u) != 0u ? TileMax.y : TileMin.y);
+		RangeU = float2(min(RangeU.x, dot(Corner, T)), max(RangeU.y, dot(Corner, T)));
+		RangeV = float2(min(RangeV.x, dot(Corner, D)), max(RangeV.y, dot(Corner, D)));
+	}
+
+	// This thread's line (k from the origin's: v = (k + 1/2) Spacing less where the origin lies), from a line under the tile's least v on; its
+	// pieces whose middles lie in the tile. A piece's middle comes out the same, bit for bit, in whichever tile of its direction works it out:
+	// one tile owns it.
+	const int K = int(clamp(floor((RangeV.x + Phase.y) / InteriorSpacing - 0.5), -LOTS_MAX_CELL, LOTS_MAX_CELL)) - 1 + int(Thread);
+	precise const float V = (float(K) + 0.5) * InteriorSpacing - Phase.y;
+	const int FirstPiece = int(clamp(floor((RangeU.x + Phase.x) / INTERIOR_PIECE_CM - 0.5), -LOTS_MAX_CELL, LOTS_MAX_CELL)) - 1;
+	int Owned0 = 0;
+	int Owned1 = 0;
+	uint NumOwned = 0u;
+	[unroll] for (int Try = 0; Try < INTERIOR_TRIES; Try++)
+	{
+		const int J = FirstPiece + Try;
+		precise const float Middle = (float(J) + 0.5) * INTERIOR_PIECE_CM - Phase.x;
+		precise const float2 M = T * Middle + D * V;
+		if (any(M < TileMin) || any(M >= TileMax)) continue;
+		if (NumOwned == 0u) Owned0 = J;
+		else if (NumOwned == 1u) Owned1 = J;
+		NumOwned++;
+	}
+	const uint Mine = min(NumOwned, 2u);
+
+	// The pieces' places among the tile's anchors, in the lines' order (a scan of the group).
+	GsScan[Thread] = Mine;
+	GroupMemoryBarrierWithGroupSync();
+	for (uint Step = 1u; Step < INTERIOR_LINES; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? GsScan[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		GsScan[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	const uint Rank = GsScan[Thread] - Mine;
+	const uint Owned = GsScan[INTERIOR_LINES - 1u];
+	const uint Per = min(InteriorPerTile, INTERIOR_MAX_PER_TILE);
+	const uint TileAnchor = Place * Per;
+	const uint Room = min(InteriorRoom, INTERIOR_MAX_SLOTS);
+	// The tile's anchors no piece has: no point, no slot.
+	for (uint Spare = min(Owned, Per) + Thread; Spare < Per; Spare += INTERIOR_LINES)
+	{
+		const uint Anchor = TileAnchor + Spare;
+		InteriorPutAnchor(Anchor, uint2(0u, 0u), uint2(0u, 0u), Anchor * INTERIOR_FACING_STRIDE, 0u, 0u, InteriorAnchor.w, 0.0, Room);
+	}
+	// A piece past the tile's room is none (counted).
+	const uint Anchor0 = Mine > 0u && Rank < Per ? TileAnchor + Rank : INTERIOR_NO_ANCHOR;
+	const uint Anchor1 = Mine > 1u && Rank + 1u < Per ? TileAnchor + Rank + 1u : INTERIOR_NO_ANCHOR;
+	const uint Lost = (NumOwned - Mine) + (Mine > 0u && Anchor0 == INTERIOR_NO_ANCHOR ? 1u : 0u) + (Mine > 1u && Anchor1 == INTERIOR_NO_ANCHOR ? 1u : 0u);
+	if (Lost > 0u) InterlockedAdd(InteriorStatsRW[INTERIOR_STAT_CUT], Lost);
+	if (Anchor0 == INTERIOR_NO_ANCHOR) return;
+
+	// The line traced from its seed (its point nearest the tile's middle, on the line as laid) each way, no farther than its pieces reach: its
+	// points Low to High. CityEditGpu wave 12 D7: through where the field blocks it or it strays past the margin too (those steps marked
+	// blocked), back onto its place as laid where the field runs it straight (InteriorStep); each step marked bent where a point of it is off it.
+	const int Piece0 = Owned0 * int(INTERIOR_PIECE_STEPS);
+	const int Piece1 = Anchor1 != INTERIOR_NO_ANCHOR ? Owned1 * int(INTERIOR_PIECE_STEPS) : Piece0;
+	const int Least = min(Piece0, Piece1);
+	const int Most = max(Piece0, Piece1) + int(INTERIOR_PIECE_STEPS);
+	const float2 Centre = TileMin + 0.5 * INTERIOR_TILE_CM;
+	const int Seed = int(clamp(round((dot(Centre, T) + Phase.x) / INTERIOR_STEP_CM), -LOTS_MAX_CELL, LOTS_MAX_CELL));
+	int Low = Seed;
+	int High = Seed - 1;
+	uint4 Marks0 = uint4(0u, 0u, 0u, 0u);
+	uint4 Marks1 = Marks0;
+	precise const float2 SeedPoint = T * InteriorAlong(Seed, Phase.x) + D * V;
+	if (InteriorNear(SeedPoint, TileMin))
+	{
+		High = Seed;
+		InteriorPut(Seed, SeedPoint, Piece0, Anchor0, Piece1, Anchor1);
+		float At = V;
+		for (int Forward = 0; Forward < INTERIOR_TRACE_STEPS; Forward++)
+		{
+			const int G = Seed + Forward;
+			if (G >= Most) break;
+			float Next;
+			bool bOn = InteriorStep(InteriorAlong(G, Phase.x), At, INTERIOR_STEP_CM, T, D, CacheFirst, Axis, V, TileMin, Next);
+			precise const float2 P = T * InteriorAlong(G + 1, Phase.x) + D * Next;
+			bOn = bOn && InteriorNear(P, TileMin);
+			InteriorMark(Marks0, Marks1, G, Piece0, Piece1, At != V || Next != V, !bOn);
+			At = Next;
+			High = G + 1;
+			InteriorPut(G + 1, P, Piece0, Anchor0, Piece1, Anchor1);
+		}
+		At = V;
+		for (int Backward = 0; Backward < INTERIOR_TRACE_STEPS; Backward++)
+		{
+			const int G = Seed - Backward;
+			if (G <= Least) break;
+			float Next;
+			bool bOn = InteriorStep(InteriorAlong(G, Phase.x), At, -INTERIOR_STEP_CM, T, D, CacheFirst, Axis, V, TileMin, Next);
+			precise const float2 P = T * InteriorAlong(G - 1, Phase.x) + D * Next;
+			bOn = bOn && InteriorNear(P, TileMin);
+			InteriorMark(Marks0, Marks1, G - 1, Piece0, Piece1, At != V || Next != V, !bOn);
+			At = Next;
+			Low = G - 1;
+			InteriorPut(G - 1, P, Piece0, Anchor0, Piece1, Anchor1);
+		}
+	}
+
+	// Each piece: its points traced (two at least, else none), their ground and running length; its anchor's slots as pass 1 has a piece's, its
+	// group from its line in the world and the tile's direction, its id from that and its piece in the world. CityEditGpu wave 12 D7: its
+	// running length (w) and so its pitch the line's as laid, straight (the same expressions as the trace's on it: bit for bit what an unbent
+	// piece had), whatever bends it (where it is bent, its slots read its own length: CSCityLotsLayout.usf's LayoutFacingSlots); its marks after
+	// its points.
+	const uint2 Group = InteriorMix64(uint2(asuint(K + Whole.y), Dir ^ 0x46414345u));
+	[unroll] for (uint Which = 0u; Which < 2u; Which++)
+	{
+		const uint Anchor = Which == 0u ? Anchor0 : Anchor1;
+		if (Anchor == INTERIOR_NO_ANCHOR) continue;
+		const int Piece = Which == 0u ? Piece0 : Piece1;
+		const int From = max(Low, Piece);
+		const int To = min(High, Piece + int(INTERIOR_PIECE_STEPS));
+		const uint Count = To - From >= 1 ? min(uint(To - From + 1), INTERIOR_PIECE_POINTS) : 0u;
+		const uint First = Anchor * INTERIOR_FACING_STRIDE + (Count > 0u ? uint(From - Piece) : 0u);
+		float Total = 0.0;
+		float2 Last = float2(0.0, 0.0);
+		for (uint I = 0u; I < Count; I++)
+		{
+			const float2 P = InteriorPointsRW[First + I].xy;
+			precise const float2 Laid = T * InteriorAlong(From + int(I), Phase.x) + D * V;
+			if (I > 0u) Total += distance(Last, Laid);
+			InteriorPointsRW[First + I] = float4(P, InteriorGround(P), Total);
+			Last = Laid;
+		}
+		uint4 Marks = Marks0;
+		if (Which != 0u) Marks = Marks1;
+		InteriorPointsRW[Anchor * INTERIOR_FACING_STRIDE + INTERIOR_PIECE_POINTS] = asfloat(Marks);
+		const uint Slots = Total < InteriorAnchor.z + InteriorGap ? 0u : max(1u, InteriorRoundHalfUp(Total, InteriorAnchor.w, Room));
+		const float Pitch = Slots > 0u ? Total / float(Slots) : InteriorAnchor.w;
+		const int WorldPiece = (Which == 0u ? Owned0 : Owned1) + Whole.x;
+		const uint2 Id = InteriorMix64(Group ^ InteriorMix64(uint2(asuint(WorldPiece), 0x1Du)));
+		InteriorPutAnchor(Anchor, Id, Group, First, Count, Slots, Pitch, Total, Room);
+	}
 }
 
 #endif

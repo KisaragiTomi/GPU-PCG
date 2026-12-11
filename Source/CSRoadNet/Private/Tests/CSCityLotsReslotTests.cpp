@@ -8,6 +8,7 @@
 
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -187,13 +188,16 @@ TSet<uint64> CSCityLotsReslotTests_Ids(const TArray<CSCity::FLot>& Lots)
 // A side street drawn after the base: it has no plots of its own until the edit settles, then the street layer lays out its two sides from
 // the roads as they are now, and the street's round it among them (one reslot; the base not laid out again, as many rows), no plot in a
 // road's clearance. Moved 20 m east: laid out along where it now is; away from the street (where the two streets' plots never give way to each
-// other) the same plots along it, by id, none left where it was. Taken away: every plot as before it came, bit for bit. With the reslot off,
-// a street drawn after the base never gets plots of its own.
+// other) as many plots along it, none with an id one had before (CityEditGpu wave 11 L: a plot's id is its slot's middle's), none left where it
+// was. Moved back: the plots along it as before it moved, bit for bit, ids and all. Taken away: every plot as before it came, bit for bit.
+// With the reslot off, a street drawn after the base never gets plots of its own.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsReslotTest, "PCGPlugins.CSRoadNet.City.LotsReslot",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotsReslotTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -239,8 +243,9 @@ bool FCSCityLotsReslotTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("settled: plots facing it (%d)"), Along.Num()), Along.Num() >= 6);
 	TestEqual(TEXT("settled: no plot in a road's clearance"), CSCityLotsReslotTests_Into(*this, TEXT("settled"), Settled, Roads(8000.0), Keep), 0);
 
-	// Moved 20 m east: laid out along where it now is. Away from the street, farther than its deepest plot and a Gap, the same plots along it,
-	// by id (nearer, the street's plots round where they meet and the side street's may give way to each other otherwise than before).
+	// Moved 20 m east: laid out along where it now is. Away from the street, farther than its deepest plot and a Gap, as many plots along it
+	// (nearer, the street's plots round where they meet and the side street's may give way to each other otherwise than before), each with an
+	// id none had before: their slots' middles moved.
 	CSCityLotsReslotTests_Place(Side, FVector(10000.0, 0.0, 0.0), FVector(10000.0, 12000.0, 0.0));
 	Network->Rebuild();
 	TestEqual(TEXT("moved: error"), Network->LastError, FString());
@@ -254,18 +259,28 @@ bool FCSCityLotsReslotTest::RunTest(const FString& Parameters)
 	const TSet<uint64> AwayMoved = CSCityLotsReslotTests_Ids(Away(AlongMoved));
 	TestTrue(FString::Printf(TEXT("moved: plots facing it away from the street (%d)"), AwayMoved.Num()), AwayMoved.Num() >= 4);
 	TestEqual(TEXT("moved: as many of them as before"), AwayMoved.Num(), AwayBefore.Num());
-	TestTrue(TEXT("moved: the same ids for the same slots"), AwayMoved.Includes(AwayBefore) && AwayBefore.Includes(AwayMoved));
+	TestEqual(TEXT("moved: of them, those with an id one had before"), AwayMoved.Intersect(AwayBefore).Num(), 0);
 	TestEqual(TEXT("moved: none facing where it was"), CSCityLotsReslotTests_Facing(Moved, 8000.0, Front).Num(), 0);
 	TestEqual(TEXT("moved: no plot in a road's clearance"), CSCityLotsReslotTests_Into(*this, TEXT("moved"), Moved, Roads(10000.0), Keep), 0);
 	TestEqual(TEXT("moved: the base not laid out again"), Network->LotBasesForTest(), Bases);
+
+	// Moved back and settled: the plots along it as before it moved, their ids with them.
+	CSCityLotsReslotTests_Place(Side, FVector(8000.0, 0.0, 0.0), FVector(8000.0, 12000.0, 0.0));
+	Network->Rebuild();
+	TestEqual(TEXT("moved back: error"), Network->LastError, FString());
+	Network->ReslotLotsForTest();
+	TestEqual(TEXT("moved back: three reslots"), Network->LotReslotsForTest(), 3);
+	FString Why;
+	bool bBack = CSCityLotsReslotTests_Same(CSCityLotsReslotTests_Facing(Network->LotsForTest(), 8000.0, Front), Along, Why);
+	TestTrue(FString::Printf(TEXT("moved back: the plots along it as before it moved (%s)"), *Why), bBack);
+	TestEqual(TEXT("moved back: the base not laid out again"), Network->LotBasesForTest(), Bases);
 
 	// Taken away: every plot as before it came.
 	Side->Destroy();
 	Network->Rebuild();
 	TestEqual(TEXT("gone: error"), Network->LastError, FString());
 	Network->ReslotLotsForTest();
-	FString Why;
-	const bool bBack = CSCityLotsReslotTests_Same(Network->LotsForTest(), Before, Why);
+	bBack = CSCityLotsReslotTests_Same(Network->LotsForTest(), Before, Why);
 	TestTrue(FString::Printf(TEXT("gone: every plot as before it came (%s)"), *Why), bBack);
 	TestEqual(TEXT("gone: the base not laid out again"), Network->LotBasesForTest(), Bases);
 
@@ -288,6 +303,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsInteriorReslotTest, "PCGPlugins.CSRo
 
 bool FCSCityLotsInteriorReslotTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -362,6 +379,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsMapsAfterRoadTest, "PCGPlugins.CSRoa
 
 bool FCSCityLotsMapsAfterRoadTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -7,6 +7,7 @@
 
 #include "CSCityBuildingActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -101,12 +102,15 @@ const CSCity::FLot* CSCityLotsHandPlacedTests_Find(const TArray<CSCity::FLot>& L
 
 // A building placed by hand behind the street's north plots: the plots under it are cut short of it (half a Gap clear of its reserved plot),
 // each still facing the street from where it did (none faces the building), the base laid out once and never with it; one moved over the plots'
-// fronts closes them there; moved far off, every plot is the base's again, bit for bit.
+// fronts closes them there; moved far off, every plot is the base's again, bit for bit; moved beside a plot, half a Gap off its side or a little
+// nearer, that plot is the base's as it was (CityEditGpu wave 11 L).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuHandPlacedTest, "PCGPlugins.CSRoadNet.City.LotsGpuHandPlaced",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotsGpuHandPlacedTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -206,6 +210,46 @@ bool FCSCityLotsGpuHandPlacedTest::RunTest(const FString& Parameters)
 	bSame = CSCityLotsHandPlacedTests_Same(Network->BaseLotsForTest(), Base, Why);
 	TestTrue(FString::Printf(TEXT("moved off: the base as it was (%s)"), *Why), bSame);
 	TestEqual(TEXT("moved off: the base laid out once"), Network->LotBasesForTest(), 1);
+
+	// Beside a north plot, across its front: its reserved plot half a Gap off the plot's side, then a quarter of a centimetre nearer (as near as
+	// CSCityLotsLayout.usf's LAYOUT_RESERVED_SLACK leaves a street's reserved plot to a filled plot), so that grown by half a Gap it lies on the
+	// plot's side, or that much over it. A building is in no base, so the plot is worked out column by column; within LOTS_RESERVED_SLACK of a
+	// column's side a reserved plot does not count (CityEditGpu wave 11 L): the plot's last column is not closed and it is the base's plot as it
+	// was, bit for bit. The plots the building stands over show that it was taken in.
+	const double HalfGap = double(Network->Lots.Gap) * 50.0;
+	const CSCity::FLot* Beside = nullptr;
+	for (const CSCity::FLot& Lot : Before) if (Lot.Centre.Y > 0.0 && (!Beside || FMath::Abs(Lot.Centre.X - 4000.0) < FMath::Abs(Beside->Centre.X - 4000.0))) Beside = &Lot;
+	if (!TestNotNull(TEXT("beside: a north plot"), Beside)) return false;
+	FBox2D Side(ForceInit);
+	for (const FVector2D& Corner : Beside->Corners) Side += Corner;
+	for (const double Nearer : { 0.0, 0.25 })
+	{
+		const FString Case = FString::Printf(TEXT("beside, %.2f cm nearer than half a Gap"), Nearer);
+		FBox2D Box(ForceInit);
+		for (const FVector2D& Corner : Building->Reservation()) Box += Corner;
+		const FVector2D Want(Side.Max.X + HalfGap - Nearer, FrontY - 200.0);
+		Building->SetActorLocation(Building->GetActorLocation() + FVector(Want - Box.Min, 0.0));
+		Network->Rebuild();
+		TestEqual(Case + TEXT(": error"), Network->LastError, FString());
+		const TArray<CSCity::FLot> Now = Network->LotsForTest();
+		const CSCity::FLot* Stayed = CSCityLotsHandPlacedTests_Find(Now, Beside->Id);
+		Why.Reset();
+		bSame = Stayed && CSCityLotsHandPlacedTests_SameLot(*Stayed, *Beside, Why);
+		TestTrue(FString::Printf(TEXT("%s: the plot beside it as it was, its last column not closed (%s)"), *Case, Stayed ? *Why : TEXT("gone")), bSame);
+		const CSCity::FPolygon Stands = Building->Reservation();
+		int32 Under = 0;
+		int32 Changed = 0;
+		for (const CSCity::FLot& Was : Before)
+		{
+			if (!CSCity::Overlap(Was.Corners, Stands)) continue;
+			Under++;
+			const CSCity::FLot* Got = CSCityLotsHandPlacedTests_Find(Now, Was.Id);
+			FString Differs;
+			Changed += !Got || !CSCityLotsHandPlacedTests_SameLot(*Got, Was, Differs) ? 1 : 0;
+		}
+		TestTrue(FString::Printf(TEXT("%s: the plots it stands over changed (%d of %d)"), *Case, Changed, Under), Under >= 1 && Changed >= 1);
+		TestEqual(Case + TEXT(": the base laid out once"), Network->LotBasesForTest(), 1);
+	}
 	return true;
 }
 

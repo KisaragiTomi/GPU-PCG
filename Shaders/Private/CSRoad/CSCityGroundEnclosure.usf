@@ -1,0 +1,467 @@
+// The ground's enclosures (CityEditGpu wave 11 T, 2026-12-07; CSCityGroundEnclosure.h has the rules and the numbers): a road map's ground
+// roads as a planar graph, its faces, which of them are bounded and which parts of the graph lie within a bounded face of another, and from
+// that each road's bits (CSCityGroundEnclosure.ush: GroundEnclosureBits), the rims (GroundEnclosureRims) and a block read back (the counts, the
+// box of the roads whose sides changed, the boxes round the enclosures). GROUND_ENCLOSURE_PASS (set by the C++) picks the entry, each with its
+// own parameters:
+//  1 EnclosureEdgesCS: each half-edge's next round its face, and its turning (along its road, then at the node it reaches).
+//  2 EnclosureJumpCS: a round of pointer jumping, a dispatch a round: at the end each half-edge's label is the least half-edge of its face.
+//  3 EnclosureTurnCS: each face's turning, the sum of its half-edges': +2 pi a bounded face, -2 pi the outside of a part of the graph.
+//  4 EnclosureRimCS: each road's sides bounded or not; the rims listed, each the way round that has its bounded side on its left; each
+//    outside's box of its rims; the faces counted.
+//  5 EnclosureNestCS: a group a half-edge, all but the outsides' least ones leaving at once: the rims' winding round a point just off it.
+//  6 EnclosureFinalCS: each road's bits (its sides enclosed, then which grow a band: GroundEnclosureBandSides), the box of those whose sides
+//    changed (or that moved with a side enclosed or banded), the outsides' boxes, the band roads' boxes.
+// A half-edge H is road slot H / 2 taken from its start to its end (H even) or back (H odd). Its face is on its left as the plane turns (x
+// right, y up: atan2's way round, as the nodes list their roads), which is the road's right as the build has it (the world's x forward, y
+// right: the build's left is the plane's right). Every loop has a bound whatever the data; a dispatch folds into rows of at most 65535 groups.
+
+#include "/Engine/Public/Platform.ush"
+
+#ifndef GROUND_ENCLOSURE_PASS
+#define GROUND_ENCLOSURE_PASS 1
+#endif
+
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityGroundEnclosure.ush"
+
+// The block (uints, read back, cleared first; CSCity::GroundEnclosureBlock*): the counts (CSCity::GroundEnclosureStat, 16 words), the flips'
+// box, the box of every rim, the box of every band road, how many outsides have rims and how many band roads have a box, then the outsides'
+// boxes and the band roads' boxes (ENCLOSURE_FACES_MAX and ENCLOSURE_BANDS_MAX at the most; past that only counted, in the boxes of every one).
+// A box is four words: its lowest x and y as the complements of their ordered bits, its highest x and y as their ordered bits
+// (EnclosureOrdered), each taken with InterlockedMax, so a third word of 0 is no box.
+#define ENCLOSURE_STAT_UNLISTED 0u
+#define ENCLOSURE_STAT_NOT_FINITE 1u
+#define ENCLOSURE_STAT_BOUNDED 2u
+#define ENCLOSURE_STAT_OUTSIDES 3u
+#define ENCLOSURE_STAT_NESTED 4u
+#define ENCLOSURE_STAT_RIMS 5u
+#define ENCLOSURE_STAT_ODD 6u
+#define ENCLOSURE_STAT_FACES_PAST 7u
+#define ENCLOSURE_STAT_BANDS 8u
+#define ENCLOSURE_STAT_BANDS_PAST 9u
+#define ENCLOSURE_BLOCK_FLIPS 16u
+#define ENCLOSURE_BLOCK_RIMMED 20u
+#define ENCLOSURE_BLOCK_BANDED 24u
+#define ENCLOSURE_BLOCK_FACES 28u
+#define ENCLOSURE_BLOCK_BAND_COUNT 29u
+#define ENCLOSURE_BLOCK_FACE_BOXES 32u
+#define ENCLOSURE_FACES_MAX 1024u
+#define ENCLOSURE_BLOCK_BAND_BOXES (ENCLOSURE_BLOCK_FACE_BOXES + 4u * ENCLOSURE_FACES_MAX)
+#define ENCLOSURE_BANDS_MAX 1024u
+// A turning's units: 65536 a radian, within 4 pi either way. A face's whole turn (2 pi), and the slack a face is still counted as turning once
+// round within (a quarter turn).
+#define ENCLOSURE_PI 3.14159265358979
+#define ENCLOSURE_TWO_PI 6.28318530717959
+#define ENCLOSURE_TURN_UNITS 65536.0
+#define ENCLOSURE_TURN_CLAMP 12.5663706143592
+#define ENCLOSURE_TURN_FULL 411775u
+#define ENCLOSURE_TURN_QUARTER 102944u
+// Where a nest is taken: this far (cm) left of the middle of its half-edge's first chord.
+#define ENCLOSURE_NEST_OFFSET 1.0
+
+uint EnclosureSlots;                           // the map's road slots in use: a half-edge each way of each
+uint EnclosureGroupsX;                         // groups a row of the dispatch
+
+// This thread's item: its group's place in the dispatch, 64 a group.
+uint EnclosureItem(uint3 GroupId, uint Thread)
+{
+	return (GroupId.y * EnclosureGroupsX + GroupId.x) * 64u + Thread;
+}
+
+// A float's bits in an order that sorts as the floats do (as GroundRoadOrdered).
+uint EnclosureOrdered(float X)
+{
+	const uint U = asuint(X);
+	return (U & 0x80000000u) != 0u ? ~U : (U | 0x80000000u);
+}
+
+// A road of the graph: valid, neither elevated nor a tunnel.
+bool EnclosureGround(uint Road)
+{
+	return !RoadMapSkips(RoadMapFlagsOf(Road), GROUND_ENCLOSURE_EXCLUDE);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 1: each half-edge's next and turning.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 1
+
+uint EnclosureNodeSlots;
+RWStructuredBuffer<uint> EnclosureLabelOut;
+RWStructuredBuffer<uint> EnclosureJumpOut;
+RWStructuredBuffer<int> EnclosureTermOut;
+RWStructuredBuffer<uint> EnclosureBlockOut;
+
+// An angle into (-pi, pi] (it is within two turns of it: a difference of two of atan2's and a half turn).
+float EnclosureWrap(float A)
+{
+	float W = A;
+	if (W > ENCLOSURE_PI) W -= ENCLOSURE_TWO_PI;
+	if (W > ENCLOSURE_PI) W -= ENCLOSURE_TWO_PI;
+	if (W <= -ENCLOSURE_PI) W += ENCLOSURE_TWO_PI;
+	if (W <= -ENCLOSURE_PI) W += ENCLOSURE_TWO_PI;
+	return W;
+}
+
+// A road's way out of the node at its start (bEnd: at its end), as RoadMapNodeCS (CSRoadMap.usf) works it out for the node's list: for a road
+// its node does not list.
+float EnclosureWayOut(FRoadMapCurve K, bool bEnd)
+{
+	float2 Out = bEnd ? K.C.xy - K.D.xy : K.B.xy - K.A.xy;
+	if (dot(Out, Out) < 1.0) Out = bEnd ? K.A.xy - K.D.xy : K.D.xy - K.A.xy;
+	return atan2(Out.y, Out.x);
+}
+
+// Where Ref (a road's slot, ROADMAP_NODE_END where it ends there) is in a node's list: ROADMAP_NONE where it is not, or there is no such node.
+uint EnclosureFind(uint Node, uint Ref)
+{
+	if (Node >= EnclosureNodeSlots) return ROADMAP_NONE;
+	const uint Count = min(RoadMapNodeRoadCount(Node), ROADMAP_NODE_ROADS);
+	[loop] for (uint I = 0u; I < Count; I++)
+	{
+		if (RoadMapNodeRoad(Node, I) == Ref) return I;
+	}
+	return ROADMAP_NONE;
+}
+
+[numthreads(64, 1, 1)]
+void EnclosureEdgesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint H = EnclosureItem(GroupId, Thread);
+	if (H >= EnclosureSlots * 2u) return;
+	EnclosureLabelOut[H] = H;
+	const uint Road = H >> 1u;
+	const bool bBack = (H & 1u) != 0u;
+	// Not a ground road: a face of its own that turns nowhere (the passes after this look at ground roads only).
+	if (!EnclosureGround(Road))
+	{
+		EnclosureJumpOut[H] = H;
+		EnclosureTermOut[H] = 0;
+		return;
+	}
+	const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+	// The node it leaves and the one it reaches, and its place in each one's list: the ways out of them as the nodes hold them, so that the
+	// turnings of a face's half-edges add up to whole turns exactly; worked out again where a node does not list it.
+	const uint From = RoadMapNodeOf(Road, bBack);
+	const uint To = RoadMapNodeOf(Road, !bBack);
+	const uint Mine = EnclosureFind(From, Road | (bBack ? ROADMAP_NODE_END : 0u));
+	const uint Twin = EnclosureFind(To, Road | (bBack ? 0u : ROADMAP_NODE_END));
+	const float Leave = Mine != ROADMAP_NONE ? RoadMapNodeWay(From, Mine) : EnclosureWayOut(K, bBack);
+	const float Arrive = Twin != ROADMAP_NONE ? RoadMapNodeWay(To, Twin) : EnclosureWayOut(K, !bBack);
+	// Its next: at the node it reaches, the first ground road still ending there clockwise from its own way back; with none (a dead end, or
+	// itself not listed there), back along itself, a half turn clockwise.
+	uint Next = H ^ 1u;
+	float Corner = -ENCLOSURE_PI;
+	if (Twin == ROADMAP_NONE) InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_UNLISTED], 1u);
+	else
+	{
+		const uint Count = min(RoadMapNodeRoadCount(To), ROADMAP_NODE_ROADS);
+		[loop] for (uint Step = 1u; Step < Count; Step++)
+		{
+			const uint J = (Twin + Count - Step) % Count;
+			const uint Ref = RoadMapNodeRoad(To, J);
+			const uint Other = Ref & ~ROADMAP_NODE_END;
+			const bool bEnds = (Ref & ROADMAP_NODE_END) != 0u;
+			if (Other >= EnclosureSlots || !EnclosureGround(Other) || RoadMapNodeOf(Other, bEnds) != To) continue;
+			Next = Other * 2u + (bEnds ? 1u : 0u);
+			// Clockwise from the way back to the way out, (0, 2 pi]: the turn there is a half turn less it.
+			float Alpha = Arrive - RoadMapNodeWay(To, J);
+			if (J > Twin || Alpha < 0.0) Alpha += ENCLOSURE_TWO_PI;
+			Corner = ENCLOSURE_PI - Alpha;
+			break;
+		}
+	}
+	// Along its road: from the way it leaves, chord by chord (the map's chords of its centre curve, taken its way), to the way it arrives (its
+	// way back turned round), each step into (-pi, pi]; then the turn at the node.
+	const uint Steps = RoadMapSteps(K);
+	float Turn = 0.0;
+	float Way = Leave;
+	float2 P0 = bBack ? K.D.xy : K.A.xy;
+	[loop] for (uint S = 1u; S <= Steps; S++)
+	{
+		const float2 P1 = RoadMapChordPoint(K, bBack ? Steps - S : S, Steps).xy;
+		const float2 D = P1 - P0;
+		P0 = P1;
+		if (dot(D, D) < 1.0e-4) continue;
+		const float Chord = atan2(D.y, D.x);
+		Turn += EnclosureWrap(Chord - Way);
+		Way = Chord;
+	}
+	Turn += EnclosureWrap(Arrive + ENCLOSURE_PI - Way);
+	Turn += Corner;
+	// In whole units (not a number or infinite: none, and counted).
+	int Term = 0;
+	if (RoadMapFinite(Turn)) Term = int(round(clamp(Turn, -ENCLOSURE_TURN_CLAMP, ENCLOSURE_TURN_CLAMP) * ENCLOSURE_TURN_UNITS));
+	else InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_NOT_FINITE], 1u);
+	EnclosureJumpOut[H] = Next;
+	EnclosureTermOut[H] = Term;
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2: a round of pointer jumping.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 2
+
+StructuredBuffer<uint> EnclosureLabelIn;
+StructuredBuffer<uint> EnclosureJumpIn;
+RWStructuredBuffer<uint> EnclosureLabelOut;
+RWStructuredBuffer<uint> EnclosureJumpOut;
+
+// Each half-edge's label the least of its own and the one's it jumps to, then its jump twice as far: after k rounds a label is the least of
+// the 2^k half-edges from it round its face, so after ceil(log2 of the half-edges) the least of its face.
+[numthreads(64, 1, 1)]
+void EnclosureJumpCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Halves = EnclosureSlots * 2u;
+	const uint H = EnclosureItem(GroupId, Thread);
+	if (H >= Halves) return;
+	const uint Jump = min(EnclosureJumpIn[H], Halves - 1u);
+	EnclosureLabelOut[H] = min(EnclosureLabelIn[H], EnclosureLabelIn[Jump]);
+	EnclosureJumpOut[H] = EnclosureJumpIn[Jump];
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 3: each face's turning.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 3
+
+StructuredBuffer<uint> EnclosureLabelIn;
+StructuredBuffer<int> EnclosureTermIn;
+RWStructuredBuffer<int> EnclosureFaceTurnOut;  // at a face's least half-edge (cleared first)
+
+// Each half-edge's turning added to its face's: integers, so the same sums in any order (wrapping past an int's range on the way, and back:
+// a face's sum is a few turns).
+[numthreads(64, 1, 1)]
+void EnclosureTurnCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Halves = EnclosureSlots * 2u;
+	const uint H = EnclosureItem(GroupId, Thread);
+	if (H >= Halves) return;
+	const int Term = EnclosureTermIn[H];
+	if (Term != 0) InterlockedAdd(EnclosureFaceTurnOut[min(EnclosureLabelIn[H], Halves - 1u)], Term);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 4: each road's sides, the rims, the outsides' boxes.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 4
+
+StructuredBuffer<uint> EnclosureLabelIn;
+StructuredBuffer<int> EnclosureFaceTurnIn;
+RWStructuredBuffer<uint> EnclosureSidesOut;    // a road slot's bits, but for what nests add
+RWStructuredBuffer<uint> EnclosureRimsOut;     // as GroundEnclosureRims: how many (cleared first), then each rim's entry
+RWStructuredBuffer<uint> EnclosureFaceBoxOut;  // 4 a half-edge, at an outside's least one: the box of its rims (cleared first)
+RWStructuredBuffer<uint> EnclosureBlockOut;
+
+void EnclosureCount(uint Stat)
+{
+	InterlockedAdd(EnclosureBlockOut[Stat], 1u);
+}
+
+[numthreads(64, 1, 1)]
+void EnclosureRimCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Halves = EnclosureSlots * 2u;
+	const uint T = EnclosureItem(GroupId, Thread);
+	if (T >= Halves) return;
+	// As a half-edge: each face counted once, at its least half-edge; one that does not turn once round (within a quarter turn), odd.
+	if (EnclosureGround(T >> 1u) && EnclosureLabelIn[T] == T)
+	{
+		const int Turn = EnclosureFaceTurnIn[T];
+		EnclosureCount(Turn > 0 ? ENCLOSURE_STAT_BOUNDED : ENCLOSURE_STAT_OUTSIDES);
+		const uint Size = uint(Turn < 0 ? -Turn : Turn);
+		if (Size + ENCLOSURE_TURN_QUARTER < ENCLOSURE_TURN_FULL || Size > ENCLOSURE_TURN_FULL + ENCLOSURE_TURN_QUARTER) EnclosureCount(ENCLOSURE_STAT_ODD);
+	}
+	// As a road slot.
+	if (T >= EnclosureSlots) return;
+	if (!EnclosureGround(T))
+	{
+		EnclosureSidesOut[T] = 0u;
+		return;
+	}
+	// Its right side's face is its forward half-edge's, its left side's its backward one's.
+	const uint Right = min(EnclosureLabelIn[T * 2u], Halves - 1u);
+	const uint Left = min(EnclosureLabelIn[T * 2u + 1u], Halves - 1u);
+	const bool bRight = EnclosureFaceTurnIn[Right] > 0;
+	const bool bLeft = EnclosureFaceTurnIn[Left] > 0;
+	uint Sides = GROUND_ENCLOSURE_GROUND | (bLeft ? GROUND_ENCLOSURE_LEFT : 0u) | (bRight ? GROUND_ENCLOSURE_RIGHT : 0u);
+	if (bLeft != bRight)
+	{
+		Sides |= GROUND_ENCLOSURE_RIM | (bLeft ? GROUND_ENCLOSURE_RIM_LEFT : 0u);
+		uint At;
+		InterlockedAdd(EnclosureRimsOut[0], 1u, At);
+		// Room for every road (each at most once).
+		if (At < EnclosureSlots) EnclosureRimsOut[1u + At] = T | (bLeft ? GROUND_ENCLOSURE_REVERSED : 0u);
+		EnclosureCount(ENCLOSURE_STAT_RIMS);
+		// Its box into its outside's.
+		const uint Outside = (bLeft ? Right : Left) * 4u;
+		const float4 Box = RoadMapRoads[T * ROADMAP_ROAD_STRIDE + 1u];
+		if (RoadMapFinite2(Box.xy) && RoadMapFinite2(Box.zw))
+		{
+			InterlockedMax(EnclosureFaceBoxOut[Outside], ~EnclosureOrdered(Box.x));
+			InterlockedMax(EnclosureFaceBoxOut[Outside + 1u], ~EnclosureOrdered(Box.y));
+			InterlockedMax(EnclosureFaceBoxOut[Outside + 2u], EnclosureOrdered(Box.z));
+			InterlockedMax(EnclosureFaceBoxOut[Outside + 3u], EnclosureOrdered(Box.w));
+		}
+	}
+	EnclosureSidesOut[T] = Sides;
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 5: each outside's nest.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 5
+
+StructuredBuffer<uint> EnclosureLabelIn;
+StructuredBuffer<int> EnclosureFaceTurnIn;
+// GroundEnclosureRims (CSCityGroundEnclosure.ush): the list pass 4 made.
+RWStructuredBuffer<int> EnclosureNestOut;      // at an outside's least half-edge (cleared first)
+RWStructuredBuffer<uint> EnclosureBlockOut;
+
+groupshared int GsNest;
+
+// A group a half-edge (GroupId: its place in the dispatch). All but the outsides' least half-edges leave before the barrier, the whole group
+// alike (what decides is the group's half-edge alone). The rims' winding round a point just left of its first chord's middle: how many other
+// parts of the graph hold its part within a bounded face (its own rims wind 0 round it: it is outside them).
+[numthreads(64, 1, 1)]
+void EnclosureNestCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint H = GroupId.y * EnclosureGroupsX + GroupId.x;
+	if (H >= EnclosureSlots * 2u) return;
+	const uint Road = H >> 1u;
+	if (!EnclosureGround(Road) || EnclosureLabelIn[H] != H || EnclosureFaceTurnIn[H] > 0) return;
+	if (Thread == 0u) GsNest = 0;
+	GroupMemoryBarrierWithGroupSync();
+	const bool bBack = (H & 1u) != 0u;
+	const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+	const uint Steps = RoadMapSteps(K);
+	const float2 P0 = bBack ? K.D.xy : K.A.xy;
+	const float2 P1 = RoadMapChordPoint(K, bBack ? Steps - 1u : 1u, Steps).xy;
+	const float2 D = P1 - P0;
+	const float Length = sqrt(dot(D, D));
+	const float2 Side = Length > 1.0e-3 ? float2(-D.y, D.x) / Length : float2(1.0, 0.0);
+	const float2 Q = (P0 + P1) * 0.5 + Side * ENCLOSURE_NEST_OFFSET;
+	const int Share = GroundEnclosureWindingShare(Q, Thread);
+	if (Share != 0) InterlockedAdd(GsNest, Share);
+	GroupMemoryBarrierWithGroupSync();
+	if (Thread != 0u) return;
+	const int Nest = GsNest;
+	EnclosureNestOut[H] = Nest;
+	if (Nest >= 1) InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_NESTED], 1u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 6: each road's bits, the flips, the outsides' boxes.
+// ---------------------------------------------------------------------------------------------------------------------
+#if GROUND_ENCLOSURE_PASS == 6
+
+uint EnclosureOldSlots;                        // the slots the bits were made for last time
+StructuredBuffer<uint> EnclosureLabelIn;
+StructuredBuffer<uint> EnclosureSidesIn;
+StructuredBuffer<int> EnclosureNestIn;
+StructuredBuffer<uint> EnclosureFaceBoxIn;
+RWStructuredBuffer<uint> EnclosureBitsRW;      // GroundEnclosureBits: read as the last update left them, then written anew
+RWStructuredBuffer<float4> EnclosureBoxesRW;   // a slot's road's box (its record's row 1) as the last update took it; 0 for no ground road
+RWStructuredBuffer<uint> EnclosureBlockOut;
+
+bool EnclosureFinite(float4 Box)
+{
+	return RoadMapFinite2(Box.xy) && RoadMapFinite2(Box.zw);
+}
+
+// Box into the block's box at At.
+void EnclosureWiden(uint At, float4 Box)
+{
+	InterlockedMax(EnclosureBlockOut[At], ~EnclosureOrdered(Box.x));
+	InterlockedMax(EnclosureBlockOut[At + 1u], ~EnclosureOrdered(Box.y));
+	InterlockedMax(EnclosureBlockOut[At + 2u], EnclosureOrdered(Box.z));
+	InterlockedMax(EnclosureBlockOut[At + 3u], EnclosureOrdered(Box.w));
+}
+
+// Where the ground beside a road follows it: one side enclosed and the other not, or a side that grows a band.
+bool EnclosureMarked(uint Bits)
+{
+	const uint Sides = Bits & (GROUND_ENCLOSURE_LEFT | GROUND_ENCLOSURE_RIGHT);
+	return Sides == GROUND_ENCLOSURE_LEFT || Sides == GROUND_ENCLOSURE_RIGHT || (Bits & (GROUND_ENCLOSURE_BAND_LEFT | GROUND_ENCLOSURE_BAND_RIGHT)) != 0u;
+}
+
+[numthreads(64, 1, 1)]
+void EnclosureFinalCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Halves = EnclosureSlots * 2u;
+	const uint T = EnclosureItem(GroupId, Thread);
+	// As a half-edge: an outside with rims, its box into the block (into the rims' box, and listed while there is room).
+	if (T < Halves && EnclosureFaceBoxIn[T * 4u + 2u] != 0u)
+	{
+		uint At;
+		InterlockedAdd(EnclosureBlockOut[ENCLOSURE_BLOCK_FACES], 1u, At);
+		[unroll] for (uint W = 0u; W < 4u; W++)
+		{
+			const uint Coded = EnclosureFaceBoxIn[T * 4u + W];
+			InterlockedMax(EnclosureBlockOut[ENCLOSURE_BLOCK_RIMMED + W], Coded);
+			if (At < ENCLOSURE_FACES_MAX) EnclosureBlockOut[ENCLOSURE_BLOCK_FACE_BOXES + At * 4u + W] = Coded;
+		}
+		if (At >= ENCLOSURE_FACES_MAX) InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_FACES_PAST], 1u);
+	}
+	// As a road slot (the old ones too): its bits now (its sides, nests and all, then which grow a band); where its sides or bands changed,
+	// or it moved with a side enclosed and the other not or with a band, its box before and after into the flips'; a band road's box into the
+	// band roads'.
+	if (T >= max(EnclosureSlots, EnclosureOldSlots)) return;
+	const uint Old = EnclosureBitsRW[T];
+	const float4 OldBox = EnclosureBoxesRW[T];
+	uint New = 0u;
+	float4 Box = float4(0.0, 0.0, 0.0, 0.0);
+	if (T < EnclosureSlots)
+	{
+		const uint Sides = EnclosureSidesIn[T];
+		if ((Sides & GROUND_ENCLOSURE_GROUND) != 0u)
+		{
+			const uint Right = min(EnclosureLabelIn[T * 2u], Halves - 1u);
+			const uint Left = min(EnclosureLabelIn[T * 2u + 1u], Halves - 1u);
+			const bool bLeft = (Sides & GROUND_ENCLOSURE_LEFT) != 0u || EnclosureNestIn[Left] >= 1;
+			const bool bRight = (Sides & GROUND_ENCLOSURE_RIGHT) != 0u || EnclosureNestIn[Right] >= 1;
+			New = (Sides & ~(GROUND_ENCLOSURE_LEFT | GROUND_ENCLOSURE_RIGHT)) | (bLeft ? GROUND_ENCLOSURE_LEFT : 0u) | (bRight ? GROUND_ENCLOSURE_RIGHT : 0u);
+			New |= GroundEnclosureBandSides(New);
+			Box = RoadMapRoads[T * ROADMAP_ROAD_STRIDE + 1u];
+		}
+	}
+	const uint Followed = GROUND_ENCLOSURE_LEFT | GROUND_ENCLOSURE_RIGHT | GROUND_ENCLOSURE_BAND_LEFT | GROUND_ENCLOSURE_BAND_RIGHT;
+	const bool bMoved = any(asuint(OldBox) != asuint(Box));
+	if (((Old ^ New) & Followed) != 0u || ((EnclosureMarked(Old) || EnclosureMarked(New)) && bMoved))
+	{
+		if ((Old & GROUND_ENCLOSURE_GROUND) != 0u && EnclosureFinite(OldBox)) EnclosureWiden(ENCLOSURE_BLOCK_FLIPS, OldBox);
+		if ((New & GROUND_ENCLOSURE_GROUND) != 0u && EnclosureFinite(Box)) EnclosureWiden(ENCLOSURE_BLOCK_FLIPS, Box);
+	}
+	if ((New & (GROUND_ENCLOSURE_BAND_LEFT | GROUND_ENCLOSURE_BAND_RIGHT)) != 0u)
+	{
+		InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_BANDS], 1u);
+		if (EnclosureFinite(Box))
+		{
+			uint At;
+			InterlockedAdd(EnclosureBlockOut[ENCLOSURE_BLOCK_BAND_COUNT], 1u, At);
+			EnclosureWiden(ENCLOSURE_BLOCK_BANDED, Box);
+			if (At < ENCLOSURE_BANDS_MAX)
+			{
+				const uint Into = ENCLOSURE_BLOCK_BAND_BOXES + At * 4u;
+				EnclosureBlockOut[Into] = ~EnclosureOrdered(Box.x);
+				EnclosureBlockOut[Into + 1u] = ~EnclosureOrdered(Box.y);
+				EnclosureBlockOut[Into + 2u] = EnclosureOrdered(Box.z);
+				EnclosureBlockOut[Into + 3u] = EnclosureOrdered(Box.w);
+			}
+			else InterlockedAdd(EnclosureBlockOut[ENCLOSURE_STAT_BANDS_PAST], 1u);
+		}
+	}
+	EnclosureBitsRW[T] = New;
+	EnclosureBoxesRW[T] = Box;
+}
+
+#endif

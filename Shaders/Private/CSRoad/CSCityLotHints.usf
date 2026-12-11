@@ -1,18 +1,50 @@
 // The editor's outline boxes over a road network's batch plots (CSCityLotHints.h has the rules).
 //
-// LotHintsWriteCS: a thread a piece of the plots' current set (CSCityLotsGpu.h: LOTS_PIECES pieces a base row, LOTS_PIECE_STRIDE rows a piece,
-// as CSCityLots.usf's LotsWritePiece writes them). A piece with fewer than three corners is none (an empty slot, a row let go, a row past
-// those written); every other one takes a slot of the instance rows (UCSGpuInstancedMeshComponent's layout, CSGpuSharedLayout.ush) by an
-// atomic and writes its box there: the unit box [-0.5, 0.5]^2 x [0, 1] carried onto the box round its corners in its own frame (along its
-// front, towards its road), from the lowest ground under its plinth to its top. Which slot a box takes changes from run to run; nothing reads
-// the slots in order (the component compacts what it draws with atomics as well).
+// HINTS_PASS (set by the C++) picks the entry:
+//  0 LotHintsWriteCS: a thread a piece of the plots' current set (CSCityLotsGpu.h: LOTS_PIECES pieces a base row, LOTS_PIECE_STRIDE rows a
+//    piece, as CSCityLots.usf's LotsWritePiece writes them). A piece with fewer than three corners is none (an empty slot, a row let go, a row
+//    past those written); every other one has its box: the unit box [-0.5, 0.5]^2 x [0, 1] carried onto the box round its corners in its own
+//    frame (along its front, towards its road), from the lowest ground under its plinth to its top. HintStage 0 writes it: it takes a slot of
+//    the instance rows (UCSGpuInstancedMeshComponent's layout, CSGpuSharedLayout.ush) by an atomic, every box (HintSelect 0) or only those
+//    the pick keeps (HintSelect 1; the others counted as left out). Which slot a box takes changes from run to run; nothing reads the slots in
+//    order (the component compacts what it draws with atomics as well). HintStage 1 keys every piece for the pick instead. One entry for
+//    both, so that a piece is a box, or none, alike in both.
+//  1 LotHintsPickCS: one group: a level of the keys' histogram summed, and the bucket the capacity falls in.
+//  2 LotHintsCountLowCS: a thread a piece: the keys in the bucket the first level's pick fell in, counted again by their low 16 bits.
+//
+// The pick (CSCityLotHints.h: more pieces than the rows hold): a box's key is the bits of its middle's squared distance from the focus (a
+// float of no sign orders as its bits do). The keys counted by their high 16 bits find the bucket the capacity falls in; those in
+// it, counted by their low 16 bits, the key it falls at (K). Every box nearer than K is kept, and of those at K (as near) as many as fill the
+// rows, the first to take a ticket; the rest are left out and counted. When every box keyed fits, all of them are kept.
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
 
+#ifndef HINTS_PASS
+#define HINTS_PASS 0
+#endif
+
 // As CSCityLots.usf's LOTS_PIECES and LOTS_PIECE_STRIDE.
 #define HINT_PIECES 3u
 #define HINT_PIECE_STRIDE 7u
+// The pick: a level's buckets (16 bits of a key) and the key of a piece with no box; the pick's words (as CSCityLotHints.cpp's): whether
+// every box keyed is kept, the boxes keyed, the first level's bucket and the keys below it, the key the capacity falls at (K), the keys below
+// it, how many at it are kept, the tickets taken at it and the boxes left out; the threads of its one group and the buckets each sums.
+#define HINT_LEVEL_BUCKETS 65536u
+#define HINT_NO_KEY 0xFFFFFFFFu
+#define HINT_PICK_ALL 0u
+#define HINT_PICK_TOTAL 1u
+#define HINT_PICK_HIGH 2u
+#define HINT_PICK_BELOW_HIGH 3u
+#define HINT_PICK_KEY 4u
+#define HINT_PICK_BELOW 5u
+#define HINT_PICK_ROOM 6u
+#define HINT_PICK_TICKETS 8u
+#define HINT_PICK_LEFT_OUT 9u
+#define HINT_PICK_THREADS 1024u
+#define HINT_PICK_SPAN 64u
+
+#if HINTS_PASS == 0
 
 StructuredBuffer<uint4> HintDerived;           // the plots' current set
 uint HintNumPieces;                            // its rows x HINT_PIECES
@@ -21,6 +53,12 @@ uint HintGroupsX;
 float HintMinHeight;                           // a box no lower than this (cm)
 RWBuffer<float4> HintRows;                     // CS_GPU_INSTANCED_ROW_FLOAT4S a box
 RWBuffer<uint> HintCounter;                    // [0]: the boxes found (past HintCapacity the component's cull clamps it)
+uint HintStage;                                // 0: the boxes written; 1: every piece keyed for the pick
+uint HintSelect;                               // stage 0: 0 every box; 1 only those the pick keeps
+float2 HintFocus;                              // what the keys measure from (cm, relative to the plots' origin as the rows are)
+RWStructuredBuffer<uint> HintKeys;             // a key a piece: stage 1 writes every one (HINT_NO_KEY: no box)
+RWStructuredBuffer<uint> HintHistogram;        // stage 1: the keys' high halves counted (its first HINT_LEVEL_BUCKETS)
+RWStructuredBuffer<uint> HintPick;             // the pick's words: read by stage 0 with HintSelect 1, which takes its tickets and counts
 
 // A number in (0, 1] drawn from a plot's id: the instance's [3].w, which below zero would hide it.
 float HintRandom(uint2 Id)
@@ -34,6 +72,23 @@ float HintRandom(uint2 Id)
 	return (float(H >> 8) + 1.0) / 16777216.0;
 }
 
+// Whether the pick keeps a keyed piece's box (nearer than K, or at K with a ticket within the room); one it does not keep is counted.
+bool HintKept(uint Piece)
+{
+	if (HintPick[HINT_PICK_ALL] != 0u) return true;
+	const uint Key = HintKeys[Piece];
+	const uint At = HintPick[HINT_PICK_KEY];
+	bool bKept = Key < At;
+	if (Key == At)
+	{
+		uint Ticket;
+		InterlockedAdd(HintPick[HINT_PICK_TICKETS], 1u, Ticket);
+		bKept = Ticket < HintPick[HINT_PICK_ROOM];
+	}
+	if (!bKept) InterlockedAdd(HintPick[HINT_PICK_LEFT_OUT], 1u);
+	return bKept;
+}
+
 [numthreads(64, 1, 1)]
 void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 {
@@ -42,7 +97,11 @@ void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const uint Row = Piece * HINT_PIECE_STRIDE;
 	const uint4 R6 = HintDerived[Row + 6u];
 	const uint Corners = R6.z;
-	if (Corners < 3u) return;
+	if (Corners < 3u)
+	{
+		if (HintStage != 0u) HintKeys[Piece] = HINT_NO_KEY;
+		return;
+	}
 	const uint4 R0 = HintDerived[Row];
 	const uint4 R1 = HintDerived[Row + 1u];
 	const uint4 R2 = HintDerived[Row + 2u];
@@ -83,7 +142,24 @@ void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float Top = Base + max(asfloat(R3.w), HintMinHeight);
 	const float Tall = Top - Bottom;
 	// A piece whose numbers are not finite takes no slot: nothing of it reaches the component's cull or its vertices.
-	if (!all(isfinite(float4(Middle, Bottom, Tall))) || !isfinite(Width) || !isfinite(Depth)) return;
+	if (!all(isfinite(float4(Middle, Bottom, Tall))) || !isfinite(Width) || !isfinite(Depth))
+	{
+		if (HintStage != 0u) HintKeys[Piece] = HINT_NO_KEY;
+		return;
+	}
+	if (HintStage != 0u)
+	{
+		// Its key: the bits of its middle's squared distance from the focus (no sign, so that they order as the float does; past the largest
+		// float, the farthest there is). Not precise: that would reach back into Middle, which the boxes' rows are written from as before.
+		// Each key is worked out once and read back by the passes after, so the pick is exact whatever the driver fuses.
+		const float2 D = Middle - HintFocus;
+		const float Far = D.x * D.x + D.y * D.y;
+		const uint Key = min(asuint(Far), 0x7F800000u);
+		HintKeys[Piece] = Key;
+		InterlockedAdd(HintHistogram[Key >> 16], 1u);
+		return;
+	}
+	if (HintSelect != 0u && !HintKept(Piece)) return;
 
 	uint Slot;
 	InterlockedAdd(HintCounter[0], 1u, Slot);
@@ -96,3 +172,90 @@ void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	HintRows[At + 3u] = float4(Middle, Bottom, HintRandom(R5.zw));
 	HintRows[At + 4u] = float4(Middle, Bottom + 0.5 * Tall, 0.5 * sqrt(Width * Width + Depth * Depth + Tall * Tall));
 }
+
+#elif HINTS_PASS == 1
+
+uint HintLevel;                                // 0: the keys' high halves; 1: the low halves of those in the bucket level 0 fell in
+uint HintCapacity;                             // the boxes the rows hold (at least one)
+StructuredBuffer<uint> HintHistogramIn;        // level 0's HINT_LEVEL_BUCKETS, then level 1's
+RWStructuredBuffer<uint> HintPickRW;           // the pick's words
+
+groupshared uint HintSums[HINT_PICK_THREADS];
+
+[numthreads(HINT_PICK_THREADS, 1, 1)]
+void LotHintsPickCS(uint Thread : SV_GroupIndex)
+{
+	// Level 1 only when level 0 found more keys than the rows hold (every thread reads the same word: the whole group returns or none).
+	if (HintLevel != 0u && HintPickRW[HINT_PICK_ALL] != 0u) return;
+	const uint First = HintLevel * HINT_LEVEL_BUCKETS + Thread * HINT_PICK_SPAN;
+	uint Sum = 0u;
+	for (uint I = 0u; I < HINT_PICK_SPAN; I++) Sum += HintHistogramIn[First + I];
+	// The threads' sums summed up to each (inclusive), the whole level's in the last.
+	HintSums[Thread] = Sum;
+	GroupMemoryBarrierWithGroupSync();
+	[unroll] for (uint Step = 1u; Step < HINT_PICK_THREADS; Step <<= 1u)
+	{
+		const uint Add = Thread >= Step ? HintSums[Thread - Step] : 0u;
+		GroupMemoryBarrierWithGroupSync();
+		HintSums[Thread] += Add;
+		GroupMemoryBarrierWithGroupSync();
+	}
+	const uint Total = HintSums[HINT_PICK_THREADS - 1u];
+	if (HintLevel == 0u)
+	{
+		if (Thread == 0u)
+		{
+			HintPickRW[HINT_PICK_TOTAL] = Total;
+			HintPickRW[HINT_PICK_ALL] = Total <= HintCapacity ? 1u : 0u;
+		}
+		if (Total <= HintCapacity) return;
+	}
+	// How many of this level's keys the rows still take: at least one, and no more than the level holds (level 0 found more keys than the
+	// capacity; level 1 counts the bucket the capacity fell in).
+	const uint BelowHigh = HintLevel != 0u ? HintPickRW[HINT_PICK_BELOW_HIGH] : 0u;
+	const uint Need = HintCapacity - BelowHigh;
+	uint Run = HintSums[Thread] - Sum;
+	if (Run >= Need || Need > Run + Sum) return;
+	// The one thread whose buckets it falls in: the bucket.
+	for (uint J = 0u; J < HINT_PICK_SPAN; J++)
+	{
+		const uint Count = HintHistogramIn[First + J];
+		if (Run < Need && Need <= Run + Count)
+		{
+			const uint Bucket = Thread * HINT_PICK_SPAN + J;
+			if (HintLevel == 0u)
+			{
+				HintPickRW[HINT_PICK_HIGH] = Bucket;
+				HintPickRW[HINT_PICK_BELOW_HIGH] = Run;
+			}
+			else
+			{
+				HintPickRW[HINT_PICK_KEY] = (HintPickRW[HINT_PICK_HIGH] << 16) | Bucket;
+				HintPickRW[HINT_PICK_BELOW] = BelowHigh + Run;
+				HintPickRW[HINT_PICK_ROOM] = Need - Run;
+			}
+			return;
+		}
+		Run += Count;
+	}
+}
+
+#elif HINTS_PASS == 2
+
+uint HintNumPieces;
+uint HintGroupsX;
+StructuredBuffer<uint> HintKeysIn;             // stage 1's keys
+StructuredBuffer<uint> HintPickIn;             // level 0's pick
+RWStructuredBuffer<uint> HintHistogram;        // level 1's buckets after level 0's
+
+[numthreads(64, 1, 1)]
+void LotHintsCountLowCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
+{
+	const uint Piece = (GroupId.y * HintGroupsX + GroupId.x) * 64u + Thread;
+	if (Piece >= HintNumPieces || HintPickIn[HINT_PICK_ALL] != 0u) return;
+	const uint Key = HintKeysIn[Piece];
+	if (Key == HINT_NO_KEY || (Key >> 16) != HintPickIn[HINT_PICK_HIGH]) return;
+	InterlockedAdd(HintHistogram[HINT_LEVEL_BUCKETS + (Key & 0xFFFFu)], 1u);
+}
+
+#endif

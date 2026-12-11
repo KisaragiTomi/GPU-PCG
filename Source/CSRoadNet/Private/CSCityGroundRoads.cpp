@@ -1,5 +1,6 @@
 #include "CSCityGroundRoads.h"
 
+#include "CSCityGroundEnclosure.h"
 #include "ComputeShaderGenerateHelper.h"
 #include "CSRoadMapCpu.h"
 #include "CSRoadMapGpu.h"
@@ -20,6 +21,7 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSRoadMapParameters, RoadMap)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityGroundEnclosureParameters, Enclosure)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundRoadTiles)
 		SHADER_PARAMETER(uint32, GroundRoadNumTiles)
 		SHADER_PARAMETER(uint32, GroundRoadGroupsX)
@@ -42,6 +44,7 @@ public:
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FCSRoadMapParameters, RoadMap)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSCityGroundEnclosureParameters, Enclosure)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundRoadTiles)
 		SHADER_PARAMETER(uint32, GroundRoadNumTiles)
 		SHADER_PARAMETER(uint32, GroundRoadGroupsX)
@@ -103,7 +106,8 @@ void FGroundRoadRoom::Saw(uint32 InQuads, uint32 InBorders)
 	while (InBorders > Was && !Borders.compare_exchange_weak(Was, InBorders, std::memory_order_relaxed)) {}
 }
 
-FGroundRoadRowsRdg AddGroundRoadRowsPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, const FVector4f& Tile, FUintVector2 Room, FGroundRoadRows* Kept, bool bReadable)
+FGroundRoadRowsRdg AddGroundRoadRowsPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, const FVector4f& Tile, FUintVector2 Room, FGroundRoadRows* Kept, bool bReadable,
+	FGroundEnclosureGpu* Enclosure)
 {
 	Room = FUintVector2(FMath::Clamp(Room.X, 1u, GroundRoadRowsMax), FMath::Clamp(Room.Y, 1u, GroundRoadRowsMax));
 	FRDGBufferDesc SurfacesDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), Room.X * 4u);
@@ -123,6 +127,7 @@ FGroundRoadRowsRdg AddGroundRoadRowsPass(FRDGBuilder& GraphBuilder, const CSRoad
 	FCSCityGroundRoadRowsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundRoadRowsCS::FParameters>();
 	// The map's own frame: the passes take the tile's place in it themselves (Tile).
 	CSRoad::SetRoadMapParameters(GraphBuilder, Map, Map ? Map->Origin : FVector2D::ZeroVector, Params->RoadMap);
+	SetGroundEnclosureParameters(GraphBuilder, Enclosure, Map, Params->Enclosure);
 	const TArray<FVector4f> Tiles = { Tile };
 	Params->GroundRoadTiles = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Tiles, TEXT("CSCityGroundRoads.Tiles"), false, true).SRV;
 	Params->GroundRoadNumTiles = 1u;
@@ -143,7 +148,7 @@ FGroundRoadRowsRdg AddGroundRoadRowsPass(FRDGBuilder& GraphBuilder, const CSRoad
 	return Out;
 }
 
-FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, TConstArrayView<FVector4f> Tiles, uint32 Nonce)
+FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, TConstArrayView<FVector4f> Tiles, uint32 Nonce, FGroundEnclosureGpu* Enclosure)
 {
 	const int32 Count = Tiles.Num();
 	const FRDGBufferRef Prints = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(FMath::Max(Count, 1)) * 4u), TEXT("CSCityGroundRoads.Prints"));
@@ -154,6 +159,7 @@ FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRo
 	}
 	FCSCityGroundRoadHashCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityGroundRoadHashCS::FParameters>();
 	CSRoad::SetRoadMapParameters(GraphBuilder, Map, Map ? Map->Origin : FVector2D::ZeroVector, Params->RoadMap);
+	SetGroundEnclosureParameters(GraphBuilder, Enclosure, Map, Params->Enclosure);
 	const TArray<FVector4f> Rows(Tiles.GetData(), Count);
 	Params->GroundRoadTiles = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Rows, TEXT("CSCityGroundRoads.Tiles"), false, true).SRV;
 	// A group a tile, in rows of at most 65535.
@@ -167,16 +173,17 @@ FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRo
 	return Prints;
 }
 
-FGroundRoadRowsRead ReadGroundRoadRowsForTest(const TSharedPtr<const CSRoad::FRoadMapGpuData>& Map, const FVector2D& Middle, double Size, FUintVector2 InRoom)
+FGroundRoadRowsRead ReadGroundRoadRowsForTest(const TSharedPtr<const CSRoad::FRoadMapGpuData>& Map, const FVector2D& Middle, double Size, FUintVector2 InRoom,
+	const TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe>& Enclosure)
 {
 	FGroundRoadRowsRead Out;
 	// As AddGroundRoadRowsPass takes it.
 	const FUintVector2 Room(FMath::Clamp(InRoom.X, 1u, GroundRoadRowsMax), FMath::Clamp(InRoom.Y, 1u, GroundRoadRowsMax));
-	ENQUEUE_RENDER_COMMAND(CSCityGroundRoadsReadForTest)([Map, Middle, Size, Room, &Out](FRHICommandListImmediate& RHICmdList)
+	ENQUEUE_RENDER_COMMAND(CSCityGroundRoadsReadForTest)([Map, Middle, Size, Room, Enclosure, &Out](FRHICommandListImmediate& RHICmdList)
 	{
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityGroundRoads.ReadForTest"));
 		const FVector4f Tile = GroundRoadTile(Middle, Size, Map ? Map->Origin : FVector2D::ZeroVector);
-		const FGroundRoadRowsRdg Rows = AddGroundRoadRowsPass(GraphBuilder, Map.Get(), Tile, Room, nullptr, true);
+		const FGroundRoadRowsRdg Rows = AddGroundRoadRowsPass(GraphBuilder, Map.Get(), Tile, Room, nullptr, true, Enclosure.Get());
 		FRHIGPUBufferReadback SurfacesBack(TEXT("CSCityGroundRoads.SurfacesReadback"));
 		FRHIGPUBufferReadback BordersBack(TEXT("CSCityGroundRoads.BordersReadback"));
 		FRHIGPUBufferReadback InfoBack(TEXT("CSCityGroundRoads.InfoReadback"));
@@ -263,7 +270,7 @@ uint32 CSCityGroundRoads_BorderStrip(uint32 Border, bool& bOutRight)
 }
 }
 
-FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, const FVector2D& Middle, double Size)
+FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, const FVector2D& Middle, double Size, const FGroundEnclosureCpu* Enclosure)
 {
 	using namespace CSRoad;
 	FGroundRoadRowsRead Out;
@@ -271,8 +278,10 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 	if (Mirror.RoadSlots == 0 || Mirror.Roads.Num() < int32(Mirror.RoadSlots * RoadMapRoadStride)) return Out;
 	const FVector4f Tile = GroundRoadTile(Middle, Size, Mirror.Origin);
 	uint32 Flags = 0u;
+	// The enclosures' band (GroundEnclosureBandWidth; none: 0, every reach as before).
+	const float Band = Enclosure ? Enclosure->BandWidth() : 0.0f;
 	// The gather: the shader's region and cells, each road once where the grid bins it.
-	const float Far = Tile.Z + 1500.0f + 5000.0f;
+	const float Far = Tile.Z + 1500.0f + 5000.0f + Band;
 	const FVector2f Lo(Tile.X - Far, Tile.Y - Far);
 	const FVector2f Hi(Tile.X + Far, Tile.Y + Far);
 	const float Inv = RoadMapInvCellCpu();
@@ -298,7 +307,8 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 		const FVector4f& Box = Record[1];
 		if (!RoadMapIsBinnedCpu(Box)) continue;
 		const float Half = CSCityGroundRoads_Min(Record[2].Z, 5000.0f);
-		const float Reach = Tile.Z + 1500.0f + CSCityGroundRoads_Max(Half, 0.0f);
+		const float Wide = Enclosure && Enclosure->Bands(Slot) ? Band : 0.0f;
+		const float Reach = Tile.Z + 1500.0f + CSCityGroundRoads_Max(Half, 0.0f) + Wide;
 		const FVector2f RoadLo(Tile.X - Reach, Tile.Y - Reach);
 		const FVector2f RoadHi(Tile.X + Reach, Tile.Y + Reach);
 		if (Box.X > RoadHi.X || Box.Y > RoadHi.Y || Box.Z < RoadLo.X || Box.W < RoadLo.Y) continue;
@@ -337,6 +347,7 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 		const float Half = CSCityGroundRoads_Min(Record[2].Z, 5000.0f);
 		const float Reach = Tile.Z + 1500.0f + CSCityGroundRoads_Max(Half, 0.0f);
 		const float Low = -Reach;
+		const float Window = Tile.Z + 1500.0f;
 		auto Relative = [&Tile](const FVector3f& P) { return FVector3f(P.X - Tile.X, P.Y - Tile.Y, P.Z); };
 		for (uint32 Strip = 0; Strip < RoadMapStrips; Strip++)
 		{
@@ -379,6 +390,11 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 			RoadMapStripCurvesCpu(Strip, LeftK, RightK);
 			const FRoadMapCpuCurve K = RoadMapCurveCpu(Record, bRight ? RightK : LeftK);
 			const uint32 Steps = RoadMapStripStepsCpu(Record, Strip);
+			// The shader's: what its side is to the ground, how far past the reach its band takes it.
+			const uint32 Code = Enclosure ? Enclosure->CodeOfBorder(Road.Slot, Border) : 0u;
+			const float Wide = (Code & GroundEnclosureCode::Band) != 0u ? Band : 0.0f;
+			const float Further = Reach + Wide;
+			const float FurtherLow = -Further;
 			FVector3f P0 = K.A;
 			for (uint32 S = 1; S <= Steps; S++)
 			{
@@ -391,14 +407,20 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 					Flags |= GroundRoadFlag::NotFinite;
 					continue;
 				}
-				if (FMath::Max(A.X, B.X) < Low || FMath::Max(A.Y, B.Y) < Low || FMath::Min(A.X, B.X) > Reach || FMath::Min(A.Y, B.Y) > Reach) continue;
-				Out.Borders.Add(FVector4f(A.X, A.Y, A.Z, 0.0f));
-				Out.Borders.Add(FVector4f(B.X, B.Y, B.Z, 0.0f));
+				if (FMath::Max(A.X, B.X) < FurtherLow || FMath::Max(A.Y, B.Y) < FurtherLow || FMath::Min(A.X, B.X) > Further || FMath::Min(A.Y, B.Y) > Further) continue;
+				const bool bNear = !(FMath::Max(A.X, B.X) < Low || FMath::Max(A.Y, B.Y) < Low || FMath::Min(A.X, B.X) > Reach || FMath::Min(A.Y, B.Y) > Reach);
+				if (bNear && Enclosure && GroundEnclosureMeetsSquareCpu(FVector2f(A.X, A.Y), FVector2f(B.X, B.Y), Window)) Flags |= (Code & GroundEnclosureCode::Enclosed) != 0u ? GroundRoadFlag::Enclosed : GroundRoadFlag::Open;
+				Out.Borders.Add(FVector4f(A.X, A.Y, A.Z, float(bNear ? Code : (Code | GroundEnclosureCode::BandOnly))));
+				Out.Borders.Add(FVector4f(B.X, B.Y, B.Z, Wide));
+				// A band-only piece is no part of the z range.
+				if (!bNear) continue;
 				ZLow = FMath::Min(ZLow, FMath::Min(CSCityGroundRoads_Ordered(A.Z), CSCityGroundRoads_Ordered(B.Z)));
 				ZHigh = FMath::Max(ZHigh, FMath::Max(CSCityGroundRoads_Ordered(A.Z), CSCityGroundRoads_Ordered(B.Z)));
 			}
 		}
 	}
+	// No piece in the window to say which ground it holds: the rims' winding round its middle (the shader's tail).
+	if (Enclosure && (Flags & (GroundRoadFlag::Enclosed | GroundRoadFlag::Open)) == 0u) Flags |= Enclosure->WindingAt(Mirror, FVector2f(Tile.X, Tile.Y)) >= 1 ? GroundRoadFlag::Enclosed : GroundRoadFlag::Open;
 	const uint32 Quads = uint32(Out.Surfaces.Num() / 4);
 	const uint32 Pieces = uint32(Out.Borders.Num() / 2);
 	Out.Info[0] = Quads;
@@ -410,6 +432,74 @@ FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, cons
 	Out.Info[6] = Flags;
 	Out.Info[7] = uint32(Roads.Num());
 	return Out;
+}
+
+bool GroundRowsDefaultAt(const FGroundRoadRowsRead& Rows, const FVector2f& P, float Size)
+{
+	const uint32 Flags = Rows.Info[6];
+	if ((Flags & (GroundRoadFlag::Enclosed | GroundRoadFlag::Open)) == 0u) return false;
+	const int32 Pieces = Rows.Borders.Num() / 2;
+	// The shader's GroundBorderCode.
+	auto CodeOf = [&Rows](int32 E)
+	{
+		const float Code = Rows.Borders[E * 2].W;
+		return Code >= 0.5f && Code < 255.5f ? uint32(Code + 0.5f) : 0u;
+	};
+	// A band (GroundRoadAt's bBand): the pieces only the band reaches too.
+	for (int32 E = 0; E < Pieces; E++)
+	{
+		if ((CodeOf(E) & GroundEnclosureCode::Band) == 0u) continue;
+		const FVector2f A(Rows.Borders[E * 2].X, Rows.Borders[E * 2].Y);
+		const FVector2f AB = FVector2f(Rows.Borders[E * 2 + 1].X, Rows.Borders[E * 2 + 1].Y) - A;
+		const float T = FMath::Clamp(FVector2f::DotProduct(P - A, AB) / FMath::Max(FVector2f::DotProduct(AB, AB), 1e-4f), 0.0f, 1.0f);
+		if (FVector2f::Distance(P, A + AB * T) <= Rows.Borders[E * 2 + 1].W) return true;
+	}
+	// GroundEnclosedAt: none in the window, no; nothing but, yes; both, the side of the piece nearest it of those that meet the window, each cut
+	// to it (Liang-Barsky; for a point past it, of the piece nearest).
+	if ((Flags & GroundRoadFlag::Enclosed) == 0u) return false;
+	if ((Flags & GroundRoadFlag::Open) == 0u) return true;
+	const float Reach = Size * 0.5f + 1500.0f;
+	const FVector2f Lo(-Reach, -Reach);
+	const FVector2f Hi(Reach, Reach);
+	const bool bIn = P.X >= Lo.X && P.Y >= Lo.Y && P.X <= Hi.X && P.Y <= Hi.Y;
+	float Best = 1e30f;
+	uint32 BestCode = 0u;
+	for (int32 E = 0; E < Pieces; E++)
+	{
+		const uint32 Code = CodeOf(E);
+		if ((Code & GroundEnclosureCode::BandOnly) != 0u) continue;
+		FVector2f A(Rows.Borders[E * 2].X, Rows.Borders[E * 2].Y);
+		FVector2f B(Rows.Borders[E * 2 + 1].X, Rows.Borders[E * 2 + 1].Y);
+		if (bIn)
+		{
+			const FVector2f D = B - A;
+			float T0 = 0.0f;
+			float T1 = 1.0f;
+			bool bMeets = true;
+			for (int32 Axis = 0; Axis < 2; Axis++)
+			{
+				if (FMath::Abs(D[Axis]) < 1e-4f)
+				{
+					if (A[Axis] < Lo[Axis] || A[Axis] > Hi[Axis]) bMeets = false;
+					continue;
+				}
+				const float Ta = (Lo[Axis] - A[Axis]) / D[Axis];
+				const float Tb = (Hi[Axis] - A[Axis]) / D[Axis];
+				T0 = FMath::Max(T0, FMath::Min(Ta, Tb));
+				T1 = FMath::Min(T1, FMath::Max(Ta, Tb));
+			}
+			if (!bMeets || T0 > T1) continue;
+			B = A + D * T1;
+			A = A + D * T0;
+		}
+		const FVector2f AB = B - A;
+		const float T = FMath::Clamp(FVector2f::DotProduct(P - A, AB) / FMath::Max(FVector2f::DotProduct(AB, AB), 1e-4f), 0.0f, 1.0f);
+		const float Dist = FVector2f::Distance(P, A + AB * T);
+		if (!(Dist < Best)) continue;
+		Best = Dist;
+		BestCode = Code;
+	}
+	return (BestCode & GroundEnclosureCode::Enclosed) != 0u;
 }
 
 void GroundFillPieces(const CSRoad::FRoadMapMirror& Mirror, TArray<FGroundRoad>& Out)
@@ -461,6 +551,46 @@ void GroundFillPieces(const CSRoad::FRoadMapMirror& Mirror, TArray<FGroundRoad>&
 				}
 				L0 = L1;
 				R0 = R1;
+			}
+		}
+	}
+}
+
+void GroundFillBorders(const CSRoad::FRoadMapMirror& Mirror, const FGroundEnclosureCpu& Enclosure, TArray<FGroundFillBorder>& Out)
+{
+	using namespace CSRoad;
+	if (Mirror.RoadSlots == 0 || Mirror.Roads.Num() < int32(Mirror.RoadSlots * RoadMapRoadStride)) return;
+	const float Band = Enclosure.BandWidth();
+	for (uint32 Slot = 0; Slot < Mirror.RoadSlots; Slot++)
+	{
+		const FVector4f* Record = RoadMapRecordCpu(Mirror, Slot);
+		if (!Record) continue;
+		const uint32 Flags = RoadMapFlagsCpu(Record);
+		if ((Flags & RoadMapFlag::Valid) == 0u || (Flags & (RoadMapFlag::Elevated | RoadMapFlag::Tunnel)) != 0u) continue;
+		for (uint32 Border = 0; Border < RoadMapBorders; Border++)
+		{
+			if ((Flags & (1u << (RoadMapBorderShift + Border))) == 0u) continue;
+			bool bRight = false;
+			const uint32 Strip = CSCityGroundRoads_BorderStrip(Border, bRight);
+			uint32 LeftK = 0;
+			uint32 RightK = 0;
+			RoadMapStripCurvesCpu(Strip, LeftK, RightK);
+			const FRoadMapCpuCurve K = RoadMapCurveCpu(Record, bRight ? RightK : LeftK);
+			const uint32 Steps = RoadMapStripStepsCpu(Record, Strip);
+			const uint32 Code = Enclosure.CodeOfBorder(Slot, Border);
+			const float Wide = (Code & GroundEnclosureCode::Band) != 0u ? Band : 0.0f;
+			FVector3f P0 = K.A;
+			for (uint32 S = 1; S <= Steps; S++)
+			{
+				const FVector3f P1 = RoadMapChordPointCpu(K, S, Steps);
+				const FVector3f A = P0;
+				P0 = P1;
+				if (!CSCityGroundRoads_Sane(A) || !CSCityGroundRoads_Sane(P1)) continue;
+				FGroundFillBorder& Piece = Out.AddDefaulted_GetRef();
+				Piece.A = FVector2D(A.X, A.Y) + Mirror.Origin;
+				Piece.B = FVector2D(P1.X, P1.Y) + Mirror.Origin;
+				Piece.Code = Code;
+				Piece.Wide = Wide;
 			}
 		}
 	}

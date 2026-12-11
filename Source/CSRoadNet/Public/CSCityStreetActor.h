@@ -32,6 +32,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/SplineComponent.h"
+#include "Containers/Ticker.h"
 #include "GameFramework/Actor.h"
 #include "CSCityAirBlockSettings.h"
 #include "CSCityFacadeKit.h"
@@ -270,7 +271,8 @@ public:
 	UFUNCTION(CallInEditor, Category = "City Street")
 	void FollowNearestRoad();
 
-	/** Adds to each building's line in Plots what the GPU draws of it (its footprint, its stacking, its style), read back there and then
+	/** Adds to each building's line in Plots what the GPU draws of it (its footprint, its stacking, its style, the corners its box made it
+	 *  take where it had no room for its own), read back there and then
 	 *  (it waits for the GPU): the writes do not read it back. */
 	UFUNCTION(CallInEditor, Category = "City Street")
 	void DescribeMassing();
@@ -306,6 +308,8 @@ public:
 	static void LayoutAfter(const AActor& Changed, const ACSCityStreetActor* After = nullptr);
 	// Tests: how many times its modules were written (or let go) since it was made.
 	int32 WritesForTest() const { return Writes; }
+	// Tests: whether its modules are unloaded, far from every view (CityEditGpu wave 11 U; CSCityFacade.h, "Residency").
+	bool IsFacadeUnloadedForTest() const { return bFacadeUnloaded; }
 
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void PostRegisterAllComponents() override;
@@ -324,6 +328,10 @@ private:
 	TSharedPtr<CSCity::FFacadePage> FacadePage;
 	TUniquePtr<FCSCityStreetActor_Layout> Layout;
 	int32 Writes = 0;
+	// CityEditGpu wave 11 U (CSCityFacade.h, "Residency"): its page unloaded, far from every view (nothing drawn, FacadePage let go), and the
+	// core ticker that unloads it and writes it again as a view comes near (an editor world's only). Plain members: kept out of undo and copies.
+	bool bFacadeUnloaded = false;
+	FTSTicker::FDelegateHandle ResidencyTicker;
 
 	// Starts a layout on the GPU (bEdit: an edit of the street's, written whatever it finds); false when there is nothing to lay out
 	// along (written as it is there and then, nothing standing).
@@ -337,5 +345,9 @@ private:
 	// The air blocks of the latest run back: over the street with the buildings, then written.
 	void LandAirBlocks(TArray<CSCity::FAirLot>&& Air);
 	// Writes the plots' buildings and the air blocks; false while a mesh the kits need is still loading (laid out again once it is in).
+	// Unloaded, nothing (true).
 	bool WriteModules();
+	// Its residency, from its ticker: unloaded past the radius and the margin from every view (the box of the ground it keeps), written again
+	// within the radius; false once it is gone (the ticker stops).
+	bool TickResidency();
 };

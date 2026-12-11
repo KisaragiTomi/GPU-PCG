@@ -40,6 +40,8 @@ class COMPUTESHADERGENERATOR_API FCSMeshBake
 public:
 	enum class EStage : uint8 { Copying, Describing, Compiling, Done, Failed };
 
+	// A bake let go while its description is still being made hands the task over, with its mesh held until it is done (game thread; at the
+	// engine's exit, or elsewhere, it waits for it).
 	~FCSMeshBake();
 
 	// Game thread: starts copying the first NumVertices / NumIndices of Mesh's streams for Target (a
@@ -68,9 +70,33 @@ namespace CSMeshBake
 {
 // A transient static mesh in Outer to bake a GPU mesh into: Nanite on, one material slot per material
 // (Slot_<n>, as the mesh's per-triangle ids), normals and tangents kept as the GPU wrote them, no lightmap
-// UVs or distance field. bFullPrecisionUVs: the fallback mesh keeps 32-bit UVs, for a mesh textured by the world (UVs in
-// metres from the world's origin lose whole texels as 16-bit floats; Nanite's own UVs are exact either way).
+// UVs, distance field or Lumen cards (named MeshName(TEXT("CSBake")) and a number). bFullPrecisionUVs: the fallback mesh keeps 32-bit UVs,
+// for a mesh textured by the world (UVs in metres from the world's origin lose whole texels as 16-bit floats; Nanite's own UVs are exact
+// either way).
 COMPUTESHADERGENERATOR_API UStaticMesh* NewNaniteMesh(UObject* Outer, const TArray<UMaterialInterface*>& Materials, bool bFullPrecisionUVs = false);
+// The name a bake's mesh goes by for Name: Name behind the prefix the engine's build makes no distance field or Lumen cards for
+// (UStaticMesh::IsNaniteLandscape, FStaticMeshRenderData::Cache; the engine's cloner names its meshes so too). The bakes ask for no
+// distance field (DistanceFieldResolutionScale 0), but with r.GenerateMeshDistanceFields on, as in this project, the build still read every
+// vertex of the mesh for one on a DDC miss: 15% of the road tiles' build time and 10% of the far view's (Palmsland, 2026-12-10, Wave12 N7).
+// Lumen's software path reaches a mesh only through its distance field, so its cards went unused as well. Renaming a bake's mesh keeps it.
+COMPUTESHADERGENERATOR_API FString MeshName(const FString& Name);
+// Game thread: the bakes let go while their description was being made (~FCSMeshBake) whose tasks still run, their meshes held; those
+// done are let go first (tests).
+COMPUTESHADERGENERATOR_API int32 LetGoBakesHeld();
+
+// Game thread: a bake may hand its mesh to the editor's static mesh compiler now: fewer of the meshes the plugin's bakes
+// handed it (NoteBuild) are still being built on its threads than CSMesh.NaniteBuildsInFlight (default 1; 0: no limit).
+// Every bake asks (FCSMeshBake, the city's far views), so theirs go one at a time: a Nanite build's reduce step takes
+// every background worker, and frames during it ran 9 -> 16 ms with one build, their 1% tail 22 -> 47 ms with six or
+// seven (Palmsland, 2026-12-10, Wave12 N7). Only the plugin's own builds count, and one counts until its work on the
+// compiler's threads is done (IsAsyncTaskComplete), not until the engine's tick finishes it: the compiler's queue as a
+// whole (FStaticMeshCompilingManager::GetNumRemainingMeshes) held a mesh another test had left there while a test ticked
+// with no engine tick, and the far view's bakes waited for it for good.
+COMPUTESHADERGENERATOR_API bool MayLaunchBuild();
+// Game thread: Mesh just handed to the compiler by a bake (after its Build), for MayLaunchBuild to count.
+COMPUTESHADERGENERATOR_API void NoteBuild(UStaticMesh* Mesh);
+// Game thread: the plugin's builds MayLaunchBuild counts now (their work still running).
+COMPUTESHADERGENERATOR_API int32 BuildsInFlight();
 
 // Game thread, before a bake is first drawn: turns r.Nanite.VSMInvalidateOnLODDelta on, unless an ini
 // or the console set it. A view caches its virtual shadow map pages as first drawn, from the clusters

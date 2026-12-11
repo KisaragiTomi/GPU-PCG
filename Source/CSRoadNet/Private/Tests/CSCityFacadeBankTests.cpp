@@ -157,7 +157,8 @@ bool FCSCityFacadeBanksOnceTest::RunTest(const FString& Parameters)
 }
 
 // The GPU rounds a building's box to its kit's bays and storeys as FMath::RoundToInt32 does: halves up (bays at 1.5, 2.5, 3.5, storeys at
-// 1.5 and 2.5, all exact in a float), clamped to 1..64 bays, at least a storey; and a thousand random sizes as the CPU rounds them.
+// 1.5 and 2.5, all exact in a float), clamped to 2..64 bays (two at least across and deep: CityEditGpu wave 12 W2; this kit's corners take
+// no bays, so none is given more), at least a storey; and a thousand random sizes as the CPU rounds them.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeGpuRoundingTest, "PCGPlugins.CSRoadNet.City.FacadeGpuRounding",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -174,7 +175,7 @@ bool FCSCityFacadeGpuRoundingTest::RunTest(const FString& Parameters)
 	Add(450.0, 750.0, 600.0);
 	Add(1050.0, 450.0, 1000.0);
 	Add(750.0, 1050.0, 200.0);
-	// Narrower than half a bay and lower than half a storey: one of each; wider than 64 bays: 64.
+	// Narrower than half a bay and lower than half a storey: two bays and a storey; wider than 64 bays: 64.
 	Add(100.0, 120.0, 150.0);
 	Add(30000.0, 900.0, 1200.0);
 	// Random sizes away from the halves (a float's rounding of the division may tip a half either way).
@@ -194,8 +195,8 @@ bool FCSCityFacadeGpuRoundingTest::RunTest(const FString& Parameters)
 	for (int32 Index = 0; Index < Buildings.Num(); Index++)
 	{
 		const FBlock& Block = Buildings[Index].Block;
-		const int32 X = FMath::Clamp(FMath::RoundToInt32(Block.Width / Kit.Bay), 1, 64);
-		const int32 Y = FMath::Clamp(FMath::RoundToInt32(Block.Depth / Kit.Bay), 1, 64);
+		const int32 X = FMath::Clamp(FMath::RoundToInt32(Block.Width / Kit.Bay), 2, 64);
+		const int32 Y = FMath::Clamp(FMath::RoundToInt32(Block.Depth / Kit.Bay), 2, 64);
 		const int32 S = FMath::Max(FMath::RoundToInt32(Block.Height / Kit.Storey), 1);
 		if (Massing[Index].GridX == X && Massing[Index].GridY == Y && Massing[Index].Storeys == S) continue;
 		if (Wrong++ < 3) AddInfo(FString::Printf(TEXT("%.3f x %.3f x %.3f: the GPU %d x %d x %d, the CPU %d x %d x %d"), Block.Width, Block.Depth, Block.Height, Massing[Index].GridX, Massing[Index].GridY, Massing[Index].Storeys, X, Y, S));
@@ -206,7 +207,7 @@ bool FCSCityFacadeGpuRoundingTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("halves up: 1.5 storeys are 2"), Massing[0].Storeys, 2);
 	TestEqual(TEXT("halves up: 3.5 bays are 4"), Massing[1].GridX, 4);
 	TestEqual(TEXT("halves up: 2.5 storeys are 3"), Massing[1].Storeys, 3);
-	TestEqual(TEXT("less than half a bay: one"), Massing[3].GridX, 1);
+	TestEqual(TEXT("less than half a bay: two all the same"), Massing[3].GridX, 2);
 	TestEqual(TEXT("less than half a storey: one"), Massing[3].Storeys, 1);
 	TestEqual(TEXT("more than 64 bays: 64"), Massing[4].GridX, 64);
 	return true;

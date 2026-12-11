@@ -6,6 +6,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsInterior.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -155,6 +156,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsInteriorFieldTest, "PCGPlugins.CSRoa
 
 bool FCSCityLotsInteriorFieldTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	// The field alone (CPU): waves 40 m either way, 800 m long, lines 40 m apart along +X.
 	const double Spacing = 4000.0;
 	const double Reach = 4000.0;
@@ -275,6 +278,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsInteriorFillTest, "PCGPlugins.CSRoad
 
 bool FCSCityLotsInteriorFillTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -386,6 +391,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsInteriorRoadCutTest, "PCGPlugins.CSR
 
 bool FCSCityLotsInteriorRoadCutTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -43,18 +43,20 @@ struct CSROADNET_API FCSCityAirBlockSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "0.5", Units = "m", EditCondition = "bEnabled"))
 	float BayWidth = 3.0f;
 
-	/** Bays along the road. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "1", EditCondition = "bEnabled"))
+	/** Bays along the road: two at least, and as many as the kit's least building takes (no wall under two bays besides what its
+	 *  corners take); a slot is made long enough for them and the Gap. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "2", EditCondition = "bEnabled"))
 	int32 MinBays = 2;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "1", EditCondition = "bEnabled"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "2", EditCondition = "bEnabled"))
 	int32 MaxBays = 4;
 
-	/** Bays out from the building line, no further than the side's air allows (Night City reaches 1-5 m past the curb). */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "1", EditCondition = "bEnabled"))
-	int32 MinDepthBays = 1;
+	/** Bays out from the building line, no further than the side's air allows (Night City reaches 1-5 m past the curb): two at least,
+	 *  and as many as the kit's least building takes; a side whose air does not reach that far has none. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "2", EditCondition = "bEnabled"))
+	int32 MinDepthBays = 2;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "1", EditCondition = "bEnabled"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "2", EditCondition = "bEnabled"))
 	int32 MaxDepthBays = 3;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Air Blocks", meta = (ClampMin = "1", EditCondition = "bEnabled"))

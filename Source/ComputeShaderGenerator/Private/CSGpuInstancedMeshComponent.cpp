@@ -219,7 +219,12 @@ void UCSGpuInstancedMeshComponent::UpdateNaniteComponent()
 
 void UCSGpuInstancedMeshComponent::ReleaseNaniteComponent()
 {
-	if (IsValid(NaniteComponent)) NaniteComponent->DestroyComponent();
+	if (IsValid(NaniteComponent))
+	{
+		// The stand-in lingers until garbage collection; what it feeds from (this component's instance buffers) goes now.
+		NaniteComponent->ReleaseFeed();
+		NaniteComponent->DestroyComponent();
+	}
 	NaniteComponent = nullptr;
 }
 

@@ -25,7 +25,7 @@ FGroundRoadRowsRdg FGroundGpuInputs::MakeRoadRows(FRDGBuilder& GraphBuilder)
 	}
 	const FVector4f Tile = GroundRoadTile(FVector2D(Origin), double(TileSize), RoadMap->Origin);
 	const FUintVector2 Room(RoadRoom.X > 0u ? RoadRoom.X : GroundRoadRowsFirst, RoadRoom.Y > 0u ? RoadRoom.Y : GroundRoadRowsFirst);
-	const FGroundRoadRowsRdg Rows = AddGroundRoadRowsPass(GraphBuilder, RoadMap.Get(), Tile, Room, &RoadRows);
+	const FGroundRoadRowsRdg Rows = AddGroundRoadRowsPass(GraphBuilder, RoadMap.Get(), Tile, Room, &RoadRows, false, Enclosure.Get());
 	BorderThreads = RoadRows.Room.Y;
 	return Rows;
 }
@@ -165,6 +165,7 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 	Job.RoadMap = Tile.RoadMap;
 	Job.RoadRoom = Tile.RoadRoom;
 	Job.RoomSink = Tile.RoadRoomSink;
+	Job.Enclosure = Tile.Enclosure;
 	Job.Terraces = Tile.Terraces;
 	Job.bTerraceCells = Tile.TerraceWindow.HasCells();
 	Job.TerraceWindow = FIntVector4(Tile.TerraceWindow.First.X, Tile.TerraceWindow.First.Y, Tile.TerraceWindow.Size.X, Tile.TerraceWindow.Size.Y);

@@ -127,6 +127,7 @@ bool FCSCityGroundResidentTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;

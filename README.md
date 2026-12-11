@@ -414,7 +414,7 @@ UCSClothSimComponent::TickComponent          # 游戏线程：dt、钉组变换�
 
 - **局部更新**：城市的各套 tile 都从世界原点起、宽 32 m × 2^k，路面、楼与地面的 tile 因此对得上。一条路的组合与 GPU 几何只取决于两环以内的路：一次编辑只在子图里重建受影响的路，GPU 逐 tile 比指纹、变了才重画，结果与整网重建一致（[`CSRoadTiles.h`](Source/CSRoadNet/Private/CSRoadTiles.h)）。楼按楼 dirty tile（256 m）重排、按楼 data 写入，地面按地面 data（32 m）重出。
 - **路图**：路网画出的路常驻显存（轮廓曲线、路口、网格），任何 pass 都能查某处是不是路、离路缘多远、最近的路口；城市地面与台地的路切都读它（[`CSRoadMapGpu.h`](Source/CSRoadNet/Private/CSRoadMapGpu.h)、`Shaders/Private/CSRoad/CSRoadMap.ush`）。
-- **楼块在 GPU 上排**：批量楼的楼块底稿在 GPU 上排，编辑时只推导附近的楼块；属性场里另有密度、大小、层数、朝向四张楼图（`CSCityLotsGpu.h`、`CSCityFieldBuildingMaps.h`）。
+- **楼块在 GPU 上排**：批量楼的楼块底稿在 GPU 上排，编辑时只推导附近的楼块；属性场里另有密度、大小、层数、朝向楼属性 buffer（`CSCityLotsGpu.h`、`CSCityFieldBuildingMaps.h`）。
 - **悬空体量**：街道上空、从楼线伸向路中的盒子，自成个体，不靠楼托着；路网与沿街楼带都能放（[`CSCityAirBlockSettings.h`](Source/CSRoadNet/Public/CSCityAirBlockSettings.h)）。
 - **操作**：把 `ACSRoadSplineActor` 挂在 `ACSRoadNetworkActor` 下面画路，拖样条点即局部重建，细节面板的 `Rebuild` 整网重建。画属性场：选中 `ACSCityFieldActor`，选好通道和要画的值，点 `StartPaint` 在视口里拖（松开鼠标楼跟着变，`Esc` 退出），或摆好盒子点 `PaintBox`。楼块抓手：关卡里放一个 `Content/CSRoadNet/Editor/BP_CityLotEdit`，选中后在视口左上角的 ViewEdit 浮窗点 `Toggle Handles`（一个关卡只认第一个）。
 - 📖 已实现部分的规则、坑与实测数字写在各主头文件开头（[`CSRoadNet.h`](Source/CSRoadNet/Public/CSRoadNet.h) 是移植约定、精度与和原版的差异），「看哪个头文件」对照表在 [`Docs/index.md`](Docs/index.md)。没做完的计划：插件根的 [`CityEditGpu_Plan.md`](CityEditGpu_Plan.md)、[`CityTiles_Plan.md`](CityTiles_Plan.md)、[`CityLotEdit_Plan.md`](CityLotEdit_Plan.md)，以及 [`Docs/NightCity_Buildings_Plan.md`](Docs/NightCity_Buildings_Plan.md)、[`Docs/CityZoneTriangles_Plan.md`](Docs/CityZoneTriangles_Plan.md)。

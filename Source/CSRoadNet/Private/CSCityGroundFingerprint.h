@@ -21,6 +21,9 @@
 //    since step 4a (12-04): the kinds' salts and the counts' term are what they were with the road sets in them, empty (their counts 0), so that
 //    no tile's fingerprint changed. A tile with more roads than its rows take (GroundRoadsMax) hashes the scan's number too, and is written
 //    every scan (its write warns).
+//  - The enclosures (CityEditGpu wave 11 T, CSCityGroundEnclosure.h), where the scan binds the network's (CSCity.GroundEnclosed): the rows'
+//    codes, band widths and flags (enclosed, open: GroundRoadFlag) are hashed with them, and the flags go out in the payload with the rest.
+//    None bound: every hash as before.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -39,6 +42,7 @@ class FGroundInputsSnapshot;
 class FTerraceFieldGpu;
 class FFacadeFieldGpu;
 class FPropFieldGpu;
+class FGroundEnclosureGpu;
 
 // A ground tile's lanes.
 enum class EGroundLane : uint8 { Ground, Props };
@@ -57,6 +61,8 @@ struct FGroundFingerprintInputs
 	uint64 PropSeed = 0;
 	// CityEditGpu C3 (P2): the ground's roads, from the road map (null: none yet).
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
+	// CityEditGpu wave 11 T: the network's enclosures the rows bind (null: none).
+	TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
 };
 
 // Render thread, in a scan's graph (FGpuDirtyScanDesc::AddPass): the fingerprints and payloads of the candidates, tiles of In's.

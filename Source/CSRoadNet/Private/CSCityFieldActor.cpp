@@ -367,18 +367,6 @@ void CSCityField_TileEnds(const CSCity::FTerraceTile* Tile, const FBox2D& Box, T
 	}
 }
 
-// A terrace level's colour on the map: warm above 0, cool below, a band a step (the map's preview takes the twelve as its palette).
-FColor CSCityField_TerraceBandColor(bool bAbove, int32 Band)
-{
-	const uint8 Shade = uint8(150 + Band * 18);
-	return bAbove ? FColor(Shade, uint8(110 + Band * 10), 40, 110) : FColor(40, uint8(110 + Band * 10), Shade, 110);
-}
-
-FColor CSCityField_TerraceColor(int16 Level)
-{
-	return CSCityField_TerraceBandColor(Level >= 0, FMath::Abs(int32(Level)) % 6);
-}
-
 // CityEditGpu G4: what the map's preview draws its terraces' edges in (over everything, as the map's lines; Scripts/CS2Road/
 // MakeCityFieldMapMaterial.py makes it), and the width of an edge (cm).
 const TCHAR* const CSCityField_MapMaterial = TEXT("/PCGPlugins/CSRoadNet/Editor/M_CityFieldMap.M_CityFieldMap");
@@ -1166,8 +1154,7 @@ void ACSCityFieldActor::TerraceCellsWritten(const FIntPoint& First, const FIntPo
 
 void ACSCityFieldActor::CompactTerracePages()
 {
-	// A page all one value keeps the value only; a page with no terrace goes. Its cells stay as they were, and so does its copy on the GPU;
-	// on the map it is one tile now, or none (CityEditGpu A2).
+	// A page all one value keeps the value only; a page with no terrace goes. Its cells stay as they were, and so does its copy on the GPU.
 	for (auto It = TerracePages.CreateIterator(); It; ++It)
 	{
 		FCSCityTerracePage& Page = It.Value();
@@ -1179,12 +1166,10 @@ void ACSCityFieldActor::CompactTerracePages()
 			{
 				Page.Uniform = Page.Cells[0];
 				Page.Cells.Empty();
-				MapTerraceTiles.Remove(It.Key());
 			}
 		}
 		if (Page.Cells.Num() == 0 && Page.Uniform == CSCity::TerraceNone)
 		{
-			MapTerraceTiles.Remove(It.Key());
 			// CityEditGpu G1: its entry on the GPU goes too.
 			TerraceResident().Touch(It.Key());
 			It.RemoveCurrent();
@@ -1204,7 +1189,6 @@ void ACSCityFieldActor::TerracePagesReplaced()
 	TerraceResident().TouchAll();
 	// CityEditGpu G1: the 4 m field's pages too (a load, an undo or a clear puts them all back).
 	FieldResident().TouchAll();
-	MapTerraceTiles.Reset();
 	// CityEditGpu B4 (wave 4 W): every terrace tile worked out again. Wave 5 X: a write of every cell, whose outlines the field's next tick has
 	// the GPU work out (the pages written up from the CPU's copy first).
 	bTerraceTilesAll = true;
@@ -2130,57 +2114,22 @@ const TArray<TSharedPtr<const ACSCityFieldActor::FMapLineSet>>& ACSCityFieldActo
 	return MapOutline;
 }
 
-TSharedPtr<const ACSCityFieldActor::FMapTileSet> ACSCityFieldActor::MapTerracePage(const FIntPoint& Key, const FCSCityTerracePage& Page) const
-{
-	if (const TSharedPtr<const FMapTileSet>* Found = MapTerraceTiles.Find(Key)) return *Found;
-	// The terrace cells, each row's run of one level as one tile.
-	TSharedRef<FMapTileSet> Set = MakeShared<FMapTileSet>();
-	const FVector2D Origin(Key.X * CSCityField_TerracePageCm, Key.Y * CSCityField_TerracePageCm);
-	if (Page.Cells.Num() == 0)
-	{
-		FMapTile& Tile = Set->Tiles.AddDefaulted_GetRef();
-		Tile.Box = FBox2D(Origin, Origin + FVector2D(CSCityField_TerracePageCm));
-		Tile.Color = CSCityField_TerraceColor(Page.Uniform);
-	}
-	else
-	{
-		for (int32 Y = 0; Y < CSCity::TerracePageCells; Y++)
-		{
-			for (int32 X = 0; X < CSCity::TerracePageCells;)
-			{
-				const int16 Level = Page.Cells[Y * CSCity::TerracePageCells + X];
-				int32 End = X + 1;
-				while (End < CSCity::TerracePageCells && Page.Cells[Y * CSCity::TerracePageCells + End] == Level) End++;
-				if (Level != CSCity::TerraceNone)
-				{
-					FMapTile& Tile = Set->Tiles.AddDefaulted_GetRef();
-					Tile.Box = FBox2D(Origin + FVector2D(X, Y) * CSCity::TerraceCellCm, Origin + FVector2D(End, Y + 1) * CSCity::TerraceCellCm);
-					Tile.Color = CSCityField_TerraceColor(Level);
-				}
-				X = End;
-			}
-		}
-	}
-	CSCityField_FinishTiles(*Set);
-	MapTerraceTiles.Add(Key, Set);
-	return Set;
-}
-
 void ACSCityFieldActor::MapSets(TArray<TSharedPtr<const FMapTileSet>>& OutTiles, TArray<TSharedPtr<const FMapLineSet>>& OutLines) const
 {
 	OutTiles.Reset();
 	OutLines.Reset();
-	// CityEditGpu G4: the pages a stroke has reached are the preview's (UpdateMapPreview) until what it wrote is back.
-	const TSet<FIntPoint>* Skip = MapPreviewPages[int32(MapKind())].Num() > 0 ? &MapPreviewPages[int32(MapKind())] : nullptr;
 	if (BrushChannel != ECSCityFieldChannel::Terrace)
 	{
+		// CityEditGpu G4: the pages a stroke has reached are the preview's (UpdateMapPreview) until what it wrote is back.
+		const TSet<FIntPoint>* Skip = MapPreviewPages[int32(MapKind())].Num() > 0 ? &MapPreviewPages[int32(MapKind())] : nullptr;
 		TSharedRef<FMapTileSet> All = MakeShared<FMapTileSet>();
 		All->Tiles = BuildMap(Skip);
 		CSCityField_FinishTiles(*All);
 		OutTiles.Add(All);
 		return;
 	}
-	for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages) if (!Skip || !Skip->Contains(Pair.Key)) OutTiles.Add(MapTerracePage(Pair.Key, Pair.Value));
+	// The terraces: their lines only. The ground's mesh draws their levels (the user, 2026-12-07: a fill at the map's height lay on the
+	// ground's tops and fought them for depth); where no network builds ground, the lines are all there is of them.
 	// A stroke on: the outlines from before it, off its pages, not worked out again.
 	if (bMapStroke)
 	{
@@ -2299,15 +2248,11 @@ void ACSCityFieldActor::StopMapPreviewHook()
 
 void ACSCityFieldActor::MapPreviewPalette(CSCity::EPageKind Kind, CSCity::FMapPreviewDraw& Draw) const
 {
-	// Each value the shader looks up (CSCityFieldMap.usf's MapSlot) in the colour this map gives a cell of it: a terrace band's, above 0
-	// then below; a prop layer's tag or tenth; a 4 m byte's in the channel the brush paints. Each colour drawn once; none for a clear one.
+	// Each value the shader looks up (CSCityFieldMap.usf's MapSlot) in the colour this map gives a cell of it: a prop layer's tag or tenth;
+	// a building map's byte's; a 4 m byte's in the channel the brush paints. Each colour drawn once; none for a clear one. None for the
+	// terraces, whose levels the map does not fill (MapSets): their preview is its edges alone (CSCityFieldGpu.h's DrawMapPreview).
 	TArray<FColor> ByValue;
-	if (Kind == CSCity::EPageKind::Terrace)
-	{
-		for (int32 Band = 0; Band < 6; Band++) ByValue.Add(CSCityField_TerraceBandColor(true, Band));
-		for (int32 Band = 0; Band < 6; Band++) ByValue.Add(CSCityField_TerraceBandColor(false, Band));
-	}
-	else if (Kind == CSCity::EPageKind::Props)
+	if (Kind == CSCity::EPageKind::Props)
 	{
 		TArray<uint32> Colors;
 		PropMapPalette(Colors, Draw.Layer);
@@ -2320,7 +2265,7 @@ void ACSCityFieldActor::MapPreviewPalette(CSCity::EPageKind Kind, CSCity::FMapPr
 		BuildingMapPalette(Colors, Draw.Layer);
 		for (const uint32 Color : Colors) ByValue.Add(FColor(Color));
 	}
-	else
+	else if (Kind == CSCity::EPageKind::Field)
 	{
 		Draw.Layer = BrushChannel == ECSCityFieldChannel::BuildingStyle ? 1 : BrushChannel == ECSCityFieldChannel::Elevation ? 2 : 0;
 		for (int32 Value = 0; Value < 256; Value++) ByValue.Add(CSCityField_Color(BrushChannel, uint8(Value), int8(uint8(Value)), uint8(Value)));
@@ -2375,9 +2320,10 @@ void ACSCityFieldActor::UpdateMapPreview()
 		Page.bUp = Preview.Contains(Key + FIntPoint(0, 1));
 	}
 	MapPreviewPalette(Kind, Draw);
-	// The meshes grow on the render thread, the draw after it using them: nothing here waits for it (CSCityFieldGpu.h).
+	// The meshes grow on the render thread, the draw after it using them: nothing here waits for it (CSCityFieldGpu.h). The terraces ask for
+	// edges only (no fills: MapSets).
 	const uint32 Count = uint32(Draw.Pages.Num());
-	CSCity::GrowMapPreview(Gpu, Count * (bTerrace ? CSCity::MapPreviewTerraceQuads : CSCity::MapPreviewFieldQuads), bTerrace ? Count * CSCity::MapPreviewTerraceQuads : 0u);
+	CSCity::GrowMapPreview(Gpu, bTerrace ? 0u : Count * CSCity::MapPreviewFieldQuads, bTerrace ? Count * CSCity::MapPreviewTerraceQuads : 0u);
 	CSCity::DrawMapPreview(Gpu, Pool, Draw);
 	bMapPreviewDrawn = Count > 0;
 	if (!bAny && !bMapPreviewDrawn) StopMapPreviewHook();
@@ -2748,7 +2694,6 @@ void ACSCityFieldActor::LandReadback(const CSCity::FPageReadback& Readback)
 				Page.Cells[2 * W] = int16(uint16(From[W] & 0xFFFFu));
 				Page.Cells[2 * W + 1] = int16(uint16(From[W] >> 16));
 			}
-			MapTerraceTiles.Remove(Key);
 			continue;
 		}
 		// The 4 m field's three layers, four cells to a word: the cells, the building styles, the heights; a page holds the last two only
@@ -2839,12 +2784,8 @@ TArray<ACSCityFieldActor::FMapTile> ACSCityFieldActor::BuildMap(const TSet<FIntP
 	TArray<FMapTile> Out;
 	if (BuildPropMap(Out, Skip)) return Out;
 	if (BuildBuildingMap(Out, Skip)) return Out;
-	if (BrushChannel == ECSCityFieldChannel::Terrace)
-	{
-		// A page's tiles as they were made, unless its cells changed since (CityEditGpu A2).
-		for (const TPair<FIntPoint, FCSCityTerracePage>& Pair : TerracePages) if (!Skip || !Skip->Contains(Pair.Key)) Out.Append(MapTerracePage(Pair.Key, Pair.Value)->Tiles);
-		return Out;
-	}
+	// The terraces have no tiles: the ground draws their levels, the map their lines (MapSets).
+	if (BrushChannel == ECSCityFieldChannel::Terrace) return Out;
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
 	{
 		// CityEditGpu G4: a page the map's preview draws.

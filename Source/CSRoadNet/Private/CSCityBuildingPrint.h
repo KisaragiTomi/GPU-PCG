@@ -4,7 +4,9 @@
 //  - Lane 0: the facade cells (overhang, corner, building style) over its hull's box and a cell round it (LotsFieldTerms, as the plots'
 //    tiles take them). The fingerprint holds the cells the box reads, not only what is set in them: a box that moved is another fingerprint.
 //  - Lane 1: whether it can be built where it stands among the paths and the terraces (CSCitySiteGpu.h's rule, CSCitySite.ush), sited on
-//    the GPU against the paths near it and the field's terrace copy. Only whether: where it is built it stands where it is put, on a
+//    the GPU against the paths near it and the field's terrace copy. A scan may bring a second outline, which the paths are kept off in
+//    its hull's stead: a building placed by hand widened to its kit's least size (CityEditGpu wave 12 W2) keeps the paths off its outline
+//    as drawn (the user's 2026-12-11: 「手放楼放大后压到小路时 让它压上去就行」), its widened hull still off a terrace's side. Only whether: where it is built it stands where it is put, on a
 //    terrace too, so a move from the ground onto a terrace writes nothing. The site itself comes back as the scan's payload (a verdict: none,
 //    the ground, a terrace and its top) and nothing else of what the scan read: the CPU reads no terrace and no path for it.
 // Every write of the building follows a scan of it (ACSCityBuildingActor):
@@ -45,14 +47,18 @@ struct FBuildingPrintResult
 // A building's table: two lanes, one slot.
 TSharedRef<FGpuDirtyTable> MakeBuildingPrintTable();
 // Starts a scan of a building's slot in World: its hull (world cm, convex, counter-clockwise; past SiteMaxCorners, its box), the field's copy
-// and the paths and terraces about it as they are now. Landed on the game thread once it is back.
-void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TArray<FVector2D>& Hull, TFunction<void(const FBuildingPrintResult&)> Landed);
+// and the paths and terraces about it as they are now. Landed on the game thread once it is back. Second (as Hull; none, or fewer than three
+// corners: its hull): the outline the paths are kept off.
+void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TArray<FVector2D>& Hull, TFunction<void(const FBuildingPrintResult&)> Landed,
+	const TArray<FVector2D>& Second = TArray<FVector2D>());
 // CityLotEdit: one scan of several buildings of one table (the field's manual buildings, CSCityManualLots.h), each by its key (its slot, taken
-// the first time) and hull, as StartBuildingPrintScan's; Landed gets a result each, in Keys' order. BuildingPrintMaxBatch a scan at most: past
-// that, several scans, each landing on its own.
+// the first time), hull and second outline (Seconds by index; past its end, none), as StartBuildingPrintScan's; Landed gets a result each,
+// in Keys' order. BuildingPrintMaxBatch a scan at most: past that, several scans, each landing on its own.
 inline constexpr int32 BuildingPrintMaxBatch = 65535;
 void StartBuildingPrintScans(FGpuDirtyTable& Table, const UWorld* World, TConstArrayView<FIntPoint> Keys, TConstArrayView<TArray<FVector2D>> Hulls,
-	TFunction<void(TConstArrayView<FIntPoint>, TArray<FBuildingPrintResult>&&)> Landed);
+	TFunction<void(TConstArrayView<FIntPoint>, TArray<FBuildingPrintResult>&&)> Landed, TConstArrayView<TArray<FVector2D>> Seconds = {});
 // Tests: hulls (world cm) scanned as in a scan of each, in a table of their own (a first scan: each changed), waiting for them; a result each.
-TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TArray<TArray<FVector2D>>& Hulls);
+// Seconds: their second outlines, by index (as StartBuildingPrintScans').
+TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TArray<TArray<FVector2D>>& Hulls,
+	const TArray<TArray<FVector2D>>& Seconds = TArray<TArray<FVector2D>>());
 }

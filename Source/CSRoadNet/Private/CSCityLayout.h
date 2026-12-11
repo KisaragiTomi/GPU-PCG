@@ -138,7 +138,9 @@ double LotRoadHeight(const FLot& Lot, const FVector2D& Point);
 void SeatLot(FLot& Lot, double Base, TFunctionRef<double(const FVector2D&)> Ground);
 
 // The id of the plot in slot Slot (from 0 at the anchor's start) on its right (bRight) or left: what the layout gives it
-// (CSCityLotsLayoutGpu.h, on the GPU), so it depends only on its anchor line, side and slot.
+// (CSCityLotsLayoutGpu.h, on the GPU), so it depends only on its anchor line, side and slot. The streets' layouts, the parity's
+// and the tests' runs only: the network's take a plot's id from its slot's middle (CityEditGpu wave 11 L, FLotsLayoutInputs'
+// bCentreIds).
 uint64 LotId(uint64 AnchorId, int32 Slot, bool bRight);
 
 // How far past an input's bounds the centres of the plots it can change lie (cm). Every plot lies in its strip,
@@ -160,6 +162,9 @@ struct FLotState
 {
 	uint64 Signature = 0;
 	bool bValid = false;
+	// CityEditGpu wave 12 D6a (CSCityLotsGpu.h, Projected): whether the base that landed is projected: a plot's corners the shape its edges
+	// were cut or pushed to, its building the rectangle inscribed in it.
+	bool bProjected = false;
 	TSet<FIntPoint> Pending;
 	TMap<FIntPoint, TArray<FLot>> TileLots;
 
@@ -167,6 +172,7 @@ struct FLotState
 	{
 		Signature = 0;
 		bValid = false;
+		bProjected = false;
 		Pending.Reset();
 		TileLots.Reset();
 	}

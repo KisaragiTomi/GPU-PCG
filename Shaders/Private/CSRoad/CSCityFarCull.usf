@@ -1,0 +1,115 @@
+// CityEditGpu wave 12 N7: which of a far page's triangles any far view sees (CSCityFarCull.h). The method of the plugin's HLOD cull
+// (CSMeshVisibilityCull.usf): a software raster of every triangle into a depth buffer, then the same raster again marking each triangle
+// that is the nearest at some pixel. Here the triangles are not a mesh's but a page's instances times their module's: a thread a
+// (row, triangle) of one family, its vertices put in the page's space by the row's transform; the views are orthographic (a far page is
+// seen from far), and a triangle seen is a bit set in FarCull_Keep.
+//
+// Both modes run the one entry with the one code path to the depth (FarCull_Mode only decides what is done with it): the mark mode's
+// equality with what the depth mode wrote holds bit for bit. All faces count from both sides (a back face hides and may be seen too).
+// The views are outside the page's sphere and orthographic: no clipping, no divide.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ComputeShaderUtils.ush"
+
+#define FARCULL_GROUP_SIZE 64
+// A triangle whose box covers more pixels than this tests a grid of about this many, a bound on a thread's loop (memory note gpu-hang-tdr-60s).
+// Such a triangle then hides only at the grid's pixels, and what is behind it between them is seen: kept, never lost, but far too much is
+// kept near it, so the bound is far above any module's triangle (a quarter of a 2048 view: on a 512 m page a triangle some 350 m across).
+// At 65536 the City.FarCull test's 10 m box (some 85000 pixels a triangle there) hid nothing of the box inside it.
+#define FARCULL_MAX_SAMPLES 1048576
+
+StructuredBuffer<float>  FarCull_Positions;   // the families' module vertices, xyz, family after family
+StructuredBuffer<uint>   FarCull_Indices;     // their triangles, into FarCull_Positions
+StructuredBuffer<float4> FarCull_Transforms;  // three a row: its module's space to the page's about the page's middle, an output axis each
+StructuredBuffer<float4> FarCull_Views;       // three a view: (page about its middle, 1) to x, y in [-1, 1] and depth in [0, 1]
+uint FarCull_FirstRow;                         // this family's first row
+uint FarCull_NumRows;
+uint FarCull_FirstIndex;                       // this family's first index
+uint FarCull_NumTriangles;                     // a row's
+uint FarCull_KeepBase;                         // this family's first bit
+uint FarCull_View;
+uint FarCull_Resolution;
+uint FarCull_Mode;                             // 0: depth, 1: mark
+RWBuffer<uint> FarCull_Depth;                  // Resolution^2 asuint(depth), cleared to ~0 for each view
+RWBuffer<uint> FarCull_Keep;                   // a bit a family's (row, triangle), from KeepBase
+
+float3 FarCull_Screen(uint Row, uint Vertex)
+{
+	const float4 P = float4(FarCull_Positions[Vertex * 3u + 0u], FarCull_Positions[Vertex * 3u + 1u], FarCull_Positions[Vertex * 3u + 2u], 1.0f);
+	const uint T = (FarCull_FirstRow + Row) * 3u;
+	const float4 Page = float4(dot(FarCull_Transforms[T + 0u], P), dot(FarCull_Transforms[T + 1u], P), dot(FarCull_Transforms[T + 2u], P), 1.0f);
+	const uint V = FarCull_View * 3u;
+	const float2 Ndc = float2(dot(FarCull_Views[V + 0u], Page), dot(FarCull_Views[V + 1u], Page));
+	return float3((Ndc * 0.5f + 0.5f) * float(FarCull_Resolution), dot(FarCull_Views[V + 2u], Page));
+}
+
+float FarCull_Edge(float2 A, float2 B, float2 P)
+{
+	return (B.x - A.x) * (P.y - A.y) - (B.y - A.y) * (P.x - A.x);
+}
+
+[numthreads(FARCULL_GROUP_SIZE, 1, 1)]
+void FarCullRasterCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
+{
+	const uint Thread = GetUnWrappedDispatchThreadId(GroupId, GroupIndex, FARCULL_GROUP_SIZE);
+	if (Thread >= FarCull_NumRows * FarCull_NumTriangles) return;
+	const uint Row = Thread / FarCull_NumTriangles;
+	const uint Triangle = Thread - Row * FarCull_NumTriangles;
+	const uint Bit = FarCull_KeepBase + Thread;
+	const uint Word = Bit >> 5u;
+	const uint Mask = 1u << (Bit & 31u);
+
+	// Mark mode: one seen in an earlier view needs nothing more.
+	if (FarCull_Mode != 0u && (FarCull_Keep[Word] & Mask) != 0u) return;
+
+	const uint First = FarCull_FirstIndex + Triangle * 3u;
+	float3 S0 = FarCull_Screen(Row, FarCull_Indices[First + 0u]);
+	float3 S1 = FarCull_Screen(Row, FarCull_Indices[First + 1u]);
+	float3 S2 = FarCull_Screen(Row, FarCull_Indices[First + 2u]);
+
+	// A hidden row's transform is all zero: every corner on one point.
+	precise float Area = FarCull_Edge(S0.xy, S1.xy, S2.xy);
+	if (abs(Area) < 1e-8f) return;
+	if (Area < 0.0f)
+	{
+		const float3 Swap = S1;
+		S1 = S2;
+		S2 = Swap;
+		Area = -Area;
+	}
+
+	// A pixel is covered when its centre (X + 0.5, Y + 0.5) is in the triangle, edges included.
+	const float2 Lo = min(S0.xy, min(S1.xy, S2.xy));
+	const float2 Hi = max(S0.xy, max(S1.xy, S2.xy));
+	const int Last = int(FarCull_Resolution) - 1;
+	const int2 P0 = max(int2(ceil(Lo - 0.5f)), int2(0, 0));
+	const int2 P1 = min(int2(floor(Hi - 0.5f)), int2(Last, Last));
+	if (P1.x < P0.x || P1.y < P0.y) return;
+	const uint Covered = uint(P1.x - P0.x + 1) * uint(P1.y - P0.y + 1);
+	const int Step = Covered > FARCULL_MAX_SAMPLES ? int(ceil(sqrt(float(Covered) / float(FARCULL_MAX_SAMPLES)))) : 1;
+
+	for (int Y = P0.y; Y <= P1.y; Y += Step)
+	{
+		for (int X = P0.x; X <= P1.x; X += Step)
+		{
+			const float2 P = float2(X, Y) + 0.5f;
+			precise float W0 = FarCull_Edge(S1.xy, S2.xy, P);
+			precise float W1 = FarCull_Edge(S2.xy, S0.xy, P);
+			precise float W2 = FarCull_Edge(S0.xy, S1.xy, P);
+			if (W0 < 0.0f || W1 < 0.0f || W2 < 0.0f) continue;
+
+			precise float Z = saturate((W0 * S0.z + W1 * S1.z + W2 * S2.z) / Area);
+			const uint ZBits = asuint(Z);
+			const uint Pixel = uint(Y) * FarCull_Resolution + uint(X);
+			if (FarCull_Mode == 0u)
+			{
+				InterlockedMin(FarCull_Depth[Pixel], ZBits);
+			}
+			else if (FarCull_Depth[Pixel] == ZBits)
+			{
+				InterlockedOr(FarCull_Keep[Word], Mask);
+				return;
+			}
+		}
+	}
+}

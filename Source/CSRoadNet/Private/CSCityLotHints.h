@@ -24,12 +24,27 @@
 //    Nanite path, which draws no translucency. It stands at the plots' frame's origin, its transform absolute: its rows hold the plots' own floats.
 //  - The rows: LotHintsWriteCS (CSCityLotHints.usf), a thread a piece of the current set as the render thread has it then (FLotsCurrentSet),
 //    the boxes packed by an atomic, their count left on the GPU for the component's cull (which clamps it to the capacity). Written when plots land
-//    (LandLots calls UpdateLotHints: a render command, behind the derive that wrote them) and when the hints come on.
-//  - The capacity: the layout's rows (FLotsGpu::NumRows, fixed for a whole layout's life, a base row's pieces at most LotPieces) x LotPieces, set
-//    when a whole layout (a new FLotsGpu::BaseSerial) first lands, kept while it needs no more and at least half. Making the rows (a render command
-//    waited for) and handing them to the component (its first rows or a new capacity rebuild its GPU mesh: about four flushes) are the hints' only
-//    waits: at a whole layout's landing (the first build, the plots' settings, Batch Buildings on, the tile size, the network moved, Rebuild's
-//    relayout) or when the hints come on, never in a drag or a stroke, whose landings keep the layout.
+//    (LandLots calls UpdateLotHints: a render command, behind the derive that wrote them), when the hints come on and when the pick moves on.
+//  - The capacity: the layout's rows (FLotsGpu::NumRows, fixed for a whole layout's life, a base row's pieces at most LotPieces) x LotPieces in
+//    whole 4096s, no more than CSCity.LotHintsCap (wave 12 D4, 2026-12-08; the design the user approved, D/design.md 9.1: 「提示框容量封顶，只画
+//    相机附近的」): set when a whole layout (a new FLotsGpu::BaseSerial) first lands or the cap changes, kept while it needs no more, at least
+//    half and within the cap. Making the rows (a render command waited for) and handing them to the component (its first rows or a new capacity
+//    rebuild its GPU mesh: about four flushes) are the hints' only waits: at a whole layout's landing (the first build, the plots' settings,
+//    Batch Buildings on, the tile size, the network moved, Rebuild's relayout), when the hints come on or when the cap is changed, never in a
+//    drag or a stroke, whose landings keep the layout.
+//  - Past the cap (more pieces than the rows hold): the write picks, the nearest first and the rest counted; under it, what is drawn is what
+//    was drawn before, bit for bit. Every piece is keyed by the squared distance of its box's middle from the focus (the camera of the
+//    view the mouse is in, on the ground plane; with the mouse in none, where it was last; at first, a level viewport's camera), the key the
+//    capacity falls at found from a two-level histogram of the keys' bits (LotHintsPickCS), and the boxes nearer than it written, and of those
+//    as near as it as many as there is room for (the first to take a ticket): exactly the capacity's nearest, the atomics choosing only among
+//    those as near as the cut. The rest are left out and counted. When every box keyed fits, every one is written.
+//  - Under the cap the boxes are the same, bit for bit, as before it: the same entry and the same code work out a box whether it is keyed,
+//    picked or written as it always was (the key is not precise, which would reach back into the box's middle); with the pick's modes pinned to
+//    a plain write it compiles to the old code (Saved/CityEditGpu_Wave12/D/Shaders/D4/dxc/check_d4.sh).
+//  - The pick's words come back without a wait (CSCityLotHints_Poll on the render thread, asked each tick till they are in; a write with no pick
+//    settles at once): the boxes keyed, those left out (told once in the log) and how far the cut is. The pick follows the camera: once it has
+//    gone a quarter of the way from where the last write measured to the farthest box kept (a metre at least), the boxes are written again from
+//    where it is now.
 //  - The mouse: each tick of the network (TickWork calls TickLotHints), the ray through the cursor of the viewport the mouse is over (a scene view
 //    of it made and the cursor deprojected only when the mouse, the viewport or its camera moved), with the settings, into the component's custom
 //    primitive data (LotHintData), written only when it changed: Scene->UpdateCustomPrimitiveData, no render state made again, nothing dirtied,
@@ -38,9 +53,12 @@
 //  - Gone (hints off, Batch Buildings off, the plots gone with the content, a world that shows none): the component without a wait (its GPU mesh
 //    handed to the render thread, CSRoad::DestroyDecalComponent), the rows with the hints' state on the render thread.
 //
-// Numbers (estimates, not measured): a box 80 B of rows and 4 B of the cull's, NumRows x 3 of them (Palmsland: ~60 k rows, ~15 MB). The write, a
-// thread a piece when plots land: ~0.05 ms. Each frame: the component's cull over its capacity, the boxes in view through the vertex shader (24
-// vertices, a depth read each), the pixel shader only for the boxes near the mouse. Nothing with the hints off.
+// Numbers (estimates, not measured): a box 80 B of rows and 4 B of the cull's, NumRows x 3 of them up to the cap (Palmsland: ~60 k rows, ~15 MB;
+// the cap's 262144 boxes ~21 MiB, where the whole playable area's ~3.8 M pieces would take ~0.32 GB). The write, a thread a piece when plots
+// land: ~0.05 ms. The pick, past the cap: three passes over the pieces (key, low count, write) and two one-group ones, 4 B a piece and 512 KiB
+// while it runs (~15 MB over the whole playable area). Each frame: the component's cull over its capacity, the boxes in view through the vertex
+// shader (24 vertices, a depth read each), the pixel shader only for the boxes near the mouse. Nothing with the hints off.
+// Tests: City.LotHintsBoxes, City.LotHintsDragNoWait, City.LotHintsCursor, City.LotHintsEditorOnly, City.LotHintsCap.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -96,9 +114,24 @@ public:
 	struct FGpu;
 	TSharedPtr<FGpu, ESPMode::ThreadSafe> Gpu;
 
-	// The whole layout the rows were last fitted to (FLotsGpu::BaseSerial; 0: none) and the boxes they hold.
+	// The whole layout the rows were last fitted to (FLotsGpu::BaseSerial; 0: none), the cap they were fitted under (CSCity.LotHintsCap; 0: none)
+	// and the boxes they hold.
 	uint32 FittedFor = 0;
+	uint32 FittedCap = 0;
 	uint32 Capacity = 0;
+	// The pick (past the cap): where it measures from (world xy; bFocused: set once), the writes sent and where the last measured from; the last
+	// write whose report is in, and what it said: the boxes keyed and left out, how far from where it measured every box was kept (cm; none cut:
+	// the largest double).
+	FVector2D Focus = FVector2D::ZeroVector;
+	bool bFocused = false;
+	uint32 Writes = 0;
+	FVector2D SentFocus = FVector2D::ZeroVector;
+	uint32 Reported = 0;
+	uint32 Keyed = 0;
+	uint32 LeftOut = 0;
+	double Reach = TNumericLimits<double>::Max();
+	// Tests: how many times the pick followed the camera.
+	int32 Refocuses = 0;
 	// Where the component stands (the plots' frame's origin) and the bounds it was given (about it).
 	FVector2D Origin = FVector2D::ZeroVector;
 	FBox Bounds = FBox(ForceInit);
@@ -123,8 +156,8 @@ public:
 	TOptional<FLotHintCursor> TestCursor;
 	int32 CursorWrites = 0;
 	int32 Handovers = 0;
-	// Told once: rows too few for a layout's pieces (never, as layouts go), no material.
-	bool bToldShort = false;
+	// Told once: boxes left out past the cap, no material.
+	bool bToldCap = false;
 	bool bToldMaterial = false;
 };
 

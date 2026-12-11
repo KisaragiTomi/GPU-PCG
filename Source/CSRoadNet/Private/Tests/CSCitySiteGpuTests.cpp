@@ -35,8 +35,10 @@ const TCHAR* CSCitySiteGpuTests_Name(CSCity::ELotSite Site)
 // Where a building may stand, decided on the GPU (CityEditGpu wave 9 F8; CSCitySiteGpu.h, CSCitySite.ush): footprints sited among a path
 // 3 m wide along x = 100 m and, once painted, a terrace (level 2, 150 cm) over x -20 .. 50 m, y 3 .. 60 m. Over the path or within its
 // half width and clearance: not built; a centimetre further: the ground; a path's end inside: not built; wholly on the terrace: on it, at its
-// top; across its side: not built; a heptagon as a rectangle. With no field, and before the terrace is painted, the terraces read none. The
-// paths a scan takes are those within reach of where it looks.
+// top; across its side: not built; a heptagon as a rectangle. With a second outline (a building placed by hand widened to its kit's least
+// size, CityEditGpu wave 12 W2), the path is kept off that and the terrace's side off the hull: a hull over the path whose second is past the
+// clearance stands, one whose second is over the path does not, one across the terrace's side whose second is wholly on it does not. With no
+// field, and before the terrace is painted, the terraces read none. The paths a scan takes are those within reach of where it looks.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCitySiteGpuTest, "PCGPlugins.CSRoadNet.City.SiteGpu",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -57,6 +59,8 @@ bool FCSCitySiteGpuTest::RunTest(const FString& Parameters)
 		TArray<FVector2D> Hull;
 		ELotSite NoTerrace;
 		ELotSite Terraced;
+		// What the paths are kept off in the hull's stead (none: the hull).
+		TArray<FVector2D> Second;
 	};
 	const TArray<FCase> Cases = {
 		{ TEXT("clear ground"), CSCitySiteGpuTests_Box(19500.0, 2500.0, 20500.0, 3500.0), ELotSite::Ground, ELotSite::Ground },
@@ -68,12 +72,25 @@ bool FCSCitySiteGpuTest::RunTest(const FString& Parameters)
 		{ TEXT("across the terrace's side"), CSCitySiteGpuTests_Box(4500.0, 1000.0, 5500.0, 2000.0), ELotSite::Ground, ELotSite::None },
 		{ TEXT("a heptagon on the terrace"), CSCitySiteGpuTests_Heptagon(FVector2D(1000.0, 4000.0), 800.0), ELotSite::Ground, ELotSite::Terrace },
 		{ TEXT("a heptagon across its side"), CSCitySiteGpuTests_Heptagon(FVector2D(5000.0, 4000.0), 800.0), ELotSite::Ground, ELotSite::None },
+		{ TEXT("over the path, its second past the clearance"), CSCitySiteGpuTests_Box(9000.0, 2500.0, 11500.0, 3500.0), ELotSite::Ground, ELotSite::Ground,
+			CSCitySiteGpuTests_Box(10000.0 + Reach + 1.0, 2600.0, 11400.0, 3400.0) },
+		{ TEXT("over the path, its second over it too"), CSCitySiteGpuTests_Box(9000.0, 2500.0, 11500.0, 3500.0), ELotSite::None, ELotSite::None,
+			CSCitySiteGpuTests_Box(9800.0, 2600.0, 10400.0, 3400.0) },
+		{ TEXT("across the terrace's side, its second wholly on it"), CSCitySiteGpuTests_Box(4000.0, 1000.0, 6000.0, 2000.0), ELotSite::Ground, ELotSite::None,
+			CSCitySiteGpuTests_Box(4100.0, 1100.0, 4800.0, 1900.0) },
+		{ TEXT("wholly on the terrace, its second too"), CSCitySiteGpuTests_Box(-1500.0, 2500.0, -500.0, 3500.0), ELotSite::Ground, ELotSite::Terrace,
+			CSCitySiteGpuTests_Box(-1300.0, 2700.0, -700.0, 3300.0) },
 	};
 	TArray<TArray<FVector2D>> Hulls;
-	for (const FCase& Case : Cases) Hulls.Add(Case.Hull);
+	TArray<TArray<FVector2D>> Seconds;
+	for (const FCase& Case : Cases)
+	{
+		Hulls.Add(Case.Hull);
+		Seconds.Add(Case.Second);
+	}
 	auto Check = [&](const TCHAR* When, bool bTerraced)
 	{
-		const TArray<FBuildingPrintResult> Results = BuildingPrintsForTest(World, Hulls);
+		const TArray<FBuildingPrintResult> Results = BuildingPrintsForTest(World, Hulls, Seconds);
 		if (!TestEqual(FString::Printf(TEXT("%s: a result a hull"), When), Results.Num(), Cases.Num())) return;
 		for (int32 I = 0; I < Cases.Num(); I++)
 		{

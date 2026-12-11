@@ -50,12 +50,13 @@ uint32 CSCityFieldBuildingMaps_Mask(CSCity::EBuildingMap Map)
 	return 0xFFu << (8u * uint32(Map));
 }
 
-// What each map's bytes look like on the map: density green (sparse) to red (dense), size pale to deep blue (6 to 64 m), storeys yellow to
-// purple (1 to 40), facing a hue round the wheel; nothing painted, nothing drawn.
+// What each map's bytes look like on the map: density green (sparse) to red (dense), no-build dark grey, size pale to deep blue (6 to 64 m),
+// storeys yellow to purple (1 to 40), facing a hue round the wheel; nothing painted, nothing drawn.
 FColor CSCityFieldBuildingMaps_Color(CSCity::EBuildingMap Map, uint8 Byte)
 {
 	const uint8 Alpha = 110;
 	if (Byte == 0) return FColor(0, 0, 0, 0);
+	if (Map == CSCity::EBuildingMap::Density && Byte == CSCity::BuildingNoBuild) return FColor(60, 60, 60, Alpha);
 	auto Ramp = [Alpha](const FColor& From, const FColor& To, double T)
 	{
 		const double A = FMath::Clamp(T, 0.0, 1.0);
@@ -105,6 +106,8 @@ uint8 BuildingMapByte(EBuildingMap Map, double Value)
 		return uint8(1 + FMath::RoundToInt32(Degrees * 255.0 / 360.0) % 255);
 	}
 	case EBuildingMap::Density:
+		// Below 0: no-build (CityEditGpu wave 12 D3). Not a number, or 0: taken off.
+		if (Value < 0.0) return BuildingNoBuild;
 		return Value > 0.0 ? uint8(FMath::Clamp(FMath::RoundToInt32(Value), 1, 100)) : uint8(0);
 	default:
 		return Value > 0.0 ? uint8(FMath::Clamp(FMath::RoundToInt32(Value), 1, 255)) : uint8(0);
@@ -114,6 +117,7 @@ uint8 BuildingMapByte(EBuildingMap Map, double Value)
 double BuildingMapValue(EBuildingMap Map, uint8 Byte)
 {
 	if (Map == EBuildingMap::Facing) return Byte == 0 ? -1.0 : double(Byte - 1) * 360.0 / 255.0;
+	if (Map == EBuildingMap::Density && Byte == BuildingNoBuild) return -1.0;
 	return double(Byte);
 }
 

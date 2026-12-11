@@ -3,6 +3,8 @@
 #include "CSCityFieldActor.h"
 #include "Editor.h"
 #include "Engine/HitResult.h"
+#include "InputCoreTypes.h"
+#include "UnrealClient.h"
 
 const FEditorModeID FCSCityFieldPaintEdMode::EM_CSCityFieldPaint = TEXT("CSCityFieldPaintEdMode");
 
@@ -44,7 +46,24 @@ void FCSCityFieldPaintEdMode::SamplePendingPoints()
 		// A terrace stroke takes its top from the ground where it starts, and keeps it however far it goes.
 		if (Target->BrushChannel == ECSCityFieldChannel::Terrace) Target->BeginTerraceStroke(GetBrushLocation());
 	}
+	if (!bNoBuildStroke || Target->BrushChannel != ECSCityFieldChannel::BuildingDensity)
+	{
+		Target->PaintDab(FVector2D(GetBrushLocation()));
+		return;
+	}
+	// No-build is a density below 0 (CSCityFieldBuildingMaps.h), which the brush's own density (0 to 100 in its details) never is: the dab
+	// takes it for itself, the brush's density as it was after (never in the stroke's undo).
+	const int32 Density = Target->BrushBuildingDensity;
+	Target->BrushBuildingDensity = -1;
 	Target->PaintDab(FVector2D(GetBrushLocation()));
+	Target->BrushBuildingDensity = Density;
+}
+
+bool FCSCityFieldPaintEdMode::InputKey(FEditorViewportClient* ViewportClient, FViewport* Viewport, FKey Key, EInputEvent Event)
+{
+	// Whether a stroke paints no-build is decided as it starts (Shift held), and kept to its end.
+	if (Key == EKeys::LeftMouseButton && Event == IE_Pressed && Viewport) bNoBuildStroke = Viewport->KeyState(EKeys::LeftShift) || Viewport->KeyState(EKeys::RightShift);
+	return FCSBrushEdModeBase::InputKey(ViewportClient, Viewport, Key, Event);
 }
 
 void FCSCityFieldPaintEdMode::EndStroke()

@@ -23,6 +23,11 @@ public:
 	DECLARE_GLOBAL_SHADER(FCSCityLotsLayoutGridCountCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutGridCountCS, FGlobalShader);
 
+	// CityEditGpu wave 12 D3 (CSCityLotsLayoutGpu.h): 1 works the items of the facing layer's tiles listed (LayoutFacingTiles). A permutation, so
+	// that the 0 one stays the code it was; so in the passes below.
+	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutGridSource)
 		SHADER_PARAMETER(uint32, LayoutGridMode)
@@ -30,6 +35,8 @@ public:
 		SHADER_PARAMETER(float, LayoutGridGrow)
 		SHADER_PARAMETER(float, LayoutInvCell)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LayoutGridCounts)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
+		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -67,6 +74,9 @@ public:
 	DECLARE_GLOBAL_SHADER(FCSCityLotsLayoutGridFillCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutGridFillCS, FGlobalShader);
 
+	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutGridSource)
 		SHADER_PARAMETER(uint32, LayoutGridMode)
@@ -78,6 +88,8 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LayoutGridItemsRW)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LayoutStatsRW)
 		SHADER_PARAMETER(uint32, LayoutGridCapacity)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
+		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -95,6 +107,9 @@ public:
 	DECLARE_GLOBAL_SHADER(FCSCityLotsLayoutSlotsCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutSlotsCS, FGlobalShader);
 
+	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutAnchors)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, LayoutAnchorPoints)
@@ -110,6 +125,8 @@ public:
 		SHADER_PARAMETER(FIntVector4, LotsBuildingBox)
 		SHADER_PARAMETER(uint32, LotsBuildingOn)
 		SHADER_PARAMETER(FIntPoint, LotsBuildingOriginCell)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
+		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -126,6 +143,9 @@ class FCSCityLotsLayoutCandidateCS : public FGlobalShader
 public:
 	DECLARE_GLOBAL_SHADER(FCSCityLotsLayoutCandidateCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutCandidateCS, FGlobalShader);
+
+	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutSlots)
@@ -154,6 +174,9 @@ public:
 		SHADER_PARAMETER(FUintVector4, LayoutFlags)
 		SHADER_PARAMETER(float, LayoutKeptGrow)
 		SHADER_PARAMETER(FUintVector2, LayoutSeed)
+		SHADER_PARAMETER(FIntVector4, LayoutIds)
+		SHADER_PARAMETER(float, LayoutDepthFloor)
+		SHADER_PARAMETER(FVector2f, LayoutSizedLeast)
 		SHADER_PARAMETER(FVector4f, LayoutTerrainPlayableOffsetSize)
 		SHADER_PARAMETER(FVector4f, LayoutTerrainWorldOffsetSize)
 		SHADER_PARAMETER(FIntVector4, LayoutTerrainDims)
@@ -170,6 +193,9 @@ public:
 		SHADER_PARAMETER(FIntVector4, LayoutRegionBox)
 		SHADER_PARAMETER(float, LayoutRegionInvCell)
 		SHADER_PARAMETER(uint32, LayoutRegionOn)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
+		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
+		SHADER_PARAMETER(uint32, LayoutFacingAnchors)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -186,6 +212,9 @@ class FCSCityLotsLayoutResolveCS : public FGlobalShader
 public:
 	DECLARE_GLOBAL_SHADER(FCSCityLotsLayoutResolveCS);
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutResolveCS, FGlobalShader);
+
+	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutCandidates)
@@ -208,6 +237,8 @@ public:
 		SHADER_PARAMETER(FVector4f, LayoutTileFrame)
 		SHADER_PARAMETER(FIntVector4, LayoutTileOrigin)
 		SHADER_PARAMETER(uint32, LayoutRowBase)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
+		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -391,14 +422,16 @@ struct FCSCityLotsLayout_Grid
 	uint32 Capacity = 1;
 };
 
-// A grid of items (LayoutGridMode) binned by their boxes (grown by Grow): count, offsets, fill.
+// A grid of items (LayoutGridMode) binned by their boxes (grown by Grow): count, offsets, fill. CityEditGpu wave 12 D3: FacingTiles, the facing
+// layer's tiles listed (NumItems: FacingPerTile items of each).
 FCSCityLotsLayout_Grid CSCityLotsLayout_AddGrid(FRDGBuilder& GraphBuilder, FRDGBufferSRVRef Source, uint32 Mode, uint32 NumItems, float Grow, int64 Cells, FRDGBufferUAVRef Stats,
-	const TCHAR* CountsName, const TCHAR* OffsetsName, const TCHAR* ItemsName)
+	const TCHAR* CountsName, const TCHAR* OffsetsName, const TCHAR* ItemsName, FRDGBufferSRVRef FacingTiles = nullptr, uint32 FacingPerTile = 0)
 {
 	const float InvCell = float(1.0 / LotsGridCellCm);
 	FCSCityLotsLayout_Grid Out;
 	const FRDGBufferRef Counts = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLotsLayout_Buckets), CountsName);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Counts), 0u);
+	const bool bFacing = FacingTiles != nullptr;
 	if (NumItems > 0)
 	{
 		FCSCityLotsLayoutGridCountCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsLayoutGridCountCS::FParameters>();
@@ -408,7 +441,11 @@ FCSCityLotsLayout_Grid CSCityLotsLayout_AddGrid(FRDGBuilder& GraphBuilder, FRDGB
 		Params->LayoutGridGrow = Grow;
 		Params->LayoutInvCell = InvCell;
 		Params->LayoutGridCounts = GraphBuilder.CreateUAV(Counts);
-		TShaderMapRef<FCSCityLotsLayoutGridCountCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		Params->LayoutFacingTiles = FacingTiles;
+		Params->LayoutFacingPerTile = FacingPerTile;
+		FCSCityLotsLayoutGridCountCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityLotsLayoutGridCountCS::FFacingDim>(bFacing);
+		TShaderMapRef<FCSCityLotsLayoutGridCountCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.GridCount (%u: %u)", Mode, NumItems), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(NumItems), 64));
 	}
 	const FRDGBufferRef Offsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLotsLayout_Buckets + 1u), OffsetsName);
@@ -436,7 +473,11 @@ FCSCityLotsLayout_Grid CSCityLotsLayout_AddGrid(FRDGBuilder& GraphBuilder, FRDGB
 		Params->LayoutGridItemsRW = GraphBuilder.CreateUAV(Items);
 		Params->LayoutStatsRW = Stats;
 		Params->LayoutGridCapacity = Out.Capacity;
-		TShaderMapRef<FCSCityLotsLayoutGridFillCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		Params->LayoutFacingTiles = FacingTiles;
+		Params->LayoutFacingPerTile = FacingPerTile;
+		FCSCityLotsLayoutGridFillCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityLotsLayoutGridFillCS::FFacingDim>(bFacing);
+		TShaderMapRef<FCSCityLotsLayoutGridFillCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.GridFill (%u)", Mode), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(NumItems), 64));
 	}
 	else AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Items), 0u);
@@ -478,6 +519,11 @@ bool CSCityLotsLayout_Split(const FRoadLine& Anchor, const FLotSettings& Setting
 	const double MaxSlots = double(CSCityLotsLayout_MaxSlots);
 	const double Units = FMath::Min(Out.Length / Out.Frontage, MaxSlots);
 	Out.Slots = !Settings.bFill ? FMath::FloorToInt32(Units) : Out.Length < Out.SlotMinWidth + Settings.Gap ? 0 : FMath::Max(1, FMath::RoundToInt32(Units));
+	// Filled, the count rounds up as well as down, so that a slot can come out narrower than a frontage: never so many that a plot of them is
+	// narrower than MinSize and a centimetre (LayoutCandidateCS leaves out every plot under MinSize, a float's rounding there spared), one at least
+	// (CityEditGpu wave 12 W2: a street's plots held to its kits' least size, CSCityStreetActor.cpp's Relayout, were all left out where it
+	// rounded up).
+	if (Settings.bFill && Settings.MinSize > 0.0 && Out.Slots > 1) Out.Slots = FMath::Clamp(FMath::FloorToInt32(Out.Length / (Settings.MinSize + Settings.Gap + 1.0)), 1, Out.Slots);
 	// Room for the slots the building maps' sizes can make (none narrower than SlotRoom): the rows a network keeps, fixed with its base. 8192 a
 	// side at most (LAYOUT_MAX_SLOTS: the slots pass writes as many), the slots past them left out.
 	const double Wanted = SlotRoom > 0.0 ? FMath::Max(double(Out.Slots), FMath::CeilToDouble(Out.Length / SlotRoom)) : double(Out.Slots);
@@ -582,6 +628,16 @@ void CSCityLotsLayout_PutNoAnchor(FLotsLayoutInputs& In, uint32 First, uint32 Ro
 	In.NumAnchors++;
 }
 
+// A size painted over a slot, the least plot it keeps (FLotsLayoutInputs::SizedLeast): SlotRoom less a Gap and its centimetre wide, its
+// shallow side as deep or as the derive's least piece where deeper (as ACSRoadNetworkActor::BuildBatchBuildings gives FLotsGpuSettings's
+// MinDepth: half of MinDepth, 2 m at least); none without SlotRoom.
+FVector2f CSCityLotsLayout_SizedLeast(const FLotSettings& Settings, double SlotRoom)
+{
+	const double Least = SlotRoom - Settings.Gap - 1.0;
+	if (Least <= 0.0) return FVector2f(0.0f, 0.0f);
+	return FVector2f(float(Least), float(FMath::Max(Least, FMath::Max(200.0, Settings.MinDepth * 0.5))));
+}
+
 // What every packing ends with: the sizes, how far a side's plots and what they read lie, Place.
 void CSCityLotsLayout_End(FLotsLayoutInputs& In, const FLotSettings& Settings, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, double MaxClearance,
 	double MaxClaim, double MostInner)
@@ -592,6 +648,7 @@ void CSCityLotsLayout_End(FLotsLayoutInputs& In, const FLotSettings& Settings, c
 	const double Widest = FMath::Max(SizeCap, SlotRoom);
 	In.SizeLeast = float(SlotRoom);
 	In.SizeCap = float(Widest);
+	In.SizedLeast = CSCityLotsLayout_SizedLeast(Settings, SlotRoom);
 	In.Sizes0 = FVector4f(float(Gap), float(MinFill), float(Deepest), float(Settings.FillDepth));
 	In.Sizes1 = FVector4f(float(Settings.MinDepth), float(Settings.MaxDepth), float(Settings.MinHeight), float(Settings.MaxHeight));
 	In.Sizes2 = FVector4f(float(Settings.MinSize), float(MaxClearance), float(MaxClaim), float(Settings.Frontage - Settings.Gap));
@@ -600,6 +657,23 @@ void CSCityLotsLayout_End(FLotsLayoutInputs& In, const FLotSettings& Settings, c
 	In.SideReach = float(MostInner + 2.0 * Deepest + 2.0 * MaxClaim + Gap + 0.5 * FMath::Max(Widest, 1.5 * Settings.Frontage) + 200.0 + 400.0);
 	CSCityLotsLayout_Place(In, Place, Origin, false);
 }
+}
+
+FLotsGroundPlace LotsGroundPlace(const FLotsLayoutPlace& Place, const FVector2D& Origin)
+{
+	FLotsLayoutInputs In;
+	CSCityLotsLayout_Place(In, Place, Origin, true);
+	FLotsGroundPlace Out;
+	Out.Terrain = In.Terrain;
+	Out.KeepTerrain = In.KeepTerrain;
+	Out.PlayableOffsetSize = In.PlayableOffsetSize;
+	Out.WorldOffsetSize = In.WorldOffsetSize;
+	Out.TerrainDims = In.TerrainDims;
+	Out.HeightScaleOffset = In.HeightScaleOffset;
+	Out.ToUnity = In.ToUnity;
+	Out.ToUnity2 = In.ToUnity2;
+	Out.WorldZ = In.WorldZ;
+	return Out;
 }
 
 int32 LotsAnchorRoom(const FRoadLine& Anchor, const FLotSettings& Settings, double SlotRoom)
@@ -753,6 +827,7 @@ TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityI
 	In.SegmentCells = int64(In.NumSegments) * StepCells * StepCells;
 	In.SizeLeast = float(SlotRoom);
 	In.SizeCap = float(Widest);
+	In.SizedLeast = CSCityLotsLayout_SizedLeast(Settings, SlotRoom);
 	In.Sizes0 = FVector4f(float(Gap), float(MinFill), float(Deepest), float(FillDepth));
 	In.Sizes1 = FVector4f(float(Depth), float(Depth), float(Settings.MinHeight), float(Settings.MaxHeight));
 	In.Sizes2 = FVector4f(float(Settings.MinSize), float(Clearance), float(Setback), float(Frontage - Gap));
@@ -764,6 +839,76 @@ TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityI
 	return Out;
 }
 
+TSharedRef<FLotsLayoutInputs> PackFacingInteriorLayout(double FieldAngle, const FInteriorRegion& Region, const FLotSettings& Settings, double InteriorDepth, double Vacancy,
+	const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackFacingInteriorLayout);
+	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
+	FLotsLayoutInputs& In = *Out;
+	In.Origin = Origin;
+	// Filled, every plot InteriorDepth deep on its line's one side, facing it; the next line a Gap behind its back (the lines a depth and a Gap
+	// apart), so that a plot's back stops at the depth, never at a claim (the lines claim nothing).
+	const double Gap = Settings.Gap;
+	const double Depth = FMath::Max(InteriorDepth, 200.0);
+	const double MinFill = FMath::Max(200.0, Depth * 0.5);
+	const double Frontage = Settings.Frontage;
+	In.bFill = true;
+	In.KeptGrow = float(Gap * 0.5);
+	In.RivalGrow = float(Gap);
+	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
+	In.SeedRaw = uint32(Settings.Seed);
+	In.bVacancy = Vacancy > 0.0;
+	In.Vacancy = CSCityLotsLayout_Words(uint64(FMath::Min(FMath::CeilToDouble(FMath::Max(Vacancy, 0.0) * 9007199254740992.0), 9007199254740992.0)));
+	// A line is a road of no width, its plots' fronts Setback off it, kept half that off the other lines (the clearance, its steps whole:
+	// CSCityLotsLayout.usf's LayoutTry): two thirds of a Gap less a third of a centimetre. A plot a Gap from the plots behind it (the lines
+	// straight) clears the line there by half a centimetre more than the clearance; one a bent line pushes back to the clearance still stands a
+	// Gap (less the centimetre the give-way spares, LayoutInTheWay) from those plots by half a centimetre: a stroke that bends a line never takes
+	// a plot of the line behind it.
+	const double Setback = FMath::Max((2.0 * Gap - 1.0) / 3.0, 0.0);
+	const double Clearance = Setback * 0.5;
+	const double SlotMinWidth = FMath::Max(400.0, (Frontage - Gap) * 0.4);
+	const double Widest = FMath::Max(SizeCap, SlotRoom);
+	const double HalfWidest = 0.5 * FMath::Max(Widest, 1.5 * Frontage);
+	const TSharedRef<FInteriorLayout> Interior = MakeShared<FInteriorLayout>();
+	Interior->Region = Region;
+	Interior->Anchor = FVector4f(float(Setback), float(Setback), float(SlotMinWidth), float(Frontage));
+	Interior->Gap = float(Gap);
+	// An anchor's room (its one side): as PackInteriorLayout's.
+	if (Frontage > Gap)
+	{
+		const double Along = InteriorPieceCm * 1.1;
+		const double Room = FMath::Max(SlotRoom > 0.0 ? FMath::CeilToDouble(Along / SlotRoom) : 1.0, FMath::CeilToDouble(Along / Frontage));
+		Interior->Room = uint32(FMath::Clamp(Room, 1.0, double(CSCityLotsLayout_MaxSlots)));
+	}
+	// As PackInteriorLayout's, the claim the setback.
+	In.SideReach = float(Setback + 2.0 * Depth + 2.0 * Setback + Gap + HalfWidest + 200.0 + 400.0);
+	// The tiles whose pieces' plots can lie in the region (a piece's middle in its tile, its points within the margin, a plot its front and depth
+	// off them); the tiles past the most addresses a layout packs, none (Cut).
+	uint32 Cut = 0;
+	const TSharedRef<FFacingInteriorLayout> Facing = MakeFacingInteriorLayout(Region, Origin, FieldAngle, Depth + Gap, InteriorFacingMarginCm + Setback + Depth, Interior->Room,
+		LotsMaxAddresses, Cut);
+	In.Cut += Cut;
+	// A change of the maps reaches a tile's rows from as far as its lines read the facing map, or as far as a slot of a line within the margin
+	// reads (its side's reach). A plot lies no farther from its tile than the margin, its front, depth and half the widest slot: two such plots
+	// a Gap apart (a metre spared) give way to one another within that many tiles.
+	Facing->Reach = FMath::Max(InteriorFacingReadCm, InteriorFacingMarginCm + double(In.SideReach));
+	Facing->ResolveRings = FMath::FloorToInt32((2.0 * (InteriorFacingMarginCm + Setback + Depth + HalfWidest) + Gap + 100.0) / InteriorFacingTileCm) + 1;
+	In.NumAnchors = uint32(Facing->Tiles.Num()) * Facing->PerTile;
+	In.NumAddresses = In.NumAnchors * Interior->Room;
+	In.CandidateCells = int64(In.NumAddresses) * CSCityLotsLayout_BoxCells(FMath::Max(1.5 * Frontage, Widest) - Gap + Depth + 2.0 * In.RivalGrow);
+	In.SizeLeast = float(SlotRoom);
+	In.SizeCap = float(Widest);
+	In.SizedLeast = CSCityLotsLayout_SizedLeast(Settings, SlotRoom);
+	In.Sizes0 = FVector4f(float(Gap), float(MinFill), float(Depth), float(Depth));
+	In.Sizes1 = FVector4f(float(Depth), float(Depth), float(Settings.MinHeight), float(Settings.MaxHeight));
+	In.Sizes2 = FVector4f(float(Settings.MinSize), float(Clearance), float(Setback), float(Frontage - Gap));
+	CSCityLotsLayout_Place(In, Place, Origin, true);
+	Interior->bTerrain = In.Terrain != nullptr;
+	Interior->Facing = Facing;
+	In.Interior = Interior;
+	return Out;
+}
+
 FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLayoutInputs& In, FRDGBufferRef Base, const FBuildingMapsGpu* Maps, FLotsLayoutResident* Resident,
 	const FLotsRelayoutPass* Relayout, const FLotsLayoutExtra& Extra)
 {
@@ -771,6 +916,29 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 	const bool bRelayout = Relayout && Resident && Resident->Slots.IsValid();
 	// A part of a base laid out in parts: its base and registry are the caller's, never made, cleared or kept here.
 	const bool bPart = Extra.Registry != nullptr;
+	// CityEditGpu wave 12 D3: the facing layer (CSCityLotsInterior.h), and its tiles worked: laid out afresh, every one (traced, giving way and
+	// read alike); laid out again, the relayout's (FLotsRelayoutPass::Facing*, places in its tiles; one past them, or no serial to trace its
+	// tiles with: nothing is laid out again).
+	const FFacingInteriorLayout* Facing = In.Interior ? In.Interior->Facing.Get() : nullptr;
+	TArray<uint32> FacingTiles;
+	uint32 FacingTraced = 0;
+	uint32 FacingResolved = 0;
+	if (Facing && bRelayout)
+	{
+		FacingTiles = Relayout->FacingTiles;
+		FacingTraced = Relayout->Serial != 0u ? FMath::Min(Relayout->FacingTraced, uint32(FacingTiles.Num())) : 0u;
+		FacingResolved = FMath::Clamp(Relayout->FacingResolved, FacingTraced, uint32(FacingTiles.Num()));
+		for (const uint32 Place : FacingTiles) if (Place >= uint32(Facing->Tiles.Num())) FacingTraced = 0;
+	}
+	else if (Facing)
+	{
+		FacingTiles.SetNumUninitialized(Facing->Tiles.Num());
+		for (int32 Place = 0; Place < FacingTiles.Num(); Place++) FacingTiles[Place] = uint32(Place);
+		FacingTraced = uint32(FacingTiles.Num());
+		FacingResolved = FacingTraced;
+	}
+	const uint32 FacingAnchors = Facing ? Facing->PerTile : 0u;
+	const uint32 FacingAddresses = Facing ? Facing->PerTile * In.Interior->Room : 0u;
 	const uint32 Addresses = FMath::Max(In.NumAddresses, 1u);
 	const float InvCell = float(1.0 / LotsGridCellCm);
 	FRDGBufferDesc StatsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLotsLayout_Stats);
@@ -799,7 +967,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		RegistryDesc.Usage |= EBufferUsageFlags::SourceCopy;
 		Out.Registry = GraphBuilder.CreateBuffer(RegistryDesc, TEXT("CSCityLotsLayout.Registry"));
 	}
-	if (In.NumAddresses == 0)
+	if (In.NumAddresses == 0 || (Facing && FacingTraced == 0))
 	{
 		if (!bRelayout && !bPart)
 		{
@@ -811,10 +979,31 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		return Out;
 	}
 	const FRDGBufferUAVRef Stats = GraphBuilder.CreateUAV(Out.Stats);
+	// The building maps (the slots and the candidates read them, the facing layer's lines too).
+	const FBuildingMapsBinding MapsBound = BindBuildingMaps(GraphBuilder, Maps);
+	const FIntPoint OriginCell(FMath::RoundToInt32(In.Origin.X / 400.0), FMath::RoundToInt32(In.Origin.Y / 400.0));
+	// The facing layer's tiles listed, one buffer every pass of it reads (each the first of them it works).
+	const FRDGBufferSRVRef FacingList = Facing ? CSCityLotsLayout_Upload(GraphBuilder, FacingTiles, TEXT("CSCityLotsLayout.FacingTiles")) : nullptr;
+	// What the interior layer's anchors stand on.
+	auto InteriorTerrain = [&GraphBuilder, &In]()
+	{
+		FInteriorTerrainParams Terrain;
+		Terrain.Playable = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 0);
+		Terrain.World = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 1);
+		Terrain.PlayableOffsetSize = In.PlayableOffsetSize;
+		Terrain.WorldOffsetSize = In.WorldOffsetSize;
+		Terrain.Dims = In.TerrainDims;
+		Terrain.HeightScaleOffset = In.HeightScaleOffset;
+		Terrain.ToUnity = In.ToUnity;
+		Terrain.ToUnity2 = In.ToUnity2;
+		Terrain.WorldZ = In.WorldZ;
+		return Terrain;
+	};
 
 	// The inputs and their grids: uploaded and binned (and kept), or as they were kept (laying out again from the inputs kept). The slots and the
-	// candidates: made, or kept; each anchor side's flags made afresh (the slots pass writes every side's).
-	const bool bFresh = !bRelayout || Relayout->bFreshInputs;
+	// candidates: made, or kept; each anchor side's flags made afresh (the slots pass writes every side's). The facing layer's inputs are never
+	// packed afresh in a relayout: its tiles traced are traced again into those kept.
+	const bool bFresh = !bRelayout || (Relayout->bFreshInputs && !Facing);
 	FRDGBufferRef Anchors = nullptr;
 	FRDGBufferRef AnchorPoints = nullptr;
 	FRDGBufferRef Segments = nullptr;
@@ -863,7 +1052,19 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 			else AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Buffer), 0u);
 			return Buffer;
 		};
-		if (In.Interior)
+		if (Facing)
+		{
+			// The facing layer's anchors and their points, traced on the GPU along the facing map (CSCityLotsInterior.h), every tile's; no
+			// segment (a candidate's virtual roads are its tile's anchors' own points). CityEditGpu wave 12 D7: an anchor's points and its marks
+			// row (InteriorFacingPointStride).
+			Anchors = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), FMath::Max(In.NumAnchors * CSCityLotsLayout_AnchorStride, 1u)),
+				TEXT("CSCityLotsLayout.Anchors"));
+			AnchorPoints = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), FMath::Max(In.NumAnchors * uint32(InteriorFacingPointStride), 1u)),
+				TEXT("CSCityLotsLayout.AnchorPoints"));
+			Segments = Upload(In.Segments, TEXT("CSCityLotsLayout.Segments"));
+			AddInteriorFacingPass(GraphBuilder, *In.Interior, InteriorTerrain(), MapsBound, OriginCell, Anchors, AnchorPoints, Stats, FacingList, FacingTraced, 0u);
+		}
+		else if (In.Interior)
 		{
 			// The interior layer's anchors, their points and segments, made on the GPU from its pieces (CSCityLotsInterior.h).
 			Anchors = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), FMath::Max(In.NumAnchors * CSCityLotsLayout_AnchorStride, 1u)),
@@ -872,17 +1073,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 				TEXT("CSCityLotsLayout.AnchorPoints"));
 			Segments = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), FMath::Max(In.NumSegments * CSCityLotsLayout_SegmentStride, 1u)),
 				TEXT("CSCityLotsLayout.Segments"));
-			FInteriorTerrainParams Terrain;
-			Terrain.Playable = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 0);
-			Terrain.World = CSRoad::GpuTerrainMap(GraphBuilder, In.Terrain, 1);
-			Terrain.PlayableOffsetSize = In.PlayableOffsetSize;
-			Terrain.WorldOffsetSize = In.WorldOffsetSize;
-			Terrain.Dims = In.TerrainDims;
-			Terrain.HeightScaleOffset = In.HeightScaleOffset;
-			Terrain.ToUnity = In.ToUnity;
-			Terrain.ToUnity2 = In.ToUnity2;
-			Terrain.WorldZ = In.WorldZ;
-			AddInteriorAnchorPasses(GraphBuilder, *In.Interior, Terrain, Anchors, AnchorPoints, Segments);
+			AddInteriorAnchorPasses(GraphBuilder, *In.Interior, InteriorTerrain(), Anchors, AnchorPoints, Segments);
 		}
 		else
 		{
@@ -915,20 +1106,22 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 			Resident->ReservedCapacity = ReservedCapacity;
 		}
 	}
-	const FBuildingMapsBinding MapsBound = BindBuildingMaps(GraphBuilder, Maps);
-	const FIntPoint OriginCell(FMath::RoundToInt32(In.Origin.X / 400.0), FMath::RoundToInt32(In.Origin.Y / 400.0));
+	// The facing layer laid out again: its tiles traced, traced again into the anchors and points kept (the pass's serial in theirs).
+	if (Facing && !bFresh) AddInteriorFacingPass(GraphBuilder, *In.Interior, InteriorTerrain(), MapsBound, OriginCell, Anchors, AnchorPoints, Stats, FacingList, FacingTraced, Relayout->Serial);
 
-	// The slots (laying out again, only the sides a box reaches and, CityEditGpu wave 9 L8, those of the anchors the pass's serial names).
+	// The slots (laying out again, only the sides a box reaches and, CityEditGpu wave 9 L8, those of the anchors the pass's serial names). The
+	// facing layer's: its tiles traced, their anchors' one side each.
 	{
 		TArray<FVector4f> Boxes;
 		if (bRelayout) Boxes = Relayout->Boxes;
+		const uint32 NumAnchors = Facing ? FacingTraced * FacingAnchors : In.NumAnchors;
 		FCSCityLotsLayoutSlotsCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsLayoutSlotsCS::FParameters>();
 		Params->LayoutAnchors = GraphBuilder.CreateSRV(Anchors);
 		Params->LayoutAnchorPoints = GraphBuilder.CreateSRV(AnchorPoints);
 		Params->LayoutBoxes = CSCityLotsLayout_Upload(GraphBuilder, Boxes, TEXT("CSCityLotsLayout.Boxes"));
 		Params->LayoutSlotsRW = GraphBuilder.CreateUAV(Slots);
 		Params->LayoutSideFlagsRW = GraphBuilder.CreateUAV(SideFlags);
-		Params->LayoutNumAnchors = In.NumAnchors;
+		Params->LayoutNumAnchors = NumAnchors;
 		Params->LayoutSlotSizes = FVector4f(In.Sizes0.X, In.Sizes1.X, In.SizeLeast, In.SizeCap);
 		Params->LayoutSlotFlags = FUintVector4(In.bFill ? 1u : 0u, bRelayout ? 1u : 0u, uint32(FMath::Min(Boxes.Num(), 64)), bRelayout ? Relayout->Serial : 0u);
 		Params->LayoutSideReach = In.SideReach;
@@ -937,13 +1130,19 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LotsBuildingBox = MapsBound.Box;
 		Params->LotsBuildingOn = MapsBound.On;
 		Params->LotsBuildingOriginCell = OriginCell;
-		TShaderMapRef<FCSCityLotsLayoutSlotsCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Slots (%u anchors%s)", In.NumAnchors, bRelayout ? TEXT(", again") : TEXT("")), Shader, Params,
-			FComputeShaderUtils::GetGroupCountWrapped(int32(In.NumAnchors * 2u), 64));
+		Params->LayoutFacingTiles = FacingList;
+		Params->LayoutFacingPerTile = FacingAnchors;
+		FCSCityLotsLayoutSlotsCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityLotsLayoutSlotsCS::FFacingDim>(Facing != nullptr);
+		TShaderMapRef<FCSCityLotsLayoutSlotsCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Slots (%u anchors%s%s)", NumAnchors, bRelayout ? TEXT(", again") : TEXT(""),
+			Facing ? TEXT(", facing") : TEXT("")), Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(Facing ? NumAnchors : NumAnchors * 2u), 64));
 	}
 
-	// The candidates, a thread group each (laying out again, those of the sides touched).
+	// The candidates, a thread group each (laying out again, those of the sides touched). The facing layer's: its tiles traced, every address of
+	// theirs.
 	{
+		const uint32 NumCandidates = Facing ? FacingTraced * FacingAddresses : In.NumAddresses;
 		FCSCityLotsLayoutCandidateCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsLayoutCandidateCS::FParameters>();
 		Params->LayoutSlots = GraphBuilder.CreateSRV(Slots);
 		Params->LayoutSideFlags = GraphBuilder.CreateSRV(SideFlags);
@@ -961,8 +1160,8 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutCandidatesRW = GraphBuilder.CreateUAV(Candidates);
 		Params->LayoutStatsRW = Stats;
 		Params->LayoutInvCell = InvCell;
-		Params->LayoutNumAddresses = In.NumAddresses;
-		const uint32 GroupsX = FMath::Min(In.NumAddresses, 65535u);
+		Params->LayoutNumAddresses = NumCandidates;
+		const uint32 GroupsX = FMath::Clamp(NumCandidates, 1u, 65535u);
 		Params->LayoutGroupsX = GroupsX;
 		Params->LayoutSegmentCapacity = SegmentCapacity;
 		Params->LayoutReservedCapacity = ReservedCapacity;
@@ -972,6 +1171,12 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutFlags = FUintVector4(In.bFill ? 1u : 0u, In.bPlinth ? 1u : 0u, In.Terrain ? 1u : 0u, 0u);
 		Params->LayoutKeptGrow = In.KeptGrow;
 		Params->LayoutSeed = In.Seed;
+		// CityEditGpu wave 11 L: how the plots' ids are made, their layer, the id cell the origin is in (a whole one, Origin being a whole number
+		// of pages; within 2^30 either way, as the shader's cells), and how shallow a size painted leaves a plot.
+		auto IdCell = [](double Cm) { return int32(FMath::Clamp(FMath::RoundToDouble(Cm / LotsIdCellCm), -1073741824.0, 1073741824.0)); };
+		Params->LayoutIds = FIntVector4(In.bCentreIds ? 1 : 0, In.Interior ? 1 : 0, IdCell(In.Origin.X), IdCell(In.Origin.Y));
+		Params->LayoutDepthFloor = In.DepthFloor;
+		Params->LayoutSizedLeast = In.SizedLeast;
 		Params->LayoutTerrainPlayableOffsetSize = In.PlayableOffsetSize;
 		Params->LayoutTerrainWorldOffsetSize = In.WorldOffsetSize;
 		Params->LayoutTerrainDims = In.TerrainDims;
@@ -991,16 +1196,25 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutRegionBox = bRegion ? FIntVector4(Region->First.X, Region->First.Y, Region->Size.X, Region->Size.Y) : FIntVector4(0, 0, 0, 0);
 		Params->LayoutRegionInvCell = float(1.0 / InteriorRegionCellCm);
 		Params->LayoutRegionOn = In.Interior ? 1u : 0u;
-		TShaderMapRef<FCSCityLotsLayoutCandidateCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Candidates (%u)", In.NumAddresses), Shader, Params,
-			FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(In.NumAddresses, GroupsX)), 1));
+		Params->LayoutFacingTiles = FacingList;
+		Params->LayoutFacingPerTile = FacingAddresses;
+		Params->LayoutFacingAnchors = FacingAnchors;
+		FCSCityLotsLayoutCandidateCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityLotsLayoutCandidateCS::FFacingDim>(Facing != nullptr);
+		TShaderMapRef<FCSCityLotsLayoutCandidateCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Candidates (%u%s)", NumCandidates, Facing ? TEXT(", facing") : TEXT("")), Shader, Params,
+			FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(NumCandidates, GroupsX)), 1));
 	}
 
 	// The give-way, a thread a candidate, the candidates binned by the box they keep rivals in (all of them: one that changed bears on those
-	// round it).
+	// round it). The facing layer's: the candidates of its tiles listed binned (those of the tiles round the traced ones' rivals among them), those
+	// of its tiles traced and round them giving way.
+	const uint32 GridItems = Facing ? uint32(FacingTiles.Num()) * FacingAddresses : In.NumAddresses;
+	const int64 GridCells = Facing ? In.CandidateCells / int64(FMath::Max(In.NumAddresses, 1u)) * int64(GridItems) : In.CandidateCells;
+	const uint32 NumResolved = Facing ? FacingResolved * FacingAddresses : In.NumAddresses;
 	const FRDGBufferSRVRef CandidatesIn = GraphBuilder.CreateSRV(Candidates);
-	const FCSCityLotsLayout_Grid CandidateGrid = CSCityLotsLayout_AddGrid(GraphBuilder, CandidatesIn, 2u, In.NumAddresses, In.RivalGrow, In.CandidateCells, Stats,
-		TEXT("CSCityLotsLayout.CandidateCounts"), TEXT("CSCityLotsLayout.CandidateOffsets"), TEXT("CSCityLotsLayout.CandidateItems"));
+	const FCSCityLotsLayout_Grid CandidateGrid = CSCityLotsLayout_AddGrid(GraphBuilder, CandidatesIn, 2u, GridItems, In.RivalGrow, GridCells, Stats,
+		TEXT("CSCityLotsLayout.CandidateCounts"), TEXT("CSCityLotsLayout.CandidateOffsets"), TEXT("CSCityLotsLayout.CandidateItems"), FacingList, FacingAddresses);
 	{
 		FCSCityLotsLayoutResolveCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsLayoutResolveCS::FParameters>();
 		Params->LayoutCandidates = CandidatesIn;
@@ -1013,7 +1227,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutChangedRowsRW = GraphBuilder.CreateUAV(Out.ChangedRows);
 		Params->LayoutChangedCapacity = ChangedCapacity;
 		Params->LayoutInvCell = InvCell;
-		Params->LayoutNumAddresses = In.NumAddresses;
+		Params->LayoutNumAddresses = NumResolved;
 		Params->LayoutCandidateCapacity = CandidateGrid.Capacity;
 		Params->LayoutSizes0 = In.Sizes0;
 		Params->LayoutFlags = FUintVector4(In.bFill ? 1u : 0u, In.bVacancy ? 1u : 0u, bRelayout ? 1u : 0u, In.Interior ? 1u : 0u);
@@ -1023,9 +1237,13 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutTileFrame = In.TileFrame;
 		Params->LayoutTileOrigin = In.TileOrigin;
 		Params->LayoutRowBase = Extra.RowBase;
-		TShaderMapRef<FCSCityLotsLayoutResolveCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Resolve (%u%s)", In.NumAddresses, bRelayout ? TEXT(", again") : TEXT("")), Shader, Params,
-			FComputeShaderUtils::GetGroupCountWrapped(int32(In.NumAddresses), 64));
+		Params->LayoutFacingTiles = FacingList;
+		Params->LayoutFacingPerTile = FacingAddresses;
+		FCSCityLotsLayoutResolveCS::FPermutationDomain Permutation;
+		Permutation.Set<FCSCityLotsLayoutResolveCS::FFacingDim>(Facing != nullptr);
+		TShaderMapRef<FCSCityLotsLayoutResolveCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Resolve (%u%s%s)", NumResolved, bRelayout ? TEXT(", again") : TEXT(""), Facing ? TEXT(", facing") : TEXT("")),
+			Shader, Params, FComputeShaderUtils::GetGroupCountWrapped(int32(NumResolved), 64));
 	}
 	// Kept once the passes above have written them (RDG extracts only what a pass already produced).
 	if (Resident && !bRelayout)

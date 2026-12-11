@@ -12,7 +12,9 @@
 // the plots and the levels' edges), are in CSCityGroundQuery.ush; the passes' own inputs and the slots are here.
 //
 // The roads come in as their surfaces as their meshes lie and those surfaces' outer edges (CSCityGround.h): the ground is cut where they
-// are, and where the map's ground stands off a road's edge a wall closes the step. Nothing else of them bears on the ground.
+// are, and where the map's ground stands off a road's edge a wall closes the step. Besides (CityEditGpu wave 11 T, with the enclosures bound):
+// where the map has nothing, the areas they close round and the bands along those that close nothing in are level 0 (GroundDefaultAt), the
+// bands' outer edges cut like the roads' (GroundBandEdge). Nothing else of them bears on the ground.
 //
 // The ground is the simplest mesh of the map (CSCityGround.h): its tops flat, each cell cut along every line that reaches into it (the
 // roads' outer edges, the levels' edges, the stairs' wells' sides) and each piece drawn at the map's height in its middle; on each such line where
@@ -298,9 +300,10 @@ void GroundEmitFace(float2 From, float2 To, float Top0, float Top1, float Bottom
 	}
 }
 
-// The lines a cell of the ground's top is cut along (CSCityGround.h): every piece of the roads' outer edges, of the map's levels' edges and
-// of the stairs' wells' sides that reaches into it, each as its whole line, those along one line once. Where a piece ends in the cell, cutting on
-// past its end parts ground of one height from itself, which changes nothing. bMore: more than CUT_LINES reach into it.
+// The lines a cell of the ground's top is cut along (CSCityGround.h): every piece of the roads' outer edges, of the bands' outer edges
+// (GroundBandEdge), of the map's levels' edges and of the stairs' wells' sides that reaches into it, each as its whole line, those along one line
+// once. Where a piece ends in the cell, cutting on past its end parts ground of one height from itself, which changes nothing. bMore: more than
+// CUT_LINES reach into it.
 struct FGroundCuts
 {
 	float2 Point[CUT_LINES];
@@ -349,6 +352,26 @@ void GroundAddCut(inout FGroundCuts Cuts, float2 A, float2 B, float2 Lo, float2 
 	Cuts.Count++;
 }
 
+// The outer edge of the band piece E grows (CityEditGpu wave 11 T, CSCityGround.h): the piece moved the band's width out of the road (its left
+// with GROUND_CODE_OUT_LEFT, else its right), where the band's ground ends; none where the piece grows no band. Pieces only the band reaches
+// have theirs too: the band of a road past the window may reach into the tile.
+bool GroundBandEdge(uint E, out float2 EdgeA, out float2 EdgeB)
+{
+	const float4 RowA = GroundBorders[E * 2u];
+	const float4 RowB = GroundBorders[E * 2u + 1u];
+	EdgeA = RowA.xy;
+	EdgeB = RowB.xy;
+	const uint Code = GroundBorderCode(E);
+	const float2 D = RowB.xy - RowA.xy;
+	const float Length = length(D);
+	if ((Code & GROUND_CODE_BAND) == 0u || !(RowB.w > 0.0) || !(Length >= 1.0)) return false;
+	const float2 Left = float2(-D.y, D.x) / Length;
+	const float2 Out = ((Code & GROUND_CODE_OUT_LEFT) != 0u ? Left : -Left) * RowB.w;
+	EdgeA = RowA.xy + Out;
+	EdgeB = RowB.xy + Out;
+	return true;
+}
+
 FGroundCuts GroundCutsIn(float2 Min, float Size)
 {
 	FGroundCuts Cuts;
@@ -362,7 +385,14 @@ FGroundCuts GroundCutsIn(float2 Min, float Size)
 	const float2 Lo = Min - 0.5;
 	const float2 Hi = Min + Size + 0.5;
 	const uint NumBorders = GroundNumBorders();
-	for (uint E = 0u; E < NumBorders; E++) GroundAddCut(Cuts, GroundBorders[E * 2u].xy, GroundBorders[E * 2u + 1u].xy, Lo, Hi);
+	for (uint E = 0u; E < NumBorders; E++)
+	{
+		// A piece only the band reaches is no edge the ground is cut along; a band's outer edge is (the level 0 ground in it ends there).
+		if ((GroundBorderCode(E) & GROUND_CODE_BAND_ONLY) == 0u) GroundAddCut(Cuts, GroundBorders[E * 2u].xy, GroundBorders[E * 2u + 1u].xy, Lo, Hi);
+		float2 EdgeA;
+		float2 EdgeB;
+		if (GroundBandEdge(E, EdgeA, EdgeB)) GroundAddCut(Cuts, EdgeA, EdgeB, Lo, Hi);
+	}
 	for (uint E = 0u; E < GroundNumTerraceEdges; E++)
 	{
 		const float4 AB = GroundTerraceEdges[E * 3u];
@@ -525,14 +555,42 @@ void GroundCellCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // The map's levels' sides, the walls along the roads' edges, stairs and paths.
 // ---------------------------------------------------------------------------------------------------------------------
 
+// Where the edge A -> A + D (from TA to TB along it) crosses the segment C -> C + F: put in order into Cross (at most 8).
+void GroundSideCross(float2 A, float2 D, float TA, float TB, float2 C, float2 F, inout float Cross[8], inout uint NumCross)
+{
+	if (NumCross >= 8u) return;
+	const float Den = D.x * F.y - D.y * F.x;
+	if (abs(Den) < 1e-6) return;
+	const float2 AC = C - A;
+	const float T = (AC.x * F.y - AC.y * F.x) / Den;
+	const float U = (AC.x * D.y - AC.y * D.x) / Den;
+	if (T <= TA || T >= TB || U < 0.0 || U > 1.0) return;
+	uint At = NumCross;
+	while (At > 0u && Cross[At - 1u] > T)
+	{
+		Cross[At] = Cross[At - 1u];
+		At--;
+	}
+	Cross[At] = T;
+	NumCross++;
+}
+
 // Along an edge of the map's levels (CSCityGround.h), what of it is in the tile: where its two sides' levels differ, a face from the
 // lower up to the higher, facing the lower; parted where it crosses the roads' outer edges, none of it over a road (their own faces stand on their
-// edges), and none where the map ends (nothing past it).
+// edges), and none where the map ends (nothing past it). An unpainted side (CityEditGpu wave 11 T) is level 0 where it reads as such
+// (GroundDefaultAt): there the face stands as if 0 were painted, parted where the bands' outer edges cross too; none with no enclosures bound.
 void GroundTerraceSide(uint E)
 {
 	const float4 AB = GroundTerraceEdges[E * 3u];
 	const float4 Tops = GroundTerraceEdges[E * 3u + 2u];
-	if (!GroundIsTerrace(Tops.x) || !GroundIsTerrace(Tops.y) || abs(Tops.x - Tops.y) < 0.5) return;
+	const bool bLeftPainted = GroundIsTerrace(Tops.x);
+	const bool bRightPainted = GroundIsTerrace(Tops.y);
+	const bool bOneSided = bLeftPainted != bRightPainted;
+	if (!bLeftPainted && !bRightPainted) return;
+	if (bOneSided && !GroundEnclosuresBound()) return;
+	const float TopLeft = bLeftPainted ? Tops.x : 0.0;
+	const float TopRight = bRightPainted ? Tops.y : 0.0;
+	if (abs(TopLeft - TopRight) < 0.5) return;
 	const float2 A = AB.xy;
 	const float2 D = AB.zw - AB.xy;
 	const float Length = length(D);
@@ -555,7 +613,7 @@ void GroundTerraceSide(uint E)
 		TB = min(TB, max(Ta, Tb));
 	}
 	if ((TB - TA) * Length < 1.0) return;
-	// Where it crosses the roads' outer edges, in order.
+	// Where it crosses the roads' outer edges (not the pieces only the band reaches), and with an unpainted side the bands' outer edges, in order.
 	float Cross[8];
 	uint NumCross = 0u;
 	for (uint K = 0u; K < 8u; K++) Cross[K] = TB;
@@ -563,31 +621,25 @@ void GroundTerraceSide(uint E)
 	for (uint B = 0u; B < NumBorders && NumCross < 8u; B++)
 	{
 		const float2 C = GroundBorders[B * 2u].xy;
-		const float2 F = GroundBorders[B * 2u + 1u].xy - C;
-		const float Den = D.x * F.y - D.y * F.x;
-		if (abs(Den) < 1e-6) continue;
-		const float2 AC = C - A;
-		const float T = (AC.x * F.y - AC.y * F.x) / Den;
-		const float U = (AC.x * D.y - AC.y * D.x) / Den;
-		if (T <= TA || T >= TB || U < 0.0 || U > 1.0) continue;
-		uint At = NumCross;
-		while (At > 0u && Cross[At - 1u] > T)
-		{
-			Cross[At] = Cross[At - 1u];
-			At--;
-		}
-		Cross[At] = T;
-		NumCross++;
+		if ((GroundBorderCode(B) & GROUND_CODE_BAND_ONLY) == 0u) GroundSideCross(A, D, TA, TB, C, GroundBorders[B * 2u + 1u].xy - C, Cross, NumCross);
+		float2 EdgeA;
+		float2 EdgeB;
+		if (bOneSided && GroundBandEdge(B, EdgeA, EdgeB)) GroundSideCross(A, D, TA, TB, EdgeA, EdgeB - EdgeA, Cross, NumCross);
 	}
 	const float2 Left = float2(-D.y, D.x) / Length;
-	const float High = max(Tops.x, Tops.y);
-	const float Low = min(Tops.x, Tops.y);
-	const float2 Facing = Tops.x < Tops.y ? Left : -Left;
+	const float High = max(TopLeft, TopRight);
+	const float Low = min(TopLeft, TopRight);
+	const float2 Facing = TopLeft < TopRight ? Left : -Left;
 	float From = TA;
 	for (uint K = 0u; K <= NumCross; K++)
 	{
 		const float To = K < NumCross ? Cross[K] : TB;
-		if ((To - From) * Length >= 1.0 && GroundRoadDist(A + D * (0.5 * (From + To))) > 0.0) GroundEmitFace(A + D * From, A + D * To, High, High, Low, Low, Facing, true, 0.0, false);
+		if ((To - From) * Length >= 1.0)
+		{
+			const float2 Mid = A + D * (0.5 * (From + To));
+			const FGroundRoadHit Hit = GroundRoadAt(Mid);
+			if (Hit.Dist > 0.0 && (!bOneSided || GroundDefaultAt(Mid, Hit))) GroundEmitFace(A + D * From, A + D * To, High, High, Low, Low, Facing, true, 0.0, false);
+		}
 		From = To;
 	}
 }
@@ -674,6 +726,8 @@ bool GroundLevelEdgeAt(float2 P, out float2 Way)
 // Where the ground beside it changes, the stretch ends exactly there (GroundOutlineChange; CSCityGround.h).
 void GroundOutlineWall(uint E)
 {
+	// A piece only the band reaches (CityEditGpu wave 11 T) is no edge the ground is cut along: no wall on it.
+	if ((GroundBorderCode(E) & GROUND_CODE_BAND_ONLY) != 0u) return;
 	const float3 A = GroundBorders[E * 2u].xyz;
 	const float3 B = GroundBorders[E * 2u + 1u].xyz;
 	const float Length = length(B.xy - A.xy);

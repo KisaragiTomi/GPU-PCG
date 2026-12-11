@@ -513,6 +513,7 @@ bool FCSCityTerraceRoadMapDragRoundTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 400.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
@@ -622,6 +623,7 @@ bool FCSCityTerraceRoadMapNetworksTest::RunTest(const FString& Parameters)
 		ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
 		if (!TestNotNull(TEXT("network"), Network)) return false;
 		Network->bBatchBuildings = true;
+		Network->Lots.BaseSide = 400.0f; // the default base box (a square about the roads) only as wide as these roads need
 		Network->bBuildGround = true;
 		const CSRoad::FRoadMapGpu* Map = &Network->EnsureRoadMapForTest();
 		TestTrue(TEXT("the gate: its map cuts"), Network->TerraceCutMap() == Map);

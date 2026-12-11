@@ -33,11 +33,12 @@ struct FAirLotSettings
 	double Embed = 50.0;
 	// How far from a cross road's half width a block keeps.
 	double JunctionMargin = 100.0;
-	// Its size in bays: along the road, out from the building line (no further than the side's air allows).
+	// Its size in bays: along the road, out from the building line (no further than the side's air allows). None under the least bays
+	// either way (CityEditGpu wave 12 W2: a side whose air does not reach that deep, or a slot too short for it, has none).
 	double Bay = 300.0;
 	int32 MinBays = 2;
 	int32 MaxBays = 4;
-	int32 MinDepthBays = 1;
+	int32 MinDepthBays = 2;
 	int32 MaxDepthBays = 3;
 	// Storeys tall, and the kit's storey it starts at (1: the first above the ground storey).
 	int32 MinStoreys = 1;
@@ -62,8 +63,11 @@ struct FAirLot
 	FPolygon Footprint;
 };
 
-// The settings in centimetres from the properties' metres; the roads' default setback and the storey height in cm.
-FAirLotSettings AirLotSettings(const FCSCityAirBlockSettings& In, double Setback, double Storey);
+// The settings in centimetres from the properties' metres; the roads' default setback and the storey height in cm. LeastSize (cm): the least
+// size across and deep of a building of the kits the blocks are written with (FacadeLeastSize; 0: not known). No block under two bays and what
+// its corners take either way (CityEditGpu wave 12 W2, the user's ruling of 2026-12-10): the least bays along and deep two and as many as
+// LeastSize takes, a slot along the road long enough for them and the gap.
+FAirLotSettings AirLotSettings(const FCSCityAirBlockSettings& In, double Setback, double Storey, double LeastSize = 0.0);
 // An air lot's building for WriteFacade: a box with nothing on the ground, all one kit.
 FFacadeBuilding AirBuilding(const FAirLot& Air);
 }

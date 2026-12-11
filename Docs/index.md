@@ -27,7 +27,7 @@
 | 城市地面（只读高度图、单层 mesh）、台地（含切掉小于 90° 的尖角） | `CSRoadNet/Private/CSCityGround.h`、`CSCityTerrace.h` |
 | 城市地面附属物（三层画笔层、每个 mesh 一份 profile、GPU 按地面 data 放置） | `CSRoadNet/Public/CSCityGroundProps.h` |
 | GPU 立面套件；立面写入的流程（楼的盒子怎样变成墙面模块：两张 RDG 图、计数回读、风格 bank）见 [CityBuildings_Facade.svg](../CityBuildings_Facade.svg)（图画的是 11-23 B6、C7 之前的写法：现在一次写入只建一个 job、按楼 data 落地，以头文件为准） | `CSRoadNet/Public/CSCityFacadeKit.h`、`CSRoadNet/Private/CSCityFacade.h` |
-| 批量楼的楼块：底稿在 GPU 上排、编辑时只推导附近的楼块；四张楼图（密度、大小、层数、朝向）；编辑器里鼠标附近的楼块外框 | `CSRoadNet/Private/CSCityLotsGpu.h`、`CSCityLotsLayoutGpu.h`、`CSCityFieldBuildingMaps.h`、`CSCityLotHints.h` |
+| 批量楼的楼块：底稿在 GPU 上排、编辑时只推导附近的楼块；楼属性 buffer（密度、大小、层数、朝向）；编辑器里鼠标附近的楼块外框 | `CSRoadNet/Private/CSCityLotsGpu.h`、`CSCityLotsLayoutGpu.h`、`CSCityFieldBuildingMaps.h`、`CSCityLotHints.h` |
 | 手放楼的判脏（GPU 指纹） | `CSRoadNet/Private/CSCityBuildingPrint.h` |
 | 立面附属件、可放置区域、夜之城附属物简模 | `CSCityAttachmentProfile.h`、`CSCityPlacementProfile.h` |
 | Palmsland 道路关卡导入 | `Scripts/ImportCS2Roads.py` |

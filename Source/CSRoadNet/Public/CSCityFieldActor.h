@@ -149,15 +149,16 @@
 // The map shows a stroke without working the outlines out on every dab (CityEditGpu A2; it was 63 ms a dab on L_NCCornerTest). Since
 // CityEditGpu G4 the pages a stroke has reached are drawn straight from the pages on the GPU (UpdateMapPreview, CSCityFieldGpu.h's
 // DrawMapPreview and CollectMapPreview, CSCityFieldMap.usf): every frame a dab changed something, passes write two meshes the map's own proxy
-// draws: the fills, a quad a run of cells of one colour (of one level, the terraces) a row, drawn as the map draws its own tiles (its
-// material, a draw a colour, its height, its depth group: the stroke's pages look as they will once it is over); and, for the terraces, the
-// cells' own outline, a 15 cm white strip a run of cell sides between two levels, 10 cm over the higher one's top (a side two pages of the
-// stroke share drawn once, by the right or upper one), over everything as the map's lines are, in M_CityFieldMap (made by
-// Scripts/CS2Road/MakeCityFieldMapMaterial.py; without it, in the tiles' material). Nothing is read back for it, and nothing waits for the
-// render thread (the meshes grow there; CityEditGpu G4, 11-19: two components drew it before, over everything, and each stroke that grew their
-// buffers flushed 4 to 5 times). Off those pages, the map's own tiles and the outlines as they were before the stroke, cut off at them; on
-// them, none of its own until what the stroke wrote is back: then the stroke's end works the outlines out once and the map is as it always
-// was. The compute pipelines a stroke uses are made in the background when the first field registers in an editor (CSCity::
+// draws: the fills, a quad a run of cells of one colour a row, drawn as the map draws its own tiles (its material, a draw a colour, its
+// height, its depth group: the stroke's pages look as they will once it is over); and, for the terraces, the cells' own outline, a 15 cm white
+// strip a run of cell sides between two levels, 10 cm over the higher one's top (a side two pages of the stroke share drawn once, by the right
+// or upper one), over everything as the map's lines are, in M_CityFieldMap (made by Scripts/CS2Road/MakeCityFieldMapMaterial.py; without it,
+// in the tiles' material). The terraces have no fills, on the map or in its preview (the user, 2026-12-07: a fill at the map's height lay on
+// the ground's tops and fought them for depth): the ground's mesh draws their levels, the map their lines, and a stroke shows its edges alone
+// until its end has the ground written again. Nothing is read back for it, and nothing waits for the render thread (the meshes grow there;
+// CityEditGpu G4, 11-19: two components drew it before, over everything, and each stroke that grew their buffers flushed 4 to 5 times). Off
+// those pages, the map's own tiles and the outlines as they were before the stroke, cut off at them; on them, none of its own until what the
+// stroke wrote is back: then the stroke's end works the outlines out once and the map is as it always was. The compute pipelines a stroke uses are made in the background when the first field registers in an editor (CSCity::
 // WarmFieldPipelines: the editor's first stroke waited 411 ms for one made cold).
 //
 // The brush and the box tools write on the GPU (CityEditGpu G1, G4, CityEditGpu_Plan.md 3.4): the terraces, the 4 m field's three layers (its
@@ -595,7 +596,7 @@ public:
 	UFUNCTION(BlueprintPure, Category = "City Field")
 	int32 GpuBytes() const;
 
-	/** How many flat tiles the map shows now. */
+	/** How many flat tiles the map shows now (none for the terraces: the map draws their lines only, the ground their levels). */
 	UFUNCTION(BlueprintPure, Category = "City Field")
 	int32 MapTiles() const;
 
@@ -1071,22 +1072,19 @@ private:
 	// CityEditGpu A1: the terraces' copy on the GPU (CSCityTerraceGpu.h), made when first asked for, and the pages to write again in it.
 	mutable TSharedPtr<CSCity::FTerraceResident> TerraceGpu;
 	CSCity::FTerraceResident& TerraceResident() const;
-	// Every page's painted cells changed (a load, an undo, a clear): their copy on the GPU, their tiles on the map and every terrace tile's
-	// outlines are made again. (A page's own, TerracePageChanged, went with the CPU's last cell writes: CityEditGpu B4, wave 4 W.)
+	// Every page's painted cells changed (a load, an undo, a clear): their copy on the GPU and every terrace tile's outlines are made again. (A page's own, TerracePageChanged, went with the CPU's last cell writes: CityEditGpu B4, wave 4 W.)
 	void TerracePagesReplaced();
 	// How many times the outlines were worked out (TerraceOutlineRevision).
 	mutable uint32 Vectorizations = 0;
 
-	// CityEditGpu A2: the map's terrace tiles a page at a time. CityEditGpu B4 (wave 4 W): its outlines' lines a terrace tile at a time, a tile's
-	// made again only when it came out different (TerraceChains notes those, or all), and all of them in the tiles' order at the outlines'
-	// revision (TerraceOutlineRevision) they were drawn from.
-	mutable TMap<FIntPoint, TSharedPtr<const FMapTileSet>> MapTerraceTiles;
+	// CityEditGpu B4 (wave 4 W): the map's terrace outlines' lines a terrace tile at a time, a tile's made again only when it came out
+	// different (TerraceChains notes those, or all), and all of them in the tiles' order at the outlines' revision (TerraceOutlineRevision)
+	// they were drawn from. (The map's terrace fill, a page's tiles at a time since CityEditGpu A2, went on 2026-12-07: MapSets.)
 	mutable TMap<FIntPoint, TSharedPtr<const FMapLineSet>> MapOutlineTiles;
 	mutable TSet<FIntPoint> MapLinesStale;
 	mutable bool bMapLinesAll = true;
 	mutable TArray<TSharedPtr<const FMapLineSet>> MapOutline;
 	mutable uint32 MapOutlineRevision = MAX_uint32;
-	TSharedPtr<const FMapTileSet> MapTerracePage(const FIntPoint& Key, const FCSCityTerracePage& Page) const;
 	const TArray<TSharedPtr<const FMapLineSet>>& MapOutlineLines() const;
 	// A terrace stroke on the map: the lines from before it, off the pages it has reached.
 	bool bMapStroke = false;

@@ -9,9 +9,11 @@
 
 #include "Containers/Ticker.h"
 #include "CSCityAirLots.h"
+#include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
 #include "CSMeshWrite.h"
 #include "CSRoadMapGpu.h"
@@ -54,6 +56,7 @@ ACSRoadNetworkActor* CSCityLotsRoadMapTests_Network(UWorld* World, UStaticMesh* 
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
@@ -354,6 +357,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsWaitForRoadMapTest, "PCGPlugins.CSRo
 
 bool FCSCityLotsWaitForRoadMapTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -590,6 +595,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsMapCoverageTest, "PCGPlugins.CSRoadN
 
 bool FCSCityLotsMapCoverageTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -666,6 +673,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsRoadMapObstaclesTest, "PCGPlugins.CS
 
 bool FCSCityLotsRoadMapObstaclesTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -806,6 +815,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsRoadMapBaseBackTest, "PCGPlugins.CSR
 
 bool FCSCityLotsRoadMapBaseBackTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -869,6 +880,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsRoadMapR0Test, "PCGPlugins.CSRoadNet
 
 bool FCSCityLotsRoadMapR0Test::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -956,6 +969,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsRoadMapReslotTest, "PCGPlugins.CSRoa
 
 bool FCSCityLotsRoadMapReslotTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1043,6 +1058,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsRoadMapClearanceTest, "PCGPlugins.CS
 
 bool FCSCityLotsRoadMapClearanceTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1175,7 +1192,9 @@ bool FCSCityAirBlocksRoadMapGroupTest::RunTest(const FString& Parameters)
 	ACSRoadSplineActor* Drawn = Street(TEXT("CSCityAirBlocksRoadMapGroup_Street"));
 	if (!TestNotNull(TEXT("street"), Drawn)) return false;
 	if (!TestNotNull(TEXT("cross road"), CSCityLotsRoadMapTests_Road(World, Network, FVector(CrossX, -6000.0, 0.0), FVector(CrossX, 6000.0, 0.0)))) return false;
-	const CSCity::FAirLotSettings Settings = CSCity::AirLotSettings(Network->AirBlocks, 300.0, 400.0);
+	// The settings the build takes (CSRoadNetworkActor.cpp: its kit's least size too, CityEditGpu wave 12 W2).
+	const TSharedPtr<const CSCity::FFacadeKitTables> Tables = CSCity::FindKitTables(*UCSCityFacadeKit::Default());
+	const CSCity::FAirLotSettings Settings = CSCity::AirLotSettings(Network->AirBlocks, 300.0, 400.0, Tables ? Tables->LeastSize(ECSCityCornerStyle::Auto) : 0.0);
 	const double Reach = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5 + Settings.JunctionMargin - 1.0;
 
 	// The blocks a build left: along the street (facing across it), those within Reach of its joint; none of the street's within Reach of the

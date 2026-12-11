@@ -1,8 +1,11 @@
 #include "CSCityLotHandles.h"
 
 #include "ComputeShaderGenerateHelper.h"
+#include "Containers/BitArray.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
+#include "HAL/IConsoleManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RHIGPUReadback.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -79,6 +82,14 @@ public:
 		SHADER_PARAMETER(uint32, HandleMostOut)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, HandleOutRW)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HandleOutCountRW)
+		// The grid (CSCityLotHandles.h): 1 reads the listed buckets' records (dispatched from HandleSelectArgs), 0 every record (the grid's
+		// buffers bound, never read).
+		SHADER_PARAMETER(uint32, HandleGridMode)
+		SHADER_PARAMETER(uint32, HandleNumVisit)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleGridStart)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleVisit)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleVisitPrefix)
+		RDG_BUFFER_ACCESS(HandleSelectArgs, ERHIAccess::IndirectArgs)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -90,6 +101,99 @@ public:
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityHandleSelectCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHandles.usf", "HandleSelectCS", SF_Compute);
 
+// The grid's passes (CSCityLotHandles.h: the grid), each its own parameters: a bucket's records counted, where each bucket's run starts, the
+// records copied into their runs (when the index is made); the listed buckets' runs summed and the select's dispatch (each scan that lists them).
+class FCSCityHandleGridCountCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityHandleGridCountCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityHandleGridCountCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, HandleIndex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleCount)
+		SHADER_PARAMETER(uint32, HandleCapacity)
+		SHADER_PARAMETER(uint32, HandleGroupsX)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HandleGridCountRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HANDLES_PASS"), 3);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityHandleGridCountCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHandles.usf", "HandleGridCountCS", SF_Compute);
+
+class FCSCityHandleGridStartCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityHandleGridStartCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityHandleGridStartCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleGridCount)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HandleGridStartRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HANDLES_PASS"), 4);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityHandleGridStartCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHandles.usf", "HandleGridStartCS", SF_Compute);
+
+class FCSCityHandleGridFillCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityHandleGridFillCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityHandleGridFillCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, HandleIndex)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleCount)
+		SHADER_PARAMETER(uint32, HandleCapacity)
+		SHADER_PARAMETER(uint32, HandleGroupsX)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleGridStart)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HandleGridFillRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, HandleSortedRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HANDLES_PASS"), 5);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityHandleGridFillCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHandles.usf", "HandleGridFillCS", SF_Compute);
+
+class FCSCityHandleGridVisitCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityHandleGridVisitCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityHandleGridVisitCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleGridStart)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HandleVisit)
+		SHADER_PARAMETER(uint32, HandleNumVisit)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HandleVisitPrefixRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, HandleSelectArgsRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HANDLES_PASS"), 6);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityHandleGridVisitCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHandles.usf", "HandleGridVisitCS", SF_Compute);
+
 namespace CSCity
 {
 namespace
@@ -97,6 +201,20 @@ namespace
 // As the shader's HANDLE_RECORD; the scans on their way at most.
 constexpr uint32 CSCityHandles_Record = 2;
 constexpr int32 CSCityHandles_MaxScans = 3;
+// The grid (as the shader's HANDLE_GRID_*): the buckets a side, the one for what no cell takes, all of them; a cell's side (cm); the buckets a
+// scan lists at most (the special one with them); the select's groups a row when it reads the listed buckets.
+constexpr uint32 CSCityHandles_GridSide = 128;
+constexpr uint32 CSCityHandles_GridSpecial = CSCityHandles_GridSide * CSCityHandles_GridSide;
+constexpr uint32 CSCityHandles_GridBuckets = CSCityHandles_GridSpecial + 1;
+constexpr double CSCityHandles_GridCell = 16384.0;
+constexpr int32 CSCityHandles_VisitMost = 1024;
+constexpr uint32 CSCityHandles_SelectGroupsX = 65535;
+
+TAutoConsoleVariable<int32> CVarCSCityLotHandlesGrid(TEXT("CSCity.LotHandlesGrid"), 1,
+	TEXT("The plots' handles: 1 (default) sorts their index by a grid of 163.84 m cells when it is made, and each frame's scan reads only the ")
+	TEXT("records of the cells near the camera and the point the view looks at (the same handles, bit for bit). 0: each scan reads every record, ")
+	TEXT("as before the grid. Changing it makes the index again."),
+	ECVF_Default);
 
 FIntVector CSCityHandles_Groups(uint32 Threads, uint32& OutGroupsX)
 {
@@ -111,13 +229,62 @@ float CSCityHandles_Float(uint32 Bits)
 	FMemory::Memcpy(&Out, &Bits, sizeof(Out));
 	return Out;
 }
+
+// A Near as a key that sorts as the floats do (-0 before +0), one not a number after every other.
+uint32 CSCityHandles_Order(float Near)
+{
+	if (FMath::IsNaN(Near)) return MAX_uint32;
+	uint32 Bits = 0;
+	FMemory::Memcpy(&Bits, &Near, sizeof(Bits));
+	return (Bits & 0x80000000u) != 0 ? ~Bits : (Bits | 0x80000000u);
 }
 
-// Render thread: the index and its count, and the records it has room for.
+// The grid's buckets a scan reads (CSCityLotHandles.h: the grid), from what the shader is given: those of the cells the camera's and the focus's
+// squares reach into, each once, then the special one. False: the scan reads every record (a camera, focus or reach not finite: the shader's
+// test keeps what no square holds; a square wider than the fold or past what doubles hold to a centimetre; more buckets than the most).
+bool CSCityHandles_Visit(const FVector3f& Camera, const FVector2f& Focus, float CameraReach, float FocusReach, TArray<uint32>& Out)
+{
+	Out.Reset();
+	if (!FMath::IsFinite(Camera.X) || !FMath::IsFinite(Camera.Y) || !FMath::IsFinite(Camera.Z) || !FMath::IsFinite(Focus.X) || !FMath::IsFinite(Focus.Y)) return false;
+	if (!FMath::IsFinite(CameraReach) || !FMath::IsFinite(FocusReach)) return false;
+	TBitArray<> Listed(false, int32(CSCityHandles_GridSpecial));
+	const auto Square = [&Out, &Listed](double X, double Y, double Reach)
+	{
+		// The reach grown past what the shader's floats can err: a ten-thousandth, and a centimetre at least.
+		const double Grow = FMath::Max(Reach, 0.0) + FMath::Max(1.0, FMath::Abs(Reach) * 1e-4);
+		if (FMath::Abs(X) + Grow > 1e15 || FMath::Abs(Y) + Grow > 1e15) return false;
+		const int64 X0 = int64(FMath::FloorToDouble((X - Grow) / CSCityHandles_GridCell));
+		const int64 X1 = int64(FMath::FloorToDouble((X + Grow) / CSCityHandles_GridCell));
+		const int64 Y0 = int64(FMath::FloorToDouble((Y - Grow) / CSCityHandles_GridCell));
+		const int64 Y1 = int64(FMath::FloorToDouble((Y + Grow) / CSCityHandles_GridCell));
+		if (X1 - X0 >= int64(CSCityHandles_GridSide) || Y1 - Y0 >= int64(CSCityHandles_GridSide)) return false;
+		for (int64 CY = Y0; CY <= Y1; CY++)
+		{
+			for (int64 CX = X0; CX <= X1; CX++)
+			{
+				// Folded as the shader folds a cell (its two's complement's low bits).
+				const int32 Bucket = int32(CX & int64(CSCityHandles_GridSide - 1)) + int32(CY & int64(CSCityHandles_GridSide - 1)) * int32(CSCityHandles_GridSide);
+				if (Listed[Bucket]) continue;
+				if (Out.Num() >= CSCityHandles_VisitMost - 1) return false;
+				Listed[Bucket] = true;
+				Out.Add(uint32(Bucket));
+			}
+		}
+		return true;
+	};
+	if (!Square(double(Camera.X), double(Camera.Y), double(CameraReach)) || !Square(double(Focus.X), double(Focus.Y), double(FocusReach))) return false;
+	Out.Add(CSCityHandles_GridSpecial);
+	return true;
+}
+}
+
+// Render thread: the index and its count, and the records it has room for; made with the grid, where each bucket's run starts in it (sorted by
+// bucket), else null.
 struct FLotHandleScan::FRender
 {
 	TRefCountPtr<FRDGPooledBuffer> Index;
 	TRefCountPtr<FRDGPooledBuffer> Count;
+	TRefCountPtr<FRDGPooledBuffer> GridStart;
 	uint32 Capacity = 0;
 };
 
@@ -153,29 +320,42 @@ void FLotHandleScan::Scan(TArray<FLotHandleSource>&& Sources, const FVector& Cam
 {
 	Poll(/*bWait*/ false);
 	if (Scans.Num() >= CSCityHandles_MaxScans || MostOut <= 0) return;
-	// The index made again if the sources are not what it was made of.
+	// The index made again if the sources are not what it was made of, or (while it holds any) the grid was turned on or off.
+	const bool bGrid = GridForTest.IsSet() ? GridForTest.GetValue() : CVarCSCityLotHandlesGrid.GetValueOnGameThread() != 0;
 	TArray<TPair<TWeakObjectPtr<AActor>, uint64>> Now;
 	for (const FLotHandleSource& Source : Sources) Now.Emplace(Source.Owner, Source.Version);
-	const bool bRebuild = Now != Indexed;
+	const bool bRebuild = Now != Indexed || (bGrid != bIndexedGrid && Indexed.Num() > 0);
 	TSharedPtr<TArray<FLotHandleSource>, ESPMode::ThreadSafe> Rebuild;
 	if (bRebuild)
 	{
 		Indexed = MoveTemp(Now);
+		bIndexedGrid = bGrid;
 		IndexOwners = MakeShared<TArray<FOwner>, ESPMode::ThreadSafe>();
 		for (const FLotHandleSource& Source : Sources) IndexOwners->Add({ Source.Owner, Source.Manual.IsValid() });
 		Rebuild = MakeShared<TArray<FLotHandleSource>, ESPMode::ThreadSafe>(MoveTemp(Sources));
 		IndexBuilds++;
 	}
+	// What the shader is given, and the buckets it reads if the index it reads was made with the grid (none listed: every record).
+	const FVector3f CameraF(Camera);
+	const FVector2f FocusF(Focus);
+	const float CameraReachF = float(CameraReach);
+	const float FocusReachF = float(FocusReach);
+	TArray<uint32> Visit;
+	if (bIndexedGrid && CSCityHandles_Visit(CameraF, FocusF, CameraReachF, FocusReachF, Visit)) GridScans++;
+	else Visit.Reset();
 	const TSharedRef<FScan, ESPMode::ThreadSafe> One = MakeShared<FScan, ESPMode::ThreadSafe>();
 	One->MostOut = uint32(MostOut);
 	One->Owners = IndexOwners;
 	Scans.Add(One);
-	ENQUEUE_RENDER_COMMAND(CSCityHandleScan)([Rt = Rt, Rebuild, One, Camera, Focus, CameraReach, FocusReach](FRHICommandListImmediate& RHICmdList)
+	ENQUEUE_RENDER_COMMAND(CSCityHandleScan)([Rt = Rt, Rebuild, bMakeGrid = bIndexedGrid, Visit = MoveTemp(Visit), One, CameraF, FocusF, CameraReachF, FocusReachF](FRHICommandListImmediate& RHICmdList)
 	{
+		// CityEditGpu wave 12 D5: the render thread's part of a frame's scan (its index made again with Rebuild), by name in a trace.
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_LotHandlesScan);
 		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityHandles.Scan"));
 		const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
 		FRDGBufferRef Index = Rt->Index.IsValid() ? GraphBuilder.RegisterExternalBuffer(Rt->Index, TEXT("CSCityHandles.Index")) : nullptr;
 		FRDGBufferRef Count = Rt->Count.IsValid() ? GraphBuilder.RegisterExternalBuffer(Rt->Count, TEXT("CSCityHandles.Count")) : nullptr;
+		FRDGBufferRef GridStart = Rt->GridStart.IsValid() && !Rebuild ? GraphBuilder.RegisterExternalBuffer(Rt->GridStart, TEXT("CSCityHandles.GridStart")) : nullptr;
 		if (Rebuild)
 		{
 			// Every plot of every source, as the render thread has them now.
@@ -232,6 +412,41 @@ void FLotHandleScan::Scan(TArray<FLotHandleSource>&& Sources, const FVector& Cam
 					FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.IndexManual (%u)", Source.Manual->Slots), TShaderMapRef<FCSCityHandleIndexManualCS>(ShaderMap), Params, Groups);
 				}
 			}
+			Rt->GridStart.SafeRelease();
+			if (bMakeGrid)
+			{
+				// Sorted by bucket (CSCityLotHandles.h: the grid): each bucket's records counted, where each bucket's run starts, each record copied
+				// into its run. The sorted index is the index from now on, as many records as before, in the same place (the count's records).
+				const FRDGBufferRef GridCount = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityHandles_GridBuckets), TEXT("CSCityHandles.GridCount"));
+				const FRDGBufferRef GridFill = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityHandles_GridBuckets), TEXT("CSCityHandles.GridFill"));
+				const FRDGBufferRef Sorted = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Rt->Capacity * CSCityHandles_Record), TEXT("CSCityHandles.Sorted"));
+				GridStart = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityHandles_GridBuckets + 1), TEXT("CSCityHandles.GridStart"));
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(GridCount), 0u);
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(GridFill), 0u);
+				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Sorted), 0u);
+				FCSCityHandleGridCountCS::FParameters* CountParams = GraphBuilder.AllocParameters<FCSCityHandleGridCountCS::FParameters>();
+				CountParams->HandleIndex = GraphBuilder.CreateSRV(Index);
+				CountParams->HandleCount = GraphBuilder.CreateSRV(Count);
+				CountParams->HandleCapacity = Rt->Capacity;
+				const FIntVector CountGroups = CSCityHandles_Groups(Rt->Capacity, CountParams->HandleGroupsX);
+				CountParams->HandleGridCountRW = GraphBuilder.CreateUAV(GridCount);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.GridCount (%u)", Rt->Capacity), TShaderMapRef<FCSCityHandleGridCountCS>(ShaderMap), CountParams, CountGroups);
+				FCSCityHandleGridStartCS::FParameters* StartParams = GraphBuilder.AllocParameters<FCSCityHandleGridStartCS::FParameters>();
+				StartParams->HandleGridCount = GraphBuilder.CreateSRV(GridCount);
+				StartParams->HandleGridStartRW = GraphBuilder.CreateUAV(GridStart);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.GridStart"), TShaderMapRef<FCSCityHandleGridStartCS>(ShaderMap), StartParams, FIntVector(1, 1, 1));
+				FCSCityHandleGridFillCS::FParameters* FillParams = GraphBuilder.AllocParameters<FCSCityHandleGridFillCS::FParameters>();
+				FillParams->HandleIndex = GraphBuilder.CreateSRV(Index);
+				FillParams->HandleCount = GraphBuilder.CreateSRV(Count);
+				FillParams->HandleCapacity = Rt->Capacity;
+				const FIntVector FillGroups = CSCityHandles_Groups(Rt->Capacity, FillParams->HandleGroupsX);
+				FillParams->HandleGridStart = GraphBuilder.CreateSRV(GridStart);
+				FillParams->HandleGridFillRW = GraphBuilder.CreateUAV(GridFill);
+				FillParams->HandleSortedRW = GraphBuilder.CreateUAV(Sorted);
+				FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.GridFill (%u)", Rt->Capacity), TShaderMapRef<FCSCityHandleGridFillCS>(ShaderMap), FillParams, FillGroups);
+				Index = Sorted;
+				GraphBuilder.QueueBufferExtraction(GridStart, &Rt->GridStart);
+			}
 			GraphBuilder.QueueBufferExtraction(Index, &Rt->Index);
 			GraphBuilder.QueueBufferExtraction(Count, &Rt->Count);
 		}
@@ -252,15 +467,50 @@ void FLotHandleScan::Scan(TArray<FLotHandleSource>&& Sources, const FVector& Cam
 		Params->HandleIndex = GraphBuilder.CreateSRV(Index);
 		Params->HandleCount = GraphBuilder.CreateSRV(Count);
 		Params->HandleCapacity = Rt->Capacity;
-		const FIntVector Groups = CSCityHandles_Groups(Rt->Capacity, Params->HandleGroupsX);
-		Params->HandleCamera = FVector3f(Camera);
-		Params->HandleFocus = FVector2f(Focus);
-		Params->HandleCameraReach = float(CameraReach);
-		Params->HandleFocusReach = float(FocusReach);
+		Params->HandleCamera = CameraF;
+		Params->HandleFocus = FocusF;
+		Params->HandleCameraReach = CameraReachF;
+		Params->HandleFocusReach = FocusReachF;
 		Params->HandleMostOut = One->MostOut;
 		Params->HandleOutRW = GraphBuilder.CreateUAV(Out);
 		Params->HandleOutCountRW = GraphBuilder.CreateUAV(OutCount);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.Select (%u)", Rt->Capacity), TShaderMapRef<FCSCityHandleSelectCS>(ShaderMap), Params, Groups);
+		const TShaderMapRef<FCSCityHandleSelectCS> SelectShader(ShaderMap);
+		if (GridStart && Visit.Num() > 0)
+		{
+			// The listed buckets' records only (CSCityLotHandles.h: the grid): their runs summed and the select's dispatch made on the GPU, a thread
+			// a record of theirs.
+			const FRDGBufferRef VisitBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("CSCityHandles.Visit"), Visit);
+			const FRDGBufferRef Prefix = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Visit.Num()) + 1), TEXT("CSCityHandles.VisitPrefix"));
+			const FRDGBufferRef Args = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(1), TEXT("CSCityHandles.SelectArgs"));
+			FCSCityHandleGridVisitCS::FParameters* VisitParams = GraphBuilder.AllocParameters<FCSCityHandleGridVisitCS::FParameters>();
+			VisitParams->HandleGridStart = GraphBuilder.CreateSRV(GridStart);
+			VisitParams->HandleVisit = GraphBuilder.CreateSRV(VisitBuffer);
+			VisitParams->HandleNumVisit = uint32(Visit.Num());
+			VisitParams->HandleVisitPrefixRW = GraphBuilder.CreateUAV(Prefix);
+			VisitParams->HandleSelectArgsRW = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Args, PF_R32_UINT));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.GridVisit (%d buckets)", Visit.Num()), TShaderMapRef<FCSCityHandleGridVisitCS>(ShaderMap), VisitParams, FIntVector(1, 1, 1));
+			Params->HandleGroupsX = CSCityHandles_SelectGroupsX;
+			Params->HandleGridMode = 1;
+			Params->HandleNumVisit = uint32(Visit.Num());
+			Params->HandleGridStart = GraphBuilder.CreateSRV(GridStart);
+			Params->HandleVisit = GraphBuilder.CreateSRV(VisitBuffer);
+			Params->HandleVisitPrefix = GraphBuilder.CreateSRV(Prefix);
+			Params->HandleSelectArgs = Args;
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.Select (%d buckets)", Visit.Num()), SelectShader, Params, Args, 0);
+		}
+		else
+		{
+			// Every record, a thread each (as before the grid); the grid's buffers bound, never read.
+			const FIntVector Groups = CSCityHandles_Groups(Rt->Capacity, Params->HandleGroupsX);
+			const uint32 Zero = 0;
+			const FRDGBufferSRVRef Unread = GraphBuilder.CreateSRV(CreateStructuredBuffer(GraphBuilder, TEXT("CSCityHandles.NoGrid"), sizeof(uint32), 1, &Zero, sizeof(uint32)));
+			Params->HandleGridMode = 0;
+			Params->HandleNumVisit = 0;
+			Params->HandleGridStart = Unread;
+			Params->HandleVisit = Unread;
+			Params->HandleVisitPrefix = Unread;
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityHandles.Select (%u)", Rt->Capacity), SelectShader, Params, Groups);
+		}
 		One->Records = new FRHIGPUBufferReadback(TEXT("CSCityHandles.Records"));
 		One->Count = new FRHIGPUBufferReadback(TEXT("CSCityHandles.RecordCount"));
 		AddEnqueueCopyPass(GraphBuilder, One->Records, Out, One->MostOut * CSCityHandles_Record * sizeof(FUintVector4));
@@ -323,12 +573,22 @@ void FLotHandleScan::Poll(bool bWait)
 			FLotHandleRecord& Record = Latest.AddDefaulted_GetRef();
 			Record.Owner = Owner.Actor;
 			Record.bManual = Owner.bManual;
+			Record.Source = R1.X;
 			Record.Address = R1.Y;
 			Record.Id = uint64(R1.Z) | (uint64(R1.W) << 32);
 			Record.Top = FVector(CSCityHandles_Float(R0.X), CSCityHandles_Float(R0.Y), CSCityHandles_Float(R0.Z));
 			Record.Near = CSCityHandles_Float(R0.W);
 		}
-		Latest.Sort([](const FLotHandleRecord& A, const FLotHandleRecord& B) { return A.Near != B.Near ? A.Near < B.Near : A.Id < B.Id; });
+		// One order whatever order the atomics wrote them in (a source and an address are a record's own): nearest first, then by id, source
+		// and address.
+		Latest.Sort([](const FLotHandleRecord& A, const FLotHandleRecord& B)
+		{
+			const uint32 NearA = CSCityHandles_Order(A.Near);
+			const uint32 NearB = CSCityHandles_Order(B.Near);
+			if (NearA != NearB) return NearA < NearB;
+			if (A.Id != B.Id) return A.Id < B.Id;
+			return A.Source != B.Source ? A.Source < B.Source : A.Address < B.Address;
+		});
 		bLatest = true;
 	}
 }

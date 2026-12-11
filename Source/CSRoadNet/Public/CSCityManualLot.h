@@ -49,6 +49,12 @@ struct CSROADNET_API FCSCityManualLot
 	UPROPERTY(VisibleAnywhere, Category = "Manual Building")
 	double Setback = 0.0;
 
+	/** A building placed by hand widened to its kit's least size (CityEditGpu wave 12 W2): its outline as drawn, about Centre (so that it moves
+	 *  with it), which the paths are kept off in its box's stead (the user's 2026-12-11: a path its widening reaches does not stop it; a
+	 *  terrace's side still does). None: its box. */
+	UPROPERTY()
+	TArray<FVector2D> Drawn;
+
 	/** Its building's box, as a batch plot's (CSCityLayout.h's LotBlock): its base's height, its height, the middle of the Width by Depth
 	 *  rectangle on its front, which way its front faces. */
 	UPROPERTY(VisibleAnywhere, Category = "Manual Building")

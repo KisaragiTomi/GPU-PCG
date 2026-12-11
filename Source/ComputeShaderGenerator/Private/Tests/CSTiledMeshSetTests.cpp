@@ -207,8 +207,57 @@ bool FCSMeshBakeStreamsTest::RunTest(const FString& Parameters)
 			const FStaticMeshLODResources& Fallback = Target->GetRenderData()->LODResources[0];
 			TestEqual(Case + TEXT(": fallback UV sets"), int32(Fallback.GetNumTexCoords()), 2);
 			TestTrue(Case + TEXT(": fallback keeps the colours"), Fallback.bHasColorVertexData);
+			// Named so (CSMeshBake::MeshName), the build made neither, the project's r.GenerateMeshDistanceFields notwithstanding.
+			TestTrue(Case + TEXT(": no distance field made"), Fallback.DistanceFieldData == nullptr);
+			TestTrue(Case + TEXT(": no Lumen cards made"), Fallback.CardRepresentationData == nullptr);
 		}
 	}
+	return true;
+}
+
+// A bake let go while its description is being made (an edit landing on a tile being baked): its task is handed over, not waited for, and
+// the mesh it fills held through a garbage collection until the task is done; then let go, the next collection takes it.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSMeshBakeLetGoTest, "PCGPlugins.ComputeShaderGenerator.TiledMesh.BakeLetGo",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSMeshBakeLetGoTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
+	if (!TestNotNull(TEXT("editor world"), World)) return false;
+	TestEqual(TEXT("nothing held before"), CSMeshBake::LetGoBakesHeld(), 0);
+	// 512 x 512 quads: half a million triangles take long enough to describe to be let go in the middle of it.
+	FCSGpuMeshCPUData Sheet;
+	CSTiledMeshTests_Sheet(FVector3f(0.0f, 0.0f, 0.0f), 512, 100.0f, 1, Sheet);
+	UCSMesh* GpuMesh = UCSMeshOps::AllocateGpuMesh(World, 3, 3);
+	if (!TestNotNull(TEXT("GPU mesh"), GpuMesh)) return false;
+	GpuMesh->Materials.Add(UMaterial::GetDefaultMaterial(MD_Surface));
+	if (!TestTrue(TEXT("uploaded"), UCSMeshOps::CopyFromMeshSnapshot(GpuMesh, Sheet))) return false;
+	const TArray<UMaterialInterface*> Materials = { UMaterial::GetDefaultMaterial(MD_Surface) };
+	UStaticMesh* Target = CSMeshBake::NewNaniteMesh(World, Materials);
+	const TWeakObjectPtr<UStaticMesh> Weak = Target;
+	TestTrue(TEXT("named for no distance field or Lumen cards"), Target->GetName().StartsWith(TEXT("LandscapeNaniteMesh")));
+	TUniquePtr<FCSMeshBake> Bake = MakeUnique<FCSMeshBake>();
+	if (!TestTrue(TEXT("started"), Bake->Start(*GpuMesh, Sheet.Positions.Num(), Sheet.Indices.Num(), Target))) return false;
+	// The tick that sees the copies landed starts the description: let go right after it.
+	if (!TestTrue(TEXT("describing"), CSTiledMeshTests_Drive(20.0, [&]()
+	{
+		Bake->Tick(false);
+		return Bake->Stage() != FCSMeshBake::EStage::Copying;
+	}) && Bake->Stage() == FCSMeshBake::EStage::Describing)) return false;
+	const bool bWasRunning = !Bake->IsDescribed();
+	const double Start = FPlatformTime::Seconds();
+	Bake.Reset();
+	const double LetGoMs = (FPlatformTime::Seconds() - Start) * 1000.0;
+	Target = nullptr;
+	const int32 Held = CSMeshBake::LetGoBakesHeld();
+	AddInfo(FString::Printf(TEXT("let go in %.3f ms, its description %s; held: %d"), LetGoMs, bWasRunning ? TEXT("being made") : TEXT("done"), Held));
+	// Done before it was let go, or just after: nothing to hold, nothing more to see.
+	if (Held == 0) return true;
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	TestTrue(TEXT("its mesh held through a garbage collection while its description is made"), Weak.IsValid());
+	TestTrue(TEXT("the description done, the hold let go"), CSTiledMeshTests_Drive(30.0, []() { return CSMeshBake::LetGoBakesHeld() == 0; }));
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+	TestFalse(TEXT("then its mesh goes"), Weak.IsValid());
 	return true;
 }
 

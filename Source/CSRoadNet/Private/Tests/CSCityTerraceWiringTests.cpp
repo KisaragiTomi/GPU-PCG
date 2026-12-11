@@ -156,6 +156,7 @@ bool FCSCityTerraceTilesWiredTest::RunTest(const FString& Parameters)
 	ACSRoadNetworkActor* Network = World->SpawnActor<ACSRoadNetworkActor>();
 	if (!TestNotNull(TEXT("network"), Network)) return false;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 650.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->GroundTileSize = 32.0f;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -351,6 +352,7 @@ bool FCSCityTerraceStrokeLocalTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 650.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;

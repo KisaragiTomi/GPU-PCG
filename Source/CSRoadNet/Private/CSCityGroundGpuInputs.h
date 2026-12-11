@@ -85,6 +85,8 @@ struct FGroundGpuInputs
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
 	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
 	TSharedPtr<FGroundRoadRoom> RoomSink;
+	// CityEditGpu wave 11 T: the network's enclosures the rows bind (FGroundTile::Enclosure; null: none).
+	TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
 	FGroundRoadRows RoadRows;
 	uint32 RoadInfo[GroundRoadInfoWords] = {};
 	int32 RoadRetries = 0;

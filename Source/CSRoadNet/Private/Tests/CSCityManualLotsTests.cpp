@@ -77,6 +77,7 @@ ACSRoadNetworkActor* CSCityManualLotsTests_Network(UWorld* World)
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;

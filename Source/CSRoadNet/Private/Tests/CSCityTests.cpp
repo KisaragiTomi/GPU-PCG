@@ -9,6 +9,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityStreetActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsLayoutGpu.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuInstancedNaniteComponent.h"
@@ -310,7 +311,8 @@ TArray<FBox> CSCityTests_OnRight(const TArray<FBox>& Boxes, double HalfWidth)
 }
 
 // A box building's cells from a facade kit: whole storeys nearest its height (one at least), a grid of bays nearest the
-// bay width, the end bays giving the corner pieces their width, the door in the front bay asked for, the corners a storey
+// bay width (two at least: a box too narrow for those has no corner pieces), the end bays giving the corner pieces their
+// width, the door in the front bay asked for, the corners a storey
 // at a time and once more for the parapet, a parapet bay over each top bay and a roof tile over each bay; a slot the kit
 // leaves empty takes none of it. A ground storey of its own height lifts the storeys above. The smallest box around a hull
 // holds it and is the hull for a rectangle.
@@ -374,9 +376,13 @@ bool FCSCityFacadeLayoutTest::RunTest(const FString& Parameters)
 	CSCity::FFacadeBuilding Low = Building;
 	Low.Block.Height = 100.0;
 	TestEqual(TEXT("lower than a storey: one"), CSCity::LayoutFacade(Kit, Low).Massing.Storeys, 1);
+	// Narrower than two bays of 0.8 of the kit's (CityEditGpu wave 12 W2): two bays all the same, its corners, which would take one of
+	// those each, none at all (the plain corner), every bay a wall.
 	CSCity::FFacadeBuilding Narrow = Building;
 	Narrow.Block.Depth = 60.0;
-	TestEqual(TEXT("a side narrower than its corners: only the front and back have cells"), CSCity::LayoutFacade(Kit, Narrow).FacadeCells, 3u * 8u);
+	const CSCity::FFacadeLayout Thin = CSCity::LayoutFacade(Kit, Narrow);
+	TestTrue(TEXT("narrower than two bays: two, the plain corner"), Thin.Massing.GridY == 2 && Thin.Massing.CornerFallback == CSCity::FacadePlainCorner);
+	TestTrue(TEXT("narrower than two bays: every bay a wall, no corner pieces"), Thin.FacadeCells == 3u * 12u && Thin.Corners == 0u);
 	TestEqual(TEXT("an empty box: nothing"), CSCity::LayoutFacade(Kit, CSCity::FFacadeBuilding()).Modules(), 0u);
 
 	CSCity::FFacadeKitShape Tall = Kit;
@@ -408,7 +414,8 @@ bool FCSCityFacadeLayoutTest::RunTest(const FString& Parameters)
 // on every outline edge, outer and inner corner pieces a storey at a time and once more for the parapet, a parapet on
 // every edge and a roof tile on every cell. Setbacks and towers keep fewer cells higher up, every tier inside the one
 // below, the storeys shared out without gaps; every cell is roofed once, at the top of the highest tier on it. A grid
-// too small for a shape gets a box; Auto draws every shape the kit weighs, the same each time for one seed.
+// too small for a shape with every wall two bays or more gets a box; Auto draws every shape the kit weighs, the same
+// each time for one seed.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeMassingTest, "PCGPlugins.CSRoadNet.City.FacadeMassing",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -458,8 +465,9 @@ bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: footprints and cells as its outline says"), *Name), Wrong, 0);
 	}
 
-	// Setbacks and towers.
-	Building.Block.Depth = 1500.0;
+	// Setbacks and towers, on 6 x 6 bays: room for every tier's walls to keep two bays (on 6 x 5 a top tier a bay deep
+	// drops the setback).
+	Building.Block.Depth = 1800.0;
 	Building.Block.Height = 6000.0;
 	Building.Shape = ECSCityMassShape::Box;
 	for (const ECSCityMassStack Stack : { ECSCityMassStack::Setback, ECSCityMassStack::PodiumTower })
@@ -499,7 +507,7 @@ bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 		if (Stack == ECSCityMassStack::Setback) TestTrue(TEXT("Setback: tall ones sometimes step twice"), ThreeTiers > 0);
 	}
 
-	// Too small for the shape asked: a box.
+	// Too small for the shape asked with every wall two bays or more: a box.
 	CSCity::FFacadeBuilding Small;
 	Small.Block.Width = 300.0;
 	Small.Block.Depth = 900.0;
@@ -508,14 +516,17 @@ bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 	for (const ECSCityMassShape Shape : { ECSCityMassShape::L, ECSCityMassShape::U, ECSCityMassShape::T, ECSCityMassShape::Courtyard })
 	{
 		Small.Shape = Shape;
-		TestTrue(TEXT("one bay wide: a box"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::Box);
+		TestTrue(TEXT("a bay wide, given two: a box"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::Box);
 	}
 	Small.Block.Width = 600.0;
 	Small.Block.Depth = 600.0;
 	Small.Shape = ECSCityMassShape::Courtyard;
 	TestTrue(TEXT("2 by 2: no room for a courtyard"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::Box);
 	Small.Shape = ECSCityMassShape::L;
-	TestTrue(TEXT("2 by 2: an L fits"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::L);
+	TestTrue(TEXT("2 by 2: no room for an L whose walls are two bays"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::Box);
+	Small.Block.Width = 1200.0;
+	Small.Block.Depth = 1200.0;
+	TestTrue(TEXT("4 by 4: an L fits"), CSCity::MassFacade(Kit, Small).Shape == ECSCityMassShape::L);
 
 	// Auto: every weighed shape drawn somewhere, the same for the same seed.
 	for (float& Weight : Kit.ShapeWeights) Weight = 1.0f;
@@ -547,9 +558,10 @@ bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 }
 
 // Outer corners that take whole bays (round or cut off): the wall gives up those bays, the piece is stretched to them along
-// both sides, the roof tiles leave its square to the corner's roof piece, also where a whole side is corners (a drum) and
-// on a narrow wall that two corners share. A piece narrower than the bays stays a pilaster, and with a roof piece the tiles
-// fill the rest of its bays exactly.
+// both sides, the roof tiles leave its square to the corner's roof piece. A box whose walls those would leave under two bays
+// of their own, with no room for more bays no narrower than 0.8 of the kit's (CityEditGpu wave 12 W2: a drum, a side a bay
+// deep), has the plain corner: no corner pieces, every bay a wall, tiles everywhere. A piece narrower than the bays stays a
+// pilaster, and with a roof piece the tiles fill the rest of its bays exactly.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeRoundCornersTest, "PCGPlugins.CSRoadNet.City.FacadeRoundCorners",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -587,31 +599,38 @@ bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 	for (const FBox& Box : Stretched.Boxes[int32(EFacadeSlot::Corner)]) TestTrue(TEXT("stretched: to the bays"), FMath::IsNearlyEqual(Box.GetSize().X, CellX, 0.1) && FMath::IsNearlyEqual(Box.GetSize().Y, 300.0, 0.1));
 	Building.Block.Width = 1800.0;
 
-	// Two bays' radius: (2 + 0) x 2 = 4 bays a storey; the side walls are all corner.
+	// Two bays' radius, on 18 x 18 m: (2 + 2) x 2 = 8 bays a storey.
 	FFacadeKitShape Big = Kit;
 	CSCityTests_SetCorner(Big, 600.0);
-	const FFacadeLayout Two = LayoutFacade(Big, Building);
-	TestEqual(TEXT("two bays: facade cells"), Two.FacadeCells, 3u * 4u);
-	TestEqual(TEXT("two bays: roof tiles leave 2 x 2 bays a corner"), Two.Roofs, 24u - 16u);
+	FFacadeBuilding Deep = Building;
+	Deep.Block.Depth = 1800.0;
+	const FFacadeLayout Two = LayoutFacade(Big, Deep);
+	TestEqual(TEXT("two bays: facade cells"), Two.FacadeCells, 3u * 8u);
+	TestEqual(TEXT("two bays: roof tiles leave 2 x 2 bays a corner"), Two.Roofs, 36u - 16u);
 	TestEqual(TEXT("two bays: a roof piece a corner"), Two.RoofCorners, 4u);
+	// On 18 x 12 m the sides would be all corner, and six bays deep narrower than 0.8 of the kit's: the plain corner.
+	const FFacadeLayout Plain = LayoutFacade(Big, Building);
+	TestTrue(TEXT("two bays on 18 x 12 m: 6 x 4, the plain corner"), Plain.Massing.GridX == 6 && Plain.Massing.GridY == 4 && Plain.Massing.CornerFallback == FacadePlainCorner);
+	TestTrue(TEXT("two bays on 18 x 12 m: every bay a wall, no corner pieces, tiles everywhere"), Plain.FacadeCells == 3u * 20u && Plain.Corners == 0u && Plain.RoofCorners == 0u && Plain.Roofs == 24u);
 
-	// A drum: 12 x 12 m with the 6 m radius. No walls at all, four corners, no tiles.
+	// A drum, 12 x 12 m with the 6 m radius, would have no walls at all: six bays a side would be narrower than 0.8 of the kit's, so
+	// a box of 4 x 4 with the plain corner.
 	FFacadeBuilding Drum = Building;
 	Drum.Block.Width = 1200.0;
 	Drum.Block.Depth = 1200.0;
 	const FFacadeLayout Round = LayoutFacade(Big, Drum);
-	TestEqual(TEXT("drum: no walls"), Round.FacadeCells, 0u);
-	TestEqual(TEXT("drum: no parapet bays"), Round.Parapets, 0u);
-	TestEqual(TEXT("drum: four quarters"), Round.RoofCorners, 4u);
-	TestEqual(TEXT("drum: no tiles"), Round.Roofs, 0u);
-	TestEqual(TEXT("drum: corners a storey at a time and the parapet's"), Round.Corners, 4u * 4u);
+	TestTrue(TEXT("drum: 4 x 4, the plain corner"), Round.Massing.GridX == 4 && Round.Massing.GridY == 4 && Round.Massing.CornerFallback == FacadePlainCorner);
+	TestEqual(TEXT("drum: every bay a wall"), Round.FacadeCells, 3u * 16u);
+	TestEqual(TEXT("drum: no corner pieces"), Round.Corners, 0u);
+	TestEqual(TEXT("drum: no quarters"), Round.RoofCorners, 0u);
+	TestEqual(TEXT("drum: tiles everywhere"), Round.Roofs, 16u);
 
-	// A wall too short for its two corners: they share it.
+	// A side too short for its two corners, 3 m deep: given two bays, which those would take whole, and the plain corner.
 	FFacadeBuilding Thin = Building;
 	Thin.Block.Depth = 300.0;
 	const FFacadeLayout Slim = LayoutFacade(Kit, Thin);
-	for (const FBox& Box : Slim.Boxes[int32(EFacadeSlot::Corner)]) TestTrue(TEXT("shared wall: half of it each"), FMath::IsNearlyEqual(Box.GetSize().Y, 150.0, 0.1));
-	TestEqual(TEXT("shared wall: only the long sides have bays"), Slim.FacadeCells, 3u * 8u);
+	TestTrue(TEXT("a bay deep: 6 x 2, the plain corner"), Slim.Massing.GridX == 6 && Slim.Massing.GridY == 2 && Slim.Massing.CornerFallback == FacadePlainCorner);
+	TestTrue(TEXT("a bay deep: every bay a wall, no corner pieces"), Slim.FacadeCells == 3u * 16u && Slim.Corners == 0u && Slim.Boxes[int32(EFacadeSlot::Corner)].Num() == 0);
 
 	// A pilaster with a roof piece: in a 300 cm bay a 100 cm piece keeps its size, and tiles fill the rest of the bay.
 	FFacadeKitShape Thinner = Kit;
@@ -632,7 +651,7 @@ bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 }
 
 // The upper storeys standing out past a smaller base. Each overhang's base is the footprint less whole rows of bays on its
-// sides; the door moves to the base's front. A flat one has a soffit tile under every bay past the base and columns along
+// sides (none where a wall of the base would be under two bays); the door moves to the base's front. A flat one has a soffit tile under every bay past the base and columns along
 // its outer edges (not along the flush walls), at its corners and every ColumnEvery bays, once each; the base's corners
 // have no parapet piece.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeOverhangTest, "PCGPlugins.CSRoadNet.City.FacadeOverhang",
@@ -693,7 +712,8 @@ bool FCSCityFacadeOverhangTest::RunTest(const FString& Parameters)
 	Check(ECSCityMassOverhang::FrontAndSides, 12, 12u, 8u);
 	Check(ECSCityMassOverhang::AllRound, 8, 16u, 10u);
 
-	// The grid too small for the overhang asked: the sides that do not fit stay flush.
+	// The grid too small for the overhang asked: the sides that do not fit stay flush, and a base with a wall under two bays
+	// is no overhang.
 	FFacadeBuilding Small = Building;
 	Small.Block.Width = 600.0;
 	Small.Block.Depth = 300.0;
@@ -701,6 +721,8 @@ bool FCSCityFacadeOverhangTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("no room: no overhang"), MassFacade(Kit, Small).Stack == ECSCityMassStack::None);
 	Small.Block.Depth = 600.0;
 	Small.Overhang = ECSCityMassOverhang::Front;
+	TestTrue(TEXT("a base a bay deep: no overhang"), MassFacade(Kit, Small).Stack == ECSCityMassStack::None);
+	Small.Block.Depth = 900.0;
 	TestTrue(TEXT("room at the front: an overhang"), MassFacade(Kit, Small).Stack == ECSCityMassStack::Overhang);
 
 	// Auto: a kit with the odds draws overhangs; without, its buildings stay as they were.
@@ -1440,6 +1462,7 @@ bool FCSCityInstancedBuildingsTest::RunTest(const FString& Parameters)
 	Network->TileSize = 128.0f;
 	Network->MaxTilesPerBatch = 0;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->BuildingMeshes = { First, Second };
 	ACSCityAlleyRegion* Region = World->SpawnActor<ACSCityAlleyRegion>();
 	if (!TestNotNull(TEXT("alley region"), Region)) return false;
@@ -1704,10 +1727,10 @@ bool FCSCityRegionCutTest::RunTest(const FString& Parameters)
 }
 
 // The city on a network built in tiles: a special building placed first, alleys laid out around it,
-// batch buildings along every road. The alleys and the batch buildings keep out of the special
-// building's plot; an unchanged rebuild writes no building tile; a main road drawn over a corner
-// rewrites the building tiles there and leaves the others alone; the special building moved, the
-// batch buildings make way.
+// batch buildings on the base round them (the default base box, CityEditGpu wave 12 D). The alleys and
+// the batch buildings keep out of the special building's plot; an unchanged rebuild writes no building
+// tile; a main road drawn over a corner changes the plots near it and leaves the building tiles past
+// its reach alone; the special building moved, the batch buildings make way.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityActorTest, "PCGPlugins.CSRoadNet.City.Actor",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -1726,6 +1749,7 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 128.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 	// Every tile in one rebuild: the counts below are per rebuild, whatever else is using the video memory.
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
@@ -1778,16 +1802,115 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 	ACSRoadSplineActor* Main = World->SpawnActor<ACSRoadSplineActor>();
 	Main->AttachToActor(Network, FAttachmentTransformRules::KeepRelativeTransform);
 	Main->Spline->Prefab = TEXT("Medium Road");
-	Main->Spline->SetSplinePoints({ FVector(-16000.0, 3000.0, 0.0), FVector(-3000.0, 11000.0, 0.0) }, ESplineCoordinateSpace::Local);
+	const FVector2D MainFrom(-16000.0, 3000.0);
+	const FVector2D MainTo(-3000.0, 11000.0);
+	Main->Spline->SetSplinePoints({ FVector(MainFrom, 0.0), FVector(MainTo, 0.0) }, ESplineCoordinateSpace::Local);
 	const int32 BuildingsBefore = Network->NumBuildings;
+	const TMap<FIntPoint, uint32> TilesBefore = Network->BuildingTileSerialsForTest();
+	const TArray<CSCity::FLot> LotsBefore = Network->LotsForTest();
+	// The roads the network made: each as its curve's points (local cm), keyed by its control points.
+	auto Curves = [&]()
+	{
+		TMap<FString, TArray<FVector2D>> Out;
+		if (const CSRoad::FSavedNetwork* Roads = Network->RoadsForTest())
+		{
+			for (const CSRoad::FRoadSpec& Road : Roads->Roads)
+			{
+				const CSRoad::float3 Points[4] = { Road.Curve.a, Road.Curve.b, Road.Curve.c, Road.Curve.d };
+				FString Key = Road.Prefab;
+				for (const CSRoad::float3& Point : Points) Key += FString::Printf(TEXT(" (%.3f, %.3f)"), Point.x, -Point.z);
+				TArray<FVector2D>& Samples = Out.FindOrAdd(Key);
+				for (int32 K = 0; K <= 32; K++)
+				{
+					const double T = K / 32.0;
+					const double W[4] = { (1.0 - T) * (1.0 - T) * (1.0 - T), 3.0 * (1.0 - T) * (1.0 - T) * T, 3.0 * (1.0 - T) * T * T, T * T * T };
+					FVector2D Sample = FVector2D::ZeroVector;
+					for (int32 I = 0; I < 4; I++) Sample += W[I] * FVector2D(Points[I].x, -Points[I].z) * 100.0;
+					Samples.Add(Sample);
+				}
+			}
+		}
+		return Out;
+	};
+	const TMap<FString, TArray<FVector2D>> RoadsBefore = Curves();
 	CSRoadTest::TickBuild(Network);
 	TestEqual(TEXT("main road: error"), Network->LastError, FString());
 	TestTrue(TEXT("main road: some building tiles rebuilt"), Network->BuildingTilesRebuilt > 0);
 	const TMap<FString, uint32> After = CSCityTests_BuildingSerials(Network);
 	int32 Unchanged = 0;
 	for (const TPair<FString, uint32>& Pair : Before) Unchanged += After.FindRef(Pair.Key) == Pair.Value ? 1 : 0;
-	TestTrue(TEXT("main road: building tiles away from it untouched"), Unchanged >= 2);
-	AddInfo(FString::Printf(TEXT("main road: %d -> %d batch buildings, %d building tiles rebuilt, %d of %d untouched"), BuildingsBefore, Network->NumBuildings, Network->BuildingTilesRebuilt, Unchanged, Before.Num()));
+	// The network the level's first with no box set: given the default base box about its roads, its base projected on to them (CityEditGpu
+	// wave 12 D, the user's ruling of 2026-12-11). What the main road changes is the roads that came and went with it: itself and the alleys
+	// it cut, and those whose ends it joined, which turn the whole of a straight alley (here one alley's crossing 70 m south of it moves 2.4 m).
+	// The plots it changes lie near those: a plot's frame grown by a Gap and the least depth an edge is pushed on, a setback, a road's half
+	// width, all within Near of one. The building tiles past Near of all of them are untouched (here the one diagonally across the corner,
+	// 60 m off the nearest, the alley turned).
+	const double Near = 4800.0;
+	const TMap<FString, TArray<FVector2D>> RoadsAfter = Curves();
+	TArray<const TArray<FVector2D>*> Moved;
+	for (const TPair<FString, TArray<FVector2D>>& Pair : RoadsBefore) if (!RoadsAfter.Contains(Pair.Key)) Moved.Add(&Pair.Value);
+	const int32 Went = Moved.Num();
+	for (const TPair<FString, TArray<FVector2D>>& Pair : RoadsAfter) if (!RoadsBefore.Contains(Pair.Key)) Moved.Add(&Pair.Value);
+	TestTrue(TEXT("main road: roads came and went"), Went > 0 && Moved.Num() > Went);
+	auto FromMoved = [&](const FBox2D& Box)
+	{
+		double Off = TNumericLimits<double>::Max();
+		for (const TArray<FVector2D>* Samples : Moved)
+		{
+			for (int32 K = 1; K < Samples->Num(); K++)
+			{
+				const FVector2D& A = (*Samples)[K - 1];
+				const FVector2D& B = (*Samples)[K];
+				for (int32 J = 0; J <= 8; J++)
+				{
+					const FVector2D Point = FMath::Lerp(A, B, J / 8.0);
+					Off = FMath::Min(Off, FVector2D::Distance(Point, Box.GetClosestPointTo(Point)));
+				}
+			}
+		}
+		return Off;
+	};
+	const TArray<CSCity::FLot> LotsAfter = Network->LotsForTest();
+	TMap<uint64, const CSCity::FLot*> AfterById;
+	for (const CSCity::FLot& Lot : LotsAfter) AfterById.Add(Lot.Id, &Lot);
+	TSet<uint64> BeforeIds;
+	int32 Changed = 0;
+	double Farthest = 0.0;
+	// A plot changed past Near of every road that came or went, told (a few of them).
+	int32 Told = 0;
+	auto Note = [&](const CSCity::FLot* Was, const CSCity::FLot* Now)
+	{
+		Changed++;
+		const double Off = FMath::Max(Was ? FromMoved(FBox2D(Was->Centre, Was->Centre)) : 0.0, Now ? FromMoved(FBox2D(Now->Centre, Now->Centre)) : 0.0);
+		Farthest = FMath::Max(Farthest, Off);
+		if (Off <= Near || Told++ >= 8) return;
+		auto Text = [](const CSCity::FLot* Lot) { return Lot ? FString::Printf(TEXT("(%.1f, %.1f) %.1f x %.1f m"), Lot->Centre.X / 100.0, Lot->Centre.Y / 100.0, Lot->Width / 100.0, Lot->Depth / 100.0) : FString(TEXT("none")); };
+		AddInfo(FString::Printf(TEXT("main road: plot %llu changed %.0f m off the roads that came and went: %s -> %s"), (Was ? Was : Now)->Id, Off / 100.0, *Text(Was), *Text(Now)));
+	};
+	for (const CSCity::FLot& Lot : LotsBefore)
+	{
+		BeforeIds.Add(Lot.Id);
+		const CSCity::FLot* Now = AfterById.FindRef(Lot.Id);
+		if (!Now || Now->Corners != Lot.Corners) Note(&Lot, Now);
+	}
+	for (const CSCity::FLot& Lot : LotsAfter) if (!BeforeIds.Contains(Lot.Id)) Note(nullptr, &Lot);
+	TestTrue(TEXT("main road: plots changed"), Changed > 0);
+	TestTrue(FString::Printf(TEXT("main road: every plot changed near a road that came or went (the farthest %.0f m off)"), Farthest / 100.0), Farthest <= Near);
+	// Building tiles as wide as the roads' (TileSize, 128 m: whole grid pages), the network at the origin.
+	const double TileCm = double(Network->TileSize) * 100.0;
+	const TMap<FIntPoint, uint32> TilesAfter = Network->BuildingTileSerialsForTest();
+	int32 Far = 0;
+	int32 FarUntouched = 0;
+	for (const TPair<FIntPoint, uint32>& Pair : TilesBefore)
+	{
+		if (FromMoved(FBox2D(FVector2D(Pair.Key) * TileCm, FVector2D(Pair.Key + FIntPoint(1, 1)) * TileCm)) <= Near) continue;
+		Far++;
+		FarUntouched += TilesAfter.FindRef(Pair.Key) == Pair.Value ? 1 : 0;
+	}
+	TestTrue(TEXT("main road: building tiles past its reach"), Far > 0);
+	TestEqual(TEXT("main road: building tiles away from it untouched"), FarUntouched, Far);
+	AddInfo(FString::Printf(TEXT("main road: %d -> %d batch buildings, %d building tiles rebuilt, %d of %d untouched (%d past %.0f m of the %d roads that came, %d that went); %d plots changed, the farthest %.0f m off"),
+		BuildingsBefore, Network->NumBuildings, Network->BuildingTilesRebuilt, Unchanged, Before.Num(), Far, Near / 100.0, Moved.Num() - Went, Went, Changed, Farthest / 100.0));
 
 	// The special building moved east: the batch buildings make way.
 	Special->SetActorLocation(FVector(6000.0, -3000.0, 0.0));
@@ -1816,6 +1939,7 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 	Network->bBatchBuildings = false;
 	Network->Rebuild();
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->Rebuild();
 	TestTrue(TEXT("batched: the same buildings as one rebuild"), Batched.Num() > 0 && Batched == Sorted());
 
@@ -1832,12 +1956,15 @@ bool FCSCityActorTest::RunTest(const FString& Parameters)
 // boundaries, renamed, a segment added and taken away, the road deleted. Each edit refreshes only the inputs it changed and puts on the GPU
 // only the roads that came or went; the point moved changes the buildings along the road, moved back gives the first ones back, and once the
 // road has left them its plots stay as the base has them (none go with it, none grow where it went). A layout setting changed, or the
-// network moved, lays the base out again: the buildings are then those of a layout from scratch.
+// network moved, lays the base out again: the buildings are then those of a layout from scratch. The base coupled to the roads, as it was laid
+// out (CSCityLotsCoupledPin.h: decoupled, the street plots a road has left go at once, City.LotsDecoupledDrag).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingInputDeltaTest, "PCGPlugins.CSRoadNet.City.BuildingInputDelta",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityBuildingInputDeltaTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!TestTrue(TEXT("road library loaded"), Lib.bLoaded)) return false;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
@@ -1846,6 +1973,7 @@ bool FCSCityBuildingInputDeltaTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->bBakeNanite = false;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = false;
 	Network->MaxTilesPerBatch = 0;
 	Network->TileSize = 64.0f;
@@ -1894,6 +2022,7 @@ bool FCSCityBuildingInputDeltaTest::RunTest(const FString& Parameters)
 			Network->bBatchBuildings = false;
 			Network->Rebuild();
 			Network->bBatchBuildings = true;
+			Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 			Network->Rebuild();
 			TestTrue(Case + TEXT(": equals a layout from scratch"), Local == Places());
 		}
@@ -1949,6 +2078,7 @@ bool FCSCityLocalUpdateTest::RunTest(const FString& Parameters)
 	Network->TileSize = 64.0f;
 	Network->MaxTilesPerBatch = 0;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 450.0f; // the default base box (a square about the roads) only as wide as these roads need
 	ACSCityBuildingActor* Special = World->SpawnActor<ACSCityBuildingActor>(FVector(-3000.0, 2000.0, 0.0), FRotator(0.0, 20.0, 0.0));
 	ACSCityAlleyRegion* Region = World->SpawnActor<ACSCityAlleyRegion>();
 	if (!TestNotNull(TEXT("special building"), Special) || !TestNotNull(TEXT("alley region"), Region)) return false;

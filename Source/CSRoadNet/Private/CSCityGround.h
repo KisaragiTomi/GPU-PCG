@@ -7,19 +7,38 @@
 // what else stands on the ground is the ground props' (CSCityGroundProps.h), written on their own. The stairs are listed first; then one
 // pass counts, the counts come back without waiting, another writes: as the facades do (CSCityGpuWrite.h). The ground itself, its tops and
 // the faces where it steps, is not instances but a mesh a tile, one layer, its pieces joined at their vertices, made from the pieces the write lists once it has
-// landed (CSCityGround.h). Where the map has nothing there is no ground; ACSRoadNetworkActor::FillGroundHeightMap paints it once from
-// the roads.
+// landed (CSCityGround.h). Where the map has nothing there is ground only within the roads' enclosures and bands, at level 0, with
+// CSCity.GroundEnclosed (see the rules below); ACSRoadNetworkActor::FillGroundHeightMap paints the map once from the roads.
 #pragma once
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Rules and history (the plan GroundJoin_Plan.md was folded in here and deleted on 2026-11-12):
 //  - The user's rulings, in order (2026-11-11/12): the ground's height comes from the painted height map only (the field's
 //    terrace layer, 0.5 m cells, level x TerraceStep, MIN_int16 = not painted): roads, plots, the field's elevation channel
-//    and street corners never set it. Not painted = no ground and no ground tile (tiles exist only on painted 64 m pages).
+//    and street corners never set it. Not painted = no ground, but within the roads' enclosures and bands (below).
 //    No blocks: tops are horizontal, faces vertical, no copings, no skirts, no thickness. And one layer: the pieces the write
 //    pass lists are welded on the GPU (50 cm buckets, 0.5 mm, tops one class, faces one class per facing), T-junctions split,
 //    fan-triangulated; tops and faces meet in coincident but separate vertices (a hard edge). Do not add any rule that
 //    derives a height from roads or plots: change the map, or the fill.
+//  - Unpainted ground (the user, 2026-12-07; it changed 2026-11-11's "not painted = no ground"; CityEditGpu wave 11 T, with
+//    CSCity.GroundEnclosed, off until the user has seen it): within the roads' enclosures an unpainted cell reads as level 0, height 0
+//    (levels are absolute; where the field actor stands plays no part). A point is enclosed when the network's ground roads close it in:
+//    it lies in a bounded face of their planar graph, or in the outer face of a part of the network that lies within a bounded face of
+//    another part (CSCityGroundEnclosure.h). Bridges, viaducts and tunnels take no part, as they cut no ground; each network encloses on
+//    its own. So does a band along each side of a road that closes nothing in (a dead end, an open block, a lone road; the user, 12-07):
+//    within GroundBandWidth of its outer edge, round at its ends. Painted cells win whatever their level, and the fill paints over the
+//    default as over nothing. Elsewhere unpainted is no ground, as before.
+//  - The default is the ground's alone: its passes, props and stairs read it through GroundAt (CSCityGroundQuery.ush; each road
+//    border's piece carries its side's code and its band's width in the road rows, CSCityGroundRoads.h), the CPU through
+//    ACSRoadNetworkActor::GroundHeightAt (the twin's rows, GroundRowsDefaultAt). A band's outer edge is a cut line as a road's outer edge
+//    is (the cells refine along it, so the default ends on it); a piece only a band reaches is no road to cut at, wall or measure to. What
+//    is painted, and only that, makes the levels' outlines and the map's lines, their squaring and the roads' cut (CSCityTerrace.h,
+//    CSCityTerraceCut.h); the map draws no fill for terraces (ACSCityFieldActor), and plots and buildings take an unpainted place as the
+//    ground (CitySite, CSCitySite.ush).
+//  - Ground tiles: on every painted 64 m page and over the boxes of the network's enclosures (each outside's rims) and bands (each band
+//    road's, widened by the band and GroundTileMargin), read back with each enclosure update, whose flips (the roads whose sides or bands
+//    changed, or that moved with them) widened by the band have the tiles there looked at again; a tile listed with nothing in it has an
+//    empty mesh. Their bounds take level 0 in (GroundTerraceRange).
 //  - Roads only cut the ground at their surface's outer edge and, where the ground and the curb differ, put a face along that
 //    edge (ground higher: a retaining wall facing the road; road higher: the curb's face down to the ground), split where the
 //    curb crosses the ground's height. Faces under a road sink ROAD_SINK below it; where the road is the high side the face's
@@ -28,7 +47,9 @@
 //  - ACSRoadNetworkActor::FillGroundHeightMap paints only unpainted cells within the kit's Reach of a road (under roads too):
 //    the roads' heights weighted by 1/d^4 (d >= 1 m) plus the field's elevation channel, rounded to LevelStep, or to a steep
 //    road's own step (slope x LevelSpacing) where steep roads weigh over half; bridges and tunnels take no part. Test levels
-//    regenerated by script need the button pressed once.
+//    regenerated by script need the button pressed once. With CSCity.GroundEnclosed, within the roads' enclosures it paints every
+//    unpainted cell, and a band's cells where the band is wider than Reach: beyond Reach from the nearest roads found, ring by ring of
+//    32 m buckets out (2 km at the most), weighted as the rest.
 //  - No corner of the map's levels under a right angle (the user, 2026-11-13): the outlines' sharp corners are cut off square to a
 //    side where the spike is 3 m across, the piece going to the level beside it and the cells under it moved to match; the painted
 //    cells stay (CSCityTerrace.h). CSCity.TerraceSquareCorners 0, set before the level loads, shows them as painted. Where a level's
@@ -53,7 +74,7 @@
 //  - Pitfalls: UCSMesh::SetWorldBounds wants the component's local box (CalcBounds multiplies by the transform again); two
 //    RDG passes must not share one parameter struct (the later AddPass clears what the first needs); a tile's mesh is not
 //    welded to its neighbour's (the seam is axis-aligned and exact, no crack seen so far).
-//  - Not done: welding across tiles; a face round the painted area's outer rim (it ends in a zero-thickness edge); cutting
+//  - Not done: welding across tiles; a face round the painted area's outer rim outside the enclosures (it ends in a zero-thickness edge); cutting
 //    level boundaries along straight lines to cut triangles (the fill makes many level edges, refined to 25 cm); levelled /
 //    hollowed / self-owned zones and podiums for buildings (a podium is the building's own ground: base = curb + rise,
 //    edged by the kit's Plinth/Platform/Stair, not the field's elevation channel).
@@ -137,6 +158,8 @@ class FGroundInputsSnapshot;
 class FTerraceTileCache;
 // CityEditGpu C3 (P2): CSCityGroundRoads.h
 struct FGroundRoadRoom;
+// CityEditGpu wave 11 T: CSCityGroundEnclosure.h
+class FGroundEnclosureGpu;
 
 // What is placed as instances (the shader's SLOT_*): the ground itself is the mesh.
 enum class EGroundSlot : uint8 { Stair, Path };
@@ -262,6 +285,9 @@ struct FGroundTile
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
 	FUintVector2 RoadRoom = FUintVector2(0u, 0u);
 	TSharedPtr<FGroundRoadRoom> RoadRoomSink;
+	// CityEditGpu wave 11 T: the network's enclosures (CSCityGroundEnclosure.h), brought up to RoadMap and bound by the rows (their codes,
+	// bands and flags); null (CSCity.GroundEnclosed off): none, the rows as before.
+	TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
 };
 
 // The terraces' edges and the paths of a world, gathered once for the tiles of a write to take theirs from (CityEditGpu A1): every edge of
@@ -298,7 +324,8 @@ uint64 GroundPathKey(const ACSCityPathActor& Path);
 // Source, the window of cells only with bWindow (else the caller's, kept from before).
 void GroundTerracesAndPaths(const FGroundTerraceSource& Source, const FBox2D& Box, FGroundTile& Tile, bool bWindow = true);
 void GroundTerracesAndPaths(const UWorld* World, const FBox2D& Box, FGroundTile& Tile);
-// The lowest and highest tops of the cells a tile reads (cm) folded into InOutLow and InOutHigh; left as they are with none.
+// The lowest and highest tops of the cells a tile reads (cm) folded into InOutLow and InOutHigh; left as they are with none. With the enclosures
+// (Tile.Enclosure) 0 too, the default level's top (CityEditGpu wave 11 T).
 void GroundTerraceRange(const FGroundTile& Tile, double& InOutLow, double& InOutHigh);
 
 // What a building on the ground is to be built on among a world's paths and terraces (the rule every one keeps; it is the GPU's,

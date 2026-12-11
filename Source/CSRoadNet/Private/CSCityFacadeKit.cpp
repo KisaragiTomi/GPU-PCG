@@ -259,6 +259,7 @@ public:
 		Shape = KitShape(Kit, /*bAttachments*/ false);
 		if (Kit.Attachments.Num() > 0) Shape.Attach = AttachKit(Kit, Shape, nullptr, /*bLoad*/ false);
 		Tables->Hash = HashKitShape(Kit, Shape);
+		for (int32 Style = 0; Style <= FacadeCornerStyles; Style++) Tables->LeastSizes[Style] = FacadeLeastSize(Shape, ECSCityCornerStyle(Style));
 		for (int32 Slot = 0; Slot < FacadeSlots; Slot++) if (Shape.bHas[Slot]) Tables->Meshes[Slot] = Kit.Module(Slot).Mesh.Get();
 		// The attachments' meshes when they go on, as a write takes them.
 		if (Shape.Attach.IsOn()) for (int32 Mesh = 0; Mesh < Shape.Attach.Meshes.Num() && Mesh < FacadeAttachSlots; Mesh++) Tables->Meshes[FacadeSlots + Mesh] = Shape.Attach.Meshes[Mesh];

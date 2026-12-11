@@ -5,6 +5,7 @@
 #include "CSCityBuildingActor.h"
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
+#include "CSCityFacadeResidency.h"
 #include "CSCityFieldActor.h"
 #include "CSCityGround.h"
 #include "CSCityLayout.h"
@@ -19,6 +20,7 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Hash/xxhash.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #if WITH_EDITOR
 #include "ScopedTransaction.h"
 #endif
@@ -125,6 +127,15 @@ const TCHAR* CSCityStreet_StackName(ECSCityMassStack Stack)
 	case ECSCityMassStack::Overhang: return TEXT(", overhang on columns");
 	default: return TEXT("");
 	}
+}
+
+// The box of the ground a street keeps (its strips and plots as last laid out; world XY, cm): what its residency weighs (CityEditGpu wave
+// 11 U). Invalid before its first layout.
+FBox2D CSCityStreet_KeptBox(const ACSCityStreetActor& Street)
+{
+	FBox2D Box(ForceInit);
+	for (const TArray<FVector2D>& Piece : Street.Reservations()) for (const FVector2D& Point : Piece) Box += Point;
+	return Box;
 }
 }
 
@@ -276,12 +287,33 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	}
 	Anchor.HalfWidth = HalfWidth;
 
+	// The kits its plots and air blocks are written with: its kit's tables, then a style kit's each (A5; while one waits for a load, none,
+	// and it is laid out again once they are in).
+	TArray<const UCSCityFacadeKit*> Styles;
+	for (const TObjectPtr<UCSCityFacadeKit>& Style : StyleKits) Styles.Add(Style.Get());
+	TArray<TSharedRef<const CSCity::FFacadeKitTables>> Banks;
+	const bool bBanks = !Used || CSCity::FindKitBanks(*Used, Styles, Banks, this, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]()
+	{
+		if (ACSCityStreetActor* Waiting = Self.Get()) Waiting->Relayout(/*bEdit*/ true);
+	});
+	// No building of it under two bays and what its corners take across or deep (CityEditGpu wave 12 W2, the user's ruling of 2026-12-10):
+	// the least size of a building of any of those kits with its own corners (FacadeLeastSize; a plot asked for, or painted by the field with,
+	// a corner style that takes more is left to CSCityFacade.usf's MassLeastGrid, which may make its corners fall back). Its plots' frontage no
+	// less than that and a Gap, their least depth no less than it, and a plot that comes out narrower or shallower left out
+	// (FLotSettings::MinSize; the layout splits a side into no more slots than such plots fit, CSCityLotsLayoutGpu.cpp's split); its air blocks
+	// as many bays. The frontage and depth drawn a centimetre over it, so that no plot of them is left out for a float's rounding on the GPU.
+	double Least = 0.0;
+	for (const TSharedRef<const CSCity::FFacadeKitTables>& Bank : Banks) Least = FMath::Max(Least, Bank->LeastSize(ECSCityCornerStyle::Auto));
+	const double Drawn = Least > 0.0 ? Least + 1.0 : 0.0;
+
 	CSCity::FLotSettings& Settings = Request->Settings;
 	Settings.Frontage = double(Frontage) * 100.0;
 	Settings.Gap = FMath::Min(double(Gap), double(Frontage) * 0.5) * 100.0;
+	if (Settings.Frontage > Settings.Gap) Settings.Frontage = FMath::Max(Settings.Frontage, Settings.Gap + Drawn);
 	Settings.Setback = double(Setback) * 100.0;
-	Settings.MinDepth = double(MinDepth) * 100.0;
-	Settings.MaxDepth = double(FMath::Max(MinDepth, MaxDepth)) * 100.0;
+	Settings.MinDepth = FMath::Max(double(MinDepth) * 100.0, Drawn);
+	Settings.MaxDepth = FMath::Max(double(FMath::Max(MinDepth, MaxDepth)) * 100.0, Settings.MinDepth);
+	Settings.MinSize = Least;
 	Settings.bFill = true;
 	Settings.FillDepth = Settings.MaxDepth;
 	Settings.Seed = Seed;
@@ -371,13 +403,6 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	Scan.Field = Field ? Field->GpuField() : nullptr;
 	// The inputs lane, what its writes read that the plots do not show: the kits' tables (A5's hash of each, or that they are still loading:
 	// it is laid out again once they are in) and where it is written from.
-	TArray<const UCSCityFacadeKit*> Styles;
-	for (const TObjectPtr<UCSCityFacadeKit>& Style : StyleKits) Styles.Add(Style.Get());
-	TArray<TSharedRef<const CSCity::FFacadeKitTables>> Banks;
-	const bool bBanks = !Used || CSCity::FindKitBanks(*Used, Styles, Banks, this, [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]()
-	{
-		if (ACSCityStreetActor* Waiting = Self.Get()) Waiting->Relayout(/*bEdit*/ true);
-	});
 	if (!bBanks) Scan.Inputs.Add(FUintVector4(0u, 0u, 0u, 1u));
 	for (int32 Bank = 0; Bank < Banks.Num(); Bank++) Scan.Inputs.Add(FUintVector4(uint32(Banks[Bank]->Hash), uint32(Banks[Bank]->Hash >> 32), uint32(Bank), 2u));
 	const FVector Written = GetActorLocation();
@@ -393,7 +418,7 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	if (AirBlocks.bEnabled && Used)
 	{
 		const double StoreyHeight = FMath::Max(double(Used->StoreyHeight), 100.0);
-		const CSCity::FAirLotSettings Air = CSCity::AirLotSettings(AirBlocks, Settings.Setback, StoreyHeight);
+		const CSCity::FAirLotSettings Air = CSCity::AirLotSettings(AirBlocks, Settings.Setback, StoreyHeight, Settings.MinSize);
 		Scan.Inputs.Add(FUintVector4(1u, 0u, 0u, 4u));
 		Scan.Inputs.Append(Scan.Layout->Segments);
 		Scan.Inputs.Append(Scan.Layout->Reserved);
@@ -616,7 +641,8 @@ void ACSCityStreetActor::WritePending()
 	TArray<CSCity::FPolygon> Standing = Request.Reserved;
 	for (const CSCity::FLot& Lot : State.Lots) if (Lot.Corners.Num() >= 3) Standing.Add(Lot.Corners);
 	const double StoreyHeight = FMath::Max(double(Used->StoreyHeight), 100.0);
-	CSCity::StartAirLotsRun({ Request.Anchor }, State.Roads, Standing, CSCity::AirLotSettings(AirBlocks, Request.Settings.Setback, StoreyHeight),
+	// As many bays as its buildings' least size takes, what its plots were laid out with (Relayout).
+	CSCity::StartAirLotsRun({ Request.Anchor }, State.Roads, Standing, CSCity::AirLotSettings(AirBlocks, Request.Settings.Setback, StoreyHeight, Request.Settings.MinSize),
 		[Self = TWeakObjectPtr<ACSCityStreetActor>(this), Run](TArray<CSCity::FAirLot>&& Air)
 	{
 		ACSCityStreetActor* Landed = Self.Get();
@@ -637,6 +663,23 @@ void ACSCityStreetActor::LandAirBlocks(TArray<CSCity::FAirLot>&& Air)
 bool ACSCityStreetActor::WriteModules()
 {
 	FCSCityStreetActor_Layout& State = *Layout;
+	// CityEditGpu wave 11 U (CSCityFacade.h, "Residency"): its ticker started (an editor world's), and its page, while it has none, decided on:
+	// unloaded past the radius from every view. Unloaded, nothing is written (what is to be is its layout as it stands): its ticker writes it as
+	// a view comes near.
+	if (!ResidencyTicker.IsValid())
+	{
+		ResidencyTicker = CSCity::AddFacadeResidencyTicker(GetWorld(), GetName(), [Self = TWeakObjectPtr<ACSCityStreetActor>(this)]()
+		{
+			ACSCityStreetActor* This = Self.Get();
+			return This && This->TickResidency();
+		});
+	}
+	if (!FacadePage && ResidencyTicker.IsValid()) bFacadeUnloaded |= CSCity::FacadeOneUnloaded(GetWorld(), CSCityStreet_KeptBox(*this), /*bUnloaded*/ true);
+	if (bFacadeUnloaded)
+	{
+		State.Pending = 0;
+		return true;
+	}
 	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
 	TArray<CSCity::FFacadeBuilding> Buildings = State.PlotBuildings;
 	Buildings.Append(State.AirBuildings);
@@ -682,6 +725,20 @@ bool ACSCityStreetActor::WriteModules()
 	return true;
 }
 
+bool ACSCityStreetActor::TickResidency()
+{
+	if (!Street || IsTemplate() || !GetWorld()) return false;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_FacadeResidency);
+	const bool bUnload = CSCity::FacadeOneUnloaded(GetWorld(), CSCityStreet_KeptBox(*this), bFacadeUnloaded);
+	if (bUnload == bFacadeUnloaded) return true;
+	bFacadeUnloaded = bUnload;
+	// Unloaded: its components destroyed and its rows let go now, a write on its way landing on nothing. Back: written from its layout as it
+	// stands (its plots' buildings and air blocks), not laid out again and nothing after it told (it is no edit).
+	if (bUnload) CSCity::ReleaseFacadePage(FacadePage);
+	else if (Layout) WriteModules();
+	return true;
+}
+
 void ACSCityStreetActor::DescribeMassing()
 {
 	if (!Layout || !GetWorld()) return;
@@ -707,6 +764,10 @@ void ACSCityStreetActor::DescribeMassing()
 			FString& Line = Plots[State.BuildingLines[I]];
 			Line += FString::Printf(TEXT(", %s%s"), CSCityStreet_ShapeName(Massing[I].Shape), CSCityStreet_StackName(Massing[I].Stack));
 			if (Massing[I].Style > 0) Line += FString::Printf(TEXT(", style %d"), Massing[I].Style);
+			// The corners its box made it take (CityEditGpu wave 12 W2: no room for the bays its own take; FFacadeMassing::CornerFallback).
+			static const TCHAR* const Fallbacks[] = { TEXT("own"), TEXT("square"), TEXT("chamfer"), TEXT("round"), TEXT("large round"), TEXT("plain") };
+			static_assert(UE_ARRAY_COUNT(Fallbacks) == CSCity::FacadePlainCorner + 1, "a name for each corner a building may be made to take");
+			if (Massing[I].CornerFallback >= 0 && Massing[I].CornerFallback <= CSCity::FacadePlainCorner) Line += FString::Printf(TEXT(", %s corners"), Fallbacks[Massing[I].CornerFallback]);
 		}
 	}
 }
@@ -794,12 +855,17 @@ void ACSCityStreetActor::OnConstruction(const FTransform& Transform)
 void ACSCityStreetActor::PostRegisterAllComponents()
 {
 	Super::PostRegisterAllComponents();
-	// The modules are made at build time and never saved: a loaded or copied street writes them (none asked for yet).
-	if (!IsTemplate() && GetWorld() && (!FacadePage || CSCity::FacadeKeyState(*FacadePage, FIntPoint::ZeroValue) == CSCity::EFacadeKeyState::None)) Rebuild();
+	// The modules are made at build time and never saved: a loaded or copied street writes them (none asked for yet; unloaded, they wait for a
+	// view).
+	if (!IsTemplate() && GetWorld() && !bFacadeUnloaded && (!FacadePage || CSCity::FacadeKeyState(*FacadePage, FIntPoint::ZeroValue) == CSCity::EFacadeKeyState::None)) Rebuild();
 }
 
 void ACSCityStreetActor::Destroyed()
 {
+	// Its ticker gone with it; brought back by an undo, its page is decided on again.
+	FTSTicker::RemoveTicker(ResidencyTicker);
+	ResidencyTicker.Reset();
+	bFacadeUnloaded = false;
 	CSCity::ReleaseFacadePage(FacadePage);
 	if (Layout)
 	{

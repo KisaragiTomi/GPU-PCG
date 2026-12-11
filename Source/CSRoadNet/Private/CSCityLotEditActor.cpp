@@ -16,6 +16,7 @@
 #include "EngineUtils.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #if WITH_EDITOR
 #include "Editor.h"
 #include "Framework/Application/SlateApplication.h"
@@ -174,6 +175,8 @@ void ACSCityLotEditActor::Tick(float DeltaSeconds)
 void ACSCityLotEditActor::Step()
 {
 #if WITH_EDITOR
+	// CityEditGpu wave 12 D5: the handles' game thread a frame (the scan landed and asked again, the handles moved), by name in a trace.
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_LotHandlesStep);
 	UWorld* World = GetWorld();
 	if (!World || World->IsGameWorld() || IsTemplate()) return;
 	// Only the level's first works (one a level): another shows nothing and says so once, at its first tick (placed, or its level loaded).

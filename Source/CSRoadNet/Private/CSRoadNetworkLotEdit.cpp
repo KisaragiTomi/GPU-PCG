@@ -4,6 +4,7 @@
 
 #include "CSCityFacadeKit.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsGpu.h"
 #include "CSCityManualLot.h"
 #include "CSCityStreetActor.h"
 #include "EngineUtils.h"
@@ -51,6 +52,16 @@ bool ACSRoadNetworkActor::ManualLotOf(uint64 LotId, FCSCityManualLot& Out) const
 	// As LotBuilding draws a batch building's (CSCityFacade.cpp): it looks as it did.
 	Out.Seed = uint32(Lot.Id ^ (Lot.Id >> 32));
 	Out.Corners = Lot.Corners;
+	// CityEditGpu wave 12 D6a-3 (CSCityLotsGpu.h, Projected): projected, a plot's corners are the shape its edges were cut or pushed to and its
+	// building the rectangle inscribed in it (Centre, Front, Width, Depth): the building placed by hand keeps that rectangle, counter-clockwise
+	// as CSCityFieldManual's footprint is, not the shape round it.
+	if (LotState->bProjected && Lot.Width > 0.0 && Lot.Depth > 0.0 && !Lot.Front.IsNearlyZero())
+	{
+		const FVector2D Front = Lot.Front.GetSafeNormal();
+		const FVector2D W = FVector2D(Front.Y, -Front.X) * (Lot.Width * 0.5);
+		const FVector2D D = Front * (Lot.Depth * 0.5);
+		Out.Corners = { Lot.Centre - W - D, Lot.Centre + W - D, Lot.Centre + W + D, Lot.Centre - W + D };
+	}
 	Out.Base = Lot.Base;
 	Out.Height = Lot.Height;
 	Out.Centre = Lot.Centre;

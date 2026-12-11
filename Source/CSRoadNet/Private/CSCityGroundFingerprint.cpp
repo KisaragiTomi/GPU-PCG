@@ -156,7 +156,7 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	Tiles.SetNumUninitialized(Count);
 	for (int32 C = 0; C < Count; C++) Tiles[C] = GroundRoadTile(GroundTileMiddle(Candidates[C].Key, In.TileCm), In.TileCm, MapOrigin);
 	static std::atomic<uint32> Scans { 0u };
-	Params->FpRoadPrints = GraphBuilder.CreateSRV(AddGroundRoadHashPass(GraphBuilder, In.RoadMap.Get(), Tiles, Scans.fetch_add(1u, std::memory_order_relaxed) + 1u));
+	Params->FpRoadPrints = GraphBuilder.CreateSRV(AddGroundRoadHashPass(GraphBuilder, In.RoadMap.Get(), Tiles, Scans.fetch_add(1u, std::memory_order_relaxed) + 1u, In.Enclosure.Get()));
 	TShaderMapRef<FCSCityGroundFingerprintCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityGround.Fingerprint (%d tiles)", Count), Shader, Params, FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
 }

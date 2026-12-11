@@ -183,6 +183,7 @@ bool FCSCityTerraceStrokeJunctionsTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("its road network"), Network)) return false;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
+	Network->Lots.BaseSide = 550.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->Rebuild();
 	Network->FinishWrites();
 	Field->TerraceChains();

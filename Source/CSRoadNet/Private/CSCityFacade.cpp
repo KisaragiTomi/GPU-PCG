@@ -12,6 +12,7 @@
 #include "GameFramework/Actor.h"
 #include "GlobalShader.h"
 #include "Hash/xxhash.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RHIGPUReadback.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -75,14 +76,18 @@ UCSCityFacadeKit* UCSCityFacadeKit::Default()
 namespace CSCity
 {
 // A bank's rows in the prepare pass's FacadeBanks and its words in the banks' stats (CSCityFacade.usf's FACADE_BANK_F, FACADE_BANK_STATS;
-// they come from here).
-inline constexpr int32 FacadeBankRows = 5;
-inline constexpr int32 FacadeBankStatWords = 9;
+// they come from here). CityEditGpu wave 12 W2: a row of its corner pieces' widths, and a word of its buildings too narrow for two bays.
+inline constexpr int32 FacadeBankRows = 6;
+inline constexpr int32 FacadeBankStatWords = 10;
 // The passes' dispatches are rows of this many groups of 64 (CSCityFacade.usf's FACADE_GROUP_ROW, FacadeThreadIndex): no dimension of one
 // has more than D3D12's 65535 groups however many threads it runs.
 inline constexpr uint32 FacadeGroupRow = 4096;
 // The most banks a write has: its own kit, then a style kit each.
 inline constexpr int32 FacadeMaxBanks = 1 + ACSCityFieldActor::MaxBuildingStyle;
+// A building's bays across or deep at most (CSCityFacade.usf's FACADE_MAX_BAYS), and how far past a tie the prepare pass counts a corner
+// taking a bay more (MASS_EAT_SLACK): FacadeCornerBays and FacadeLeastBays as it has them.
+inline constexpr int32 FacadeMaxBays = 64;
+inline constexpr float FacadeEatSlack = 1e-4f;
 }
 
 // What every pass of CSCityFacade.usf is compiled with: which pass it is, and the numbers it shares with this file.
@@ -571,6 +576,8 @@ public:
 	TSharedRef<FFacadeGpu> Removals = MakeShared<FFacadeGpu>();
 	bool bRetired = false;
 	bool bReleased = false;
+	// CityEditGpu wave 12 N4 (SetFacadePageHidden): its components made hidden (never drawn, not even the frame they are made) until shown.
+	bool bHidden = false;
 
 	// The family a bank's slot writes: one key, its (bank, slot), id bank x FacadeAllSlots + slot; several, its (bank, slot, mesh), made
 	// the first time it is asked for (none without a mesh). Ids are never given again.
@@ -802,11 +809,24 @@ FCSCityFacadeConstants CSCityFacade_Constants(const FFacadeKitShape& Shape)
 	return Out;
 }
 
+// A corner style's piece's width along the walls in a bank's constants, as the passes take it (CSCityFacade.usf's FacadeStyleWidth,
+// FacadeSlotReach's .x: the box's size, or for one placed by its origin what of it lies inside past the origin), in float as they have it:
+// 0 without a piece, and for the plain corner (FacadePlainCorner: its pieces lie past the corner styles', FacadeHas) or any style past it.
+float CSCityFacade_CornerWidth(const FCSCityFacadeConstants& Constants, int32 Style)
+{
+	if (Style < 0 || Style > FacadeCornerStyles) return 0.0f;
+	const int32 Slot = FacadeCornerSlot(ECSCityCornerStyle(Style), EFacadeCornerPiece::Corner);
+	const FVector4f& Size = Constants.SlotSize[Slot];
+	if (Size.W <= 0.5f) return 0.0f;
+	const float Along = FMath::Max(Size.X, 1e-3f);
+	return Size.W > 1.5f ? FMath::Max(Constants.SlotMin[Slot].X + Along, 1e-3f) : Along;
+}
+
 // What the prepare pass takes of a bank's kit (FacadeBankRows rows: CSCityFacade.usf's FacadeLoadBank), the same numbers the cell passes
 // get from the bank's constants: its bays, storeys and parapet; its footprint weights and stacking odds; its plinth's sink and how far its
 // modules stand out of the walls, its least storeys for a setback and an overhang's bays; which of the slots the massing and the box ask
-// about it has.
-void CSCityFacade_BankRows(const FFacadeKitShape& Shape, TArray<FVector4f>& Out)
+// about it has, and how wide its own corner piece is; how wide each corner style's is (CSCityFacade_CornerWidth, from its Constants).
+void CSCityFacade_BankRows(const FFacadeKitShape& Shape, const FCSCityFacadeConstants& Constants, TArray<FVector4f>& Out)
 {
 	const EFacadeSlot Asked[] = { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow, EFacadeSlot::Platform };
 	uint32 Has = 0;
@@ -816,7 +836,8 @@ void CSCityFacade_BankRows(const FFacadeKitShape& Shape, TArray<FVector4f>& Out)
 	Out.Add(FVector4f(Shape.ShapeWeights[0], Shape.ShapeWeights[1], Shape.ShapeWeights[2], Shape.ShapeWeights[3]));
 	Out.Add(FVector4f(Shape.ShapeWeights[4], Shape.SetbackChance, Shape.PodiumChance, Shape.OverhangChance));
 	Out.Add(FVector4f(float(Shape.PlinthSink), float(Expand), FMath::AsFloat(uint32(Shape.MinSetbackStoreys)), FMath::AsFloat(uint32(FMath::Max(Shape.OverhangBays, 1)))));
-	Out.Add(FVector4f(FMath::AsFloat(Has), 0.0f, 0.0f, 0.0f));
+	Out.Add(FVector4f(FMath::AsFloat(Has), CSCityFacade_CornerWidth(Constants, 0), 0.0f, 0.0f));
+	Out.Add(FVector4f(CSCityFacade_CornerWidth(Constants, 1), CSCityFacade_CornerWidth(Constants, 2), CSCityFacade_CornerWidth(Constants, 3), CSCityFacade_CornerWidth(Constants, 4)));
 }
 
 // A float back from FacadeOrdered (CSCityFacade.usf): the uint that orders as the float does.
@@ -865,7 +886,7 @@ struct FFacadeJob : public FGpuWrite
 		for (const TSharedRef<const FFacadeKitTables>& Kit : Kits)
 		{
 			Constants.Add(CSCityFacade_Constants(Kit->Shape));
-			CSCityFacade_BankRows(Kit->Shape, BankRows);
+			CSCityFacade_BankRows(Kit->Shape, Constants.Last(), BankRows);
 		}
 	}
 
@@ -1166,6 +1187,7 @@ bool CSCityFacade_ParseCounts(FFacadeJob& Job)
 		Result.Threads = int32(Stats[1]);
 		Result.LeftOut = int32(Stats[8]);
 		if (Result.LeftOut > 0) UE_LOG(LogCSRoadNet, Warning, TEXT("CSCityFacade: %d buildings left out of a write's bank %d: past the most bays a bank may run in one (%u)"), Result.LeftOut, Bank, Stats[1]);
+		Result.Narrow = int32(Stats[9]);
 		Result.Bounds = Result.Buildings > 0 ? FBox(FVector(CSCityFacade_Unordered(~Stats[2]), CSCityFacade_Unordered(~Stats[3]), CSCityFacade_Unordered(~Stats[4])),
 			FVector(CSCityFacade_Unordered(Stats[5]), CSCityFacade_Unordered(Stats[6]), CSCityFacade_Unordered(Stats[7]))) : FBox(ForceInit);
 		if (Job.HasAttach(Bank)) Job.AttachTotal += Result.Tries;
@@ -1639,6 +1661,8 @@ FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 	Out.OverhangFaces = Rows[0].Z & 15u;
 	Out.OverhangDepth = int32(Rows[0].Z >> 4);
 	Out.Style = int32(Rows[1].Z);
+	// The style its corners were made to take, + 1 (CityEditGpu wave 12 W2: 0 none).
+	Out.CornerFallback = int32(Rows[0].X >> 29) - 1;
 	auto In = [](uint32 Rect, int32 I, int32 J) { return I >= int32(Rect & 255u) && I < int32((Rect >> 8) & 255u) && J >= int32((Rect >> 16) & 255u) && J < int32(Rect >> 24); };
 	const uint32 Clips[3] = { Rows[2].X, Rows[2].Z, Rows[3].X };
 	const uint32 Ranges[3] = { Rows[2].Y, Rows[2].W, Rows[3].Y };
@@ -1704,6 +1728,19 @@ void CSCityFacade_LandFamilies(FFacadePage& Page, AActor& Target, TConstArrayVie
 		const FBox Kept = IsValid(Component) ? Component->GetInstanceSourceGPU().LocalBounds : FBox(ForceInit);
 		if (!Page.Setup.bManyKeys) Family->Mesh = Entry.Mesh;
 		const FString Name = Page.Setup.bManyKeys ? FString::Printf(TEXT("%s_%d_%d"), *Page.Setup.Name, Family->Bank, Family->Slot) : Page.Setup.Name;
+		// CityEditGpu wave 12 N4: a hidden page's component made here as LandSlot makes one, hidden before it registers (no scene proxy, its
+		// Nanite stand-in hidden alike: CSGpuInstancedMeshComponent.h); LandSlot then gives it its rows.
+		if (Page.bHidden && Entry.Count > 0 && Family->Mesh.Get() && !IsValid(Component))
+		{
+			const FName Unique = MakeUniqueObjectName(&Target, UCSGpuInstancedMeshComponent::StaticClass(), FName(*Name));
+			Component = NewObject<UCSGpuInstancedMeshComponent>(&Target, Unique, RF_Transient | RF_DuplicateTransient | RF_TextExportTransient);
+			if (USceneComponent* Parent = Page.Setup.Parent.Get()) Component->SetupAttachment(Parent);
+			Component->SetUsingAbsoluteLocation(!Page.Setup.bFollowParent);
+			Component->SetUsingAbsoluteRotation(!Page.Setup.bFollowParent);
+			Component->SetUsingAbsoluteScale(true);
+			Component->SetVisibility(false);
+			Component->RegisterComponent();
+		}
 		LandSlot(Target, Page.Setup.Parent.Get(), Name, Page.Setup.bFollowParent, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, CSCityFacade_StableBounds(Needed, Kept), Family->Mesh.Get(),
 			Entry.Count, Entry.Rows, Component, ParentAtWrite);
 		Family->Component = Component;
@@ -1765,6 +1802,7 @@ struct FFacadeRemoval : public FGpuWrite
 // Game thread: the page's families take what the write left them, and the key counts as written once its latest write is in.
 void FFacadeJob::Land()
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_FacadeLand);
 	FFacadeJob& Job = *this;
 	const TSharedPtr<FFacadePage> Pinned = Job.Page.Pin();
 	if (!Pinned.IsValid() || Pinned->bReleased || Pinned->bRetired || !Job.bModulesRan) return;
@@ -1944,6 +1982,69 @@ uint64 HashKitShape(const UCSCityFacadeKit& Kit, const FFacadeKitShape& Shape)
 	Hash.Update(Attach.Meshes.GetData(), Attach.Meshes.Num() * sizeof(UStaticMesh*));
 	Hash.Update(&Attach.Density, sizeof(Attach.Density));
 	return Hash.Finalize().Hash;
+}
+
+float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style)
+{
+	return CSCityFacade_CornerWidth(CSCityFacade_Constants(Shape), int32(Style));
+}
+
+int32 FacadeCornerBays(float Corner, float Cell)
+{
+	if (Corner <= 0.0f || Corner * (1.0f + FacadeEatSlack) < 0.75f * Cell) return 0;
+	const float Bays = FMath::FloorToFloat(Corner / Cell + (0.5f + FacadeEatSlack));
+	return FMath::IsFinite(Bays) ? int32(FMath::Clamp(Bays, 1.0f, float(FacadeMaxBays))) : 1;
+}
+
+int32 FacadeLeastBays(const FFacadeKitShape& Shape, float Corner, float Length)
+{
+	// The count rounded (CSCityFacade.usf's FacadeRoundCount: halves up, put right by products), then MassLeastGrid's walk along an axis.
+	const float Bay = float(Shape.Bay);
+	if (!FMath::IsFinite(Length) || !(Bay > 0.0f)) return 0;
+	const float Guess = FMath::FloorToFloat(Length / Bay + 0.5f);
+	int32 N = FMath::IsFinite(Guess) ? int32(FMath::Clamp(Guess, 0.0f, float(FacadeMaxBays + 1))) : 0;
+	if ((float(N) + 0.5f) * Bay <= Length) N++;
+	if ((float(N) - 0.5f) * Bay > Length) N--;
+	N = FMath::Clamp(N, 1, FacadeMaxBays);
+	for (int32 Step = 0; Step < 16; Step++)
+	{
+		const int32 Least = 2 + 2 * FacadeCornerBays(Corner, Length / float(N));
+		if (N >= Least) return N;
+		if (Least > FacadeMaxBays || !(float(Least) * Bay * 0.8f <= Length)) return 0;
+		N = Least;
+	}
+	return 0;
+}
+
+float FacadeLeastSize(const FFacadeKitShape& Shape, ECSCityCornerStyle Style)
+{
+	// A style the kit has no piece for: its own corner (MassVertexStyle).
+	float Corner = FacadeCornerWidth(Shape, Style);
+	if (Corner <= 0.0f) Corner = FacadeCornerWidth(Shape, ECSCityCornerStyle::Auto);
+	const float Bay = float(Shape.Bay);
+	auto Fits = [&Shape, Corner, Bay](float Length) { return 2.0f * Bay * 0.8f <= Length && FacadeLeastBays(Shape, Corner, Length) > 0; };
+	// From Most bays of 0.8 of the kit's up (two and twice what a corner takes off bays that narrow) every length fits: no count the walk
+	// comes to is past Most, so none has bays narrower than that or needs more. Under it whether a length fits changes only where the
+	// rounded count does, what a corner takes off a count's bays, or whether a count's bays are 0.8 of the kit's: each such length is
+	// looked at, and the middle of each run between two.
+	const int32 Most = 2 + 2 * FacadeCornerBays(Corner, Bay * 0.8f);
+	TArray<float, TInlineAllocator<256>> Edges;
+	for (int32 N = 1; N <= Most + 1; N++)
+	{
+		Edges.Add((float(N) - 0.5f) * Bay);
+		Edges.Add(float(N) * Bay * 0.8f);
+		if (Corner <= 0.0f) continue;
+		Edges.Add(float(N) * Corner * (1.0f + FacadeEatSlack) / 0.75f);
+		for (int32 Bays = 2; Bays <= Most / 2 + 2; Bays++) Edges.Add(float(N) * Corner / (float(Bays) - 0.5f - FacadeEatSlack));
+	}
+	Edges.Sort();
+	float Short = 0.0f;
+	for (int32 I = 0; I < Edges.Num(); I++)
+	{
+		if (!Fits(Edges[I])) Short = FMath::Max(Short, Edges[I]);
+		if (I + 1 < Edges.Num() && !Fits((Edges[I] + Edges[I + 1]) * 0.5f)) Short = FMath::Max(Short, Edges[I + 1]);
+	}
+	return Short + 0.25f;
 }
 
 FFacadeBuilding LotBuilding(const FLot& Lot)
@@ -2328,9 +2429,25 @@ void RetireFacadePage(FFacadePage& Page)
 void ReleaseFacadePage(TSharedPtr<FFacadePage>& Page)
 {
 	if (!Page) return;
-	Page->Clear();
-	Page->bReleased = true;
+	ReleaseFacadePage(*Page);
 	Page.Reset();
+}
+
+void ReleaseFacadePage(FFacadePage& Page)
+{
+	Page.Clear();
+	Page.bReleased = true;
+}
+
+void SetFacadePageHidden(FFacadePage& Page, bool bHidden)
+{
+	Page.bHidden = bHidden;
+	for (TPair<int32, FFacadePage::FFamily>& Pair : Page.Families) if (UCSGpuInstancedMeshComponent* Component = Pair.Value.Component.Get()) Component->SetVisibility(!bHidden);
+}
+
+bool FacadePageHidden(const FFacadePage& Page)
+{
+	return Page.bHidden;
 }
 
 void ReleaseFacade(TArray<TObjectPtr<UCSGpuInstancedMeshComponent>>& Components, TSharedPtr<FFacadeGpu>& Gpu)

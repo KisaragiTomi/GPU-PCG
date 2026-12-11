@@ -49,7 +49,8 @@ constexpr int32 CSCityBuildingPrint_Lanes = 2;
 constexpr int32 CSCityBuildingPrint_MaxCandidates = 65535;
 
 // What a scan's pass reads, made on the game thread: the frame (OriginCell: the field's page the hulls' middle is in, so that coordinates
-// stay small), each candidate's hull's box and corners relative to it, the field's copy, the paths and terraces about them.
+// stay small), each candidate's hull's box and corners relative to it (then its second outline's, where it has one: Hulls' high half), the
+// field's copy, the paths and terraces about them.
 struct FCSCityBuildingPrint_Inputs
 {
 	TSharedPtr<FFacadeFieldGpu> Field;
@@ -65,34 +66,41 @@ bool CSCityBuildingPrint_Sound(const FVector2D& Point)
 	return !Point.ContainsNaN() && Point.GetAbsMax() < 1e30;
 }
 
-TSharedRef<FCSCityBuildingPrint_Inputs> CSCityBuildingPrint_MakeInputs(const UWorld* World, TConstArrayView<TArray<FVector2D>> Hulls)
+// Past the corners the rule reads, its box: more ground than it takes, never less.
+TArray<FVector2D> CSCityBuildingPrint_Corners(const TArray<FVector2D>& Outline)
+{
+	if (Outline.Num() <= SiteMaxCorners) return Outline;
+	const FBox2D Box(Outline);
+	return { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
+}
+
+// Seconds: each candidate's outline the paths are kept off in its hull's stead, by index (none, or fewer than three corners: its hull).
+TSharedRef<FCSCityBuildingPrint_Inputs> CSCityBuildingPrint_MakeInputs(const UWorld* World, TConstArrayView<TArray<FVector2D>> Hulls,
+	TConstArrayView<TArray<FVector2D>> Seconds = {})
 {
 	const TSharedRef<FCSCityBuildingPrint_Inputs> In = MakeShared<FCSCityBuildingPrint_Inputs>();
 	// A box that is not finite is none; one past 10,000 km is held there, so that the pass's cells never come near an int's end (its loops
 	// would not).
 	FBox2D All(ForceInit);
 	for (const TArray<FVector2D>& Hull : Hulls) for (const FVector2D& Corner : Hull) if (CSCityBuildingPrint_Sound(Corner)) All += Corner;
+	for (const TArray<FVector2D>& Second : Seconds) for (const FVector2D& Corner : Second) if (CSCityBuildingPrint_Sound(Corner)) All += Corner;
 	const FVector2D Middle = All.bIsValid ? FVector2D(FMath::Clamp(All.GetCenter().X, -1e9, 1e9), FMath::Clamp(All.GetCenter().Y, -1e9, 1e9)) : FVector2D::ZeroVector;
 	In->OriginCell = FIntPoint(FMath::FloorToInt32(Middle.X / 6400.0) * 16, FMath::FloorToInt32(Middle.Y / 6400.0) * 16);
 	const FVector2D Origin = FVector2D(In->OriginCell) * 400.0;
-	for (const TArray<FVector2D>& Hull : Hulls)
+	for (int32 Index = 0; Index < Hulls.Num(); Index++)
 	{
-		// Past the corners the rule reads, its box: more ground than it takes, never less.
-		TArray<FVector2D> Corners = Hull;
-		if (Corners.Num() > SiteMaxCorners)
-		{
-			const FBox2D Box(Hull);
-			Corners = { Box.Min, FVector2D(Box.Max.X, Box.Min.Y), Box.Max, FVector2D(Box.Min.X, Box.Max.Y) };
-		}
+		const TArray<FVector2D> Corners = CSCityBuildingPrint_Corners(Hulls[Index]);
+		const TArray<FVector2D> Second = Seconds.IsValidIndex(Index) && Seconds[Index].Num() >= 3 ? CSCityBuildingPrint_Corners(Seconds[Index]) : TArray<FVector2D>();
 		bool bSound = Corners.Num() > 0;
 		for (const FVector2D& Corner : Corners) bSound = bSound && CSCityBuildingPrint_Sound(Corner);
 		const FBox2D Box = bSound ? FBox2D(Corners) : FBox2D(ForceInit);
 		const FVector2D Min = bSound ? Box.Min - Origin : FVector2D::ZeroVector;
 		const FVector2D Max = bSound ? Box.Max - Origin : FVector2D::ZeroVector;
 		In->Boxes.Add(FVector4f(float(Min.X), float(Min.Y), float(Max.X), float(Max.Y)));
-		In->Hulls.Add(FUintVector2(uint32(In->Corners.Num()), uint32(Corners.Num())));
+		In->Hulls.Add(FUintVector2(uint32(In->Corners.Num()), uint32(Corners.Num()) | (uint32(Second.Num()) << 16)));
 		// A corner that is not finite goes as it is: the pass finds it so and does not build the hull.
 		for (const FVector2D& Corner : Corners) In->Corners.Add(FVector2f(Corner - Origin));
+		for (const FVector2D& Corner : Second) In->Corners.Add(FVector2f(Corner - Origin));
 	}
 	const ACSCityFieldActor* Field = World ? ACSCityFieldActor::Find(World) : nullptr;
 	In->Field = Field ? Field->GpuField() : nullptr;
@@ -156,7 +164,8 @@ TSharedRef<FGpuDirtyTable> MakeBuildingPrintTable()
 	return MakeShared<FGpuDirtyTable>(CSCityBuildingPrint_Lanes, TEXT("CSCity.BuildingPrint"));
 }
 
-void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TArray<FVector2D>& Hull, TFunction<void(const FBuildingPrintResult&)> Landed)
+void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TArray<FVector2D>& Hull, TFunction<void(const FBuildingPrintResult&)> Landed,
+	const TArray<FVector2D>& Second)
 {
 	bool bFresh = false;
 	const int32 Slot = Table.Acquire(FIntPoint::ZeroValue, bFresh);
@@ -164,7 +173,7 @@ void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TA
 	FGpuDirtyCandidate& Candidate = Desc.Candidates.AddDefaulted_GetRef();
 	Candidate.Slot = Slot;
 	Candidate.bFresh = bFresh;
-	const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, MakeArrayView(&Hull, 1));
+	const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, MakeArrayView(&Hull, 1), MakeArrayView(&Second, 1));
 	Desc.AddPass = [In](FRDGBuilder& GraphBuilder, TConstArrayView<FGpuDirtyCandidate> Candidates, const FGpuDirtyPassBuffers& Buffers)
 	{
 		CSCityBuildingPrint_AddPass(GraphBuilder, *In, Candidates, Buffers);
@@ -174,7 +183,7 @@ void StartBuildingPrintScan(FGpuDirtyTable& Table, const UWorld* World, const TA
 }
 
 void StartBuildingPrintScans(FGpuDirtyTable& Table, const UWorld* World, TConstArrayView<FIntPoint> Keys, TConstArrayView<TArray<FVector2D>> Hulls,
-	TFunction<void(TConstArrayView<FIntPoint>, TArray<FBuildingPrintResult>&&)> Landed)
+	TFunction<void(TConstArrayView<FIntPoint>, TArray<FBuildingPrintResult>&&)> Landed, TConstArrayView<TArray<FVector2D>> Seconds)
 {
 	const int32 Count = FMath::Min(Keys.Num(), Hulls.Num());
 	for (int32 First = 0; First < Count; First += BuildingPrintMaxBatch)
@@ -191,7 +200,8 @@ void StartBuildingPrintScans(FGpuDirtyTable& Table, const UWorld* World, TConstA
 			Candidate.bFresh = bFresh;
 			Batch.Add(Keys[I]);
 		}
-		const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, Hulls.Slice(First, Num));
+		const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, Hulls.Slice(First, Num),
+			Seconds.Num() > First ? Seconds.Slice(First, FMath::Min(Num, Seconds.Num() - First)) : TConstArrayView<TArray<FVector2D>>());
 		Desc.AddPass = [In](FRDGBuilder& GraphBuilder, TConstArrayView<FGpuDirtyCandidate> Candidates, const FGpuDirtyPassBuffers& Buffers)
 		{
 			CSCityBuildingPrint_AddPass(GraphBuilder, *In, Candidates, Buffers);
@@ -209,7 +219,7 @@ void StartBuildingPrintScans(FGpuDirtyTable& Table, const UWorld* World, TConstA
 	}
 }
 
-TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TArray<TArray<FVector2D>>& Hulls)
+TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TArray<TArray<FVector2D>>& Hulls, const TArray<TArray<FVector2D>>& Seconds)
 {
 	if (Hulls.Num() == 0 || Hulls.Num() > CSCityBuildingPrint_MaxCandidates) return {};
 	const TSharedRef<FGpuDirtyTable> Table = MakeBuildingPrintTable();
@@ -222,7 +232,7 @@ TArray<FBuildingPrintResult> BuildingPrintsForTest(const UWorld* World, const TA
 		Candidate.Slot = Table->Acquire(Candidate.Key, bFresh);
 		Candidate.bFresh = bFresh;
 	}
-	const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, Hulls);
+	const TSharedRef<FCSCityBuildingPrint_Inputs> In = CSCityBuildingPrint_MakeInputs(World, Hulls, Seconds);
 	Desc.AddPass = [In](FRDGBuilder& GraphBuilder, TConstArrayView<FGpuDirtyCandidate> Candidates, const FGpuDirtyPassBuffers& Buffers)
 	{
 		CSCityBuildingPrint_AddPass(GraphBuilder, *In, Candidates, Buffers);

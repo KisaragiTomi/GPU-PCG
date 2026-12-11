@@ -383,6 +383,7 @@ bool FCSCityFacadePageRetireTest::RunTest(const FString& Parameters)
 	// The buildings' tiles of their own size (their default is 256 m whatever the roads').
 	Network->BuildingTileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 400.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
 	ACSCityAlleyRegion* Region = World->SpawnActor<ACSCityAlleyRegion>();

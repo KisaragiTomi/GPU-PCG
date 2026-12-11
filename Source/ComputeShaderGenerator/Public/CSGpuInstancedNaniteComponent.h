@@ -143,6 +143,10 @@ public:
 	uint32 GetGpuSceneSlotCount() const { return NumGpuSceneSlots; }
 	bool IsFeedingGpuSource() const { return Feed.IsGpu(); }
 
+	/** Lets the instance source go (the owner's instance buffers, its CPU rows): only as the owner destroys this stand-in, which would hold them
+	 *  until garbage collection otherwise (OnUnregister keeps the feed: registering again writes it anew). */
+	void ReleaseFeed() { Feed = FCSGpuNaniteInstanceFeed(); }
+
 	/** 渲染线程上真正派发过几次写入（每次 = 一个 GPU-Scene 更新里的一个写入 pass）。 */
 	uint32 DebugGetDispatchedWriteCount() const { return Stats.IsValid() ? Stats->DispatchedWrites.load() : 0u; }
 

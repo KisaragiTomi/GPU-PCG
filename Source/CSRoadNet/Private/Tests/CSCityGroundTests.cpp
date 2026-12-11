@@ -580,6 +580,7 @@ bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
@@ -726,6 +727,7 @@ bool FCSCityGroundSteepRoadTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
@@ -1020,8 +1022,9 @@ bool FCSCityGroundRulesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The terraces of the field: a box fills cells to a step's height; a page all one height draws as one tile; outlines come back; a stroke takes
-// its top from where it starts and keeps it, on a terrace builds on it, and 0 takes terraces away; another step size moves them all.
+// The terraces of the field: a box fills cells to a step's height; the map draws no tile of them (the ground draws their levels, 2026-12-07),
+// their outlines only; outlines come back; a stroke takes its top from where it starts and keeps it, on a terrace builds on it, and 0 takes
+// terraces away; another step size moves them all.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityTerraceFieldTest, "PCGPlugins.CSRoadNet.City.TerraceField",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -1040,7 +1043,7 @@ bool FCSCityTerraceFieldTest::RunTest(const FString& Parameters)
 	// CityEditGpu G4: a box is written on the GPU, the CPU's copy (and its count of pages) following when it is back.
 	Field->EnsureCpuCopy();
 	TestEqual(TEXT("box: one page"), Field->NumTerracePages, 1);
-	TestEqual(TEXT("box: a page all one height, one tile"), Field->MapTiles(), 1);
+	TestEqual(TEXT("box: no tile on the map (the ground draws the level)"), Field->MapTiles(), 0);
 	TestTrue(TEXT("box: there"), Field->TerraceAt(FVector2D(100.0, 100.0), Top) && FMath::IsNearlyEqual(Top, 300.0f));
 	TestFalse(TEXT("box: not past it"), Field->TerraceAt(FVector2D(7000.0, 100.0), Top));
 	int32 Stretches = 0;
@@ -1051,7 +1054,8 @@ bool FCSCityTerraceFieldTest::RunTest(const FString& Parameters)
 	Field->SetTerraceInBox(FVector2D(1000.0, 1000.0), FVector2D(2000.0, 2000.0), 450.0f);
 	Field->TerraceOutlineStats(Stretches, Corners);
 	TestEqual(TEXT("box on box: two loops"), Stretches, 2);
-	TestTrue(TEXT("box on box: more tiles"), Field->MapTiles() > 1);
+	TestEqual(TEXT("box on box: still no tile on the map"), Field->MapTiles(), 0);
+	TestTrue(TEXT("box on box: both outlines on the map"), Field->BuildMapLines().Num() > 4);
 	Field->ClearTerraceInBox(FVector2D(-100.0, -100.0), FVector2D(7000.0, 7000.0));
 	Field->EnsureCpuCopy();
 	TestEqual(TEXT("cleared: no pages"), Field->NumTerracePages, 0);
@@ -1136,6 +1140,7 @@ bool FCSCityTerraceNetworkTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
@@ -1431,6 +1436,7 @@ bool FCSCityGroundNaniteTest::RunTest(const FString& Parameters)
 	Network->bBakeNanite = true;
 	Network->TileSize = 64.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = true;
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;

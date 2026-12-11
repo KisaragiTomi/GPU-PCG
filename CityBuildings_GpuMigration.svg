@@ -151,7 +151,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="tag-done" x="633.0" y="294.0" text-anchor="middle">G1</text>
 <text class="tag2" x="633.0" y="319.0" text-anchor="middle">11-19</text>
 <text class="note" x="1076.0" y="290.5">含原 B7（用户 11-18 定上 GPU）</text>
-<text class="note" x="1076.0" y="307.0">消掉审查 C07；11-24 加四张楼图的页（L8）</text>
+<text class="note" x="1076.0" y="307.0">消掉审查 C07；11-24 加楼属性 buffer 页（L8）</text>
 <line class="rule" x1="40" y1="341.5" x2="1360" y2="341.5"/>
 <rect class="n-cpu" x="214" y="349.5" width="372" height="63.0" rx="6"/>
 <text class="nt" x="226.0" y="369.5">收改动、传改动盒</text>
@@ -171,12 +171,13 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="gd" x="226.0" y="481.5">CPU 版 11-26 已删，对拍比冻结下来的结果</text>
 <rect class="n-gpu" x="680" y="428.5" width="372" height="63.0" rx="6"/>
 <text class="nt" x="692.0" y="448.5">底稿在 GPU 上排、常驻显存</text>
-<text class="nd" x="692.0" y="465.0"><tspan class="c">CSCityLotsLayout.usf</tspan>；画了楼图的地方</text>
+<text class="nd" x="692.0" y="465.0"><tspan class="c">CSCityLotsLayout.usf</tspan>；画了楼属性 buffer 的地方</text>
 <text class="nd" x="692.0" y="481.5">只重排碰到的锚边，和整网重排逐位相同</text>
 <circle class="numc" cx="54" cy="443.5" r="11"/>
 <text class="num" x="54.0" y="447.5" text-anchor="middle">4</text>
 <text class="st" x="74.0" y="448.5">楼块底稿</text>
-<text class="st2" x="74.0" y="465.5">开局、改设置、画楼图</text>
+<text class="st2" x="74.0" y="465.5">开局、改设置、</text>
+<text class="st2" x="74.0" y="481.5">画楼属性 buffer</text>
 <line class="a-done" x1="590.0" y1="451.8" x2="668.0" y2="451.8"/>
 <path class="ah-done" d="M676.0 451.8 l-10 -5.5 v11 z"/>
 <text class="tag-done" x="633.0" y="443.8" text-anchor="middle">L8</text>
@@ -193,7 +194,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <rect class="n-gpu" x="680" y="507.5" width="372" height="63.0" rx="6"/>
 <text class="nt" x="692.0" y="527.5"><tspan class="c">LotsDeriveCS</tspan> 只推导附近楼块</text>
 <text class="nd" x="692.0" y="544.0">投射到路缘、被路切开、修回矩形或梯形；</text>
-<text class="nd" x="692.0" y="560.5">小路、台地现查（<tspan class="c">LotsSite</tspan>）；层数取楼图</text>
+<text class="nd" x="692.0" y="560.5">小路、台地现查（<tspan class="c">LotsSite</tspan>）；层数取楼属性 buffer</text>
 <circle class="numc" cx="54" cy="522.5" r="11"/>
 <text class="num" x="54.0" y="526.5" text-anchor="middle">5</text>
 <text class="st" x="74.0" y="527.5">楼块推导</text>
@@ -373,7 +374,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="mc" x="1007.3" y="1442.5">位置归用户；站位在 GPU 上判，只判不挪</text>
 <text class="mc" x="1007.3" y="1459.0">批量楼块只被它切、不朝它投射（L8）</text>
 <line class="mgrid" x1="40" y1="1476.5" x2="1360" y2="1476.5"/>
-<text class="mrow" x="48.0" y="1499.5">四张楼图</text>
+<text class="mrow" x="48.0" y="1499.5">楼属性 buffer</text>
 <text class="mrow2" x="48.0" y="1516.5">密度、大小、层数、朝向</text>
 <rect class="n-gpu" x="200.0" y="1487.5" width="16" height="16" rx="3"/>
 <text class="mc" x="226.0" y="1499.5">密度、大小、朝向进底稿，层数进推导</text>
@@ -421,7 +422,7 @@ text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",system-ui,sa
 <text class="bl" x="74.0" y="1796.5">§6.10 还没答的一半：路挪开后楼块最多往外长 40 m，</text>
 <text class="bl" x="74.0" y="1815.4">要不要再设小一点（Rebuild 整网重排已按 11-23 的答复做了）</text>
 <text class="bn" x="56.0" y="1842.4">2.</text>
-<text class="bl" x="74.0" y="1842.4">§6.11 四张楼图落地后的四问：楼块 id 随刷大小变、最小进深下限、</text>
+<text class="bl" x="74.0" y="1842.4">§6.11 楼属性 buffer 落地后的四问：楼块 id 随刷大小变、最小进深下限、</text>
 <text class="bl" x="74.0" y="1861.4"><tspan class="c">SizeCap</tspan> 48 m、保留楼块间距让一点点来消平局</text>
 <text class="bn" x="56.0" y="1888.4">3.</text>
 <text class="bl" x="74.0" y="1888.4">B18 <tspan class="c">DoorI</tspan> 里的 <tspan class="c">&amp;&amp; bFacade</tspan> 恒为真：本意是不是「有墙才放门」</text>

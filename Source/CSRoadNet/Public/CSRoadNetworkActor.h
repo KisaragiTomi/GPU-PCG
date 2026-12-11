@@ -108,6 +108,14 @@ struct FGroundRoadUpdateStats;
 class FLotsGpu;
 // CityEditGpu C3 (P2)
 struct FGroundRoadRowsRead;
+// CityEditGpu wave 11 T
+class FGroundEnclosureGpu;
+// CityEditGpu wave 11 U
+class FFacadePage;
+struct FFacadeResidencyPlan;
+// CityEditGpu wave 12 N2
+class FFarView;
+struct FFarViewContext;
 }
 class UCSCityFacadeKit;
 class UCSCityGroundKit;
@@ -190,7 +198,9 @@ struct FCSCityLotSettings
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "1", Units = "m"))
 	float MaxHeight = 24.0f;
 
-	/** A plot narrower or shallower than this has no building: no slivers left at corners and between others. 0: no limit. */
+	/** A plot narrower or shallower than this has no building: no slivers left at corners and between others. 0: no limit. A size painted with
+	 *  the city field makes no plot narrower than this, 4 m or three of the widest bay of the network's kits, nor shallower unless it was drawn
+	 *  so (SizeCap). */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m"))
 	float MinWidth = 10.0f;
 
@@ -198,9 +208,12 @@ struct FCSCityLotSettings
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1"))
 	float Vacancy = 0.0f;
 
-	/** The widest plot the city field's building size map can paint along a road; a wider size painted is taken as this. The narrowest is
-	 *  MinWidth and a Gap: every road has room for as many plots as that fits, fixed when the plots are laid out (the Rebuild button), so painting
-	 *  never adds rows. Wider plots reach further: edits near them derive more plots again. */
+	/** The widest plot the city field's building size map can paint along a road (48 m: the user's choice of 2026-12-07); a wider size painted is
+	 *  taken as this. The narrowest is the least plot and a Gap, the least plot MinWidth, 4 m and three of the widest bay of the network's kit and
+	 *  style kits at least (no bays with building meshes), so that a plot painted the narrowest still has three bays along its front whatever
+	 *  style it takes; a size scales a plot's depth down to no less than the least plot either. Every road has room for as many plots as the
+	 *  narrowest fits, fixed when the plots are laid out (the Rebuild button), so painting never adds rows. Wider plots reach further: edits near
+	 *  them derive more plots again. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "4", Units = "m"))
 	float SizeCap = 48.0f;
 
@@ -242,6 +255,22 @@ struct FCSCityLotSettings
 	/** The steepest the back of an interior plot a road cut may slant (rise over run). 0: rectangles only, no corner under 90 degrees. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1.5", EditCondition = "bInterior"))
 	float InteriorSlant = 0.0f;
+
+	/** The side of the default base box (Base Area below), a square: about 10 MiB of plots on the GPU a square kilometre. Set here, a box in
+	 *  Base Area over an area is made a square of this side about its middle. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "50", Units = "m"))
+	float BaseSide = 2000.0f;
+
+	/** With CSCity.LotsBaseDecoupled 1 (CityEditGpu wave 12 D2): where the plots' base fills the land, roads or none (the interior plots along
+	 *  the direction field above, whatever bInterior says; the roads only cut them). A box in the network's own x and y (m, the actor's
+	 *  transform places it); Is Valid ticked with no area: no base (the plots along the roads as they were). Not valid, the level's first road
+	 *  network is given its default box at its first build with a road and keeps it (saved with the level; neither a road edit nor Rebuild
+	 *  after moves it, untick Is Valid to have it given again): a square of Base Side about its roads' middle (the middle of the 2nd to 98th
+	 *  percentile of their control points each way, so that a few roads running far out of town move it but little), rounded to 10 m, moved
+	 *  into the terrain snapshot's playable area if there is one (cut to it where the area is narrower). Another network lays none out, with a
+	 *  warning. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road")
+	FBox2D BaseArea = FBox2D(ForceInit);
 };
 
 /** The ground of one tile, written on the GPU (CSCityGround.h): what stands on it, as instances. Its mesh is the tile of the same key in the
@@ -500,10 +529,18 @@ public:
 	/** Ground wherever the city field's height map (its terraces, ACSCityFieldActor) is painted, and nothing else bears on its height
 	 *  (CSCityGround.h): cut at the roads' surfaces, walled where its levels step and where it stands off a road's edge, written on the
 	 *  GPU in squares of the world about GroundTileSize wide; the free ground between the buildings has the ground kit's props where the field's
-	 *  prop layers ask (CSCityGroundProps.h). Nothing painted, no ground: Fill Ground Height Map paints the map once from the roads. It has no collision; its
-	 *  mesh is the GPU's alone until it is baked (bBakeNanite). */
+	 *  prop layers ask (CSCityGroundProps.h). Nothing painted, no ground: Fill Ground Height Map paints the map once from the roads. With
+	 *  CSCity.GroundEnclosed (off until the user has seen it), unpainted ground the network's roads close in, and a band along its roads that close
+	 *  nothing in (GroundBandWidth), is level 0 (height 0; CSCityGroundEnclosure.h). It has no collision; its mesh is the GPU's alone until it is
+	 *  baked (bBakeNanite). */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (EditCondition = "bBatchBuildings"))
 	bool bBuildGround = false;
+
+	/** How far out the ground reaches to either side of a road that closes nothing in (a dead end, an open block, a lone road), from the road's
+	 *  outer edge (m; round at a dead end); unpainted ground there reads as level 0 (CSCityGroundEnclosure.h). 0: no band. 50 m keeps the deepest
+	 *  plots on the ground (3 m setback and 40 m FillDepth, and some): make it wider for deeper plots. Only with CSCity.GroundEnclosed. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (ClampMin = "0", ClampMax = "200", UIMin = "0", UIMax = "200", Units = "m", EditCondition = "bBuildGround"))
+	float GroundBandWidth = 50.0f;
 
 	/** Empty: UCSCityGroundKit::Default. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (EditCondition = "bBuildGround"))
@@ -552,6 +589,21 @@ public:
 	 *  layout's settings changed. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 BuildingTilesLaidOut = 0;
+
+	/** CityEditGpu wave 11 U: the building tiles' pages drawn now, and those unloaded for lying far from every editor viewport (their buildings
+	 *  kept on the CPU only, written again as a view comes near: CSCity.FacadeResidency). NumBuildings counts both. */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
+	int32 NumResidentBuildingPages = 0;
+
+	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
+	int32 NumUnloadedBuildingPages = 0;
+
+	/** Building pages unloaded, and swapped in again, since the network was loaded (an undo that touches the network leaves them be). */
+	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
+	int32 BuildingPagesUnloaded = 0;
+
+	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
+	int32 BuildingPagesSwappedIn = 0;
 
 	/** Show and animate passenger cars, simulated and drawn on the GPU (on by default: CityEditGpu C4, the game thread does no work a car).
 	 *  Switching this off pauses the preview without rebuilding roads. */
@@ -754,15 +806,18 @@ public:
 	void Rebuild();
 
 	/** Rebuild, laying the batch buildings' plots out again from the roads, building maps and lot settings there are now: a road drawn since the
-	 *  last layout gets plots of its own, and the roads there are now are the base's from then on (take one away and its plots come forward
-	 *  rather than give the old layout back); as many plots' rows as the roads there are now have room for. The details panel's Rebuild button. */
+	 *  last layout gets plots of its own, and the roads there are now are the base's from then on (take one away and the plots stay where they
+	 *  are, none coming forward onto the land it leaves, until the edit settles and the street layer is laid out again, Lots' Reslot, or this
+	 *  button is pressed: the old layout never comes back); as many plots' rows as the roads there are now have room for. The details panel's
+	 *  Rebuild button. */
 	UFUNCTION(CallInEditor, Category = "CS2 Road", meta = (DisplayName = "Rebuild"))
 	void RebuildAndRelayout();
 
 	/** Paints the city field's height map (its terraces) once from the roads, where nothing is painted yet: every cell within the ground kit's
 	 *  Reach of a road, at the roads' height there plus what the field's elevation channel raises or lowers, to the nearest of the kit's levels
-	 *  (CSCityGround.h). What is painted stays; from then on the ground is the map's alone. Makes a field if the level has none. Needs
-	 *  only the road map (any build of the roads), whose bridges and tunnels it leaves out. */
+	 *  (CSCityGround.h). With CSCity.GroundEnclosed also every cell the roads close in and every cell of a band (GroundBandWidth), however far
+	 *  from a road (the nearest roads found within 2 km). What is painted stays; from then on the ground is the map's alone. Makes a field if the
+	 *  level has none. Needs only the road map (any build of the roads), whose bridges and tunnels it leaves out. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Ground")
 	void FillGroundHeightMap();
 
@@ -788,8 +843,9 @@ public:
 	void PropsChanged(const FBox2D& Box);
 	// Tests: each ground tile's prop hash.
 	TMap<FIntPoint, uint64> GroundPropHashes() const;
-	// The ground's height at a world point: the height map's (CSCityGround.h), for the field's brush. False where the network makes no
-	// ground (bBuildGround off) or the map has none.
+	// The ground's height at a world point: the height map's (CSCityGround.h), for the field's brush; with CSCity.GroundEnclosed, where it has
+	// none, 0 where the roads close the point in or a band takes it, by the CPU's twin of the enclosures from the road map's mirror as it is (no
+	// wait: CSCityGroundEnclosure.h). False where the network makes no ground (bBuildGround off) or there is none.
 	bool GroundHeightAt(const FVector2D& World, double& OutHeight) const;
 
 	/** What the network has built, in an actor of its own (null before its first build). */
@@ -826,6 +882,20 @@ public:
 	FIntPoint BuildingPageKeyForTest(const FIntPoint& Tile) const;
 	int32 BuildingPagesForTest(int32* OutRetired = nullptr) const;
 	void RemoveBuildingTileForTest(const FIntPoint& Key);
+	// CityEditGpu wave 11 U. Tests: the building pages unloaded (by key); a page drawn now (null: none there, or unloaded); how many pages the
+	// residency would unload and swap in at the next tick, as the views and the settings are now (both 0: it has settled).
+	TSet<FIntPoint> UnloadedBuildingPagesForTest() const { return UnloadedBuildingPages; }
+	const CSCity::FFacadePage* BuildingPageForTest(const FIntPoint& PageKey) const;
+	FIntPoint BuildingResidencyMovesForTest() const;
+#if WITH_EDITOR
+	// CityEditGpu wave 12 N3, N4. Tests: a page's version as its far view is told it; whether a far view's visit is on its way, and its page.
+	uint64 BuildingPageVersionForTest(const FIntPoint& PageKey) const { return BuildingPageVersion(PageKey); }
+	bool FarVisitForTest(FIntPoint* OutPage = nullptr) const
+	{
+		if (OutPage) *OutPage = FarVisitPage;
+		return bFarVisit;
+	}
+#endif
 	// Tests: the spline roads (the garages' driveways after the drawn ones) and the network the last build in tiles made
 	// of them; null before one.
 	const TArray<CSRoad::FSplineRoad>* SplinesForTest() const { return LastSplines.Get(); }
@@ -881,13 +951,22 @@ public:
 	bool GroundIndexForTest(int32 Kind, TMap<FIntPoint, TArray<uint32>>& OutCpu, TMap<FIntPoint, TArray<uint32>>& OutGpu) const;
 	// End of CityEditGpu wave 6 G6.
 	// CityEditGpu C3 (P2; CSCityGroundRoads.h). Tests: a ground tile's road rows as its write makes them from the road map, the GPU's (read back:
-	// waits for it) and, with OutCpu, the CPU twin's from the map's mirror (caught up first); false without a map.
+	// waits for it) and, with OutCpu, the CPU twin's from the map's mirror (caught up first); false without a map. Wave 11 T: with the
+	// enclosures the writes bind, the twin's own made from the same mirror.
 	// The tiles the map's changes had the scans of writes not of props only look at since MarkGroundForTest, and how many such writes there were;
 	// the map's serial the last such write took its changes up to (0: none).
 	bool GroundRoadRowsForTest(const FIntPoint& Key, CSCity::FGroundRoadRowsRead& OutGpu, CSCity::FGroundRoadRowsRead* OutCpu = nullptr) const;
 	TSet<FIntPoint> GroundRoadMapTilesSinceMarkForTest() const;
 	int32 GroundWritesSinceMarkForTest() const;
 	uint64 GroundSeenRoadMapForTest() const;
+	// CityEditGpu wave 11 T. Tests: the boxes the ground is listed over besides the painted pages (world cm: each outside's rims, each band road's
+	// widened by the band and GroundTileMargin; CSCityGroundEnclosure.h), as the enclosures' last update landed told them; how many of their
+	// updates have landed; the tiles the last write listed (painted, or under those boxes); whether an update is on its way or its landing has
+	// not been taken yet.
+	TArray<FBox2D> GroundEnclosureBoxesForTest() const;
+	int32 GroundEnclosureLandingsForTest() const;
+	TSet<FIntPoint> GroundListedTilesForTest() const;
+	bool IsGroundEnclosurePendingForTest() const;
 
 	// CityEditGpu wave 4 W:
 	// The ground's tiles' width as the network writes them (cm; GroundTileSize, or TileSize, taken to 32 m times a power of two), which the field's
@@ -1233,6 +1312,64 @@ private:
 	void SyncPageCompanions(const FIntPoint& PageKey);
 	// A tile's buildings gone: its whole-mesh instances destroyed, its runs taken out of its page (the page goes with its last).
 	void DestroyBuildingTile(const FIntPoint& Key, FCSCityBuildingTile& Tile);
+	// The set made and the page size taken (SyncBuildingPages) while there is no page, none retired and none unloaded.
+	void EnsureBuildingPages(double TileCm);
+
+	// CityEditGpu wave 11 U (CSCityFacade.h, "Residency"): the pages unloaded, by key (of BuildingPageTilesInUse, as the set's): nothing of them
+	// drawn or held on the GPU, their tiles kept on the CPU only (WritePendingBuildingTiles) until they swap in. Being in the set is what makes
+	// a page unloaded; only a swap-in takes it out (or the pages laid out anew, or the content gone). And the swap-ins not landed yet, with the
+	// frame each was decided in (logged as they land: the swap-in's latency). Plain members: kept out of undo, copies and saves.
+	TSet<FIntPoint> UnloadedBuildingPages;
+	TMap<FIntPoint, uint64> SwappingInPages;
+	// A page's square of the world (cm).
+	FBox2D BuildingPageBox(const FIntPoint& PageKey) const;
+	// What the residency would do now (CSCity::PlanFacadeResidency): the pages drawn and those unloaded that still have tiles, weighed by how
+	// far they lie from the views; with none (or the residency off, or whole meshes), every unloaded page comes back.
+	CSCity::FFacadeResidencyPlan PlanBuildingResidency() const;
+	// Each tick: the plan carried out (pages swap in only once the plots have settled), the unloaded pages' pending tiles kept on the CPU and
+	// those swapped in written, a batch at most.
+	void TickBuildingResidency();
+	// A page's components destroyed and its rows let go now; its tiles kept on the CPU only from then on. CityEditGpu wave 12 N3: with the far
+	// view on, it may wait for its far view instead (FFarView::Unloading), and goes later (TickFarView).
+	void UnloadBuildingPage(const FIntPoint& PageKey);
+	// What UnloadBuildingPage does once a page goes: its components destroyed, its rows let go, the page unloaded (bCounted: counted in
+	// BuildingPagesUnloaded; a far view's visit given back is not).
+	void ReleaseBuildingPage(const FIntPoint& PageKey, bool bCounted);
+	// An unloaded page's tiles pending again, to be written from the plots as they stand (no scan: all of them), each keeping its fingerprint.
+	bool SwapInBuildingPage(const FIntPoint& PageKey);
+	// CityEditGpu wave 12 N3, N4: whether the plan leaves a drawn page out (one waiting for its far view, the page a far view's visit writes).
+	bool BuildingPageHeldBack(const FIntPoint& PageKey) const;
+#if WITH_EDITOR
+	// CityEditGpu wave 12 N2 (CSCityFarView.h): the unloaded pages' far views, made while CSCity.FarView is on; null otherwise, and the residency
+	// then does what it did before. A plain member: kept out of undo, copies and saves.
+	TUniquePtr<CSCity::FFarView> FarView;
+	// Each tick, after the swap-ins that landed and before the residency's moves: made, told how the pages stand, or let go with everything it
+	// made (CSCity.FarView 0, the residency off: a visit given up first). N3, N4: then the visit followed, and the pages waiting for their far
+	// views asked about, those that may go released; how many.
+	int32 TickFarView();
+	// What the far view is told of the network: its content, the pages' size and partition, whether it is updating or short of video memory.
+	CSCity::FFarViewContext FarViewContext();
+	// What lays the pages out: their size and the network's placement (a key stands for another square once it changes).
+	uint64 BuildingPagePartition() const;
+	// A page's version: what its building tiles came out as (each one's Hash, kept up while it is unloaded), in a fixed order; 0 when a tile's is
+	// not known (a scan whose list could not be read).
+	uint64 BuildingPageVersion(const FIntPoint& PageKey) const;
+	// N3, N4. Whether a page has nothing of it on its way (none of its writes, none of its tiles pending); whether a view is within the
+	// residency's radius of it (or none at all, or the residency would not unload: every page drawn then); whether any of its tiles has
+	// buildings.
+	bool BuildingPageSettled(const FIntPoint& PageKey) const;
+	bool BuildingPageNear(const FIntPoint& PageKey) const;
+	bool BuildingPageHasTiles(const FIntPoint& PageKey) const;
+	// N4 (CSCityFarView.h, visits): the nearest unloaded page whose far view is not of what it is now written hidden, when the network is idle
+	// (its plots settled, nothing pending or swapping in, nothing the residency does this tick) and the far view lets one start; then followed
+	// each tick (FollowFarViewVisit) until it lands (baked, unloaded again), a view comes near (its swap-in from then on), or it goes. The page,
+	// and the partition it was started in. Plain members.
+	bool StartFarViewVisit();
+	void FollowFarViewVisit(const CSCity::FFarViewContext& Context);
+	bool bFarVisit = false;
+	FIntPoint FarVisitPage = FIntPoint::ZeroValue;
+	uint64 FarVisitPartition = 0;
+#endif
 
 	// By the ground's own (column, row): GroundTileCm squares of the world.
 	UPROPERTY(Transient, NonTransactional)
@@ -1384,6 +1521,11 @@ private:
 	// A scan's list landed (game thread): the tiles it found changed, still on the map, are written (a batch at most; the rest by the next
 	// build), with Write, what the write that started it took. DirtyId: the dirty state it was started for.
 	void GroundScanLanded(CSCity::FGpuDirtyResult&& Result, const TSharedRef<FCSRoadGroundWrite>& Write, uint32 DirtyId, bool bPropsOnly);
+	// CityEditGpu wave 11 T: a watch on the enclosures' updates (CSCityGroundEnclosure.h) until those enqueued are back, a GPU write like any other
+	// (FinishWrites waits for it). Its landing (game thread) takes them: the boxes they tell the ground is listed over, the flips' widened by the
+	// band into GroundFieldBoxes, and the ground written again when either changed. DirtyId, Enclosure: what it was started for.
+	void WatchGroundEnclosure();
+	void GroundEnclosureLanded(uint32 DirtyId, const CSCity::FGroundEnclosureGpu* Enclosure);
 	// The tiles found changed (PendingGroundTiles) that no scan on its way looks at again: written with Write, nearest the camera first, a
 	// batch at most of those whose ground changed (none of those with bPropsOnly). How many are left for later.
 	int32 WriteGroundPending(const FCSRoadGroundWrite& Write, bool bPropsOnly);
@@ -1404,11 +1546,13 @@ private:
 	void TickLotHints(const CSCity::FLotsGpu* Lots);
 public:
 	// Tests: the hints' component (null: none); a cursor taken in place of the mouse's (bValid false: the mouse's again); how many times the
-	// cursor was written into it and rows handed to it (each handover a wait); the boxes its rows hold.
+	// cursor was written into it and rows handed to it (each handover a wait); the boxes its rows hold; the hints' state (null: none), with the
+	// pick past the cap: where it measured from, its writes and their last report (CSCityLotHints.h).
 	UCSGpuInstancedMeshComponent* LotHintsForTest() const;
 	void SetLotHintCursorForTest(bool bValid, const FVector& Camera = FVector::ZeroVector, const FVector& Ray = FVector(0.0, 0.0, -1.0));
 	int32 LotHintCursorWritesForTest() const;
 	int32 LotHintHandoversForTest() const;
 	int32 LotHintCapacityForTest() const;
+	const CSCity::FLotHints* LotHintStateForTest() const;
 #endif
 };

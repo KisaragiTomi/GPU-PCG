@@ -126,6 +126,7 @@ bool FCSRoadCustomRoadsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("network: roads (each alley split by its T junction, and the lane)"), Network->NumRoads, 5);
 	// With buildings: the alleys' plots and the lane's (CSCityTests' City.LotsFill checks how they share the ground).
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 250.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->Rebuild();
 	Network->FinishWrites();
 	TestEqual(TEXT("buildings: error"), Network->LastError, FString());

@@ -2,9 +2,21 @@
 
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
+#include "CSCityFacadeResidency.h"
 #include "CSCityFieldActor.h"
 #include "CSCityManualLot.h"
 #include "CSGpuInstancedMeshComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+
+namespace
+{
+// A cold page's square of the world (cm).
+FBox2D CSCityManualFacades_Box(const FIntPoint& Key)
+{
+	const FVector2D Min(double(Key.X) * CSCity::ManualPageCm, double(Key.Y) * CSCity::ManualPageCm);
+	return FBox2D(Min, Min + FVector2D(CSCity::ManualPageCm));
+}
+}
 
 namespace CSCity
 {
@@ -41,10 +53,14 @@ FIntPoint ManualFacadeKey(int64 Id)
 	return FIntPoint(int32(uint32(Bits & 0xffffffffull)), int32(uint32(Bits >> 32)));
 }
 
-FManualFacades::FManualFacades(ACSCityFieldActor& InField) : Field(&InField) {}
+FManualFacades::FManualFacades(ACSCityFieldActor& InField) : Field(&InField)
+{
+	ResidencyTicker = AddFacadeResidencyTicker(InField.GetWorld(), InField.GetName(), [this]() { return TickResidency(); });
+}
 
 FManualFacades::~FManualFacades()
 {
+	FTSTicker::RemoveTicker(ResidencyTicker);
 	ReleaseAll();
 }
 
@@ -99,6 +115,12 @@ void FManualFacades::DropCold(int64 Id)
 {
 	FIntPoint Was;
 	if (!PageOfLot.RemoveAndCopyValue(Id, Was)) return;
+	// Out of an unloaded page: nothing drawn to take out; the page forgotten with its last building.
+	if (Unloaded.Contains(Was))
+	{
+		if (!HasLots(Was)) Unloaded.Remove(Was);
+		return;
+	}
 	FPage* Page = Pages.Find(Was);
 	if (!Page || !Page->Page) return;
 	RemoveFacadeKey(*Page->Page, ManualFacadeKey(Id));
@@ -120,6 +142,19 @@ void FManualFacades::Write(const FCSCityManualLot& Lot)
 	const FIntPoint Key = ManualPageOf(Lot.Centre);
 	// Moved to another square: out of the page it was in.
 	if (const FIntPoint* Was = PageOfLot.Find(Lot.Id); Was && *Was != Key) DropCold(Lot.Id);
+	if (!Pages.Contains(Key))
+	{
+		// A page unloaded, or one no one decided on yet: a building cooling has it drawn now (its hot page goes only once its cold key has
+		// landed); any other is only kept there if the page is unloaded or starts so, and written when it swaps in.
+		if (Hot.Contains(Lot.Id)) SwapInPage(Key);
+		else if (Unloaded.Contains(Key) || !StartsResident(Key))
+		{
+			Unloaded.Add(Key);
+			WaitingForKits.Remove(Lot.Id);
+			PageOfLot.Add(Lot.Id, Key);
+			return;
+		}
+	}
 	if (!WriteInto(Lot, ColdPage(Key), /*bHot*/ false)) return;
 	PageOfLot.Add(Lot.Id, Key);
 }
@@ -224,6 +259,7 @@ void FManualFacades::ReleaseAll()
 	Hot.Reset();
 	PageOfLot.Reset();
 	WaitingForKits.Reset();
+	Unloaded.Reset();
 	Publish();
 }
 
@@ -242,6 +278,70 @@ void FManualFacades::Publish()
 	for (const TPair<FIntPoint, FPage>& Pair : Pages) All.Append(Pair.Value.Components);
 	for (const TPair<int64, FHot>& Pair : Hot) All.Append(Pair.Value.Components);
 	OnComponents(MoveTemp(All));
+}
+
+bool FManualFacades::HasLots(const FIntPoint& Key) const
+{
+	for (const TPair<int64, FIntPoint>& Pair : PageOfLot) if (Pair.Value == Key) return true;
+	return false;
+}
+
+bool FManualFacades::StartsResident(const FIntPoint& Key) const
+{
+	const ACSCityFieldActor* Owner = Field.Get();
+	const FFacadeResidency Settings = FFacadeResidency::Now();
+	TArray<FVector2D, TInlineAllocator<4>> Views;
+	if (!ResidencyTicker.IsValid() || !Owner || !Settings.bOn || !FacadeViews(Owner->GetWorld(), Views)) return true;
+	return FacadePageStartsResident(Settings, FacadeViewDistance(Views, CSCityManualFacades_Box(Key)), Pages.Num());
+}
+
+bool FManualFacades::TickResidency()
+{
+	const ACSCityFieldActor* Owner = Field.Get();
+	if (!Owner) return false;
+	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_FacadeResidency);
+	const FFacadeResidency Settings = FFacadeResidency::Now();
+	TArray<FVector2D, TInlineAllocator<4>> Views;
+	const bool bViews = Settings.bOn && FacadeViews(Owner->GetWorld(), Views);
+	if (!bViews && Unloaded.Num() == 0) return true;
+	// The cold pages drawn and those unloaded, as a road network weighs its own (the hot pages are not among them).
+	TArray<FFacadeResidencyPage> Weighed;
+	for (const TPair<FIntPoint, FPage>& Pair : Pages) Weighed.Add({ Pair.Key, bViews ? FacadeViewDistance(Views, CSCityManualFacades_Box(Pair.Key)) : 0.0, true });
+	for (const FIntPoint& Key : Unloaded) Weighed.Add({ Key, bViews ? FacadeViewDistance(Views, CSCityManualFacades_Box(Key)) : 0.0, false });
+	const FFacadeResidencyPlan Plan = PlanFacadeResidency(Settings, bViews, Weighed);
+	// A page a building cooling waits on stays: its hot page goes once its cold key there has landed (Tick).
+	TSet<FIntPoint> Waited;
+	for (const TPair<int64, FHot>& Pair : Hot) if (const FIntPoint* Cold = Pair.Value.bCooling ? PageOfLot.Find(Pair.Key) : nullptr) Waited.Add(*Cold);
+	for (const FIntPoint& Key : Plan.Unload) if (!Waited.Contains(Key)) UnloadPage(Key);
+	// Swapped in from the table as the CPU has it: not while a readback is on its way to change it.
+	if (Plan.SwapIn.Num() > 0 && !Owner->IsReadbackPending()) for (const FIntPoint& Key : Plan.SwapIn) SwapInPage(Key);
+	return true;
+}
+
+void FManualFacades::UnloadPage(const FIntPoint& Key)
+{
+	FPage* Page = Pages.Find(Key);
+	if (!Page) return;
+	// Its components destroyed and its rows let go now: a write of it on its way lands on nothing.
+	ReleaseFacadePage(Page->Page);
+	Pages.Remove(Key);
+	// Kept while a building is in it (one only waiting for its kits is written where it then stands once they are in, KitsReady).
+	if (HasLots(Key)) Unloaded.Add(Key);
+	Publish();
+}
+
+void FManualFacades::SwapInPage(const FIntPoint& Key)
+{
+	Unloaded.Remove(Key);
+	const ACSCityFieldActor* Owner = Field.Get();
+	// Those hot aside: their hot pages draw them, and a cold write of theirs is their own (Cool).
+	TArray<int64> Ids;
+	for (const TPair<int64, FIntPoint>& Pair : PageOfLot) if (Pair.Value == Key && !Hot.Contains(Pair.Key)) Ids.Add(Pair.Key);
+	Ids.Sort();
+	// The page made now, even if none of them can be written yet (a kit loading: written once it is in): it is drawn from here on.
+	FFacadePage& Into = ColdPage(Key);
+	// Where the table has each on the CPU, with no wait: what a readback brings back later is scanned and written again.
+	for (const int64 Id : Ids) if (const FCSCityManualLot* Lot = Owner ? Owner->PeekManualLot(Id) : nullptr) WriteInto(*Lot, Into, /*bHot*/ false);
 }
 
 bool FManualFacades::ColdPageOfForTest(int64 Id, FIntPoint& Out) const

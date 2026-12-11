@@ -7,14 +7,27 @@
 //    networks' current sets (CSCityLotsGpu.h: a piece a plot) and the field's manual table (CSCityManualLots.h), packed on the GPU. Made again,
 //    whole, in the frame after a source changed (a network's layout, reslot, relist or derive started: FLotsGpu::CurrentSerial; an edit of the
 //    table: FManualLotsGpu::Serial; a source came or went, or a network's base is another); else kept as it is.
-//  - Each frame one pass over the index keeps the records whose top is within CameraReach of the camera, or whose middle is within FocusReach
-//    of the point the middle of the view looks at on the ground (either near enough: the user's 两者作为出现距离, as the plan reads it), at
-//    most MostOut, each with how near it is (the smaller share of its reach). They come back without anything waiting, a couple of frames
-//    later; the handles follow the latest that landed (nearest first).
-//  - No grid of cells: a thread a record each frame (~70 k on Palmsland) is less than keeping cells up to date.
+//  - Each frame one pass keeps the records whose top is within CameraReach of the camera, or whose middle is within FocusReach of the point
+//    the middle of the view looks at on the ground (either near enough: the user's 两者作为出现距离, as the plan reads it), at most MostOut,
+//    each with how near it is (the smaller share of its reach). They come back without anything waiting, a couple of frames later; the
+//    handles follow the latest that landed: nearest first, then by id, then by source and address (one order, whatever order the GPU's atomics
+//    gave them in; a Near that is not a number last).
+//  - The grid (wave 12 D4, 2026-12-08; the design the user approved, D/design.md 9.1: 「抓手分网格」; CSCity.LotHandlesGrid, 1 by default):
+//    the index is sorted by bucket when it is made (only then: when plots change, never a frame for nothing), square cells of 163.84 m (2^14
+//    cm, so that a middle's cell is exact) folded onto 128 x 128 buckets (any world fits; cells 20.97 km apart share a bucket), and one bucket
+//    more for what no cell takes (a middle or a top not finite, a middle past 2^30 cells). Each scan lists the buckets of the cells the
+//    camera's and the focus's squares reach into (each its reach grown by a ten-thousandth and a centimetre at least, past what the shader's
+//    floats can err; the camera's reach is to a top, never nearer than to its middle) and that last one, each bucket once, and reads only
+//    their records, with the same test as a scan of every record: the same records, so after the sort the same handles in the same order, bit
+//    for bit (City.LotHandlesGrid). A camera, focus or reach not finite, a square wider than the fold, or more than 1024 buckets: that scan
+//    reads every record.
+//  - Past MostOut, which records are kept is the GPU's atomics' to say, with or without the grid, as before it (a few hundred within reach).
 //  - Three scans on their way at most: a frame that would make a fourth makes none.
-// Numbers (estimates, not measured): 32 B a record of the index; the scan's list 32 B a record (MostOut of them) and 4 B, read back each frame.
-// Tests: City.LotHandleScan.
+// Numbers (estimates, not measured): 32 B a record of the index (Palmsland: ~70 k records, ~2.2 MB; the whole playable area's ~3.8 M pieces
+// ~121 MB), the grid's 64 KiB, and while it is made as much again as the index and 128 KiB; the scan's list 32 B a record (MostOut of them)
+// and 4 B, read back each frame. A scan with the grid reads the records of a few buckets (the edit tool's default reaches, 150 m and 80 m: at
+// most 13 and the special one) instead of every record.
+// Tests: City.LotHandles, City.LotHandlesGrid.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -46,7 +59,8 @@ struct FLotHandleRecord
 {
 	TWeakObjectPtr<AActor> Owner;
 	bool bManual = false;
-	// Its piece in the network's current set (row x 3 + piece), or its slot in the table.
+	// Its source's place in the list the scan was given, and its piece in the network's current set (row x 3 + piece) or its slot in the table.
+	uint32 Source = 0;
 	uint32 Address = 0;
 	// Its id: a batch plot's (FLot::Id), or a manual building's (FCSCityManualLot::Id).
 	uint64 Id = 0;
@@ -66,9 +80,12 @@ public:
 	void Scan(TArray<FLotHandleSource>&& Sources, const FVector& Camera, const FVector2D& Focus, double CameraReach, double FocusReach, int32 MostOut);
 	// Game thread: the latest scan that has landed since the last call, nearest first (false: none).
 	bool TakeLanded(TArray<FLotHandleRecord>& Out);
-	// Tests: every scan on its way waited for (the GPU idle first); how many times the index was made.
+	// Tests: every scan on its way waited for (the GPU idle first); how many times the index was made; the grid on or off whatever
+	// CSCity.LotHandlesGrid says (unset: as it says); how many scans listed the grid's buckets.
 	void LandAllForTest();
 	int32 IndexBuildsForTest() const { return IndexBuilds; }
+	void SetGridForTest(TOptional<bool> bGrid) { GridForTest = bGrid; }
+	int32 GridScansForTest() const { return GridScans; }
 
 private:
 	struct FRender;
@@ -80,10 +97,13 @@ private:
 	};
 	struct FScan;
 	TArray<TSharedRef<FScan, ESPMode::ThreadSafe>> Scans;
-	// What the index was last made of (each source's owner and version, in order) and whose records it holds.
+	// What the index was last made of (each source's owner and version, in order; with the grid or not) and whose records it holds.
 	TArray<TPair<TWeakObjectPtr<AActor>, uint64>> Indexed;
+	bool bIndexedGrid = false;
 	TSharedRef<TArray<FOwner>, ESPMode::ThreadSafe> IndexOwners;
 	int32 IndexBuilds = 0;
+	TOptional<bool> GridForTest;
+	int32 GridScans = 0;
 	TArray<FLotHandleRecord> Latest;
 	bool bLatest = false;
 	void Poll(bool bWait);

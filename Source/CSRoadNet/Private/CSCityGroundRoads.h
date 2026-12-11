@@ -17,6 +17,13 @@
 //    thread with what they need (twice at the most; then they are cut, and the write tells).
 //  - How many there are, and the pieces' lowest and highest z, come back with the counts (the info, GroundRoadInfoWords): the passes read the
 //    counts from the info, and dispatch as many threads as there is room for.
+//  - The enclosures (CityEditGpu wave 11 T; CSCityGroundEnclosure.h), where the write binds the network's (CSCity.GroundEnclosed): a piece's
+//    first row keeps in .w what its side is to the ground (GroundEnclosureCode, as a float: 1 enclosed, 2 grows a band, 4 only the band
+//    reaches it), its second the band's width where it grows one (cm, else 0). A road that grows a band is taken, and its pieces kept, as far
+//    again as the band reaches; those beyond the reach above are marked 4 (no cut, no wall, no part of the z range: a reader takes them for
+//    how far the band reaches, and nothing else). The info's flags say whether the window (the tile and GroundTileMargin round it) holds
+//    enclosed ground and open ground (GroundRoadFlag::Enclosed, Open): from the pieces that meet it, or with none, from the rims' winding round
+//    its middle. None bound: the rows, their info and their hashes as before, bit for bit.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -36,6 +43,9 @@ struct FRoadMapMirror;
 
 namespace CSCity
 {
+class FGroundEnclosureGpu;
+struct FGroundEnclosureCpu;
+
 // As the shader's GROUND_ROAD*: roads a tile's rows take at the most (past it they are cut and counted: GroundRoadFlag::RoadsPast), a road's half
 // width as the reach takes it at the most (cm), the rows' room (quads, and pieces) at the most and at the start, grid cells a tile's reach takes a
 // way at the most.
@@ -54,6 +64,9 @@ inline constexpr uint32 QuadsPast = 2u;
 inline constexpr uint32 BordersPast = 4u;
 inline constexpr uint32 CellsPast = 8u;
 inline constexpr uint32 NotFinite = 16u;
+// The enclosures' (none bound: neither): the window holds enclosed ground, open ground (both: an enclosure's rim runs through it).
+inline constexpr uint32 Enclosed = 32u;
+inline constexpr uint32 Open = 64u;
 }
 // What the rows are made by, for the ground's fingerprints' seed (another rule, every tile looked at again).
 inline constexpr uint64 GroundRoadRowsRule = 0x4333503230313131ull;
@@ -96,16 +109,19 @@ struct FGroundRoadRowsRdg
 };
 
 // Render thread: a tile's rows from Map (null, or nothing in it: none) into new buffers with Room (each at least 1, at most GroundRoadRowsMax);
-// extracted into Kept when given. bReadable: they may be copied back (tests), the info always may.
+// extracted into Kept when given. bReadable: they may be copied back (tests), the info always may. Enclosure: the network's enclosures, brought
+// up to Map first (SetGroundEnclosureParameters; null: none bound).
 FGroundRoadRowsRdg AddGroundRoadRowsPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, const FVector4f& Tile, FUintVector2 Room, FGroundRoadRows* Kept,
-	bool bReadable = false);
+	bool bReadable = false, FGroundEnclosureGpu* Enclosure = nullptr);
 // Render thread, in a scan's graph: each tile's rows hashed place by place as the fingerprint takes them (CSCityGroundFingerprint.h): 4 uints a
-// tile (the two lanes, the flags, the roads). Nonce: a tile with more roads than its rows take reads as changed every scan.
-FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, TConstArrayView<FVector4f> Tiles, uint32 Nonce);
+// tile (the two lanes, the flags, the roads). Nonce: a tile with more roads than its rows take reads as changed every scan. Enclosure: as the
+// rows' (the codes, the widths and the flags hashed with them).
+FRDGBufferRef AddGroundRoadHashPass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapGpuData* Map, TConstArrayView<FVector4f> Tiles, uint32 Nonce,
+	FGroundEnclosureGpu* Enclosure = nullptr);
 
 // Tests: a tile's rows (its middle and size in the world) as the GPU makes them (waits for it; with Room, ample by default: those written), and
 // as the CPU's twin makes them from a mirror of the same map: bit for bit the same (but the GPU's grid limits, which the twin takes as the GPU's
-// but for a full bucket).
+// but for a full bucket). With enclosures: the GPU's brought up to the map, the twin's built from the same mirror (its Band the GPU's).
 struct FGroundRoadRowsRead
 {
 	TArray<FVector4f> Surfaces;
@@ -113,11 +129,27 @@ struct FGroundRoadRowsRead
 	uint32 Info[GroundRoadInfoWords] = {};
 };
 FGroundRoadRowsRead ReadGroundRoadRowsForTest(const TSharedPtr<const CSRoad::FRoadMapGpuData>& Map, const FVector2D& Middle, double Size,
-	FUintVector2 Room = FUintVector2(GroundRoadRowsMax, GroundRoadRowsMax));
-FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, const FVector2D& Middle, double Size);
+	FUintVector2 Room = FUintVector2(GroundRoadRowsMax, GroundRoadRowsMax), const TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe>& Enclosure = nullptr);
+FGroundRoadRowsRead GroundRoadRowsCpu(const CSRoad::FRoadMapMirror& Mirror, const FVector2D& Middle, double Size, const FGroundEnclosureCpu* Enclosure = nullptr);
+// CityEditGpu wave 11 T: the shader's GroundDefaultAt (CSCityGroundQuery.ush) from a tile's rows (Size wide; P relative to its middle, as the
+// rows are), for the CPU's height (ACSRoadNetworkActor::GroundHeightAt) and the fill: whether unpainted ground there reads as level 0
+// (CSCityGround.h): no further from a piece that grows a band than its width, or enclosed by the info's flags (with both, the side of the piece
+// nearest it, each cut to the window). False where the rows were made with no enclosures.
+bool GroundRowsDefaultAt(const FGroundRoadRowsRead& Rows, const FVector2f& P, float Size);
 
 // The height map's fill (ACSRoadNetworkActor::FillGroundHeightMap): every ground road of a mirror (bridges, viaducts and tunnels not) as pieces
 // along its driving strips (its halves, its junction shares' halves; strips 0, 1, 2, 3, 7, 8), a piece a chord: its middle line at the lower
 // edge's height, the narrower end's half width, the road's grade (its centre curve's steepest control leg over 1 m of run). World cm.
 void GroundFillPieces(const CSRoad::FRoadMapMirror& Mirror, TArray<FGroundRoad>& Out);
+// CityEditGpu wave 11 T: the fill past the kit's Reach (CSCity.GroundEnclosed): every ground road's outer edges as the rows have them (their
+// chords; GroundRoadRowsCpu), world cm, each piece with what its side is to the ground by the enclosures' twin (GroundEnclosureCode: Enclosed,
+// Band) and the band's width where it grows one (cm, else 0).
+struct FGroundFillBorder
+{
+	FVector2D A = FVector2D::ZeroVector;
+	FVector2D B = FVector2D::ZeroVector;
+	uint32 Code = 0;
+	float Wide = 0.0f;
+};
+void GroundFillBorders(const CSRoad::FRoadMapMirror& Mirror, const FGroundEnclosureCpu& Enclosure, TArray<FGroundFillBorder>& Out);
 }

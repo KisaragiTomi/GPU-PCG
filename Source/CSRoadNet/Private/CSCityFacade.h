@@ -112,6 +112,47 @@
 // Every component is RF_Transient | RF_DuplicateTransient | RF_TextExportTransient (LandSlot), and the arrays owners keep them in are
 // NonTransactional and TextExportTransient: undo never brings an array back to name components gone since, and a copy and paste never
 // takes them along. Tests: City.FacadePageRuns, City.FacadePageRetire, City.FacadePageKitChange, City.FacadeActorComponents.
+//
+// Residency (CityEditGpu wave 11 U, 2026-12-07; CSCityFacadeResidency.h). The video memory the buildings take is their pages' (rows,
+// components, their Nanite stand-ins and GPU-Scene), so the pages far from every view are unloaded and written again as a view comes near.
+// The CPU keeps what a page is written from, never a copy of its rows: nothing is read back to unload, and a page comes back the way any
+// write goes.
+//  - Views: every perspective level viewport on an editor world (FacadeViews), or what a test or a measurement sets instead
+//    (SetFacadeViewsForTest, the command CSCity.FacadeViewAt). A world with none (PIE, a game, a commandlet; automation tests, unless they
+//    set some) keeps every page resident and swaps back in whatever it had unloaded; so does CSCity.FacadeResidency 0.
+//  - Distance: horizontal, from the nearest view to the square or box a page draws over (0 inside it). A page is unloaded past the radius
+//    and the margin, and swapped in within the radius (CSCity.FacadeResidentRadius, CSCity.FacadeResidentMargin: 1000 m, 256 m), so that a
+//    view going to and fro over one line does not load and unload a page over and over. A page no one decided on yet (its first write: a
+//    load, a copy, a tile laid out) starts resident only within the radius, and while its owner's pool has room; else it is unloaded before
+//    anything of it is made.
+//  - Owners, each with its own pages and limits (CityEditGpu_Plan.md 4.1: no manager above them, no budget across them). A road network's
+//    building pages (ACSRoadNetworkActor::TickBuildingResidency, from its tick) and a city field's manual buildings' cold pages
+//    (CSCityManualFacades.h) are weighed together, owner by owner: at most CSCity.FacadeResidentPages resident (48; the farthest go first,
+//    and one nearer by more than the margin takes a far one's place), at most CSCity.FacadeSwapInPages swapped in and CSCity.FacadeUnloadPages
+//    unloaded a tick (1 each), the nearest and the farthest first. A building placed by hand and a street are a page each (the box of its
+//    footprint, of the ground it keeps), with the radius and the margin only. Those three ask from a core ticker of their own, every 0.25 s
+//    from a phase drawn from their name (AddFacadeResidencyTicker), and only in an editor world.
+//  - Unloading: ReleaseFacadePage there and then: the components destroyed (their Nanite stand-ins let go of their feeds, so that nothing
+//    holds the rows until a garbage collection), the rows released on the render thread after whatever is queued there; no wait for the
+//    render thread or the GPU, and a write of the page on its way lands on nothing. A field's hot page (one following a handle) is never
+//    unloaded, nor a cold page a building cooling waits on.
+//  - Unloaded, edits go on as ever: scans, layouts and dirty tiles, on the GPU, and what a write reads is kept on the CPU (a network's tiles'
+//    plots and air blocks, a street's layout, a building's site, a field's table); only the write is left out. A network's tiles of an
+//    unloaded page leave its pending list at once (the ground does not wait for them; WritePendingBuildingTiles), and a tile size changed
+//    with pages unloaded forgets them with the pages retired (the new pages are decided as they come).
+//  - Swapping in is that write, with no scan again and nothing told (it is no edit): a network puts the page's tiles back in its pending
+//    list once its plots have settled (no join on its way, nothing held for the road map: the buildings wait for the roads); a building, a
+//    street or a field's page writes there and then (a field's page not while a readback of its table is on its way, which would move what it
+//    writes). A building of a field cooling into a page unloaded, or not decided on yet, has it drawn at once, whatever the tick's limits: its
+//    hot page goes only once its cold key has landed.
+//  - Far views (CityEditGpu wave 12 N, CSCityFarView.h; CSCity.FarView 1, a road network's pages only): a page to be unloaded may wait, drawn
+//    and out of the plan, until its far view is placed; an unloaded page whose far view is not of what it is now is visited, one at a time:
+//    written as a swap-in is but hidden (SetFacadePageHidden), baked as it lands, and unloaded again (neither counted as a swap-in nor as an
+//    unload); a view coming near turns the visit into its swap-in.
+// Stats: ACSRoadNetworkActor's NumResidentBuildingPages, NumUnloadedBuildingPages, BuildingPagesUnloaded, BuildingPagesSwappedIn; trace scopes
+// CSCity_FacadeResidency and CSCity_FacadeLand; a network's swap-ins' latency in frames at Verbose. Tests: City.FacadeResidencyUnload,
+// City.FacadeResidencySwapIn, City.FacadeResidencyPool, City.FacadeResidencyNoViews, City.FacadeResidencyEdits, City.FacadeResidencyTileSize,
+// City.FacadeResidencyManual.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -138,6 +179,10 @@ inline constexpr int32 FacadeAllSlots = FacadeSlots + FacadeAttachSlots;
 enum class EFacadeCornerPiece : uint8 { Corner, Roof, Parapet, Plinth };
 // The slot of a corner style's piece (ECSCityCornerStyle; Auto is the kit's own).
 int32 FacadeCornerSlot(ECSCityCornerStyle Style, EFacadeCornerPiece Piece);
+// The plain corner, after the corner styles: no piece at all, the walls running to the corner (CSCityFacade.usf's FACADE_CORNER_PLAIN), what
+// a building's outer corners take when its box has no room for the bays their pieces take and neither the kit's square corner nor its own
+// takes none (FFacadeMassing::CornerFallback).
+inline constexpr int32 FacadePlainCorner = FacadeCornerStyles + 1;
 
 // A kit's attachments as the passes read them (CSCityFacadeAttach.cpp; CSCityFacade.usf has the rows' layout): the pieces that
 // go on (Ready, with a category and a wall mount, their own or their support's) and each slot's placement regions that face
@@ -236,6 +281,23 @@ uint64 KitHash(const UCSCityFacadeKit& Kit);
 // The hash of a shape worked out from Kit (KitHash's).
 uint64 HashKitShape(const UCSCityFacadeKit& Kit, const FFacadeKitShape& Shape);
 
+// No wall under two bays besides what its corners take (CityEditGpu wave 12 W2, user rulings 2026-12-09 and 12-10; CSCityFacade.usf's
+// FACADE_MIN_WALL and MassLeastGrid), as the CPU sees it, in float as the GPU has it:
+// A corner style's piece's width along the walls as the prepare pass takes it (the cell passes' FacadeStyleWidth): 0 without a piece.
+float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
+// The bays an outer corner Corner wide takes off each wall it ends whose cells are Cell long, as the prepare pass counts them (MassEat: a bay
+// more within its slack of a tie).
+int32 FacadeCornerBays(float Corner, float Cell);
+// The bays the prepare pass gives a box Length long along an axis whose four corners are Corner wide, from the count it rounds Length to
+// the kit's bays: the fewest from that up whose walls keep two bays besides what the corners take, any past the rounded count no narrower
+// than 0.8 of the kit's bay; 0 when there is none such (it then gives the corners a style that takes no bays).
+int32 FacadeLeastBays(const FFacadeKitShape& Shape, float Corner, float Length);
+// The least size across and deep of a building of the kit whose corners take Style (a style it has no piece for: its own), from which up
+// the prepare pass always finds it room (FacadeLeastBays) and two bays of 0.8 of the kit's fit (user ruling 2026-12-10: a building too
+// narrow is held to a least width; the streets, the air blocks and the buildings laid out by hand keep to it): a quarter of a centimetre
+// over the last length that falls short.
+float FacadeLeastSize(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
+
 // A kit's tables as the writes take them (CityEditGpu A5, CSCityFacadeKit.cpp): its shape, its hash, and the mesh of each slot (null where it
 // has none; the attachments' after the modules', FacadeSlots + their index), held for as long as the tables are.
 struct FFacadeKitTables
@@ -243,6 +305,12 @@ struct FFacadeKitTables
 	FFacadeKitShape Shape;
 	uint64 Hash = 0;
 	UStaticMesh* Meshes[FacadeAllSlots] = {};
+	// The least size of a building of the kit across and deep with each corner style (FacadeLeastSize; the kit's own first), worked out with
+	// the rest of the tables (0 in tables made otherwise, for tests).
+	float LeastSizes[FacadeCornerStyles + 1] = {};
+
+	// What FacadeLeastSize gives for Style (a style the kit has no piece for: its own corner's, as the passes take it).
+	double LeastSize(ECSCityCornerStyle Style) const { return double(LeastSizes[FMath::Clamp(int32(Style), 0, FacadeCornerStyles)]); }
 };
 // Kit's tables, worked out the first time and kept until it or what they were read from changes. Null while a mesh its attachments need is
 // still loading: the load is asked for, and WhenReady, if set, runs once (on the game thread, a tick after the last of them has landed)
@@ -311,6 +379,10 @@ struct FFacadeMassing
 	// The building style its walls' cells voted for (0: the write's own kit, or no style kits); a building written by another kit's
 	// bank has no tiers.
 	int32 Style = 0;
+	// The corner style every outer corner of it was made to take, its box having no room for the bays its corners' pieces take
+	// (CityEditGpu wave 12 W2, CSCityFacade.usf's MassLeastGrid): 0 the kit's own, 1 to FacadeCornerStyles ECSCityCornerStyle's, FacadePlainCorner
+	// none at all; INDEX_NONE when its corners are their own (asked for or the field's).
+	int32 CornerFallback = INDEX_NONE;
 	TArray<FFacadeTier> Tiers;
 
 	bool At(int32 Tier, int32 I, int32 J) const { return Tiers.IsValidIndex(Tier) && I >= 0 && J >= 0 && I < GridX && J < GridY && Tiers[Tier].Cells[J * GridX + I] != 0; }
@@ -384,6 +456,9 @@ struct FFacadeBankResult
 	int32 Buildings = 0;
 	int32 Threads = 0;
 	int32 LeftOut = 0;
+	// Its buildings whose box two bays of 0.8 of its kit's bay do not fit across or deep, given two all the same (CityEditGpu wave 12 W2:
+	// FacadeLeastSize keeps the ones laid out by hand, the streets' and the air blocks' clear of it).
+	int32 Narrow = 0;
 	FBox Bounds = FBox(ForceInit);
 	uint32 Counts[FacadeAllSlots] = {};
 	uint32 Tries = 0;
@@ -458,6 +533,13 @@ void RemoveFacadeKey(FFacadePage& Page, const FIntPoint& Key);
 void RetireFacadePage(FFacadePage& Page);
 // Every component destroyed, the rows let go, writes on their way come to nothing; Page reset.
 void ReleaseFacadePage(TSharedPtr<FFacadePage>& Page);
+// The same for a page its owner keeps elsewhere (a road network's, in its set's tile; CityEditGpu wave 11 U unloads it so): whoever else still
+// holds it, nothing lands on it again.
+void ReleaseFacadePage(FFacadePage& Page);
+// CityEditGpu wave 12 N4 (CSCityFarView.h, visits): the page's components hidden from now on, those to come made hidden before they register
+// (never drawn, not even the frame they are made, nor their Nanite stand-ins), or all shown again; whether they are. Its rows land as ever.
+void SetFacadePageHidden(FFacadePage& Page, bool bHidden);
+bool FacadePageHidden(const FFacadePage& Page);
 
 // The ground's writes (CSCityGround.h, CSCityGroundPropsWrite.h):
 // Where a write's components live: looked up when it lands, which may be never (null: the owner is gone).

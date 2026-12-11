@@ -169,7 +169,7 @@
 | B11 | duplicate | `FacadeVertexAlong/Out`、`FacadeDropOnSide`、`FacadeSidePoint`、`FacadeEndVertex` | 都是 `FacadeBuildingToSide` 作用在顶点坐标上 | 合成 `FacadeVertexOnSide(Side, V)` | high | |
 | B13 | redundant-logic | `FacadeOthersHoldBox` | 9 次查询只有 5 个不同的点 | 每个 xy 只取一次 span | high | |
 | B14 | duplicate | `FacadeColumnTraits` 对 `FacadeDoorColumn` | 门所在列的 clamp 写了两遍 | 抽出 `FacadeDoorIn(W)` | high | |
-| B18 | 疑似缺陷 | `DoorI` | 见 P0 第 2 条 | 等你确认本意 | high | |
+| B18 | 疑似缺陷 | `DoorI` | 见 P0 第 2 条 | 用户 12-07 不记得本意，删掉 `&& bFacade` | high | 12-07 已删 |
 | B21 | redundant-logic | `AttachRegionWeight` | 每层、每个模块、每个区域都把全部件遍历一遍求权重和，可结果只取决于区域类别 | 随 kit 表（`FindKitTables`）在 C++ 里预先算好 | high（价值低） | |
 | B22 | duplicate | `FacadeRowOf` 对 `FacadeColumnRow`；`FacadeJointAlong` 对 `FacadeCellSpan` | 同一个走格循环，只换了判断条件 | 合并 | medium | |
 | B23 | duplicate | 两个入口的开头 | 「线程 → 楼 → 格」的开头和 `Key` 公式各写一份 | 加 `FacadeCellKey` | high | |

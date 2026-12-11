@@ -56,6 +56,7 @@ ACSRoadNetworkActor* CSCityLotHintsTests_Network(UWorld* World, UStaticMesh* Hou
 	Network->bBuildMarkings = false;
 	Network->SetShowTraffic(false);
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 550.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;

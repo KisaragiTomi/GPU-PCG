@@ -555,11 +555,12 @@ bool FCSCityFieldPropsGpuTest::RunTest(const FString& Parameters)
 
 // The map's preview of a stroke, drawn from the pages on the GPU: a terrace stroke over a page all one level, one painted in part and fresh
 // ones (its edges cross pages, and a side two of its pages share is drawn once): its edges are the pages' step edges as the CPU's copy has
-// their cells, and its fills the map's own tiles of them, run for run and in the very colours the map draws them in; nothing is read back for
-// it, and the stroke's end, once back, takes it away. A 4 m stroke's preview draws its pages' tiles and no edges. CityEditGpu G4, 11-19: a
-// stroke whose preview grows its meshes waits for the render thread nowhere (no FlushRenderingCommands at all, counted by UCSMesh or not),
-// and draws what the map would; and undoing and redoing a stroke painted as the brush paints leaves the field the components it had (the
-// preview drew with two of its own before, which an undo left behind).
+// their cells, and it has no fills (the map draws no tile of the terraces since 2026-12-07: the ground draws their levels); nothing is read
+// back for it, and the stroke's end, once back, takes it away. A 4 m stroke's preview draws its pages' tiles, run for run and in the very
+// colours the map draws them in, and no edges. CityEditGpu G4, 11-19: a stroke whose preview grows its meshes waits for the render thread
+// nowhere (no FlushRenderingCommands at all, counted by UCSMesh or not), and draws what the map would; and undoing and redoing a stroke
+// painted as the brush paints leaves the field the components it had (the preview drew with two of its own before, which an undo left
+// behind).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFieldMapPreviewTest, "PCGPlugins.CSRoadNet.City.FieldMapPreview",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -595,7 +596,8 @@ bool FCSCityFieldMapPreviewTest::RunTest(const FString& Parameters)
 	const TArray<FString> StepEdges = CSCityFieldBoxTests_StepEdges(*Field, Pages);
 	TestTrue(TEXT("preview: edges"), StepEdges.Num() > 0);
 	TestEqual(TEXT("preview: the pages' step edges"), CSCityFieldBoxTests_ListsDiffer(*this, TEXT("terrace edges"), StepEdges, Edges), 0);
-	TestEqual(TEXT("preview: the map's own tiles of its pages"), CSCityFieldBoxTests_ListsDiffer(*this, TEXT("terrace fills"), CSCityFieldBoxTests_Tiles(*Field, Pages), Fills), 0);
+	TestEqual(TEXT("preview: no fills for the terraces"), Fills.Num(), 0);
+	TestEqual(TEXT("preview: no tile of the terraces on the map either"), CSCityFieldBoxTests_Tiles(*Field, Pages).Num(), 0);
 
 	// A dab after what was read back; the stroke's end reads it back once. Once that is back, the map is its own again and the preview draws
 	// nothing.
@@ -622,14 +624,14 @@ bool FCSCityFieldMapPreviewTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("4 m stroke: no edges"), ReadMapPreviewForTest(Field->MapPreviewForTest(), true).Num(), 0);
 	Field->EndPaintStroke();
 
-	// --- A terrace stroke over more pages than the meshes first had room for (two dabs of 150 m, some 30 pages): they grow, and nothing on its
-	// way waits for the render thread, whether through UCSMesh's counted flush or straight (each FlushRenderingCommands tells
-	// OnFlushRenderingCommandsStart). Its preview is the map's own tiles of its pages still.
+	// --- A terrace stroke over more pages than the edges' mesh first had room for (two dabs of 150 m, some 30 pages): it grows, and nothing on
+	// its way waits for the render thread, whether through UCSMesh's counted flush or straight (each FlushRenderingCommands tells
+	// OnFlushRenderingCommandsStart). Its preview is its pages' step edges still, and no fills.
 	Field->EnsureCpuCopy();
 	Field->BrushChannel = ECSCityFieldChannel::Terrace;
 	Field->BrushRadius = 150.0f;
 	const TSharedPtr<FMapPreviewGpu> Gpu = Field->MapPreviewForTest();
-	const uint32 RoomBefore = Gpu ? Gpu->AskedFills : 0u;
+	const uint32 RoomBefore = Gpu ? Gpu->AskedEdges : 0u;
 	int32 Flushes = 0;
 	const FDelegateHandle Counting = FCoreRenderDelegates::OnFlushRenderingCommandsStart.AddLambda([&Flushes]() { Flushes++; });
 	const int64 Counted = UCSMesh::GetBlockingFlushCount();
@@ -641,14 +643,19 @@ bool FCSCityFieldMapPreviewTest::RunTest(const FString& Parameters)
 	Field->UpdateMapPreview();
 	const int64 CountedAfter = UCSMesh::GetBlockingFlushCount();
 	FCoreRenderDelegates::OnFlushRenderingCommandsStart.Remove(Counting);
-	const uint32 RoomAfter = Field->MapPreviewForTest() ? Field->MapPreviewForTest()->AskedFills : 0u;
-	TestTrue(FString::Printf(TEXT("grow: the meshes grew (%u to %u quads)"), RoomBefore, RoomAfter), RoomAfter > FMath::Max(RoomBefore, MapPreviewFirstQuads));
+	const uint32 RoomAfter = Field->MapPreviewForTest() ? Field->MapPreviewForTest()->AskedEdges : 0u;
+	TestTrue(FString::Printf(TEXT("grow: the edges' mesh grew (%u to %u quads)"), RoomBefore, RoomAfter), RoomAfter > FMath::Max(RoomBefore, MapPreviewFirstQuads));
 	TestEqual(TEXT("grow: no flush counted by UCSMesh"), int32(CountedAfter - Counted), 0);
 	TestEqual(TEXT("grow: no FlushRenderingCommands at all"), Flushes, 0);
 	const TArray<FIntPoint> FarPages = Field->MapPreviewPagesForTest();
-	const TArray<FString> FarFills = CSCityFieldBoxTests_Fills(ReadMapPreviewForTest(Field->MapPreviewForTest(), false));
-	AddInfo(FString::Printf(TEXT("grow: %d pages, %d fills"), FarPages.Num(), FarFills.Num()));
-	TestEqual(TEXT("grow: the map's own tiles of its pages"), CSCityFieldBoxTests_ListsDiffer(*this, TEXT("grown fills"), CSCityFieldBoxTests_Tiles(*Field, FarPages), FarFills), 0);
+	const TArray<FString> FarEdges = CSCityFieldBoxTests_Edges(ReadMapPreviewForTest(Field->MapPreviewForTest(), true), Field->TerraceStep);
+	const int32 FarFills = ReadMapPreviewForTest(Field->MapPreviewForTest(), false).Num();
+	AddInfo(FString::Printf(TEXT("grow: %d pages, %d edges, %d fills"), FarPages.Num(), FarEdges.Num(), FarFills));
+	TestEqual(TEXT("grow: no fills"), FarFills, 0);
+	Field->EnsureCpuCopy();
+	const TArray<FString> FarStepEdges = CSCityFieldBoxTests_StepEdges(*Field, FarPages);
+	TestTrue(TEXT("grow: edges"), FarStepEdges.Num() > 0);
+	TestEqual(TEXT("grow: the pages' step edges"), CSCityFieldBoxTests_ListsDiffer(*this, TEXT("grown edges"), FarStepEdges, FarEdges), 0);
 	Field->EndPaintStroke();
 	Field->EnsureCpuCopy();
 
@@ -693,7 +700,7 @@ bool FCSCityFieldMapPreviewTest::RunTest(const FString& Parameters)
 	Fresh->BeginTerraceStroke(FVector(Away, 0.0));
 	Fresh->PaintDab(Away + FVector2D(0.0, 2000.0));
 	Fresh->UpdateMapPreview();
-	TestTrue(TEXT("after: the next stroke's preview draws"), ReadMapPreviewForTest(Fresh->MapPreviewForTest(), false).Num() > 0);
+	TestTrue(TEXT("after: the next stroke's preview draws (its edges)"), ReadMapPreviewForTest(Fresh->MapPreviewForTest(), true).Num() > 0);
 	Same(TEXT("after"));
 	Fresh->EndPaintStroke();
 	return true;

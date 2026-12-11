@@ -16,9 +16,17 @@
 // RoadMapChordPoint's (both worked out here as the CPU's twin works them out, GroundRoadKeep); its pieces: its outer edges in order, each at the
 // steps of the strip it is a side of, so a piece is the very side of the quads along it. One is in the tile when its box (relative to the tile's middle) reaches the tile and GroundTileMargin and the road's half width (at
 // most GROUND_ROAD_HALF_MAX) round it. Every loop has a bound whatever the data.
+//
+// The enclosures (CityEditGpu wave 11 T; CSCityGroundEnclosure.h), with the network's bound (GroundEnclosureOn; none: everything as before,
+// bit for bit): a piece's first row keeps in .w what its side is to the ground (GroundEnclosureCodeOfBorder: 1 enclosed, 2 grows a band), its
+// second the band's width where it grows one (cm, else 0). A road that grows a band is taken as far again as the band reaches, and its pieces
+// beyond the reach the ground is cut within are kept too, marked 4 (band only: no cut, no wall, no part of the z range; only how far the band
+// reaches). The info's flags say whether the tile's window (the tile and GROUND_ROAD_MARGIN round it) holds enclosed ground and open ground:
+// from the pieces in it, or with none, from the winding round its middle.
 #pragma once
 
 #include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSRoadMap.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityGroundEnclosure.ush"
 
 // As CSCity::GroundRoads* (CSCityGroundRoads.h).
 #define GROUND_ROADS_MAX 512u
@@ -43,6 +51,8 @@
 #define GROUND_ROAD_BORDERS_PAST 4u
 #define GROUND_ROAD_CELLS_PAST 8u
 #define GROUND_ROAD_NOT_FINITE 16u
+#define GROUND_ROAD_ENCLOSED 32u
+#define GROUND_ROAD_OPEN 64u
 // The ground takes no bridge, viaduct or tunnel (the user, 2026-11-30).
 #define GROUND_ROAD_EXCLUDE (ROADMAP_ELEVATED | ROADMAP_TUNNEL)
 // A value further than this from the map's or the tile's middle (cm) is taken as broken.
@@ -74,6 +84,7 @@ groupshared uint2 GsRoadPart[64];
 groupshared uint2 GsRoadTotal;
 groupshared uint GsRoadLane0;
 groupshared uint GsRoadLane1;
+groupshared int GsRoadWinding;
 
 // This thread's: its flags, the written pieces' lowest and highest z (mode 1), its share of the lanes (mode 2).
 static uint GRoadFlags;
@@ -198,11 +209,14 @@ void GroundRoadQuad(uint Place, float3 C0, float3 C1, float3 C2, float3 C3)
 	GroundRoadSurfacesOut[At + 3u] = float4(C3, 0.0);
 }
 
-void GroundRoadPiece(uint Place, float3 A, float3 B)
+// A piece: its code (GroundEnclosureCodeOfBorder's, and GROUND_ENCLOSURE_CODE_BAND_ONLY) in its first row's .w as a float, the band's width
+// (Wide) in its second's where it grows one; a band-only piece is no part of the z range (the ground is not cut along it).
+void GroundRoadPiece(uint Place, float3 A, float3 B, uint Code, float Wide)
 {
 	if (Place >= GroundRoadRoom.y) return;
-	GroundRoadBordersOut[Place * 2u] = float4(A, 0.0);
-	GroundRoadBordersOut[Place * 2u + 1u] = float4(B, 0.0);
+	GroundRoadBordersOut[Place * 2u] = float4(A, float(Code));
+	GroundRoadBordersOut[Place * 2u + 1u] = float4(B, (Code & GROUND_ENCLOSURE_CODE_BAND) != 0u ? Wide : 0.0);
+	if ((Code & GROUND_ENCLOSURE_CODE_BAND_ONLY) != 0u) return;
 	GRoadZLow = min(GRoadZLow, min(GroundRoadOrdered(A.z), GroundRoadOrdered(B.z)));
 	GRoadZHigh = max(GRoadZHigh, max(GroundRoadOrdered(A.z), GroundRoadOrdered(B.z)));
 }
@@ -216,11 +230,12 @@ void GroundRoadQuad(uint Place, float3 C0, float3 C1, float3 C2, float3 C3)
 	GRoadPrint += H;
 }
 
-void GroundRoadPiece(uint Place, float3 A, float3 B)
+// The code and the width the rows keep in the words that were 0 (both 0 with no enclosures bound: the hash as before).
+void GroundRoadPiece(uint Place, float3 A, float3 B, uint Code, float Wide)
 {
 	uint2 H = FpMix(FpStart(FP_SALT_ROAD_BORDER), Place);
 	H = FpMix4(H, uint4(asuint(A), asuint(B.x)));
-	H = FpMix4(H, uint4(asuint(B.yz), 0u, 0u));
+	H = FpMix4(H, uint4(asuint(B.yz), Code, asuint((Code & GROUND_ENCLOSURE_CODE_BAND) != 0u ? Wide : 0.0)));
 	GRoadPrint += H;
 }
 #endif
@@ -233,6 +248,7 @@ uint2 GroundRoadElements(uint Road, float4 Tile, bool bEmit, uint2 First)
 	const float Half = min(RoadMapHalfWidthOf(Road), GROUND_ROAD_HALF_MAX);
 	precise const float Reach = Tile.z + GROUND_ROAD_MARGIN + max(Half, 0.0);
 	precise const float Low = -Reach;
+	precise const float Window = Tile.z + GROUND_ROAD_MARGIN;
 	uint2 Count = uint2(0u, 0u);
 	[loop] for (uint Strip = 0u; Strip < ROADMAP_STRIPS; Strip++)
 	{
@@ -273,6 +289,12 @@ uint2 GroundRoadElements(uint Road, float4 Tile, bool bEmit, uint2 First)
 		const uint2 Pair = RoadMapStripCurves(Strip);
 		const FRoadMapCurve K = RoadMapCurveOf(Road, bRight ? Pair.y : Pair.x);
 		const uint Steps = GroundRoadStripSteps(Road, Flags, Strip);
+		// What its side is to the ground (0 with no enclosures bound), and how far past the reach its band takes it (0: no band, the reach
+		// as before).
+		const uint Code = GroundEnclosureCodeOfBorder(Road, Border);
+		const float Wide = (Code & GROUND_ENCLOSURE_CODE_BAND) != 0u ? GroundEnclosureBandWidth() : 0.0;
+		precise const float Further = Reach + Wide;
+		precise const float FurtherLow = -Further;
 		float3 P0 = K.A;
 		[loop] for (uint S = 1u; S <= Steps; S++)
 		{
@@ -285,8 +307,11 @@ uint2 GroundRoadElements(uint Road, float4 Tile, bool bEmit, uint2 First)
 				GRoadFlags |= GROUND_ROAD_NOT_FINITE;
 				continue;
 			}
-			if (any(max(A.xy, B.xy) < Low) || any(min(A.xy, B.xy) > Reach)) continue;
-			if (bEmit) GroundRoadPiece(First.y + Count.y, A, B);
+			if (any(max(A.xy, B.xy) < FurtherLow) || any(min(A.xy, B.xy) > Further)) continue;
+			const bool bNear = !(any(max(A.xy, B.xy) < Low) || any(min(A.xy, B.xy) > Reach));
+			// The window's ground, from the pieces in it: enclosed beyond an enclosed side, open beyond any other.
+			if (bNear && GroundEnclosureOn != 0u && GroundEnclosureMeetsSquare(A.xy, B.xy, Window)) GRoadFlags |= (Code & GROUND_ENCLOSURE_CODE_ENCLOSED) != 0u ? GROUND_ROAD_ENCLOSED : GROUND_ROAD_OPEN;
+			if (bEmit) GroundRoadPiece(First.y + Count.y, A, B, bNear ? Code : (Code | GROUND_ENCLOSURE_CODE_BAND_ONLY), Wide);
 			Count.y++;
 		}
 	}
@@ -297,7 +322,9 @@ uint2 GroundRoadElements(uint Road, float4 Tile, bool bEmit, uint2 First)
 void GroundRoadGather(float4 Tile, uint Thread)
 {
 	if (RoadMapOn == 0u) return;
-	precise const float Far = Tile.z + GROUND_ROAD_MARGIN + GROUND_ROAD_HALF_MAX;
+	// A road that grows a band is taken as far again as the band reaches (0 with no enclosures bound: the reach as before).
+	const float Band = GroundEnclosureBandWidth();
+	precise const float Far = Tile.z + GROUND_ROAD_MARGIN + GROUND_ROAD_HALF_MAX + Band;
 	precise const float2 Lo = Tile.xy - Far;
 	precise const float2 Hi = Tile.xy + Far;
 	precise const float2 FirstAt = Lo * RoadMapInvCell;
@@ -324,7 +351,8 @@ void GroundRoadGather(float4 Tile, uint Thread)
 			if (RoadMapSkips(RoadMapFlagsOf(Road), GROUND_ROAD_EXCLUDE)) continue;
 			const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
 			const float Half = min(RoadMapHalfWidthOf(Road), GROUND_ROAD_HALF_MAX);
-			precise const float Reach = Tile.z + GROUND_ROAD_MARGIN + max(Half, 0.0);
+			const float Wide = GroundEnclosureBands(Road) ? Band : 0.0;
+			precise const float Reach = Tile.z + GROUND_ROAD_MARGIN + max(Half, 0.0) + Wide;
 			precise const float2 RoadLo = Tile.xy - Reach;
 			precise const float2 RoadHi = Tile.xy + Reach;
 			if (any(Box.xy > RoadHi) || any(Box.zw < RoadLo)) continue;
@@ -370,6 +398,7 @@ void GroundRoadMain(uint3 GroupId, uint Thread)
 		GsRoadFlags = 0u;
 		GsRoadLane0 = 0u;
 		GsRoadLane1 = 0u;
+		GsRoadWinding = 0;
 	}
 	GroupMemoryBarrierWithGroupSync();
 	GroundRoadGather(Tile, Thread);
@@ -442,9 +471,19 @@ void GroundRoadMain(uint3 GroupId, uint Thread)
 	InterlockedAdd(GsRoadLane1, GRoadPrint.y);
 #endif
 	GroupMemoryBarrierWithGroupSync();
+	// No piece in the window to say which ground it holds: the rims' winding round its middle says (1 or more: enclosed), with the enclosures
+	// bound and a map. The same for the whole group (GsRoadFlags is the group's by now), and the barrier after it for every thread.
+	const bool bWind = GroundEnclosureOn != 0u && RoadMapOn != 0u && (GsRoadFlags & (GROUND_ROAD_ENCLOSED | GROUND_ROAD_OPEN)) == 0u;
+	if (bWind)
+	{
+		const int Share = GroundEnclosureWindingShare(Tile.xy, Thread);
+		if (Share != 0) InterlockedAdd(GsRoadWinding, Share);
+	}
+	GroupMemoryBarrierWithGroupSync();
 	if (Thread != 0u) return;
 	const uint2 Total = GsRoadTotal;
-	const uint Flags = GsRoadFlags | (GsRoadCount > GROUND_ROADS_MAX ? GROUND_ROAD_ROADS_PAST : 0u);
+	const uint Wound = bWind ? (GsRoadWinding >= 1 ? GROUND_ROAD_ENCLOSED : GROUND_ROAD_OPEN) : 0u;
+	const uint Flags = GsRoadFlags | Wound | (GsRoadCount > GROUND_ROADS_MAX ? GROUND_ROAD_ROADS_PAST : 0u);
 #if GROUND_ROADS_MODE == 1
 	const uint Out = T * GROUND_ROAD_INFO_WORDS;
 	GroundRoadInfoOut[Out + GROUND_ROAD_INFO_QUADS] = min(Total.x, GroundRoadRoom.x);

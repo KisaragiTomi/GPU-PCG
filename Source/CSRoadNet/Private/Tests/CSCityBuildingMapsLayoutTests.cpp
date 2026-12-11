@@ -7,6 +7,7 @@
 
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -169,6 +170,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingMapsRelayoutTest, "PCGPlugins.CS
 
 bool FCSCityBuildingMapsRelayoutTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -249,6 +252,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingMapsDensityFacingTest, "PCGPlugi
 
 bool FCSCityBuildingMapsDensityFacingTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -339,6 +344,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingMapsSlotCapacityTest, "PCGPlugin
 
 bool FCSCityBuildingMapsSlotCapacityTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

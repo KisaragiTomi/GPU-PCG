@@ -1,6 +1,7 @@
 #include "CSCityLotsInterior.h"
 
 #include "ComputeShaderGenerateHelper.h"
+#include "CSCityFieldBuildingMaps.h"
 #include "CSCityLayout.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
@@ -69,6 +70,57 @@ public:
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityInteriorPieceCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotsInterior.usf", "InteriorPieceCS", SF_Compute);
+
+// CityEditGpu wave 12 D3: the facing layer's tiles (CSCityLotsInterior.h, FFacingInteriorLayout).
+class FCSCityInteriorFacingCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityInteriorFacingCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityInteriorFacingCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<int4>, InteriorFacingTiles)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, InteriorFacingList)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, InteriorFacingDirs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint2>, InteriorFacingBytes)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, InteriorPointsRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, InteriorAnchorsRW)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, InteriorStatsRW)
+		SHADER_PARAMETER(uint32, InteriorNumListed)
+		SHADER_PARAMETER(uint32, InteriorGroupsX)
+		SHADER_PARAMETER(uint32, InteriorPerTile)
+		SHADER_PARAMETER(uint32, InteriorRoom)
+		SHADER_PARAMETER(uint32, InteriorSerial)
+		SHADER_PARAMETER(uint32, InteriorTerrainOn)
+		SHADER_PARAMETER(float, InteriorSpacing)
+		SHADER_PARAMETER(float, InteriorGap)
+		SHADER_PARAMETER(FVector4f, InteriorAnchor)
+		SHADER_PARAMETER(FIntPoint, InteriorOriginTile)
+		SHADER_PARAMETER(FVector2f, InteriorOriginRem)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsBuildingTable)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsBuildingCells)
+		SHADER_PARAMETER(FIntVector4, LotsBuildingBox)
+		SHADER_PARAMETER(uint32, LotsBuildingOn)
+		SHADER_PARAMETER(FIntPoint, LotsBuildingOriginCell)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutTerrainPlayable)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutTerrainWorld)
+		SHADER_PARAMETER(FVector4f, LayoutTerrainPlayableOffsetSize)
+		SHADER_PARAMETER(FVector4f, LayoutTerrainWorldOffsetSize)
+		SHADER_PARAMETER(FIntVector4, LayoutTerrainDims)
+		SHADER_PARAMETER(FVector2f, LayoutTerrainHeightScaleOffset)
+		SHADER_PARAMETER(FVector4f, LayoutToUnity)
+		SHADER_PARAMETER(FVector4f, LayoutToUnity2)
+		SHADER_PARAMETER(FVector4f, LayoutWorldZ)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("INTERIOR_PASS"), 2);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityInteriorFacingCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotsInterior.usf", "InteriorFacingCS", SF_Compute);
 
 namespace CSCity
 {
@@ -304,5 +356,190 @@ void AddInteriorAnchorPasses(FRDGBuilder& GraphBuilder, const FInteriorLayout& I
 	TShaderMapRef<FCSCityInteriorPieceCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsInterior.Pieces (%u)", NumPieces), Shader, Params,
 		FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(NumPieces, GroupsX)), 1));
+}
+
+namespace
+{
+// A direction's cos and sin in 1/1024, rounded (the facing layer's integer sums; the bytes' table and the directions' both take them from here,
+// so that a byte and a direction of the same angle hold the same two numbers exactly).
+FIntPoint CSCityLotsInterior_Fixed(double Degrees)
+{
+	const double Radians = FMath::DegreesToRadians(Degrees);
+	return FIntPoint(FMath::RoundToInt32(FMath::Cos(Radians) * 1024.0), FMath::RoundToInt32(FMath::Sin(Radians) * 1024.0));
+}
+
+// Two values as an int16 pair (the first low), as CSCityLotsInterior.usf's InteriorUnpack reads them.
+uint32 CSCityLotsInterior_Pair(const FIntPoint& Value)
+{
+	return (uint32(Value.X) & 0xFFFFu) | (uint32(Value.Y) << 16);
+}
+
+uint32 CSCityLotsInterior_Bits(double Value)
+{
+	const float Single = float(Value);
+	uint32 Out = 0;
+	FMemory::Memcpy(&Out, &Single, sizeof(Out));
+	return Out;
+}
+}
+
+TSharedRef<FFacingInteriorLayout> MakeFacingInteriorLayout(const FInteriorRegion& Region, const FVector2D& Origin, double FieldAngle, double Spacing, double PlotReach,
+	uint32 Room, uint32 MaxAddresses, uint32& OutCut)
+{
+	OutCut = 0;
+	const TSharedRef<FFacingInteriorLayout> Out = MakeShared<FFacingInteriorLayout>();
+	FFacingInteriorLayout& Facing = *Out;
+	// The spacing as the GPU has it (a float), so that the lines' places in the world below are worked out from what it lays them out with.
+	const double Across = double(float(FMath::Max(Spacing, 100.0)));
+	Facing.Spacing = float(Across);
+	// As many pieces as can have their middles in a tile (its diagonal over the spacing, and one more each side), no more than a tile's lines.
+	Facing.PerTile = uint32(FMath::Clamp(FMath::FloorToDouble(InteriorFacingTileCm * UE_DOUBLE_SQRT_2 / Across) + 2.0, 1.0, double(InteriorFacingMaxPerTile)));
+	Facing.OriginTile = FIntPoint(FMath::FloorToInt32(Origin.X / InteriorFacingTileCm), FMath::FloorToInt32(Origin.Y / InteriorFacingTileCm));
+	Facing.OriginRem = FVector2f(float(Origin.X - double(Facing.OriginTile.X) * InteriorFacingTileCm), float(Origin.Y - double(Facing.OriginTile.Y) * InteriorFacingTileCm));
+	// Direction F faces the unpainted facing turned 15 F degrees: its frame, where the origin lies on its pieces' and lines' grids (the world's,
+	// from the world's origin), its doubled axis (as floats, and as ints from the bytes' rounding: an axis' own, F mod 12, so that the default's
+	// is the unpainted byte's exactly).
+	const double Default = double(FieldAngle) + 90.0;
+	auto FacingOf = [Default](int32 Step) { return Default + 15.0 * double(Step); };
+	Facing.Dirs.Reserve(InteriorFacingDirections * InteriorFacingDirRows);
+	for (int32 F = 0; F < InteriorFacingDirections; F++)
+	{
+		const double Radians = FMath::DegreesToRadians(FacingOf(F));
+		const FVector2D D(FMath::Cos(Radians), FMath::Sin(Radians));
+		const FVector2D T(-D.Y, D.X);
+		const double AlongT = Origin.Dot(T);
+		const double AlongD = Origin.Dot(D);
+		const double J0 = FMath::FloorToDouble(AlongT / InteriorPieceCm);
+		const double K0 = FMath::FloorToDouble(AlongD / Across);
+		const FIntPoint Axis = CSCityLotsInterior_Fixed(2.0 * FacingOf(F % InteriorFacingAxes));
+		Facing.Dirs.Add(FUintVector4(CSCityLotsInterior_Bits(T.X), CSCityLotsInterior_Bits(T.Y), CSCityLotsInterior_Bits(D.X), CSCityLotsInterior_Bits(D.Y)));
+		Facing.Dirs.Add(FUintVector4(CSCityLotsInterior_Bits(AlongT - J0 * InteriorPieceCm), CSCityLotsInterior_Bits(AlongD - K0 * Across), CSCityLotsInterior_Bits(FMath::Cos(2.0 * Radians)),
+			CSCityLotsInterior_Bits(FMath::Sin(2.0 * Radians))));
+		Facing.Dirs.Add(FUintVector4(uint32(int32(J0)), uint32(int32(K0)), uint32(Axis.X), uint32(Axis.Y)));
+	}
+	// A facing byte's doubled angle and angle (0: unpainted, the default facing; else (byte - 1) x 360 / 255 degrees, CSCityFieldBuildingMaps.h).
+	Facing.Bytes.SetNum(256);
+	for (int32 Byte = 0; Byte < 256; Byte++)
+	{
+		const double Theta = Byte == 0 ? FacingOf(0) : double(Byte - 1) * 360.0 / 255.0;
+		Facing.Bytes[Byte] = FUintVector2(CSCityLotsInterior_Pair(CSCityLotsInterior_Fixed(2.0 * Theta)), CSCityLotsInterior_Pair(CSCityLotsInterior_Fixed(Theta)));
+	}
+	// The tiles: every world tile whose square grown by PlotReach meets the region, as long as the addresses last.
+	const FBox2D Bounds = Region.Bounds();
+	if (!Bounds.bIsValid || Room == 0) return Out;
+	const uint64 PerTileAddresses = uint64(Facing.PerTile) * uint64(Room);
+	const FIntPoint First(FMath::FloorToInt32((Bounds.Min.X + Origin.X - PlotReach) / InteriorFacingTileCm), FMath::FloorToInt32((Bounds.Min.Y + Origin.Y - PlotReach) / InteriorFacingTileCm));
+	const FIntPoint Last(FMath::FloorToInt32((Bounds.Max.X + Origin.X + PlotReach) / InteriorFacingTileCm), FMath::FloorToInt32((Bounds.Max.Y + Origin.Y + PlotReach) / InteriorFacingTileCm));
+	// No region is that wide (InteriorRegionOver keeps it under 512 km): a guard on the loop below.
+	if (int64(Last.X - First.X + 1) * int64(Last.Y - First.Y + 1) > (int64(1) << 22))
+	{
+		OutCut = 1;
+		return Out;
+	}
+	for (int32 Y = First.Y; Y <= Last.Y; Y++)
+	{
+		for (int32 X = First.X; X <= Last.X; X++)
+		{
+			const FVector2D Min = FVector2D(double(X), double(Y)) * InteriorFacingTileCm - Origin;
+			if (!Region.Meets(FBox2D(Min - FVector2D(PlotReach), Min + FVector2D(InteriorFacingTileCm + PlotReach)))) continue;
+			if (uint64(Facing.Tiles.Num() + 1) * PerTileAddresses > uint64(MaxAddresses))
+			{
+				OutCut += Facing.PerTile;
+				continue;
+			}
+			Facing.TileIndex.Add(FIntPoint(X, Y), Facing.Tiles.Num());
+			Facing.Tiles.Add(FIntVector4(X, Y, 0, 0));
+		}
+	}
+	return Out;
+}
+
+void FacingRelayoutTiles(const FFacingInteriorLayout& Facing, TConstArrayView<FBox2D> WorldBoxes, TArray<uint32>& OutList, uint32& OutTraced, uint32& OutResolved)
+{
+	OutList.Reset();
+	OutTraced = 0;
+	OutResolved = 0;
+	const int32 Num = Facing.Tiles.Num();
+	if (Num == 0) return;
+	const int32 Rings = FMath::Clamp(Facing.ResolveRings, 1, 16);
+	const int32 Far = 2 * Rings;
+	// Each tile's rings from the nearest traced one (Far + 1: farther); the traced, those whose squares grown by Reach meet a box.
+	TArray<uint8> Ring;
+	Ring.Init(uint8(Far + 1), Num);
+	TArray<int32> Traced;
+	for (int32 Place = 0; Place < Num; Place++)
+	{
+		const FIntVector4& Tile = Facing.Tiles[Place];
+		const FBox2D Read(FVector2D(double(Tile.X), double(Tile.Y)) * InteriorFacingTileCm - FVector2D(Facing.Reach),
+			FVector2D(double(Tile.X) + 1.0, double(Tile.Y) + 1.0) * InteriorFacingTileCm + FVector2D(Facing.Reach));
+		for (const FBox2D& Box : WorldBoxes)
+		{
+			if (!Box.bIsValid || !Read.Intersect(Box)) continue;
+			Traced.Add(Place);
+			break;
+		}
+	}
+	for (const int32 Place : Traced)
+	{
+		const FIntVector4& Tile = Facing.Tiles[Place];
+		for (int32 Y = -Far; Y <= Far; Y++)
+		{
+			for (int32 X = -Far; X <= Far; X++)
+			{
+				const int32* Other = Facing.TileIndex.Find(FIntPoint(Tile.X + X, Tile.Y + Y));
+				if (Other) Ring[*Other] = FMath::Min(Ring[*Other], uint8(FMath::Max(FMath::Abs(X), FMath::Abs(Y))));
+			}
+		}
+	}
+	// The traced, then those within Rings, then those within Far, each by place.
+	for (int32 Place = 0; Place < Num; Place++) if (Ring[Place] == 0) OutList.Add(uint32(Place));
+	OutTraced = uint32(OutList.Num());
+	for (int32 Place = 0; Place < Num; Place++) if (Ring[Place] > 0 && Ring[Place] <= Rings) OutList.Add(uint32(Place));
+	OutResolved = uint32(OutList.Num());
+	for (int32 Place = 0; Place < Num; Place++) if (Ring[Place] > Rings && Ring[Place] <= Far) OutList.Add(uint32(Place));
+}
+
+void AddInteriorFacingPass(FRDGBuilder& GraphBuilder, const FInteriorLayout& Interior, const FInteriorTerrainParams& Terrain, const FBuildingMapsBinding& Maps,
+	const FIntPoint& OriginCell, FRDGBufferRef Anchors, FRDGBufferRef Points, FRDGBufferUAVRef Stats, FRDGBufferSRVRef List, uint32 NumListed, uint32 Serial)
+{
+	const FFacingInteriorLayout* Facing = Interior.Facing.Get();
+	if (!Facing || !List || NumListed == 0 || Facing->Tiles.Num() == 0 || Facing->Dirs.Num() != InteriorFacingDirections * InteriorFacingDirRows || Facing->Bytes.Num() != 256) return;
+	FCSCityInteriorFacingCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityInteriorFacingCS::FParameters>();
+	Params->InteriorFacingTiles = CSHelper::CreateUploadedStructuredBuffer<FIntVector4>(GraphBuilder, Facing->Tiles, TEXT("CSCityLotsInterior.FacingTiles"), false, true).SRV;
+	Params->InteriorFacingList = List;
+	Params->InteriorFacingDirs = CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, Facing->Dirs, TEXT("CSCityLotsInterior.FacingDirs"), false, true).SRV;
+	Params->InteriorFacingBytes = CSHelper::CreateUploadedStructuredBuffer<FUintVector2>(GraphBuilder, Facing->Bytes, TEXT("CSCityLotsInterior.FacingBytes"), false, true).SRV;
+	Params->InteriorPointsRW = GraphBuilder.CreateUAV(Points);
+	Params->InteriorAnchorsRW = GraphBuilder.CreateUAV(Anchors);
+	Params->InteriorStatsRW = Stats;
+	const uint32 GroupsX = FMath::Min(NumListed, 65535u);
+	Params->InteriorNumListed = NumListed;
+	Params->InteriorGroupsX = GroupsX;
+	Params->InteriorPerTile = Facing->PerTile;
+	Params->InteriorRoom = Interior.Room;
+	Params->InteriorSerial = Serial;
+	Params->InteriorTerrainOn = Interior.bTerrain ? 1u : 0u;
+	Params->InteriorSpacing = Facing->Spacing;
+	Params->InteriorGap = Interior.Gap;
+	Params->InteriorAnchor = Interior.Anchor;
+	Params->InteriorOriginTile = Facing->OriginTile;
+	Params->InteriorOriginRem = Facing->OriginRem;
+	Params->LotsBuildingTable = Maps.Table;
+	Params->LotsBuildingCells = Maps.Cells;
+	Params->LotsBuildingBox = Maps.Box;
+	Params->LotsBuildingOn = Maps.On;
+	Params->LotsBuildingOriginCell = OriginCell;
+	Params->LayoutTerrainPlayable = Terrain.Playable;
+	Params->LayoutTerrainWorld = Terrain.World;
+	Params->LayoutTerrainPlayableOffsetSize = Terrain.PlayableOffsetSize;
+	Params->LayoutTerrainWorldOffsetSize = Terrain.WorldOffsetSize;
+	Params->LayoutTerrainDims = Terrain.Dims;
+	Params->LayoutTerrainHeightScaleOffset = Terrain.HeightScaleOffset;
+	Params->LayoutToUnity = Terrain.ToUnity;
+	Params->LayoutToUnity2 = Terrain.ToUnity2;
+	Params->LayoutWorldZ = Terrain.WorldZ;
+	TShaderMapRef<FCSCityInteriorFacingCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsInterior.Facing (%u tiles%s)", NumListed, Serial != 0u ? TEXT(", again") : TEXT("")), Shader, Params,
+		FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(NumListed, GroupsX)), 1));
 }
 }

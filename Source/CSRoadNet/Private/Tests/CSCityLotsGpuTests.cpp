@@ -6,6 +6,7 @@
 
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -152,6 +153,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuCutTest, "PCGPlugins.CSRoadNet.Ci
 
 bool FCSCityLotsGpuCutTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -241,6 +244,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuBaseBackTest, "PCGPlugins.CSRoadN
 
 bool FCSCityLotsGpuBaseBackTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -286,14 +291,16 @@ bool FCSCityLotsGpuBaseBackTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The street moved 4 m north: its south plots' fronts come forward to its new kerb, a setback from it, and no further; the plots of a second
-// street 26 m north of it, facing away from it, stay as they were: the street moved lies on their rays beyond their own road, and only the
-// first road a ray meets counts.
+// The street moved 4 m north: its south plots stay as they were, bit for bit (no plot comes forward of its base front: CityEditGpu wave 11 L,
+// the user's ruling of 2026-12-07); the plots of a second street 26 m north of it, facing away from it, stay as they were too: the street
+// moved lies on their rays beyond their own road, and only the first road a ray meets counts.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuFirstHitTest, "PCGPlugins.CSRoadNet.City.LotsGpuFirstHit",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityLotsGpuFirstHitTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -310,7 +317,6 @@ bool FCSCityLotsGpuFirstHitTest::RunTest(const FString& Parameters)
 	Network->Rebuild();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	const TArray<CSCity::FLot> Before = Network->LotsForTest();
-	const double HalfWidth = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5;
 	// The street's own south plots (facing north), and the second street's north plots (north of it, facing south).
 	TArray<CSCity::FLot> South;
 	TArray<CSCity::FLot> North;
@@ -327,35 +333,20 @@ bool FCSCityLotsGpuFirstHitTest::RunTest(const FString& Parameters)
 	Network->Rebuild();
 	TestEqual(TEXT("moved: error"), Network->LastError, FString());
 	const TArray<CSCity::FLot> After = Network->LotsForTest();
-	// Each south plot: its front a setback from the moved street's kerb, its back where it was.
-	const double FrontY = Moved - HalfWidth - CSCityLotsGpuTests_Setback;
-	int32 Projected = 0;
+	// Each south plot: where it was, bit for bit (not come forward to the moved street's kerb).
+	int32 Stayed = 0;
 	for (const CSCity::FLot& Was : South)
 	{
 		const CSCity::FLot* Now = CSCityLotsGpuTests_Find(After, Was.Id);
-		if (!Now)
+		FString One;
+		if (Now && CSCityLotsGpuTests_SameLot(*Now, Was, One))
 		{
-			AddError(FString::Printf(TEXT("moved: south plot %llx at x = %.0f gone"), Was.Id, Was.Centre.X));
+			Stayed++;
 			continue;
 		}
-		double Top = TNumericLimits<double>::Lowest();
-		double NowBack = TNumericLimits<double>::Max();
-		double WasBack = TNumericLimits<double>::Max();
-		for (const FVector2D& Corner : Now->Corners) Top = FMath::Max(Top, Corner.Y);
-		for (const FVector2D& Corner : Now->Corners) NowBack = FMath::Min(NowBack, Corner.Y);
-		for (const FVector2D& Corner : Was.Corners) WasBack = FMath::Min(WasBack, Corner.Y);
-		const bool bFront = FMath::Abs(Top - FrontY) < 2.0;
-		const bool bBack = FMath::Abs(NowBack - WasBack) < 2.0;
-		const bool bDeeper = FMath::Abs(Now->Depth - (Was.Depth + Moved)) < 2.0;
-		if (bFront && bBack && bDeeper)
-		{
-			Projected++;
-			continue;
-		}
-		AddError(FString::Printf(TEXT("moved: south plot %llx at x = %.0f: front at y = %.1f (the kerb's setback is at %.1f), back at %.1f (was %.1f), depth %.1f (was %.1f)"),
-			Was.Id, Was.Centre.X, Top, FrontY, NowBack, WasBack, Now->Depth, Was.Depth));
+		AddError(FString::Printf(TEXT("moved: south plot %llx at x = %.0f: %s"), Was.Id, Was.Centre.X, Now ? *One : TEXT("gone")));
 	}
-	TestEqual(TEXT("moved: south plots projected onto the street's new kerb"), Projected, South.Num());
+	TestEqual(TEXT("moved: south plots as they were, not come forward to the street's new kerb"), Stayed, South.Num());
 	int32 Same = 0;
 	FString Why;
 	for (const CSCity::FLot& Was : North)
@@ -383,6 +374,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuStyleStrokeTest, "PCGPlugins.CSRo
 
 bool FCSCityLotsGpuStyleStrokeTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -429,6 +422,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuBaseFixedTest, "PCGPlugins.CSRoad
 
 bool FCSCityLotsGpuBaseFixedTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -489,6 +484,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsGpuDeterminismTest, "PCGPlugins.CSRo
 
 bool FCSCityLotsGpuDeterminismTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

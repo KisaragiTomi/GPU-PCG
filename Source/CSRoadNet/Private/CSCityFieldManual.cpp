@@ -8,8 +8,10 @@
 #include "CSCityLayout.h"
 #include "CSCityManualFacades.h"
 #include "CSCityManualLots.h"
+#include "CSCityStreetActor.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSRoadNet.h"
+#include "CSRoadNetworkActor.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 
@@ -106,6 +108,8 @@ void ACSCityFieldActor::ScanManualLots(const TArray<int64>& Ids, bool bEdit)
 	if (!ManualPrint) ManualPrint = CSCity::MakeBuildingPrintTable();
 	TArray<FIntPoint> Keys;
 	TArray<TArray<FVector2D>> Hulls;
+	// A building placed by hand widened to its kit's least size keeps the paths off its outline as drawn (FCSCityManualLot::Drawn).
+	TArray<TArray<FVector2D>> Drawn;
 	TArray<uint32> Edits;
 	for (const int64 Id : Ids)
 	{
@@ -115,6 +119,8 @@ void ACSCityFieldActor::ScanManualLots(const TArray<int64>& Ids, bool bEdit)
 		if (bEdit) Count++;
 		Keys.Add(CSCity::ManualFacadeKey(Id));
 		Hulls.Add(CSCityFieldManual_Footprint(ManualLots[Index]));
+		TArray<FVector2D>& Outline = Drawn.AddDefaulted_GetRef();
+		for (const FVector2D& Corner : ManualLots[Index].Drawn) Outline.Add(ManualLots[Index].Centre + Corner);
 		Edits.Add(Count);
 	}
 	if (Keys.Num() == 0) return;
@@ -122,7 +128,7 @@ void ACSCityFieldActor::ScanManualLots(const TArray<int64>& Ids, bool bEdit)
 		[Weak = TWeakObjectPtr<ACSCityFieldActor>(this), Edits, bEdit](TConstArrayView<FIntPoint> Landed, TArray<CSCity::FBuildingPrintResult>&& Results)
 	{
 		if (ACSCityFieldActor* This = Weak.Get()) This->ManualScanned(Landed, Results, Edits, bEdit);
-	});
+	}, Drawn);
 	StartFieldTicker();
 }
 

@@ -6,6 +6,7 @@
 
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsCoupledPin.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -115,6 +116,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBuildingMapsHeightTest, "PCGPlugins.CSRo
 
 bool FCSCityBuildingMapsHeightTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsCoupledPin Coupled;
+	if (!Coupled.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

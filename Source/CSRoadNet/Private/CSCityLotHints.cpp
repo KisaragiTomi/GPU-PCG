@@ -16,18 +16,21 @@
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GlobalShader.h"
+#include "HAL/IConsoleManager.h"
 #include "LevelEditorViewport.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "RHIGPUReadback.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "SEditorViewport.h"
 #include "SceneView.h"
 #include "ShaderParameterStruct.h"
-#include <atomic>
 
-// CSCityLotHints.usf: a thread a piece of the plots' current set, its box packed into the instance rows.
+// CSCityLotHints.usf (HINTS_PASS 0): a thread a piece of the plots' current set, its box packed into the instance rows (stage 0: every box, or
+// those the pick keeps) or keyed for the pick (stage 1).
 class FCSCityLotHintsWriteCS : public FGlobalShader
 {
 public:
@@ -42,6 +45,12 @@ public:
 		SHADER_PARAMETER(float, HintMinHeight)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<float4>, HintRows)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, HintCounter)
+		SHADER_PARAMETER(uint32, HintStage)
+		SHADER_PARAMETER(uint32, HintSelect)
+		SHADER_PARAMETER(FVector2f, HintFocus)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HintKeys)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HintHistogram)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HintPick)
 	END_SHADER_PARAMETER_STRUCT()
 
 	// The editor's only: no cooked build draws the hints.
@@ -49,20 +58,86 @@ public:
 	{
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) && EnumHasAnyFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData);
 	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HINTS_PASS"), 0);
+	}
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityLotHintsWriteCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHints.usf", "LotHintsWriteCS", SF_Compute);
+
+// CSCityLotHints.usf (HINTS_PASS 1): one group, a level of the pick's histogram summed and the bucket the capacity falls in.
+class FCSCityLotHintsPickCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityLotHintsPickCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityLotHintsPickCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, HintLevel)
+		SHADER_PARAMETER(uint32, HintCapacity)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HintHistogramIn)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HintPickRW)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) && EnumHasAnyFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData);
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HINTS_PASS"), 1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityLotHintsPickCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHints.usf", "LotHintsPickCS", SF_Compute);
+
+// CSCityLotHints.usf (HINTS_PASS 2): a thread a piece, the keys in the first level's bucket counted by their low halves.
+class FCSCityLotHintsCountLowCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityLotHintsCountLowCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityLotHintsCountLowCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER(uint32, HintNumPieces)
+		SHADER_PARAMETER(uint32, HintGroupsX)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HintKeysIn)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HintPickIn)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, HintHistogram)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) && EnumHasAnyFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData);
+	}
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("HINTS_PASS"), 2);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityLotHintsCountLowCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotHints.usf", "LotHintsCountLowCS", SF_Compute);
 
 namespace CSCity
 {
 struct FLotHints::FGpu
 {
-	// Made on the render thread (CSCityLotHints_Make) and read there by every write after it; the game thread reads them only right after the
-	// wait that made them.
+	// Made on the render thread (CSCityLotHints_MakeRows) and read there by every write after it; the game thread reads them only right after
+	// the wait that made them.
 	TRefCountPtr<FRDGPooledBuffer> Rows;
 	TRefCountPtr<FRDGPooledBuffer> Counter;
 	uint32 Capacity = 0;
-	// A write found more pieces than the rows hold: they were left out (told once on the game thread).
-	std::atomic<bool> bShort { false };
+	// Render thread: the pick's words on their way back, and the write (as the game thread counted them) they are of.
+	TUniquePtr<FRHIGPUBufferReadback> Report;
+	uint32 ReportOf = 0;
+	// Under Lock (the render thread writes, the game thread reads): the last write settled (its pick's words back; one with no pick, at once),
+	// the boxes it keyed and left out, and the key its cut fell at (0x7F800000: none cut).
+	FCriticalSection Lock;
+	uint32 Settled = 0;
+	uint32 Keyed = 0;
+	uint32 LeftOut = 0;
+	uint32 Cut = 0x7F800000u;
 };
 
 FLotHints::FLotHints()
@@ -140,12 +215,35 @@ using namespace CSCity;
 constexpr uint64 CSCityLotHints_MostBoxes = uint64(65535 * 64 / 4096) * 4096;
 // The most pieces one write reads (a thread each, its groups in two dimensions): a bound on what comes from the plots' rows.
 constexpr uint64 CSCityLotHints_MostPieces = uint64(1) << 24;
+// The pick's words (as CSCityLotHints.usf's HINT_PICK_*): every box keyed kept, the boxes keyed, the key the cut fell at, the boxes left out,
+// and how many words there are; a level of its histogram's buckets; the cut of a write that cut none (a squared distance past every float's).
+constexpr uint32 CSCityLotHints_PickAll = 0;
+constexpr uint32 CSCityLotHints_PickTotal = 1;
+constexpr uint32 CSCityLotHints_PickKey = 4;
+constexpr uint32 CSCityLotHints_PickLeftOut = 9;
+constexpr uint32 CSCityLotHints_PickWords = 10;
+constexpr uint32 CSCityLotHints_LevelBuckets = 65536;
+constexpr uint32 CSCityLotHints_NoCut = 0x7F800000u;
 
-// The boxes the rows of a layout of Rows base rows are made for: every piece it can hold, in whole 4096s.
-uint32 CSCityLotHints_Want(int32 Rows)
+// The cap (CSCityLotHints.h): at the default, 262144 boxes of 84 B (80 B of rows, 4 B of the cull's) are ~21 MiB, whatever the plots; the
+// ~180 k pieces of Palmsland's layout fit under it as they are.
+TAutoConsoleVariable<int32> CVarCSCityLotHintsCap(TEXT("CSCity.LotHintsCap"), 262144,
+	TEXT("The most plot hint boxes a road network's rows hold (84 B each; the default 262144 is ~21 MiB). Past it each write draws the nearest to ")
+	TEXT("the camera and counts the rest as left out (told once in the log); under it every box is drawn as before. Changing it fits the rows again ")
+	TEXT("(one wait)."),
+	ECVF_Default);
+
+// The cap as asked for: one box at least, no more than the rows can be made for.
+uint32 CSCityLotHints_Cap()
+{
+	return uint32(FMath::Clamp<int64>(int64(CVarCSCityLotHintsCap.GetValueOnGameThread()), 1, int64(CSCityLotHints_MostBoxes)));
+}
+
+// The boxes the rows of a layout of Rows base rows are made for: every piece it can hold, in whole 4096s, no more than Cap.
+uint32 CSCityLotHints_Want(int32 Rows, uint32 Cap)
 {
 	if (Rows <= 0) return 0;
-	return uint32(FMath::Min<uint64>(Align(uint64(Rows) * uint64(LotPieces), uint64(4096)), CSCityLotHints_MostBoxes));
+	return uint32(FMath::Min3<uint64>(Align(uint64(Rows) * uint64(LotPieces), uint64(4096)), CSCityLotHints_MostBoxes, uint64(Cap)));
 }
 
 UMaterialInterface* CSCityLotHints_Material(FLotHints& Hints, ECSCityLotHintBlend Blend)
@@ -264,18 +362,37 @@ void CSCityLotHints_MakeRows(FLotHints& Hints, uint32 Capacity)
 	Hints.Capacity = Capacity;
 }
 
-// The boxes written again from the plots' current set as the render thread has it (render thread).
-void CSCityLotHints_Write(FRHICommandListImmediate& RHICmdList, FLotHints::FGpu& Gpu, const FLotsCurrentSet& Set)
+// A write settled (render thread): what its pick found, or, with none, nothing left out.
+void CSCityLotHints_Settle(FLotHints::FGpu& Gpu, uint32 Write, uint32 Keyed, uint32 LeftOut, uint32 Cut)
+{
+	FScopeLock Held(&Gpu.Lock);
+	Gpu.Settled = Write;
+	Gpu.Keyed = Keyed;
+	Gpu.LeftOut = LeftOut;
+	Gpu.Cut = Cut;
+}
+
+// The boxes written again from the plots' current set as the render thread has it (render thread); Write is the game thread's count of them.
+// With more pieces than the rows hold, the pick: every piece keyed by how far its box's middle is from Focus (relative to the plots' origin, as
+// the rows are), the cut found, the nearest written, its words read back without a wait (CSCityLotHints_Poll). Else every box, as before the cap.
+void CSCityLotHints_Write(FRHICommandListImmediate& RHICmdList, FLotHints::FGpu& Gpu, const FLotsCurrentSet& Set, const FVector2f& Focus, uint32 Write)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_LotHintsWrite);
-	if (!Gpu.Rows.IsValid() || !Gpu.Counter.IsValid()) return;
+	// A report on its way is an older write's: let go (what was being read for it is still freed behind the GPU).
+	Gpu.Report.Reset();
+	if (!Gpu.Rows.IsValid() || !Gpu.Counter.IsValid())
+	{
+		CSCityLotHints_Settle(Gpu, Write, 0, 0, CSCityLotHints_NoCut);
+		return;
+	}
 	TRefCountPtr<FRDGPooledBuffer> Derived;
 	uint32 Rows = 0;
 	const bool bPlots = Set.Get(Derived, Rows) && Derived.IsValid() && Rows > 0;
 	// The rows' pieces, no more than the buffer holds (7 rows a piece: what LotsDerive cleared and wrote) and a constant bound.
 	const uint64 Held = bPlots ? uint64(Derived->Desc.NumElements) / 7 : 0;
 	const uint64 Pieces = bPlots ? FMath::Min3<uint64>(uint64(Rows) * uint64(LotPieces), Held, CSCityLotHints_MostPieces) : 0;
-	if (Pieces > Gpu.Capacity) Gpu.bShort.store(true, std::memory_order_relaxed);
+	// The pick only when the rows cannot hold every piece there might be a box of.
+	const bool bPick = Gpu.Capacity > 0 && Pieces > Gpu.Capacity;
 	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCity.LotHints"));
 	const FRDGBufferRef Counter = GraphBuilder.RegisterExternalBuffer(Gpu.Counter, TEXT("CSCity.LotHintCounter"));
 	const FRDGBufferUAVRef CounterUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT));
@@ -283,23 +400,103 @@ void CSCityLotHints_Write(FRHICommandListImmediate& RHICmdList, FLotHints::FGpu&
 	if (Pieces > 0)
 	{
 		const FRDGBufferRef Boxes = GraphBuilder.RegisterExternalBuffer(Gpu.Rows, TEXT("CSCity.LotHintRows"));
+		const FRDGBufferUAVRef BoxesUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Boxes, PF_A32B32G32R32F));
+		const FRDGBufferSRVRef DerivedSRV = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Derived, TEXT("CSCityLots.Derived")));
 		const uint32 Groups = uint32(FMath::DivideAndRoundUp<uint64>(Pieces, 64));
 		const uint32 GroupsX = FMath::Min<uint32>(Groups, 65535u);
-		FCSCityLotHintsWriteCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotHintsWriteCS::FParameters>();
-		Params->HintDerived = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Derived, TEXT("CSCityLots.Derived")));
-		Params->HintNumPieces = uint32(Pieces);
-		Params->HintCapacity = Gpu.Capacity;
-		Params->HintGroupsX = GroupsX;
-		Params->HintMinHeight = float(LotHintMinHeight);
-		Params->HintRows = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Boxes, PF_A32B32G32R32F));
-		Params->HintCounter = CounterUAV;
-		const TShaderMapRef<FCSCityLotHintsWriteCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCity.LotHintsWrite (%u pieces)", uint32(Pieces)), Shader, Params,
-			FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(Groups, GroupsX)), 1));
+		const FIntVector Dispatch(int32(GroupsX), int32(FMath::DivideAndRoundUp(Groups, GroupsX)), 1);
+		// The pick's buffers: a key a piece, the histogram's two levels and the pick's words (cleared: its tickets and count start at 0). With no
+		// pick, a word each, bound and never touched.
+		FRDGBufferRef Keys = nullptr;
+		FRDGBufferRef Histogram = nullptr;
+		FRDGBufferRef Pick = nullptr;
+		if (bPick)
+		{
+			Keys = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Pieces)), TEXT("CSCity.LotHintKeys"));
+			Histogram = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 2 * CSCityLotHints_LevelBuckets), TEXT("CSCity.LotHintHistogram"));
+			FRDGBufferDesc PickDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityLotHints_PickWords);
+			PickDesc.Usage |= EBufferUsageFlags::SourceCopy;
+			Pick = GraphBuilder.CreateBuffer(PickDesc, TEXT("CSCity.LotHintPick"));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Histogram), 0u);
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Pick), 0u);
+		}
+		else
+		{
+			Keys = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("CSCity.LotHintKeys"));
+			Histogram = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("CSCity.LotHintHistogram"));
+			Pick = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("CSCity.LotHintPick"));
+		}
+		const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
+		// A pass of the write's entry, its parameters its own (RDG clears from a pass's struct what that pass's shader does not use).
+		auto AddWrite = [&](uint32 Stage, uint32 Select)
+		{
+			FCSCityLotHintsWriteCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotHintsWriteCS::FParameters>();
+			Params->HintDerived = DerivedSRV;
+			Params->HintNumPieces = uint32(Pieces);
+			Params->HintCapacity = Gpu.Capacity;
+			Params->HintGroupsX = GroupsX;
+			Params->HintMinHeight = float(LotHintMinHeight);
+			Params->HintRows = BoxesUAV;
+			Params->HintCounter = CounterUAV;
+			Params->HintStage = Stage;
+			Params->HintSelect = Select;
+			Params->HintFocus = Focus;
+			Params->HintKeys = GraphBuilder.CreateUAV(Keys);
+			Params->HintHistogram = GraphBuilder.CreateUAV(Histogram);
+			Params->HintPick = GraphBuilder.CreateUAV(Pick);
+			const TShaderMapRef<FCSCityLotHintsWriteCS> Shader(ShaderMap);
+			if (Stage != 0) FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCity.LotHintsKey (%u pieces)", uint32(Pieces)), Shader, Params, Dispatch);
+			else FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCity.LotHintsWrite (%u pieces)", uint32(Pieces)), Shader, Params, Dispatch);
+		};
+		auto AddPick = [&](uint32 Level)
+		{
+			FCSCityLotHintsPickCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotHintsPickCS::FParameters>();
+			Params->HintLevel = Level;
+			Params->HintCapacity = Gpu.Capacity;
+			Params->HintHistogramIn = GraphBuilder.CreateSRV(Histogram);
+			Params->HintPickRW = GraphBuilder.CreateUAV(Pick);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCity.LotHintsPick (level %u)", Level), TShaderMapRef<FCSCityLotHintsPickCS>(ShaderMap), Params, FIntVector(1, 1, 1));
+		};
+		if (!bPick) AddWrite(0, 0);
+		else
+		{
+			// Every piece keyed and the keys' high halves counted; the bucket the capacity falls in; the keys in it counted by their low halves; the
+			// key it falls at; the nearest written and the rest counted.
+			AddWrite(1, 0);
+			AddPick(0);
+			FCSCityLotHintsCountLowCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotHintsCountLowCS::FParameters>();
+			Params->HintNumPieces = uint32(Pieces);
+			Params->HintGroupsX = GroupsX;
+			Params->HintKeysIn = GraphBuilder.CreateSRV(Keys);
+			Params->HintPickIn = GraphBuilder.CreateSRV(Pick);
+			Params->HintHistogram = GraphBuilder.CreateUAV(Histogram);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCity.LotHintsCountLow (%u pieces)", uint32(Pieces)), TShaderMapRef<FCSCityLotHintsCountLowCS>(ShaderMap), Params, Dispatch);
+			AddPick(1);
+			AddWrite(0, 1);
+			Gpu.Report = MakeUnique<FRHIGPUBufferReadback>(TEXT("CSCity.LotHintPick"));
+			Gpu.ReportOf = Write;
+			AddEnqueueCopyPass(GraphBuilder, Gpu.Report.Get(), Pick, CSCityLotHints_PickWords * sizeof(uint32));
+		}
 		GraphBuilder.SetBufferAccessFinal(Boxes, ERHIAccess::SRVMask);
 	}
 	GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
 	GraphBuilder.Execute();
+	if (!bPick) CSCityLotHints_Settle(Gpu, Write, 0, 0, CSCityLotHints_NoCut);
+}
+
+// The pick's words, once back (render thread, no wait): the write they are of settled.
+void CSCityLotHints_Poll(FLotHints::FGpu& Gpu)
+{
+	if (!Gpu.Report || !Gpu.Report->IsReady()) return;
+	uint32 Words[CSCityLotHints_PickWords] = {};
+	if (const void* Read = Gpu.Report->Lock(sizeof(Words)))
+	{
+		FMemory::Memcpy(Words, Read, sizeof(Words));
+		Gpu.Report->Unlock();
+	}
+	Gpu.Report.Reset();
+	const uint32 Cut = Words[CSCityLotHints_PickAll] != 0 ? CSCityLotHints_NoCut : Words[CSCityLotHints_PickKey];
+	CSCityLotHints_Settle(Gpu, Gpu.ReportOf, Words[CSCityLotHints_PickTotal], Words[CSCityLotHints_PickLeftOut], Cut);
 }
 
 // The component at the plots' frame's origin (absolute); moved, the rows written behind it are drawn about the new place.
@@ -340,12 +537,11 @@ bool CSCityLotHints_Selected(const ACSRoadNetworkActor& Network)
 	return false;
 }
 
-// The cursor and the settings into the component's custom primitive data, only when they changed.
-void CSCityLotHints_WriteCursor(const ACSRoadNetworkActor& Network, const FCSCityLotHintSettings& Settings, UCSGpuInstancedMeshComponent& Component, FLotHints& Hints)
+// The cursor (the mouse's, or the test's in its place) and the settings into the component's custom primitive data, only when they changed.
+// Whether boxes are shown: a cursor, and the network selected when only a selected one shows them.
+bool CSCityLotHints_WriteCursor(const ACSRoadNetworkActor& Network, const FCSCityLotHintSettings& Settings, UCSGpuInstancedMeshComponent& Component, FLotHints& Hints,
+	const FLotHintCursor& Cursor)
 {
-	FLotHintCursor Cursor;
-	if (Hints.TestCursor.IsSet()) Cursor = Hints.TestCursor.GetValue();
-	else LotHintCursorOf(Network.GetWorld(), Settings.bOrthographic, Hints.View, Cursor);
 	const bool bShown = Cursor.bValid && (!Settings.bOnlySelected || CSCityLotHints_Selected(Network));
 	float Values[LotHintData::Count] = {};
 	if (bShown)
@@ -365,11 +561,80 @@ void CSCityLotHints_WriteCursor(const ACSRoadNetworkActor& Network, const FCSCit
 	Values[LotHintData::Color + 2] = Settings.Color.B;
 	Values[LotHintData::FaceOpacity] = FMath::Clamp(Settings.FaceOpacity, 0.0f, 1.0f);
 	Values[LotHintData::EdgeOpacity] = FMath::Clamp(Settings.EdgeOpacity, 0.0f, 1.0f);
-	if (Hints.bWritten && FMemory::Memcmp(Values, Hints.Written, sizeof(Values)) == 0) return;
+	if (Hints.bWritten && FMemory::Memcmp(Values, Hints.Written, sizeof(Values)) == 0) return bShown;
 	Component.SetCustomPrimitiveDataFloatArray(0, TConstArrayView<float>(Values, LotHintData::Count));
 	FMemory::Memcpy(Hints.Written, Values, sizeof(Values));
 	Hints.bWritten = true;
 	Hints.CursorWrites++;
+	return bShown;
+}
+
+// Where the pick measures from (world xy): the camera of the view the cursor is in; with no cursor, where it was. The first time with none, the
+// camera of a level viewport of the network's world, else the plots' origin.
+void CSCityLotHints_Aim(const ACSRoadNetworkActor& Network, FLotHints& Hints, const FLotHintCursor& Cursor)
+{
+	if (Cursor.bValid)
+	{
+		Hints.Focus = FVector2D(Cursor.Camera);
+		Hints.bFocused = true;
+		return;
+	}
+	if (Hints.bFocused) return;
+	Hints.Focus = Hints.Origin;
+	Hints.bFocused = true;
+	if (!GEditor) return;
+	for (const FLevelEditorViewportClient* Client : GEditor->GetLevelViewportClients())
+	{
+		if (!Client || Client->GetWorld() != Network.GetWorld()) continue;
+		Hints.Focus = FVector2D(Client->GetViewLocation());
+		return;
+	}
+}
+
+// The boxes written again from the plots' current set (a render command, behind whatever wrote it), the pick, if any, measured from Hints.Focus.
+void CSCityLotHints_Send(FLotHints& Hints, const FLotsGpu& Plots)
+{
+	Hints.Writes++;
+	Hints.SentFocus = Hints.Focus;
+	ENQUEUE_RENDER_COMMAND(CSCityLotHints)([Gpu = Hints.Gpu, Set = Plots.CurrentSet(), Focus = FVector2f(Hints.Focus - Hints.Origin), Write = Hints.Writes](FRHICommandListImmediate& RHICmdList)
+	{
+		CSCityLotHints_Write(RHICmdList, *Gpu, Set, Focus, Write);
+	});
+}
+
+// The last write's report taken once it has settled (what its pick kept and left out; told once in the log when boxes were left out), else
+// looked for again on the render thread (no wait).
+void CSCityLotHints_Look(const ACSRoadNetworkActor& Network, FLotHints& Hints)
+{
+	if (Hints.Reported == Hints.Writes) return;
+	uint32 Cut = CSCityLotHints_NoCut;
+	bool bIn = false;
+	{
+		FScopeLock Held(&Hints.Gpu->Lock);
+		if (Hints.Gpu->Settled == Hints.Writes)
+		{
+			bIn = true;
+			Hints.Keyed = Hints.Gpu->Keyed;
+			Hints.LeftOut = Hints.Gpu->LeftOut;
+			Cut = Hints.Gpu->Cut;
+		}
+	}
+	if (!bIn)
+	{
+		ENQUEUE_RENDER_COMMAND(CSCityLotHintsLook)([Gpu = Hints.Gpu](FRHICommandListImmediate&)
+		{
+			CSCityLotHints_Poll(*Gpu);
+		});
+		return;
+	}
+	Hints.Reported = Hints.Writes;
+	float Far = 0.0f;
+	FMemory::Memcpy(&Far, &Cut, sizeof(Far));
+	Hints.Reach = Cut >= CSCityLotHints_NoCut ? TNumericLimits<double>::Max() : FMath::Sqrt(double(Far));
+	if (Hints.LeftOut == 0 || Hints.bToldCap) return;
+	Hints.bToldCap = true;
+	UE_LOG(LogCSRoadNet, Log, TEXT("%s: plot hints: %u boxes, more than the rows hold (%u, CSCity.LotHintsCap); the nearest to the camera are drawn, %u left out, and they follow the camera"),
+		*Network.GetName(), Hints.Keyed, Hints.Capacity, Hints.LeftOut);
 }
 
 // Whether a network shows hints now: switched on, batch buildings with plots on the GPU, an editor world.
@@ -398,23 +663,24 @@ void ACSRoadNetworkActor::UpdateLotHints(const CSCity::FLotsGpu* Plots)
 	CSCity::FLotHints& Hints = *LotHintState;
 	// Moved before the rows of a new frame are written: render commands keep their order, so no frame draws the new rows at the old place.
 	CSCityLotHints_Place(LotHintComponent, Hints, Plots->GetFrame().Origin);
-	if (Plots->BaseSerial() != Hints.FittedFor)
+	const uint32 Cap = CSCityLotHints_Cap();
+	if (Plots->BaseSerial() != Hints.FittedFor || Cap != Hints.FittedCap)
 	{
-		// A whole layout's first landing (or the hints come on): rows for every piece its rows can hold (fixed for its life), made and handed
-		// to the component now when what is held is too few or more than twice too many (or there is no component yet). The hints' only wait;
-		// a drag or a stroke lands on the layout they were fitted to and never comes here.
+		// A whole layout's first landing (or the hints come on, or the cap changed): rows for every piece its rows can hold (fixed for its life)
+		// up to the cap, made and handed to the component now when what is held is too few, more than twice too many or past the cap (or there
+		// is no component yet). The hints' only wait; a drag or a stroke lands on the layout they were fitted to and never comes here.
 		Hints.FittedFor = Plots->BaseSerial();
-		const uint32 Want = CSCityLotHints_Want(Plots->NumRows());
-		const bool bNewRows = Want > 0 && (Hints.Capacity == 0 || Want > Hints.Capacity || uint64(Want) * 2 < uint64(Hints.Capacity));
+		Hints.FittedCap = Cap;
+		const uint32 Want = CSCityLotHints_Want(Plots->NumRows(), Cap);
+		const bool bNewRows = Want > 0 && (Hints.Capacity == 0 || Want > Hints.Capacity || uint64(Want) * 2 < uint64(Hints.Capacity) || Hints.Capacity > Cap);
 		UMaterialInterface* Material = bNewRows || !LotHintComponent ? CSCityLotHints_Material(Hints, LotHints.Blend) : nullptr;
 		if (Material && bNewRows) CSCityLotHints_MakeRows(Hints, Want);
 		if (Material && Hints.Capacity > 0) CSCityLotHints_HandOver(*this, LotHintComponent, Hints, Material, Plots->BaseWorldBounds());
 	}
 	if (Hints.Capacity == 0) return;
-	ENQUEUE_RENDER_COMMAND(CSCityLotHints)([Gpu = Hints.Gpu, Set = Plots->CurrentSet()](FRHICommandListImmediate& RHICmdList)
-	{
-		CSCityLotHints_Write(RHICmdList, *Gpu, Set);
-	});
+	// Where the pick measures from, if no tick has looked at the mouse yet.
+	CSCityLotHints_Aim(*this, Hints, CSCity::FLotHintCursor());
+	CSCityLotHints_Send(Hints, *Plots);
 }
 
 void ACSRoadNetworkActor::TickLotHints(const CSCity::FLotsGpu* Plots)
@@ -429,6 +695,13 @@ void ACSRoadNetworkActor::TickLotHints(const CSCity::FLotsGpu* Plots)
 	if (!LotHintState.IsValid()) UpdateLotHints(Plots);
 	if (!LotHintState.IsValid()) return;
 	CSCity::FLotHints& Hints = *LotHintState;
+	// The mouse (or the test's cursor in its place), and where the pick measures from: the camera of the view it is in.
+	CSCity::FLotHintCursor Cursor;
+	if (Hints.TestCursor.IsSet()) Cursor = Hints.TestCursor.GetValue();
+	else CSCity::LotHintCursorOf(GetWorld(), LotHints.bOrthographic, Hints.View, Cursor);
+	CSCityLotHints_Aim(*this, Hints, Cursor);
+	// The cap changed: the rows fitted to it again (the wait a whole layout's landing has) and written.
+	if (CSCityLotHints_Cap() != Hints.FittedCap) UpdateLotHints(Plots);
 	UCSGpuInstancedMeshComponent* Component = LotHintComponent;
 	if (!Component) return;
 	// The plots' box once their layout has landed (the bounds alone: no wait), the blend asked for (the proxy made again: no wait).
@@ -442,12 +715,14 @@ void ACSRoadNetworkActor::TickLotHints(const CSCity::FLotsGpu* Plots)
 	}
 	UMaterialInterface* Material = CSCityLotHints_Material(Hints, LotHints.Blend);
 	if (Material && Component->InstanceMaterial != Material) Component->SetInstanceMaterial(Material);
-	if (Hints.Gpu->bShort.load(std::memory_order_relaxed) && !Hints.bToldShort)
-	{
-		Hints.bToldShort = true;
-		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: plot hints: more plots than the rows made for their layout (%u boxes); some boxes are left out until the next whole layout"), *GetName(), Hints.Capacity);
-	}
-	CSCityLotHints_WriteCursor(*this, LotHints, *Component, Hints);
+	CSCityLotHints_Look(*this, Hints);
+	const bool bShown = CSCityLotHints_WriteCursor(*this, LotHints, *Component, Hints, Cursor);
+	// Past the cap the nearest follow the camera: written again from where it is now once it has gone a quarter of the way from where the last
+	// write measured to the farthest box kept (a metre at least), that write's report in. Not while no box is shown.
+	if (!bShown || Hints.Reported != Hints.Writes || Hints.LeftOut == 0) return;
+	if (FVector2D::Distance(Hints.Focus, Hints.SentFocus) <= FMath::Max(Hints.Reach * 0.25, 100.0)) return;
+	Hints.Refocuses++;
+	CSCityLotHints_Send(Hints, *Plots);
 }
 
 UCSGpuInstancedMeshComponent* ACSRoadNetworkActor::LotHintsForTest() const
@@ -484,6 +759,11 @@ int32 ACSRoadNetworkActor::LotHintHandoversForTest() const
 int32 ACSRoadNetworkActor::LotHintCapacityForTest() const
 {
 	return LotHintState.IsValid() ? int32(LotHintState->Capacity) : 0;
+}
+
+const CSCity::FLotHints* ACSRoadNetworkActor::LotHintStateForTest() const
+{
+	return LotHintState.Get();
 }
 
 #endif

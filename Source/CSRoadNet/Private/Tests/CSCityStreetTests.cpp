@@ -179,6 +179,7 @@ bool FCSCityStreetOnRoadTest::RunTest(const FString& Parameters)
 	Network->bLocalUpdate = true;
 	Network->TileSize = 128.0f;
 	Network->bBatchBuildings = true;
+	Network->Lots.BaseSide = 350.0f; // the default base box (a square about the roads) only as wide as these roads need
 	Network->MaxTilesPerBatch = 0;
 	// What it looks at is the layout, whatever else is using the video memory.
 	Network->MinFreeVideoMemory = 0;

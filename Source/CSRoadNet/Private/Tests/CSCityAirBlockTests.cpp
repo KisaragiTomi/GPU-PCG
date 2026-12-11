@@ -355,6 +355,9 @@ bool FCSCityNetworkAirBlocksTest::RunTest(const FString& Parameters)
 	Network->MaxTilesPerBatch = 0;
 	Network->MinFreeVideoMemory = 0;
 	Network->bBatchBuildings = true;
+	// The base over the roads and 50 m round them (the default box of the morning of 2026-12-11; a square about them would reach the far
+	// stroke below).
+	Network->Lots.BaseArea = FBox2D(FVector2D(-50.0, -50.0), FVector2D(210.0, 50.0));
 	Network->bBuildGround = false;
 	Network->Lots.MinWidth = 4.0f;
 	Network->Lots.Vacancy = 0.0f;
@@ -379,7 +382,9 @@ bool FCSCityNetworkAirBlocksTest::RunTest(const FString& Parameters)
 	CSMeshWrite::LandMeshWrites();
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 	const double Half = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5;
-	const CSCity::FAirLotSettings Settings = CSCity::AirLotSettings(Network->AirBlocks, 300.0, 400.0);
+	// The settings the build took (CSRoadNetworkActor.cpp: its kit's least size too, CityEditGpu wave 12 W2).
+	const TSharedPtr<const CSCity::FFacadeKitTables> Tables = CSCity::FindKitTables(*UCSCityFacadeKit::Default());
+	const CSCity::FAirLotSettings Settings = CSCity::AirLotSettings(Network->AirBlocks, 300.0, 400.0, Tables ? Tables->LeastSize(ECSCityCornerStyle::Auto) : 0.0);
 	const TArray<CSCity::FAirLot> Air = Network->AirLotsForTest();
 	AddInfo(FString::Printf(TEXT("%d air blocks over a 160 m street (%d listed), %d buildings"), Air.Num(), Network->AirListedForTest(), Network->NumBuildings));
 	TestTrue(TEXT("built: blocks along the street"), Air.Num() >= 8);

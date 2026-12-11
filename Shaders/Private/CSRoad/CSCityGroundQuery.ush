@@ -78,6 +78,86 @@ uint GroundNumBorders()
 	return min(GroundRoadInfo[1], GROUND_ROAD_ROWS_MOST);
 }
 
+// The enclosures (CityEditGpu wave 11 T; CSCityGroundEnclosure.h), as the rows carry them (CSCityGroundRoads.ush): a piece's code in its first
+// row's .w (CSCityGroundEnclosure.ush's GROUND_ENCLOSURE_CODE_*: its side enclosed, it grows a band, only the band reaches it, the band's way out
+// is its left), the band's width in its second's; the info's flags (GROUND_ROAD_ENCLOSED, GROUND_ROAD_OPEN: the window holds enclosed ground,
+// open ground). None bound: every code 0 and neither flag, the ground as before.
+#define GROUND_CODE_ENCLOSED 1u
+#define GROUND_CODE_BAND 2u
+#define GROUND_CODE_BAND_ONLY 4u
+#define GROUND_CODE_OUT_LEFT 8u
+#define GROUND_INFO_FLAGS 6u
+#define GROUND_INFO_ENCLOSED 32u
+#define GROUND_INFO_OPEN 64u
+// The window the flags are of: the tile and this round it (CSCityGroundRoads.ush's GROUND_ROAD_MARGIN, CSCity::GroundTileMargin).
+#define GROUND_WINDOW_MARGIN 1500.0
+
+// Piece E's code (none where it is not a whole number of them, or not a number).
+uint GroundBorderCode(uint E)
+{
+	const float Code = GroundBorders[E * 2u].w;
+	return Code >= 0.5 && Code < 255.5 ? uint(Code + 0.5) : 0u;
+}
+
+// Whether the enclosures were bound to the rows (with them, the window holds enclosed ground or open ground, whichever it is).
+bool GroundEnclosuresBound()
+{
+	return (GroundRoadInfo[GROUND_INFO_FLAGS] & (GROUND_INFO_ENCLOSED | GROUND_INFO_OPEN)) != 0u;
+}
+
+// Whether a point lies in an area the roads close round (CSCityGroundEnclosure.h): none in the window, no; nothing but, yes; both, the side of
+// the piece nearest it that meets the window (each cut to it: the window is convex, so the way from the point to that nearest point crosses no
+// piece, and both are in the same area; the first in the rows where two are as near), or for a point past the window, of the piece nearest.
+bool GroundEnclosedAt(float2 P)
+{
+	const uint Flags = GroundRoadInfo[GROUND_INFO_FLAGS];
+	if ((Flags & GROUND_INFO_ENCLOSED) == 0u) return false;
+	if ((Flags & GROUND_INFO_OPEN) == 0u) return true;
+	const float2 Lo = GroundTile.xy - GROUND_WINDOW_MARGIN;
+	const float2 Hi = GroundTile.xy + GroundTile.z + GROUND_WINDOW_MARGIN;
+	const bool bIn = all(P >= Lo) && all(P <= Hi);
+	float Best = 1e30;
+	uint BestCode = 0u;
+	const uint NumBorders = GroundNumBorders();
+	for (uint E = 0u; E < NumBorders; E++)
+	{
+		const uint Code = GroundBorderCode(E);
+		if ((Code & GROUND_CODE_BAND_ONLY) != 0u) continue;
+		float2 A = GroundBorders[E * 2u].xy;
+		float2 B = GroundBorders[E * 2u + 1u].xy;
+		// Cut to the window (Liang-Barsky); none of it in there, not this one.
+		if (bIn)
+		{
+			const float2 D = B - A;
+			float T0 = 0.0;
+			float T1 = 1.0;
+			bool bMeets = true;
+			for (uint Axis = 0u; Axis < 2u; Axis++)
+			{
+				if (abs(D[Axis]) < 1e-4)
+				{
+					if (A[Axis] < Lo[Axis] || A[Axis] > Hi[Axis]) bMeets = false;
+					continue;
+				}
+				const float Ta = (Lo[Axis] - A[Axis]) / D[Axis];
+				const float Tb = (Hi[Axis] - A[Axis]) / D[Axis];
+				T0 = max(T0, min(Ta, Tb));
+				T1 = min(T1, max(Ta, Tb));
+			}
+			if (!bMeets || T0 > T1) continue;
+			B = A + D * T1;
+			A = A + D * T0;
+		}
+		const float2 AB = B - A;
+		const float T = saturate(dot(P - A, AB) / max(dot(AB, AB), 1e-4));
+		const float Dist = length(P - (A + AB * T));
+		if (!(Dist < Best)) continue;
+		Best = Dist;
+		BestCode = Code;
+	}
+	return (BestCode & GROUND_CODE_ENCLOSED) != 0u;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The field.
 // ---------------------------------------------------------------------------------------------------------------------
@@ -195,7 +275,9 @@ bool GroundInTriangle(float2 P, float3 A, float3 B, float3 C, out float Z)
 }
 
 // Where a point is to the roads as their meshes lie (CSCityGround.h): how far from their outer edges (negative under them), the edge's
-// height nearest, the way to the road (into it: from under it, away from that edge), and under one, the surface's height above it.
+// height nearest, the way to the road (into it: from under it, away from that edge), and under one, the surface's height above it. And
+// (CityEditGpu wave 11 T) whether it is within a band: no further from a piece that grows one than the band's width (the pieces only the
+// band reaches too; they are no part of anything else here, so the rest is as with no enclosures bound).
 struct FGroundRoadHit
 {
 	float Dist;
@@ -203,6 +285,7 @@ struct FGroundRoadHit
 	float2 Toward;
 	bool bUnder;
 	float SurfaceZ;
+	bool bBand;
 };
 
 FGroundRoadHit GroundRoadAt(float2 P)
@@ -213,15 +296,21 @@ FGroundRoadHit GroundRoadAt(float2 P)
 	Out.Toward = float2(0.0, 1.0);
 	Out.bUnder = false;
 	Out.SurfaceZ = 0.0;
+	Out.bBand = false;
 	const uint NumBorders = GroundNumBorders();
 	for (uint E = 0u; E < NumBorders; E++)
 	{
-		const float3 A = GroundBorders[E * 2u].xyz;
-		const float3 B = GroundBorders[E * 2u + 1u].xyz;
+		const float4 RowA = GroundBorders[E * 2u];
+		const float4 RowB = GroundBorders[E * 2u + 1u];
+		const float3 A = RowA.xyz;
+		const float3 B = RowB.xyz;
+		const uint Code = GroundBorderCode(E);
 		const float2 AB = B.xy - A.xy;
 		const float T = saturate(dot(P - A.xy, AB) / max(dot(AB, AB), 1e-4));
 		const float2 Foot = A.xy + AB * T;
 		const float Dist = length(P - Foot);
+		if ((Code & GROUND_CODE_BAND) != 0u && Dist <= RowB.w) Out.bBand = true;
+		if ((Code & GROUND_CODE_BAND_ONLY) != 0u) continue;
 		if (Dist < Out.Dist)
 		{
 			Out.Dist = Dist;
@@ -381,9 +470,16 @@ float GroundLotDist(uint L, float2 P)
 	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
 }
 
-// The ground at a point (CSCityGround.h): the user's height map and nothing else, each cell an absolute height (its level's top); with
-// bWells the stairs' wells cut in it. The roads only say where the ground is cut (GroundEmitCuts) and how high their edge stands beside it
-// (GroundOutlineWall).
+// Whether unpainted ground at a point reads as level 0 (CityEditGpu wave 11 T, CSCityGround.h): it lies in an area the roads close round, or
+// in a band (Road: GroundRoadAt's there). Never with no enclosures bound.
+bool GroundDefaultAt(float2 P, FGroundRoadHit Road)
+{
+	return Road.bBand || GroundEnclosedAt(P);
+}
+
+// The ground at a point (CSCityGround.h): the user's height map and nothing else, each cell an absolute height (its level's top), and where
+// nothing is painted, level 0 (height 0) within the roads' enclosures and bands (GroundDefaultAt); with bWells the stairs' wells cut in it.
+// The roads only say where the ground is cut (GroundEmitCuts) and how high their edge stands beside it (GroundOutlineWall).
 FGroundPoint GroundAt(float2 P, bool bWells)
 {
 	FGroundPoint Out;
@@ -395,6 +491,7 @@ FGroundPoint GroundAt(float2 P, bool bWells)
 	for (uint L = 0u; L < GroundNumLots; L++) Out.PlotDist = min(Out.PlotDist, GroundLotDist(L, P));
 	Out.TerraceEdge = 1e9;
 	float Top = GroundTerraceAt(P, Out.TerraceEdge);
+	if (!GroundIsTerrace(Top) && GroundDefaultAt(P, Road)) Top = 0.0;
 	if (bWells)
 	{
 		float Floor = 0.0;

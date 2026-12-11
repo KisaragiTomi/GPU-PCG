@@ -3,14 +3,19 @@
 #if WITH_EDITOR
 #include "CSGpuMeshTypes.h"
 #include "CSMesh.h"
+#include "Containers/Ticker.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "MeshDescription.h"
+#include "Misc/CoreDelegates.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RHIGPUReadback.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "StaticMeshAttributes.h"
+#include "UObject/StrongObjectPtr.h"
 
 #include <atomic>
 
@@ -58,6 +63,13 @@ bool CSMeshBake_Reads(ECSGpuMeshSemantic Semantic)
 
 TAutoConsoleVariable<float> CVarCSMeshNaniteFallbackError(TEXT("CSMesh.NaniteFallbackError"), 1.0f,
 	TEXT("Relative error of the fallback meshes of GPU meshes baked into Nanite (what ray tracing and non-Nanite views draw): the build stops simplifying at this times 1% of the square root of the mesh's area."));
+
+TAutoConsoleVariable<int32> CVarCSMeshNaniteBuildsInFlight(TEXT("CSMesh.NaniteBuildsInFlight"), 1,
+	TEXT("A bake hands its static mesh to the editor's compiler only while fewer of the plugin's bakes' builds than this are still running there (road tiles, far views; 0: no limit). ")
+	TEXT("A Nanite build spreads its reduce step over every background worker; two or more at once stretch the frames most (Wave12 N7)."));
+
+// The meshes the bakes handed the compiler (CSMeshBake::NoteBuild), until their builds' work is done; game thread.
+TArray<TWeakObjectPtr<UStaticMesh>> GCSMeshBuildsInFlight;
 }
 
 struct FCSMeshBake::FShared
@@ -155,6 +167,7 @@ struct FCSMeshBake::FShared
 	// vertex, with whatever the GPU mesh carries a vertex (every UV set, colours unless all are white) and a triangle.
 	void Describe(UStaticMesh& Mesh)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSMeshBake_Describe);
 		const FCSMeshBakeStream* Positions = Find(ECSGpuMeshSemantic::Position);
 		const FCSMeshBakeStream* Tangents = Find(ECSGpuMeshSemantic::TangentBasis);
 		const FCSMeshBakeStream* Indices = Find(ECSGpuMeshSemantic::Index);
@@ -239,6 +252,7 @@ struct FCSMeshBake::FShared
 			Description.CreateTriangle(Groups[Slot], Triangle3);
 		}
 		if (Description.Triangles().Num() == 0) return;
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSMeshBake_Commit);
 		Mesh.CreateMeshDescription(0, MoveTemp(Description));
 		// Any thread with the package left alone; the hash keys the DDC by content.
 		UStaticMesh::FCommitMeshDescriptionParams Commit;
@@ -249,10 +263,75 @@ struct FCSMeshBake::FShared
 	}
 };
 
+namespace
+{
+// Bakes let go while their description was still being made (an edit landing on a tile being baked): each one's task and the mesh it fills,
+// held until the task is done instead of waited for in the bake's destructor, which held the game thread up to 0.9 s (Palmsland,
+// 2026-12-10, Wave12 N7: descriptions took 63 ms on average). Waited for where the mesh may not live on: the engine's exit, and the clean-up
+// of the world it is in (a mesh keeps its outer, an actor there, alive).
+struct FCSMeshBakeOrphan
+{
+	UE::Tasks::FTask Describe;
+	TStrongObjectPtr<UStaticMesh> Mesh;
+};
+
+TArray<FCSMeshBakeOrphan>& CSMeshBake_Orphans()
+{
+	static TArray<FCSMeshBakeOrphan> Orphans;
+	return Orphans;
+}
+
+// Game thread: the orphans whose tasks are done let go; those left.
+int32 CSMeshBake_DropDone()
+{
+	TArray<FCSMeshBakeOrphan>& Orphans = CSMeshBake_Orphans();
+	Orphans.RemoveAll([](const FCSMeshBakeOrphan& Orphan) { return Orphan.Describe.IsCompleted(); });
+	return Orphans.Num();
+}
+
+// Game thread: the orphans Pick picks, their tasks waited for, let go.
+void CSMeshBake_ReleaseOrphans(TFunctionRef<bool(const FCSMeshBakeOrphan&)> Pick)
+{
+	TArray<FCSMeshBakeOrphan>& Orphans = CSMeshBake_Orphans();
+	for (int32 Index = Orphans.Num() - 1; Index >= 0; Index--)
+	{
+		if (!Pick(Orphans[Index])) continue;
+		Orphans[Index].Describe.Wait();
+		Orphans.RemoveAt(Index);
+	}
+}
+
+// Game thread: Describe handed over with Mesh held, false where it cannot be (then the caller waits for it).
+bool CSMeshBake_Adopt(const UE::Tasks::FTask& Describe, UStaticMesh* Mesh)
+{
+	if (!Mesh || !IsInGameThread() || IsEngineExitRequested() || IsGarbageCollecting() || Mesh->IsUnreachable()) return false;
+	static bool bHooked = false;
+	if (!bHooked)
+	{
+		bHooked = true;
+		FCoreDelegates::OnEnginePreExit.AddLambda([]() { CSMeshBake_ReleaseOrphans([](const FCSMeshBakeOrphan&) { return true; }); });
+		FWorldDelegates::OnWorldCleanup.AddLambda([](UWorld* World, bool, bool)
+		{
+			CSMeshBake_ReleaseOrphans([World](const FCSMeshBakeOrphan& Orphan) { return !Orphan.Mesh || Orphan.Mesh->IsIn(World); });
+		});
+	}
+	CSMeshBake_Orphans().Add({ Describe, TStrongObjectPtr<UStaticMesh>(Mesh) });
+	static bool bTicking = false;
+	if (bTicking) return true;
+	bTicking = true;
+	FTSTicker::GetCoreTicker().AddTicker(TEXT("CSMeshBakeOrphans"), 0.0f, [](float)
+	{
+		bTicking = CSMeshBake_DropDone() > 0;
+		return bTicking;
+	});
+	return true;
+}
+}
+
 FCSMeshBake::~FCSMeshBake()
 {
-	// The task fills the static mesh: it may not outlive the bake holding the mesh.
-	if (Describe.IsValid()) Describe.Wait();
+	// The task fills the static mesh: it may not outlive it.
+	if (Describe.IsValid() && !Describe.IsCompleted() && !CSMeshBake_Adopt(Describe, Target.Get())) Describe.Wait();
 }
 
 bool FCSMeshBake::Start(const UCSMesh& Mesh, int32 NumVertices, int32 NumIndices, UStaticMesh* InTarget)
@@ -338,24 +417,31 @@ FCSMeshBake::EStage FCSMeshBake::Tick(bool bMayLaunch)
 		break;
 	}
 	case EStage::Describing:
-		if (!Describe.IsCompleted() || !bMayLaunch) break;
+		if (!Describe.IsCompleted() || !bMayLaunch || !CSMeshBake::MayLaunchBuild()) break;
 		if (!Shared->bDescribed)
 		{
 			Current = EStage::Failed;
 			break;
 		}
-		// The editor's static mesh compiler builds it on its threads (or here, when it may not).
-		Mesh->Build(true);
+		{
+			// The editor's static mesh compiler builds it on its threads (or here, when it may not).
+			TRACE_CPUPROFILER_EVENT_SCOPE(CSMeshBake_Build);
+			Mesh->Build(true);
+			CSMeshBake::NoteBuild(Mesh);
+		}
 		Current = EStage::Compiling;
 		break;
 	case EStage::Compiling:
+	{
 		if (Mesh->IsCompiling()) break;
 		Current = Mesh->HasValidNaniteData() ? EStage::Done : EStage::Failed;
 		// What the build read, about 9 MB a Palmsland road tile: the mesh is never built again (an edit bakes
 		// a new one), so its source goes.
+		TRACE_CPUPROFILER_EVENT_SCOPE(CSMeshBake_Release);
 		Mesh->ClearMeshDescriptions();
 		if (FMeshDescriptionBulkData* Source = Mesh->GetSourceModel(0).GetMeshDescriptionBulkData()) Source->Empty();
 		break;
+	}
 	default:
 		break;
 	}
@@ -374,9 +460,20 @@ FVector FCSMeshBake::Origin() const
 
 namespace CSMeshBake
 {
+FString MeshName(const FString& Name)
+{
+	return TEXT("LandscapeNaniteMesh_") + Name;
+}
+
+int32 LetGoBakesHeld()
+{
+	check(IsInGameThread());
+	return CSMeshBake_DropDone();
+}
+
 UStaticMesh* NewNaniteMesh(UObject* Outer, const TArray<UMaterialInterface*>& Materials, bool bFullPrecisionUVs)
 {
-	UStaticMesh* Mesh = NewObject<UStaticMesh>(Outer, NAME_None, RF_Transient);
+	UStaticMesh* Mesh = NewObject<UStaticMesh>(Outer, MakeUniqueObjectName(Outer, UStaticMesh::StaticClass(), FName(*MeshName(TEXT("CSBake")))), RF_Transient);
 	Mesh->NeverStream = true;
 	const int32 NumSlots = FMath::Max(1, Materials.Num());
 	for (int32 Slot = 0; Slot < NumSlots; Slot++) Mesh->GetStaticMaterials().Add(FStaticMaterial(Materials.IsValidIndex(Slot) ? Materials[Slot] : nullptr, CSMeshBake_Slot(Slot), CSMeshBake_Slot(Slot)));
@@ -401,6 +498,30 @@ UStaticMesh* NewNaniteMesh(UObject* Outer, const TArray<UMaterialInterface*>& Ma
 	Nanite.FallbackRelativeError = CVarCSMeshNaniteFallbackError.GetValueOnGameThread();
 	Mesh->SetNaniteSettings(Nanite);
 	return Mesh;
+}
+
+int32 BuildsInFlight()
+{
+	check(IsInGameThread());
+	// Done: its work on the compiler's threads over (finished by the engine or not yet), or the mesh gone.
+	GCSMeshBuildsInFlight.RemoveAll([](const TWeakObjectPtr<UStaticMesh>& One)
+	{
+		const UStaticMesh* Mesh = One.Get();
+		return !Mesh || !Mesh->IsCompiling() || Mesh->IsAsyncTaskComplete();
+	});
+	return GCSMeshBuildsInFlight.Num();
+}
+
+bool MayLaunchBuild()
+{
+	const int32 Limit = CVarCSMeshNaniteBuildsInFlight.GetValueOnGameThread();
+	return Limit <= 0 || BuildsInFlight() < Limit;
+}
+
+void NoteBuild(UStaticMesh* Mesh)
+{
+	check(IsInGameThread());
+	if (Mesh && Mesh->IsCompiling()) GCSMeshBuildsInFlight.AddUnique(Mesh);
 }
 
 void RedrawShadowsOnStreaming()

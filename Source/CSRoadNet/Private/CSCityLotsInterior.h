@@ -10,15 +10,50 @@
 //    layer's GPU layout (slots, candidates, give-way; the building maps) lays the interior out as it lays out roads' anchors: two rows a
 //    streamline, back to back with the next streamline's a Gap apart where the claims meet halfway.
 //  - The interior layer is a pure function of the field, the region, the lot settings and the building maps: no road, no reserved plot is
-//    in it. A plot's id is LotId(its piece's id, its slot, its side), a piece's id from its streamline and its place along it.
-//  - Its plots' rows come first among the base's rows (the street layer's after them); its rows carry bit 1 of their word 19 and no room to
-//    grow forward (CSCityLotsLayout.usf's give-way). The derive (CSCityLots.usf) only cuts them: what covers a front closes it, what lies
+//    in it. A plot's id is its slot's middle's, as the street layer's (CityEditGpu wave 11 L; CSCityLotsLayoutGpu.h's bCentreIds), on a
+//    layer of its own: the same wherever the roads go. A piece's id (from its streamline and its place along it) is LotId's anchor id
+//    without that.
+//  - Its plots' rows come first among the base's rows (the street layer's after them); its rows carry bit 1 of their word 19
+//    (CSCityLotsLayout.usf's give-way). The derive (CSCityLots.usf) only cuts them: what covers a front closes it, what lies
 //    behind it cuts it there, nothing ever pulls a front forward; a piece's back takes LotsInterior's slants (0: a rectangle, the user's
 //    terrace rule of no corner under 89.5 degrees); a piece under the least size goes. Roads, reserved plots and the street layer's pieces as
 //    they now stand (a Gap round each: the street's plots come first, CSCityLotsGpu.h) cut them.
 //  - The region: the cells of InteriorRegionCellCm within Lots.InteriorReach of the roads as they are when the base is laid out (0: the
 //    snapshot's playable area, else the roads' box); a plot whose middle is off it is none.
 // Off by default (Lots.bInterior) until the user settles how far it fills and what its buildings are (CityEditGpu_Plan.md 6.13, Q1).
+//
+// The facing layer (CityEditGpu wave 12 D3; CSCity.LotsFacingField, 1 by default since 2026-12-11; the user's answers 2, 3 and 11 of 2026-12-08): the interior
+// layer laid out along the building maps' facing instead of the placeholder field, wherever there is an interior layer (decoupled, the base;
+// coupled, with Lots.bInterior; with neither it changes nothing). FFacingInteriorLayout, CSCityLotsInterior.usf's InteriorFacingCS:
+//  - The world's 256 m tiles (world aligned, InteriorFacingTileCm), each its own: a tile faces the 15 degree step (from the default facing,
+//    Lots.FieldAngle + 90: what an unpainted cell faces, the answer 2) its own cells' facings come nearest, averaged as doubled angles (an axis),
+//    then the way along it they lean. Its lines lie a spacing (InteriorDepth and a Gap) apart across that facing, from the world's origin, cut
+//    into pieces of InteriorPieceCm along it from the world's origin too; the tile owns the pieces whose middles lie in it (one tile each, bit
+//    for bit), and traces each from near its own middle through the field (the facings of the cells round each point, 11 x 11, as doubled
+//    angles summed exactly in integers), 4 m steps by the midpoint rule. Nothing painted round a tile, or the field there within a degree of
+//    the tile's facing (a byte's rounding: a tile painted all one way on its step): its lines straight on their seeds, exactly.
+//  - A stroke changes only the plots near it (CityEditGpu wave 12 D7, the user's ruling of 2026-12-10): where the field runs a line straight
+//    again it comes back onto its place as laid, half a step across a step at most, and is on it exactly from there; where the field faces
+//    more than 60 degrees off the tile's facing, or a line strays past InteriorFacingMarginCm, it goes on straight back towards its place too,
+//    those steps blocked (no plot on them: once the line stopped there, and its piece's every slot moved with its length). A piece's running
+//    length and so its slots' pitch are the line's as laid, whatever bends it; its steps bent and blocked are marked after its points
+//    (InteriorFacingPointStride), and its slots stay LayoutLots' split but where a stroke reaches (CSCityLotsLayout.usf's LayoutFacingSlots: a
+//    slot over a bent step its width the line's there, over a blocked one unused; a run of slots with sizes painted cut afresh on the sizes'
+//    lattices).
+//  - One side a line (the answer 3): a line's plots stand on the side its tile faces from, fronts facing the way painted, InteriorDepth deep,
+//    the next line's a Gap behind their backs: the line a road of no width they keep clear of, its steps whole (their fronts two thirds of a
+//    Gap less a third of a centimetre off it, its clearance half that: the next line's clearance stops none of them short of the depth, and a
+//    plot a bent line pushes back still stands a Gap from the plots behind it), claiming nothing. A candidate's virtual roads are its own
+//    tile's lines; across tiles the give-way parts them.
+//  - Ids: a piece's from its line and its place along it in the world and its tile's direction; a plot's its slot's middle's, as ever. A
+//    stroke that leaves a tile's step as it was changes the ids of the lines it bends alone (the pieces whose points it reaches; plots whose
+//    backs a bent line comes towards may come back shallower, their ids kept).
+//  - Room: a tile has PerTile anchors (as many pieces as its middles can be, a line's spacing apart: at most 256), each one side's room; a
+//    piece past them is none (counted as the layout's Cut).
+//  - 「不建」 (the answer 11): the density map's no-build byte (CSCityFieldBuildingMaps.h) under a slot's band leaves it unused (this layer only).
+//  - Laid out again where the maps change (FLotsGpu::Reslot): the tiles whose lines read there are traced and their slots and candidates made
+//    again, the rings round them whose plots can give way to theirs give way again (FacingRelayoutTiles); the rest stands as it was, the same
+//    bits as laying all of it out again.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -27,6 +62,7 @@
 namespace CSCity
 {
 struct FRoadLine;
+struct FBuildingMapsBinding;
 
 // A streamline is cut into pieces of InteriorPieceSteps steps of InteriorStepCm (InteriorPiecePoints points), from the origin.
 inline constexpr int32 InteriorPieceSteps = 64;
@@ -38,6 +74,19 @@ inline constexpr double InteriorPieceCm = InteriorPieceSteps * InteriorStepCm;
 inline constexpr int32 InteriorTableRows = 2;
 // The region's cells (cm), relative to the origin.
 inline constexpr double InteriorRegionCellCm = 6400.0;
+// CityEditGpu wave 12 D3, the facing layer (CSCityLotsInterior.usf's INTERIOR_* of InteriorFacingCS): its tiles (cm, world aligned); how far past
+// its tile a line is traced; how far past it a tile reads the facing map (the margin, a step's midpoint, the 5 cells either way a point's field
+// is summed over); its directions (15 degrees apart) and their axes; each direction's rows; a tile's anchors at most (its lines, a thread each).
+inline constexpr double InteriorFacingTileCm = 25600.0;
+inline constexpr double InteriorFacingMarginCm = 16000.0;
+inline constexpr double InteriorFacingReadCm = InteriorFacingMarginCm + InteriorStepCm + 5.0 * 400.0;
+inline constexpr int32 InteriorFacingDirections = 24;
+inline constexpr int32 InteriorFacingAxes = InteriorFacingDirections / 2;
+inline constexpr int32 InteriorFacingDirRows = 3;
+inline constexpr uint32 InteriorFacingMaxPerTile = 256;
+// CityEditGpu wave 12 D7: a facing anchor's rows of points (CSCityLotsInterior.usf's INTERIOR_FACING_STRIDE, CSCityLotsLayout.usf's
+// LAYOUT_FACING_POINT_STRIDE): its piece's points, then its marks (the steps bent off the line as laid, those blocked, as uints).
+inline constexpr int32 InteriorFacingPointStride = InteriorPiecePoints + 1;
 
 // A piece of a streamline: an anchor of the interior layer. Its line and index (the field's), its id (the plots' ids come from it, never from
 // a road) and group (its streamline: pieces of one streamline claim no ground from each other), the box round its points (relative to the
@@ -111,9 +160,32 @@ private:
 	uint64 Hash = 0;
 };
 
+// CityEditGpu wave 12 D3: the facing layer as InteriorFacingCS takes it (PackFacingInteriorLayout). Its tiles in the order their anchors go (a
+// tile's PerTile of them from its place times PerTile; each anchor one side's room of addresses from its index times that room).
+struct FFacingInteriorLayout
+{
+	// A tile: its world tile x, y (InteriorFacingTileCm squares of the world), 0, 0; and its place, by its world tile.
+	TArray<FIntVector4> Tiles;
+	TMap<FIntPoint, int32> TileIndex;
+	// Each direction's InteriorFacingDirRows rows (CSCityLotsInterior.usf's InteriorFacingDirs), the facing bytes' table (InteriorFacingBytes).
+	TArray<FUintVector4> Dirs;
+	TArray<FUintVector2> Bytes;
+	// The world tile the origin lies in, and where in it (cm: a whole number of 64 m pages).
+	FIntPoint OriginTile = FIntPoint::ZeroValue;
+	FVector2f OriginRem = FVector2f(0.0f, 0.0f);
+	// A tile's anchors; the lines' spacing (cm).
+	uint32 PerTile = 0;
+	float Spacing = 0.0f;
+	// How far past a tile a change of the maps reaches its rows (cm: what its lines read, or what its slots read off them); the rings of tiles
+	// round one whose plots can give way to its plots.
+	double Reach = 0.0;
+	int32 ResolveRings = 1;
+};
+
 // The interior layer as the layout takes it (FLotsLayoutInputs::Interior): the field that writes the pieces' points, the table of pieces
 // (InteriorTableRows a piece), the region, each side's room (the same for every piece), the anchors' row (the front's offset off the line,
-// the setback, the least slot width, the frontage), whether the points stand on the snapshot's terrain.
+// the setback, the least slot width, the frontage), whether the points stand on the snapshot's terrain. CityEditGpu wave 12 D3: or the facing
+// layer's (Facing; no field, no table), its anchors' one side's room.
 struct FInteriorLayout
 {
 	TSharedPtr<const ICSCityInteriorField> Field;
@@ -124,7 +196,20 @@ struct FInteriorLayout
 	FVector4f Anchor = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
 	float Gap = 0.0f;
 	bool bTerrain = false;
+	TSharedPtr<const FFacingInteriorLayout> Facing;
 };
+
+// CityEditGpu wave 12 D3: the facing layer's tiles and tables (PackFacingInteriorLayout, CSCityLotsLayoutGpu.h): the world's tiles whose
+// squares grown by PlotReach meet Region (relative to Origin, a whole number of 64 m pages), by rows then columns, no more than MaxAddresses
+// take at Room addresses an anchor (the tiles past them none: OutCut their anchors); unpainted facing Lots.FieldAngle + 90 (FieldAngle,
+// degrees), its lines Spacing apart (cm). Reach and ResolveRings are the caller's.
+TSharedRef<FFacingInteriorLayout> MakeFacingInteriorLayout(const FInteriorRegion& Region, const FVector2D& Origin, double FieldAngle, double Spacing, double PlotReach,
+	uint32 Room, uint32 MaxAddresses, uint32& OutCut);
+
+// CityEditGpu wave 12 D3: the facing layer's tiles a change of the maps over WorldBoxes (world cm) lays out again, by their places: those within
+// Reach of a box (traced, their slots and candidates made again), then the others within ResolveRings of those (giving way again), then the
+// others within twice that (their candidates read): OutList in that order, OutTraced and OutResolved its first two counts.
+void FacingRelayoutTiles(const FFacingInteriorLayout& Facing, TConstArrayView<FBox2D> WorldBoxes, TArray<uint32>& OutList, uint32& OutTraced, uint32& OutResolved);
 
 // What the interior anchors' ground is read from (the layout's terrain, CSCityLotsTerrain.ush).
 struct FInteriorTerrainParams
@@ -144,4 +229,10 @@ struct FInteriorTerrainParams
 // table (AddLotsLayoutPasses, for a layout whose inputs have Interior).
 void AddInteriorAnchorPasses(FRDGBuilder& GraphBuilder, const FInteriorLayout& Interior, const FInteriorTerrainParams& Terrain, FRDGBufferRef Anchors, FRDGBufferRef Points,
 	FRDGBufferRef Segments);
+
+// CityEditGpu wave 12 D3, render thread: the facing layer's anchors and points (InteriorFacingCS) of the first NumListed tiles List names (their
+// places in Interior.Facing's tiles) into Anchors and Points (laid out as AddInteriorAnchorPasses', a tile's after the last's), Serial in their
+// A2.z; the facing read from Maps (OriginCell: the origin in 4 m cells); a piece past its tile's room counted in Stats (ELotsLayoutStat::Cut).
+void AddInteriorFacingPass(FRDGBuilder& GraphBuilder, const FInteriorLayout& Interior, const FInteriorTerrainParams& Terrain, const FBuildingMapsBinding& Maps,
+	const FIntPoint& OriginCell, FRDGBufferRef Anchors, FRDGBufferRef Points, FRDGBufferUAVRef Stats, FRDGBufferSRVRef List, uint32 NumListed, uint32 Serial);
 }

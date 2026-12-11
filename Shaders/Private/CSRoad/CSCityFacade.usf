@@ -69,13 +69,17 @@
 #ifndef FACADE_GROUP_ROW
 #error FACADE_GROUP_ROW comes from CSCityFacade.cpp
 #endif
-#if FACADE_BANK_STATS < 9
-#error a bank's stats end with the buildings left out of it (FacadeBankScanCS)
+#if FACADE_BANK_STATS < 10
+#error a bank's stats end with the buildings left out of it (FacadeBankScanCS) and those too narrow for two bays (FacadePrepareCS)
+#endif
+#if FACADE_BANK_F < 6
+#error a bank's rows end with its corner pieces' widths (FacadeLoadBank)
 #endif
 
 // The most the data may ask of a loop (the 11-24 checklist, after a whole machine froze on a GPU pass that ran away): a building is
 // clamped to it, a table's entry cut short there. Each is well past what UCSCityFacadeKit and FFacadeAttachKit give.
 #define FACADE_MAX_STOREYS 255              // a building's storeys: the prepare pass rounds its box to no more
+#define FACADE_MAX_BAYS 64                  // a building's bays across or deep: the prepare pass rounds its box to no more
 #define FACADE_MAX_OVERHANG_BAYS 16         // an overhang's depth in bays (a kit has 1 to 4)
 #define FACADE_MAX_FLIGHTS 64               // a platform's flights of steps
 #define FACADE_MAX_PIECES 16u               // an attachment kit's pieces (as many as FACADE_ATTACH_SLOTS at most)
@@ -154,8 +158,8 @@ StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadePrepareC
 #endif
 
 // A bank's stats, FACADE_BANK_STATS words: its buildings, their bays (its threads), then its box: min x, y, z (each the complement of
-// FacadeOrdered: kept with InterlockedMax), max x, y, z (FacadeOrdered), then the buildings left out of it (past FACADE_MAX_THREADS).
-// All 0 to start with.
+// FacadeOrdered: kept with InterlockedMax), max x, y, z (FacadeOrdered), then the buildings left out of it (past FACADE_MAX_THREADS),
+// then those whose box was too narrow for two bays across or deep that were given two all the same (MassLeastGrid). All 0 to start with.
 #if FACADE_PASS == FACADE_PASS_MASS || FACADE_PASS == FACADE_PASS_BANK_SCAN
 RWStructuredBuffer<uint> FacadeBankStatsRW;
 #endif
@@ -297,6 +301,10 @@ RWBuffer<float4> FacadeRows4;
 #define CORNER_OUTER 1u
 #define CORNER_INNER 2u
 
+// The plain corner, past the corner styles: no piece at all, the walls running to the corner (a building's outer corners made to take it
+// when its box has no room for the bays its corners' pieces take: MassLeastGrid).
+#define FACADE_CORNER_PLAIN FACADE_STYLES
+
 static const int FacadeOutX[4] = { 0, 1, 0, -1 };
 static const int FacadeOutY[4] = { 1, 0, -1, 0 };
 // The way each side is walked, cell to cell.
@@ -311,6 +319,9 @@ static uint GBuilding;
 static uint GSeed;
 static uint GAsked;
 static uint GAskedStyle;
+// The style every outer corner of it was made to take (MassLeastGrid; its mass row 0's top 3 bits), + 1: 0 for none, which leaves each
+// corner to FacadeVertexStyle.
+static uint GForcedStyle;
 // An air block (GBase is lifted to the kit's storey it starts at).
 static uint GAirborne;
 static int GNX;
@@ -383,7 +394,8 @@ uint FacadeThreadIndex(uint3 GroupId, uint GroupIndex)
 
 bool FacadeHas(uint Slot)
 {
-	return FacadeSlotSize[Slot].w > 0.5;
+	// The plain corner's pieces lie past the slots (FacadeCornerSlot): none.
+	return Slot < uint(FACADE_SLOTS) && FacadeSlotSize[Slot].w > 0.5;
 }
 
 // A slot placed by its mesh's origin (a kit's corner pieces, parapet and plinth with UCSCityFacadeKit::bPlacedByOrigin): held by the
@@ -414,10 +426,11 @@ float4 FacadeSlotReach(uint Slot)
 	return float4(max(Min.x + Size.x, 1e-3), max(-Min.y, 1e-3), max(Min.y + Size.y, 0.0), max(-Min.x, 0.0));
 }
 
-// A slot of a corner style; 0 is the kit's own.
+// A slot of a corner style; 0 is the kit's own. The plain corner's is past the slots, which FacadeHas has no mesh for.
 uint FacadeCornerSlot(uint Style, uint Piece)
 {
 	if (Style == 0u) return Piece == PIECE_CORNER ? FACADE_CORNER : Piece == PIECE_ROOF ? FACADE_ROOF_CORNER : Piece == PIECE_PARAPET ? FACADE_PARAPET_CORNER : FACADE_PLINTH_CORNER;
+	if (Style >= uint(FACADE_CORNER_PLAIN)) return uint(FACADE_SLOTS);
 	return FACADE_STYLE_SLOTS + (Style - 1u) * 4u + Piece;
 }
 
@@ -530,9 +543,12 @@ void FacadeLoadBuilding(uint Building)
 	GDoorAt = F2.w;
 #if FACADE_PASS != FACADE_PASS_MASS
 	// As the prepare pass rounded it, with this bank's kit (the cell passes only take this bank's buildings): never under a bay, nor
-	// more storeys than it gives.
+	// more storeys than it gives; and the style it made the corners take.
 	const uint4 R0 = FacadeMass[Building * 4u];
 	FacadeSetGrid(max(int(R0.x & 127u), 1), max(int((R0.x >> 7) & 127u), 1), clamp(int(R0.y), 1, FACADE_MAX_STOREYS), FacadeGround, FacadeStorey);
+	GForcedStyle = R0.x >> 29;
+#else
+	GForcedStyle = 0u;
 #endif
 }
 
@@ -573,9 +589,9 @@ uint FacadeStyleAt(float X, float Y)
 	return (FacadeFieldStyles[(Byte - 1u) >> 2] >> (((Byte - 1u) & 3u) * 8u)) & 255u;
 }
 
-// The corner style at a grid vertex: the one asked for, else the one the field has on at least half of the four cells round it,
-// else the kit's own; a style the kit has no piece for is the kit's own too.
-uint FacadeVertexStyle(int VX, int VY)
+// The corner style asked of a grid vertex: the building's, else the one the field has on at least half of the four cells round it, else
+// 0 (the kit's own).
+uint FacadeVertexAsked(int VX, int VY)
 {
 	uint Style = GAskedStyle;
 	if (Style == 0u && FacadeFieldOn != 0u)
@@ -599,6 +615,15 @@ uint FacadeVertexStyle(int VX, int VY)
 			}
 		}
 	}
+	return Style;
+}
+
+// The corner style at a grid vertex: the one every corner of the building was made to take (MassLeastGrid), else the one asked of it
+// (FacadeVertexAsked); a style the kit has no piece for is the kit's own.
+uint FacadeVertexStyle(int VX, int VY)
+{
+	if (GForcedStyle != 0u) return GForcedStyle - 1u;
+	uint Style = FacadeVertexAsked(VX, VY);
 	if (Style >= uint(FACADE_STYLES) || !FacadeHas(FacadeCornerSlot(Style, PIECE_CORNER))) Style = 0u;
 	return Style;
 }
@@ -640,6 +665,18 @@ bool FacadeAt(int Tier, int I, int J)
 	return Tier >= 0 && Tier < GTiers && I >= 0 && J >= 0 && I < GNX && J < GNY && FacadeInRect(GClip[Tier], I, J) && FacadeOnBase(I, J);
 }
 
+uint FacadeCornerKind(int Tier, int VX, int VY)
+{
+	const bool A = FacadeAt(Tier, VX - 1, VY - 1);
+	const bool B = FacadeAt(Tier, VX, VY - 1);
+	const bool C = FacadeAt(Tier, VX - 1, VY);
+	const bool D = FacadeAt(Tier, VX, VY);
+	const int N = int(A) + int(B) + int(C) + int(D);
+	// Two cells touching only at the corner: each has its own outer corner there.
+	if (N == 1 || (N == 2 && A == D)) return CORNER_OUTER;
+	return N == 3 ? CORNER_INNER : CORNER_NONE;
+}
+
 #if FACADE_PASS == FACADE_PASS_MASS
 
 // The numbers of the building's bank's kit the prepare pass takes (FacadeBanks; CSCityFacade.cpp's CSCityFacade_BankRows writes them):
@@ -655,6 +692,8 @@ static float MExpand;                     // what may stand out of the walls: pa
 static uint MMinSetbackStoreys;
 static uint MOverhangBays;
 static uint MHas;                         // the slots it has a mesh for that the massing and the box ask about (MASS_HAS_*)
+static float MOwnCorner;                  // its own corner piece's width along the walls (FacadeStyleWidth's: 0 without one)
+static float4 MStyleCorners;              // the corner styles' (square, chamfer, round, round large)
 
 #define MASS_HAS_WALL 1u
 #define MASS_HAS_WINDOW 2u
@@ -662,6 +701,17 @@ static uint MHas;                         // the slots it has a mesh for that th
 #define MASS_HAS_GROUND_WALL 8u
 #define MASS_HAS_GROUND_WINDOW 16u
 #define MASS_HAS_PLATFORM 32u
+
+// The fewest bays a straight wall of a building keeps besides those its outer corners' pieces take at its ends (user rulings 12-09: no wall
+// narrower than two of the kit's window bays; 12-10: the corners not counted in them, FacadeCornerSpan's whole bays, MassEat): every wall
+// of every tier, the footprint's (an L's, U's or T's notches and wings, a courtyard's inner walls) and the stacking's (a setback, a tower on
+// its podium, the base under an overhang). An inner corner takes none; nor does a pilaster, whose end bays give it their width.
+// FacadePrepareCS first gives the box room for it (MassLeastGrid): more, narrower bays (no narrower than 0.8 of the kit's), else every
+// outer corner the kit's square one (or its own, or none) taking no bays, and at least two bays across and deep. Then it draws a
+// footprint's cuts among the sizes that keep it, makes a box of a shape the grid has no room to cut so, and drops a stacking whose tiers do
+// not keep it (the whole footprint one tier); a footprint that still does not (a corner painted on it that takes more bays than the
+// building's own) is a box. Windows are drawn as ever: a wall's bays are window bays, not windows.
+#define FACADE_MIN_WALL 2
 
 void FacadeLoadBank(uint Bank)
 {
@@ -678,12 +728,57 @@ void FacadeLoadBank(uint Bank)
 	MExpand = B3.y;
 	MMinSetbackStoreys = asuint(B3.z);
 	MOverhangBays = asuint(B3.w);
-	MHas = asuint(FacadeBanks[Row + 4u].x);
+	const float4 B4 = FacadeBanks[Row + 4u];
+	MHas = asuint(B4.x);
+	MOwnCorner = B4.y;
+	MStyleCorners = FacadeBanks[Row + 5u];
 }
 
 bool MassHas(uint Bits)
 {
 	return (MHas & Bits) != 0u;
+}
+
+// A corner style's width along the walls in the bank's kit, as FacadeStyleWidth has it in the cell passes (CSCityFacade_BankRows works it out
+// from the same numbers): 0 without a piece, and for the plain corner.
+float MassCorner(uint Style)
+{
+	if (Style == 0u) return MOwnCorner;
+	if (Style == 1u) return MStyleCorners.x;
+	if (Style == 2u) return MStyleCorners.y;
+	if (Style == 3u) return MStyleCorners.z;
+	return Style == 4u ? MStyleCorners.w : 0.0;
+}
+
+// FacadeVertexStyle by the bank's kit.
+uint MassVertexStyle(int VX, int VY)
+{
+	if (GForcedStyle != 0u) return GForcedStyle - 1u;
+	uint Style = FacadeVertexAsked(VX, VY);
+	if (Style >= uint(FACADE_STYLES) || MassCorner(Style) <= 0.0) Style = 0u;
+	return Style;
+}
+
+// How far past a tie MassEat counts a corner taking a bay more, relative: the cell passes divide where it does (FacadeCornerSpan), which on
+// the GPU may be a few ulp out either way, so it errs the safe way by far more than that. Nothing here is precise: precise would spread
+// back up every value the cell's length comes from, the massing's draws among them, and change the code of buildings it does not touch.
+#define MASS_EAT_SLACK 1e-4
+
+// The bays an outer corner of Style takes off each wall it ends whose cells are Cell long: FacadeCornerSpan's whole bays before what the
+// wall's length caps them at (none for a piece under 0.75 of a cell, else its width in cells, halves up, one at least), a bay more within
+// MASS_EAT_SLACK of a tie: never fewer than the walls give it.
+int MassEat(uint Style, float Cell)
+{
+	const float Corner = MassCorner(Style);
+	if (Corner <= 0.0 || Corner * (1.0 + MASS_EAT_SLACK) < 0.75 * Cell) return 0;
+	return FacadeToInt(floor(Corner / Cell + (0.5 + MASS_EAT_SLACK)), 1, FACADE_MAX_BAYS);
+}
+
+// What the corner at grid vertex (VX, VY) takes off tier Tier's walls ending there, their cells Cell long: an outer one's bays, an inner
+// one none.
+int MassEnd(int Tier, int VX, int VY, float Cell)
+{
+	return FacadeCornerKind(Tier, VX, VY) == CORNER_OUTER ? MassEat(MassVertexStyle(VX, VY), Cell) : 0;
 }
 
 // A float as a uint that orders as the float does (for InterlockedMax).
@@ -705,6 +800,42 @@ int FacadeDrawRange(uint Key, int Lo, int Hi)
 	return min(Lo + int(FacadeDraw(Key) * float(Hi - Lo + 1)), Hi);
 }
 
+// A size drawn over Lo..Hi, as it always was, kept when it lies in Lo2..Hi2 (the sizes that leave every wall the bays it needs), else
+// drawn over Lo2..Hi2 by another key (Key + 32, past every key the massing draws by), so evenly: a building whose size was one of those
+// keeps it.
+int FacadeDrawRangeIn(uint Key, int Lo, int Hi, int Lo2, int Hi2)
+{
+	const int Drawn = FacadeDrawRange(Key, Lo, Hi);
+	return Drawn >= Lo2 && Drawn <= Hi2 ? Drawn : FacadeDrawRange(Key + 32u, Lo2, Hi2);
+}
+
+// The footprint FacadeDraw(1) picks by Weights (box, L, U, T, courtyard) among the shapes Fits has (by shape); a box when it has none of
+// them.
+uint FacadePickShape(bool Fits[6], float Weights[5])
+{
+	uint Shape = SHAPE_BOX;
+	float Total = 0.0;
+	for (uint K = 0u; K < 5u; K++) Total += Fits[K + 1u] ? Weights[K] : 0.0;
+	float Pick = FacadeDraw(1u) * Total;
+	if (Total > 0.0)
+	{
+		for (uint K = 0u; K < 5u; K++)
+		{
+			if (!Fits[K + 1u] || Weights[K] <= 0.0) continue;
+			Shape = K + 1u;
+			if (Pick < Weights[K]) break;
+			Pick -= Weights[K];
+		}
+	}
+	return Shape;
+}
+
+// How many bays deep the ring round a courtyard is on an NX by NY grid.
+int FacadeCourtyardRing(int NX, int NY)
+{
+	return NX >= 7 && NY >= 7 ? 2 : 1;
+}
+
 bool FacadeRectHasCell(uint Rect)
 {
 	for (int J = int((Rect >> 16) & 255u); J < int(Rect >> 24); J++) for (int I = int(Rect & 255u); I < int((Rect >> 8) & 255u); I++) if (FacadeOnBase(I, J)) return true;
@@ -717,6 +848,67 @@ void FacadeAddTier(int First, int End, uint Rect)
 	GClip[GTiers] = Rect;
 	GRange[GTiers] = uint(First) | (uint(End) << 16);
 	GTiers++;
+}
+
+// Whether the walls tier Tier has along a grid line all keep FACADE_MIN_WALL bays besides those the outer corners at their ends take
+// (MassEnd): bAlongX, the line between rows Line - 1 and Line, else between columns. A wall is a run of the line's edges with a cell on
+// one side and none on the other, the cell on the same side all along (where it changes sides, two walls facing away from each other
+// meet: FacadeRowOf's rows), from vertex K - Run of the line to vertex K.
+bool FacadeLineWalled(int Tier, int Line, bool bAlongX)
+{
+	const int Edges = min(bAlongX ? GNX : GNY, FACADE_MAX_BAYS);
+	const float Cell = bAlongX ? GCX : GCY;
+	int Facing = 0;
+	int Run = 0;
+	// One past the last edge, to end the last wall.
+	for (int K = 0; K <= Edges; K++)
+	{
+		int Now = 0;
+		if (K < Edges)
+		{
+			const bool bBefore = bAlongX ? FacadeAt(Tier, K, Line - 1) : FacadeAt(Tier, Line - 1, K);
+			const bool bAfter = bAlongX ? FacadeAt(Tier, K, Line) : FacadeAt(Tier, Line, K);
+			Now = bBefore == bAfter ? 0 : bAfter ? 1 : -1;
+		}
+		if (Now != Facing)
+		{
+			// The wall that ends here (none before the first) and what the corners at its two ends take: a loop, so that a corner's style
+			// is looked up in the shader once (looked up before the first too, and not used, so that with no corner taking any bays the
+			// loop is gone and the test is round 1's).
+			int Ends = 0;
+			[loop] for (int End = 0; End < 2; End++)
+			{
+				const int At = End == 0 ? K - Run : K;
+				Ends += MassEnd(Tier, bAlongX ? At : Line, bAlongX ? Line : At, Cell);
+			}
+			if (Facing != 0 && Run < FACADE_MIN_WALL + Ends) return false;
+			Facing = Now;
+			Run = 0;
+		}
+		Run++;
+	}
+	return true;
+}
+
+// Whether every wall of every tier keeps what FacadeLineWalled asks. A tier's cells are its rectangle's on the footprint (FacadeAt): its
+// outline runs only along the grid lines where the grid, the rectangle or a cut starts or ends, so only those are walked.
+bool FacadeTiersWalled()
+{
+	const uint Whole = FacadeRect(0, GNX, 0, GNY);
+	for (int Tier = 0; Tier < GTiers && Tier < 3; Tier++)
+	{
+		// The four edges of the grid, the tier's rectangle and the cuts, each as FacadeRect packs them: the lines between columns it starts
+		// and ends at, then between rows. A loop, so that the walk along a line is in the shader once.
+		[loop] for (uint Edge = 0u; Edge < 16u; Edge++)
+		{
+			const uint Rect = Edge < 4u ? Whole : Edge < 8u ? GClip[Tier] : Edge < 12u ? GCut0 : GCut1;
+			// No cut, or a tier on the whole grid: no lines but the grid's.
+			if (Edge >= 4u && (Rect == 0u || Rect == Whole)) continue;
+			const uint Which = Edge & 3u;
+			if (!FacadeLineWalled(Tier, int((Rect >> (Which * 8u)) & 255u), Which >= 2u)) return false;
+		}
+	}
+	return true;
 }
 
 // A point on side Side of the building's box, Along from its middle, in the building's frame.
@@ -829,6 +1021,101 @@ void FacadeMergeBox(uint Bank, float BaseZ)
 	InterlockedMax(FacadeBankStatsRW[At + 7u], FacadeOrdered(Max.z));
 }
 
+// The grid made NX by NY bays, the box, its storeys and base as they are.
+void MassSetBays(int NX, int NY)
+{
+	GNX = NX;
+	GNY = NY;
+	GCX = GWidth / float(GNX);
+	GCY = GDepth / float(GNY);
+}
+
+// The bays the box's walls need on the grid as it is, along X (.x: its back and front) and along Y (.y: its sides): FACADE_MIN_WALL and
+// what the outer corners at the ends of the one that needs more take (MassEat; the box's four corners are all outer ones). A loop over the
+// corners, so that a corner's style is looked up in the shader once.
+int2 MassBoxNeed()
+{
+	// What the corners take off the back and the front (along X), and off the left and the right side (along Y).
+	int4 Ends = int4(0, 0, 0, 0);
+	[loop] for (int Corner = 0; Corner < 4; Corner++)
+	{
+		const bool bRight = (Corner & 1) != 0;
+		const bool bFront = (Corner & 2) != 0;
+		const uint Style = MassVertexStyle(bRight ? GNX : 0, bFront ? GNY : 0);
+		const int AlongX = MassEat(Style, GCX);
+		const int AlongY = MassEat(Style, GCY);
+		if (bFront) Ends.y += AlongX;
+		else Ends.x += AlongX;
+		if (bRight) Ends.w += AlongY;
+		else Ends.z += AlongY;
+	}
+	return FACADE_MIN_WALL + int2(max(Ends.x, Ends.y), max(Ends.z, Ends.w));
+}
+
+// Whether N bays across Length are each 0.8 of the kit's bay or more (not precise, as MassEat: the CPU that predicts it keeps clear of the
+// edge, CSCityFacade_LeastSize).
+bool MassBaysFit(int N, float Length)
+{
+	return float(N) * MBay * 0.8 <= Length;
+}
+
+// The style every outer corner is made to take when the box has no room for the bays its corners' pieces take: the kit's square corner,
+// else its own, whichever takes no bays on this grid either way; else none at all (the plain corner).
+uint MassFallbackStyle()
+{
+	const float Cell = min(GCX, GCY);
+	if (MassCorner(1u) > 0.0 && MassEat(1u, Cell) == 0) return 1u;
+	if (MassEat(0u, Cell) == 0) return 0u;
+	return uint(FACADE_CORNER_PLAIN);
+}
+
+// Room on the box (user ruling 12-10, FACADE_MIN_WALL) for every wall of it to keep two bays besides what its corners take, the grid as
+// FacadeRoundCount rounded it before: more bays along an axis whose walls need them, as long as each stays 0.8 of the kit's or more. Where
+// either axis cannot have that, the grid stays as it was rounded, at least two bays across and deep, and every outer corner of the building
+// takes a style that takes no bays (MassFallbackStyle; style is still the building's, all its corners the one). A box across or deep that
+// two bays of 0.8 of the kit's do not fit is counted in the bank's stats (it has two all the same).
+void MassLeastGrid(uint Bank)
+{
+	const int AskedX = GNX;
+	const int AskedY = GNY;
+	if (!MassBaysFit(FACADE_MIN_WALL, GWidth) || !MassBaysFit(FACADE_MIN_WALL, GDepth)) InterlockedAdd(FacadeBankStatsRW[Bank * FACADE_BANK_STATS + 9u], 1u);
+	// Across, then deep (on the bays found across), each from the count rounded: the fewest bays from it up that the walls along the axis
+	// keep theirs on. Each step takes the count the last one's walls asked for: no fewer can do, as narrower bays only let the corners take
+	// more. No room when that is past FACADE_MAX_BAYS, has bays under 0.8 of the kit's, or takes over 16 steps.
+	bool bRoom = true;
+	[loop] for (int Axis = 0; Axis < 2 && bRoom; Axis++)
+	{
+		const bool bAlongX = Axis == 0;
+		int N = bAlongX ? AskedX : AskedY;
+		bRoom = false;
+		[loop] for (int Step = 0; Step < 16; Step++)
+		{
+			MassSetBays(bAlongX ? N : GNX, bAlongX ? GNY : N);
+			const int2 Need = MassBoxNeed();
+			const int Least = bAlongX ? Need.x : Need.y;
+			if (N >= Least)
+			{
+				bRoom = true;
+				break;
+			}
+			if (Least > FACADE_MAX_BAYS || !MassBaysFit(Least, bAlongX ? GWidth : GDepth)) break;
+			N = Least;
+		}
+	}
+	if (bRoom) return;
+	MassSetBays(max(AskedX, FACADE_MIN_WALL), max(AskedY, FACADE_MIN_WALL));
+	const int2 Need = MassBoxNeed();
+	if (Need.x > GNX || Need.y > GNY) GForcedStyle = MassFallbackStyle() + 1u;
+}
+
+// The corner style the building's outer corners take where the field has none of their own: the one they were made to take, the one asked
+// for, else the kit's own (MassVertexStyle with no field).
+uint MassUsualStyle()
+{
+	if (GForcedStyle != 0u) return GForcedStyle - 1u;
+	return GAskedStyle < uint(FACADE_STYLES) && MassCorner(GAskedStyle) > 0.0 ? GAskedStyle : 0u;
+}
+
 [numthreads(64, 1, 1)]
 void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
@@ -844,7 +1131,9 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	FacadeLoadBank(Style);
 	const float Height = asfloat(FacadeBuildingsU[Building].y);
 	// Rounded as FMath::RoundToInt32 does (half up, exactly: FacadeRoundCount), not as HLSL's round (half to even); FACADE_MAX_STOREYS at most.
-	FacadeSetGrid(FacadeRoundCount(GWidth, MBay, 1, 64), FacadeRoundCount(GDepth, MBay, 1, 64), FacadeRoundCount(Height, MStorey, 1, FACADE_MAX_STOREYS), MGround, MStorey);
+	// Then room for the box's walls (MassLeastGrid).
+	FacadeSetGrid(FacadeRoundCount(GWidth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(GDepth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(Height, MStorey, 1, FACADE_MAX_STOREYS), MGround, MStorey);
+	MassLeastGrid(Style);
 	FacadeMergeBox(Style, BaseZ);
 	const int NX = GNX;
 	const int NY = GNY;
@@ -854,8 +1143,21 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	GTiers = 0;
 	GOverhangDepth = 0;
 	GFaces = 0u;
+	// What the walls between two outer corners (Outer) and between an outer and an inner one (Half) need along X and along Y, by the corners
+	// the building's usual style gives (MassUsualStyle): what the cuts are drawn by. A corner the field paints that takes more is left to the
+	// last check (FacadeTiersWalled).
+	const uint Usual = MassUsualStyle();
+	const int EatX = MassEat(Usual, GCX);
+	const int EatY = MassEat(Usual, GCY);
+	const int OuterX = FACADE_MIN_WALL + 2 * EatX;
+	const int HalfX = FACADE_MIN_WALL + EatX;
+	const int OuterY = FACADE_MIN_WALL + 2 * EatY;
+	const int HalfY = FACADE_MIN_WALL + EatY;
 
-	// The footprint: the one asked for or drawn, a box where the grid has no room for it.
+	// The footprint: the one asked for or drawn, a box where the grid has no room for it. Room is a grid that can be cut so that every
+	// wall keeps its bays (bRoom); a shape is drawn by the odds it always was, among those the grid can be cut for at all (bFits), and
+	// drawn again with the same draw among those it has room for only when it has no room for the one drawn: a building that had room
+	// for its shape keeps it.
 	uint Shape = GAsked & 15u;
 	bool bFits[6];
 	bFits[0] = true;
@@ -864,6 +1166,15 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	bFits[SHAPE_U] = NX >= 3 && NY >= 2;
 	bFits[SHAPE_T] = NX >= 3 && NY >= 2;
 	bFits[SHAPE_COURTYARD] = NX >= 3 && NY >= 3;
+	bool bRoom[6];
+	bRoom[0] = true;
+	bRoom[SHAPE_BOX] = true;
+	// Each shape has room when every size its cuts are drawn among below has one that leaves its walls their bays.
+	bRoom[SHAPE_L] = HalfX <= min(NX / 2, NX - OuterX) && HalfY <= min(NY - OuterY, (NY + 1) / 2);
+	bRoom[SHAPE_U] = NX >= FACADE_MIN_WALL + 2 * OuterX && HalfY <= min(NY - 1, (NY + 1) / 2) && NY >= OuterY;
+	bRoom[SHAPE_T] = NX >= 2 * HalfX + OuterX && max(HalfY, NY / 3) <= NY - OuterY;
+	// The courtyard's own corners are inner ones; its outer walls are the box's.
+	bRoom[SHAPE_COURTYARD] = min(NX, NY) - 2 * FacadeCourtyardRing(NX, NY) >= FACADE_MIN_WALL;
 	if (Shape == SHAPE_AUTO)
 	{
 		float Weights[5];
@@ -872,46 +1183,42 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 		Weights[2] = MShapeWeights.z;
 		Weights[3] = MShapeWeights.w;
 		Weights[4] = MChances.x;
-		float Total = 0.0;
-		for (uint K = 0u; K < 5u; K++) Total += bFits[K + 1u] ? Weights[K] : 0.0;
-		float Pick = FacadeDraw(1u) * Total;
-		Shape = SHAPE_BOX;
-		if (Total > 0.0)
-		{
-			for (uint K = 0u; K < 5u; K++)
-			{
-				if (!bFits[K + 1u] || Weights[K] <= 0.0) continue;
-				Shape = K + 1u;
-				if (Pick < Weights[K]) break;
-				Pick -= Weights[K];
-			}
-		}
+		Shape = FacadePickShape(bFits, Weights);
+		if (!bRoom[Shape]) Shape = FacadePickShape(bRoom, Weights);
 	}
-	if (!bFits[Shape]) Shape = SHAPE_BOX;
-	// Cuts come from the back (row 0); the front row stays whole.
+	if (!bRoom[Shape]) Shape = SHAPE_BOX;
+	// Cuts come from the back (row 0); the front row stays whole. Each size is drawn as it always was and kept when it leaves every wall
+	// its bays (FacadeDrawRangeIn), else drawn again among the sizes that do.
 	if (Shape == SHAPE_L)
 	{
-		const int A = FacadeDrawRange(2u, 1, max(1, NX / 2));
-		const int B = FacadeDrawRange(3u, 1, max(1, min(NY - 1, (NY + 1) / 2)));
+		// A back corner A across and B deep: the cut's two walls (an outer corner and an inner one each), and beside them the back's rest
+		// (NX - A) and the side's (NY - B), between outer corners.
+		const int A = FacadeDrawRangeIn(2u, 1, max(1, NX / 2), HalfX, min(NX / 2, NX - OuterX));
+		const int B = FacadeDrawRangeIn(3u, 1, max(1, min(NY - 1, (NY + 1) / 2)), HalfY, min(NY - OuterY, (NY + 1) / 2));
 		GCut0 = FacadeDraw(4u) < 0.5 ? FacadeRect(0, A, 0, B) : FacadeRect(NX - A, NX, 0, B);
 	}
 	else if (Shape == SHAPE_U)
 	{
-		const int A = FacadeDrawRange(2u, 1, max(1, NX - 2));
-		const int I0 = FacadeDrawRange(3u, 1, NX - 1 - A);
-		const int B = FacadeDrawRange(4u, 1, max(1, min(NY - 1, (NY + 1) / 2)));
+		// A notch A across from I0 and B deep: its back between inner corners, its sides from an outer corner to an inner one, the wings'
+		// backs (I0, NX - I0 - A) between outer ones. How deep the front part is (NY - B) is no wall's length: a bay will do.
+		const int A = FacadeDrawRangeIn(2u, 1, max(1, NX - 2), FACADE_MIN_WALL, NX - 2 * OuterX);
+		const int I0 = FacadeDrawRangeIn(3u, 1, NX - 1 - A, OuterX, NX - OuterX - A);
+		const int B = FacadeDrawRangeIn(4u, 1, max(1, min(NY - 1, (NY + 1) / 2)), HalfY, min(NY - 1, (NY + 1) / 2));
 		GCut0 = FacadeRect(I0, I0 + A, 0, B);
 	}
 	else if (Shape == SHAPE_T)
 	{
-		const int A = FacadeDrawRange(2u, 1, max(1, (NX - 1) / 2));
-		const int B = FacadeDrawRange(3u, max(1, NY / 3), NY - 1);
+		// Both back corners A across and B deep: their walls (an outer corner and an inner one each), the stem's back between them (NX - 2A)
+		// and the sides' rest (NY - B), between outer ones.
+		const int A = FacadeDrawRangeIn(2u, 1, max(1, (NX - 1) / 2), HalfX, (NX - OuterX) / 2);
+		const int B = FacadeDrawRangeIn(3u, max(1, NY / 3), NY - 1, max(HalfY, NY / 3), NY - OuterY);
 		GCut0 = FacadeRect(0, A, 0, B);
 		GCut1 = FacadeRect(NX - A, NX, 0, B);
 	}
 	else if (Shape == SHAPE_COURTYARD)
 	{
-		const int Ring = NX >= 7 && NY >= 7 ? 2 : 1;
+		// A ring Ring bays deep round the courtyard, whose walls bRoom keeps.
+		const int Ring = FacadeCourtyardRing(NX, NY);
 		GCut0 = FacadeRect(Ring, NX - Ring, Ring, NY - Ring);
 	}
 
@@ -1026,6 +1333,29 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	else Stack = STACK_NONE;
 	if (Stack == STACK_NONE) FacadeAddTier(0, S, Whole);
 
+	// A wall short of its bays on any tier (FacadeTiersWalled), the stacking asked for or drawn: no stacking, the whole footprint one tier.
+	// The footprint's own walls keep theirs by the corners its usual style gives (its cuts were drawn so, and a shape the grid has no room
+	// for is a box); where the field paints a corner on it that takes more, a box, which MassLeastGrid kept room on. A loop, so that the
+	// walk is in the shader once.
+	[loop] for (int Fall = 0; Fall < 2; Fall++)
+	{
+		if (FacadeTiersWalled()) break;
+		if (Fall == 0)
+		{
+			Stack = STACK_NONE;
+			GFaces = 0u;
+			GOverhangDepth = 0;
+		}
+		else
+		{
+			Shape = SHAPE_BOX;
+			GCut0 = 0u;
+			GCut1 = 0u;
+		}
+		GTiers = 0;
+		FacadeAddTier(0, S, Whole);
+	}
+
 	// The door goes in the ground storey's front row, which an overhang's base has further back.
 	int FrontRow = NY - 1;
 	for (; FrontRow > 0; FrontRow--)
@@ -1034,8 +1364,7 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 		for (int I = 0; I < NX && !bRow; I++) bRow = FacadeAt(0, I, FrontRow);
 		if (bRow) break;
 	}
-	const bool bFacade = MassHas(MASS_HAS_WALL | MASS_HAS_WINDOW | MASS_HAS_DOOR | MASS_HAS_GROUND_WALL | MASS_HAS_GROUND_WINDOW);
-	const int DoorI = MassHas(MASS_HAS_DOOR) && GDoorAt >= 0.0 && bFacade ? clamp(int(floor(GDoorAt * float(NX))), 0, NX - 1) : -1;
+	const int DoorI = MassHas(MASS_HAS_DOOR) && GDoorAt >= 0.0 ?clamp(int(floor(GDoorAt * float(NX))), 0, NX - 1) : -1;
 
 	for (int T = GTiers; T < 3; T++)
 	{
@@ -1043,9 +1372,9 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 		GRange[T] = 0u;
 	}
 	// Its bank (its style) with its kit's parapet, and that kit's storey heights: what the other buildings' cover queries read of it
-	// (FacadeOtherBox, FacadeOtherOf).
+	// (FacadeOtherBox, FacadeOtherOf). The front row is under 64 (FACADE_MAX_BAYS), so its 7 bits end at bit 28, the corners' style over them.
 	const uint Out = Building * 4u;
-	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
+	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22) | (GForcedStyle << 29), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
 	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, asuint(MParapet));
 	FacadeMassOut[Out + 2u] = uint4(GClip[0], GRange[0], GClip[1], GRange[1]);
 	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], asuint(MStorey), asuint(MGround));
@@ -1396,18 +1725,6 @@ float FacadeCellAlong(int Side)
 bool FacadeEdge(int Tier, int I, int J, int Side)
 {
 	return FacadeAt(Tier, I, J) && !FacadeAt(Tier, I + FacadeOutX[Side], J + FacadeOutY[Side]);
-}
-
-uint FacadeCornerKind(int Tier, int VX, int VY)
-{
-	const bool A = FacadeAt(Tier, VX - 1, VY - 1);
-	const bool B = FacadeAt(Tier, VX, VY - 1);
-	const bool C = FacadeAt(Tier, VX - 1, VY);
-	const bool D = FacadeAt(Tier, VX, VY);
-	const int N = int(A) + int(B) + int(C) + int(D);
-	// Two cells touching only at the corner: each has its own outer corner there.
-	if (N == 1 || (N == 2 && A == D)) return CORNER_OUTER;
-	return N == 3 ? CORNER_INNER : CORNER_NONE;
 }
 
 // How far an outer corner's piece reaches along a wall of Count cells of length Cell. A piece about as wide as a bay or wider
@@ -2778,7 +3095,8 @@ void FacadeAttachCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 			FacadeCellSpan(W, Along, Length);
 			const uint Traits = FacadeColumnTraits(Tier, I, J, W, Side);
 			const float SpanBack = bCorner ? FacadeSpanBack(Tier, W.FirstI, W.FirstJ, Side, W.CornerStart) : 0.0;
-			const float2 CornerScale = FacadeCornerScale(Corner, W.SpanStart, SpanBack);
+			// Only for a piece it has (a plain corner's slot is past the slots' tables).
+			const float2 CornerScale = bCorner ? FacadeCornerScale(Corner, W.SpanStart, SpanBack) : float2(1.0, 1.0);
 			[loop] for (int Storey = FacadeTierFirst(Tier); Storey < FacadeTierEnd(Tier); Storey++)
 			{
 				[loop] for (uint What = 0u; What < 2u; What++)

@@ -3,9 +3,10 @@
 // read through its view of the pool (the stroke's slot, the page's entry, a page all one level, or none), as the pool is when the pass runs,
 // so that it shows every dab enqueued before it.
 //
-// MapFillsCS, a thread a row of cells of a page: each run of cells of one colour (of one level, the terraces) along the row is a quad, at the
-// map's height, in the colour the CPU's map gives a cell (MapSlotOf: a byte's, a terrace band's, a prop layer's tag or tenth, to its colour's
-// place in MapPalette, the colours the map draws its tiles in): the runs the CPU's map makes of the same cells.
+// MapFillsCS, a thread a row of cells of a page: each run of cells of one colour along the row is a quad, at the map's height, in the colour
+// the CPU's map gives a cell (MapSlotOf: a byte's, a prop layer's tag or tenth, to its colour's place in MapPalette, the colours the map draws
+// its tiles in): the runs the CPU's map makes of the same cells. Not for the terraces (CityEditGpu wave 11 T, the user's 2026-12-07): the map
+// draws no fill for them, the ground's mesh drawing their levels, and their preview is its edges alone.
 // MapEdgesCS (terraces), a thread a line of cell sides of a page (both ways, 0 .. Side, the page's four sides included, its neighbours'
 // cells read for the outer ones): each run of sides where the two cells' levels differ and the higher of them stays the same is a strip
 // MapEdgeWidth wide, 10 cm over that level's top (no terrace counting lowest), in the one colour of its mesh (the map's own lines' white). A
@@ -23,9 +24,8 @@
 #define MAP_PROPS 2u
 // CityEditGpu wave 8 L8: the four building maps, a word a cell, MapLayer the byte of it the map shows.
 #define MAP_BUILDING 3u
-// A terrace page all one level (CSCity::TerraceUniformEntry), a terrace cell with none (CSCity::TerraceNone's 16 bits).
+// A terrace page all one level (CSCity::TerraceUniformEntry).
 #define MAP_UNIFORM 0x80000000u
-#define MAP_NO_TERRACE 0x8000u
 // A page's flags: the pages beyond its right (+X) and upper (+Y) sides are the preview's too.
 #define MAP_RIGHT 1u
 #define MAP_UP 2u
@@ -96,17 +96,11 @@ int MapLevel(uint Value)
 	return int(Value << 16u) >> 16;
 }
 
-// A cell's colour as the CPU's map has it: its place in MapPalette, or MAP_NO_SLOT.
+// A cell's colour as the CPU's map has it: its place in MapPalette, or MAP_NO_SLOT (a terrace's always: the map has no fill for them).
 uint MapSlot(uint Value)
 {
 	if (MapKind == MAP_FIELD || MapKind == MAP_BUILDING) return MapSlotOf[Value & 255u];
-	if (MapKind == MAP_TERRACE)
-	{
-		if (Value == MAP_NO_TERRACE) return MAP_NO_SLOT;
-		const int Level = MapLevel(Value);
-		const uint Band = uint(abs(Level)) % 6u;
-		return MapSlotOf[Level >= 0 ? Band : 6u + Band];
-	}
+	if (MapKind == MAP_TERRACE) return MAP_NO_SLOT;
 	const float V = asfloat(Value);
 	if (!(V >= 0.0)) return MAP_NO_SLOT;
 	// The density in tenths (FMath::RoundToInt32: floor of half up), the type and the dirt as tags.
@@ -153,18 +147,15 @@ void MapFillsCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 	const uint Row = Thread - Page * Side;
 	const uint View = MapPages[2u * Page].x;
 	const float2 Corner = asfloat(MapPages[2u * Page + 1u].zw);
-	// A run: cells of one level (the terraces, as the CPU's map runs them), or of one colour (the other layers).
+	// A run: cells of one colour.
 	uint X = 0u;
 	while (X < Side)
 	{
-		const uint Value = MapValue(View, Row * Side + X);
-		const uint Slot = MapSlot(Value);
-		const uint Key = MapKind == MAP_TERRACE ? Value : Slot;
+		const uint Slot = MapSlot(MapValue(View, Row * Side + X));
 		uint End = X + 1u;
 		while (End < Side)
 		{
-			const uint Next = MapValue(View, Row * Side + End);
-			if ((MapKind == MAP_TERRACE ? Next : MapSlot(Next)) != Key) break;
+			if (MapSlot(MapValue(View, Row * Side + End)) != Slot) break;
 			End++;
 		}
 		if (Slot != MAP_NO_SLOT) MapQuad(Slot, Corner + float2(float(X), float(Row)) * MapCellSize, Corner + float2(float(End), float(Row + 1u)) * MapCellSize, MapZ);

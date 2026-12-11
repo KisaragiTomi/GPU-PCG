@@ -3,7 +3,11 @@
 // LOTS_PASS (set by the C++) picks the entry, each with its own parameters:
 //  2 LotsGridScanCS: a hashed grid's counts scanned into offsets (the street layer's pieces', 6-7).
 //  4 LotsDeriveCS: a thread group a base plot: its obstacles, its columns, its pieces (projected, cut, shape fixed, sited), its tile. CityEditGpu
-//    P8: its roads from the road map (CSRoadMap.ush; LotsGatherMapRoads).
+//    P8: its roads from the road map (CSRoadMap.ush; LotsGatherMapRoads). CityEditGpu wave 12 D1: in its LOTS_SEAT 1 permutation, every
+//    piece it writes seated where it now stands (LotsSeat). CityEditGpu wave 12 D2: in its LOTS_DECOUPLED 1 permutation (LOTS_SEAT 1 too),
+//    the street rows of anchors gone whose roads left their fronts stand no more (LotsHiddenRow), a street piece over an interior row's
+//    front pushes it back (LotsPiecePush), and a street piece whose road is not about as high as the ground it stands on is not written
+//    (LotsAttached, CityEditGpu wave 12 D2b).
 //  5 LotsTilePrintCS: a thread group a candidate building tile: its fingerprints (the pieces in it; the field's facade cells round them).
 //  6 LotsStreetCountCS, 7 LotsStreetFillCS (CityEditGpu wave 9 L8): the street layer's pieces as they now stand, each grown by a Gap, binned
 //    into a hashed grid of their own (the offsets by LotsGridScanCS) for the interior layer's rows, which they cut.
@@ -13,6 +17,36 @@
 
 #ifndef LOTS_PASS
 #define LOTS_PASS 0
+#endif
+
+// CityEditGpu wave 12 D1: 1, the derive seats every piece it writes (LotsSeat; CSCityLotsGpu.cpp's FSeatDim, CSCity.LotsSeatInDerive). A
+// permutation, so that the 0 one stays the code it was (as CSCityAirLots.usf's AIR_ROAD_MAP).
+#ifndef LOTS_SEAT
+#define LOTS_SEAT 0
+#endif
+
+// CityEditGpu wave 12 D2: 1, the base is decoupled from the roads (CSCityLotsGpu.cpp's FDecoupledDim, CSCity.LotsBaseDecoupled; CSCityLotsGpu.h,
+// Decoupled), which seats every piece. A permutation, as LOTS_SEAT.
+#ifndef LOTS_DECOUPLED
+#define LOTS_DECOUPLED 0
+#endif
+#if LOTS_DECOUPLED && !LOTS_SEAT
+#error LOTS_DECOUPLED 1 needs LOTS_SEAT 1
+#endif
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2b (the user's ruling of 2026-12-08): how far a street piece's road may lie above or below the ground the piece stands
+// on at its front's ends, cm (the main session's 3 m, the seat's slope rule's).
+#define LOTS_ATTACH_HEIGHT 300.0
+#endif
+
+// CityEditGpu wave 12 D6a: 1, the plots are projected onto the roads' setback lines and the street layer has no pieces (CSCityLotsGpu.cpp's
+// FProjectDim, CSCity.LotsProjectToRoads; CSCityLotsGpu.h, Projected): the derive in two stages (LotsProjectStage), the street layer's grid
+// passes (6, 7) binning stage 1's records. A permutation, as LOTS_SEAT; the derive's with LOTS_DECOUPLED 1 alone.
+#ifndef LOTS_PROJECT
+#define LOTS_PROJECT 0
+#endif
+#if LOTS_PROJECT && LOTS_PASS == 4 && !LOTS_DECOUPLED
+#error LOTS_PROJECT 1 needs LOTS_DECOUPLED 1
 #endif
 
 // The hashing and the field's cells, shared with the air blocks' passes (CSCityAirLots.usf); the building maps' storeys, which the derive writes
@@ -50,8 +84,9 @@
 // A street piece's entry in its grid (LotsStreetFillCS): its four corners grown by a Gap, then (its corners' count, 0, 0, 0).
 #define LOTS_STREET_STRIDE 3u
 #define LOTS_RESERVED_BUILDING 1u
-// How far a reserved plot's side may come past a piece's edge before it counts (cm): the base's plots keep half a Gap from the streets'
-// plots, which the rows are grown by, so a street's plot as the base had it lies on their backs to within a float's rounding.
+// How far a reserved plot's side may come past a piece's edge, its back or a column's side, before it counts (cm): the base's plots keep half
+// a Gap from the streets' plots, which the rows are grown by, so a street's plot as the base had it lies on their backs or sides to within a
+// float's rounding, or as much as a quarter of a centimetre nearer (CSCityLotsLayout.usf's LAYOUT_RESERVED_SLACK).
 #define LOTS_RESERVED_SLACK 0.5
 // As CSCity::TerraceCellCm; CSCityTerraceGpu.h's page entry and size.
 #define LOTS_TERRACE_CELL 50.0
@@ -71,6 +106,14 @@
 #define LOTS_MAX_TILE_ROWS 65536u
 // Wrapped 1D dispatches (FComputeShaderUtils::GetGroupCountWrapped; the engine's WRAPPED_GROUP_STRIDE).
 #define LOTS_WRAP 128u
+#if LOTS_PROJECT
+// CityEditGpu wave 12 D6a: a piece's stage 1 record (LotsProjectRW; LotsProjectIn and the grid passes' LotsDerivedIn read it), its rows a piece,
+// LOTS_PIECES a candidate of stage 1 (the candidate's place in stage 1's list): its corners relative to the origin (C0 C1, C2 C3:
+// LotsWritePiece's order; C0 back-left, C1 back-right, C2 front-right, C3 front-left in the projection's roles), how far each edge's corners
+// can be pushed on (LotsEdgeOf's a and b: the front's C3 C2 and the back's C0 C1 from its shape; the left's C3 C0 and the right's C2 C1 from
+// its shape with those two pushed), then (4, or 0 for none: the records are cleared first; its flags; 0; 0).
+#define LOTS_PROJECT_STRIDE 5u
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Shared: the grid.
@@ -103,6 +146,21 @@ void LotsBinnedCells(float2 Min, float2 Max, out int2 First, out int2 Last)
 	First = LotsCellOf(Min);
 	Last = min(LotsCellOf(Max), First + int2(LOTS_GRID_SIDE - 1, LOTS_GRID_SIDE - 1));
 }
+
+#if LOTS_PROJECT
+// CityEditGpu wave 12 D6a: a stage 1 record's box (its rows 0, 1 and 4), its corners' grown by Grow each way: what the grid bins it by
+// (LotsStreetFillCS) and stage 2 finds it there by, the same arithmetic both; false for none.
+bool LotsRecordBox(uint4 R0, uint4 R1, uint4 R4, float Grow, out float2 Min, out float2 Max)
+{
+	const float2 P0 = asfloat(R0.xy);
+	const float2 P1 = asfloat(R0.zw);
+	const float2 P2 = asfloat(R1.xy);
+	const float2 P3 = asfloat(R1.zw);
+	Min = min(min(P0, P1), min(P2, P3)) - Grow;
+	Max = max(max(P0, P1), max(P2, P3)) + Grow;
+	return R4.x >= 4u;
+}
+#endif
 
 #endif
 
@@ -197,6 +255,16 @@ bool LotsStreetPiece(uint E, out float2 P[4], out uint Count, out float2 Min, ou
 	return true;
 }
 
+#if LOTS_PROJECT
+// CityEditGpu wave 12 D6a: entry E is stage 1's record E (LotsDerivedIn holds the records: LOTS_PROJECT_STRIDE rows each, LotsStreetFirst 0),
+// its box grown by LotsStreetGrow (as far as a piece's edge is pushed and a Gap): false for none. An item names its record; no entry is written.
+bool LotsRecordOf(uint E, out float2 Min, out float2 Max)
+{
+	const uint Row = E * LOTS_PROJECT_STRIDE;
+	return LotsRecordBox(LotsDerivedIn[Row], LotsDerivedIn[Row + 1u], LotsDerivedIn[Row + 4u], LotsStreetGrow, Min, Max);
+}
+#endif
+
 #endif
 
 #if LOTS_PASS == 6
@@ -208,10 +276,15 @@ void LotsStreetCountCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupInd
 {
 	const uint E = LotsThreadOf(GroupId, GroupIndex);
 	if (E >= LotsStreetNumEntries) return;
+#if LOTS_PROJECT
+	float2 Min, Max;
+	if (!LotsRecordOf(E, Min, Max)) return;
+#else
 	float2 P[4];
 	uint Count;
 	float2 Min, Max;
 	if (!LotsStreetPiece(E, P, Count, Min, Max)) return;
+#endif
 	int2 First, Last;
 	LotsBinnedCells(Min, Max, First, Last);
 	for (int Y = First.y; Y <= Last.y; Y++)
@@ -235,6 +308,10 @@ void LotsStreetFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupInde
 {
 	const uint E = LotsThreadOf(GroupId, GroupIndex);
 	if (E >= LotsStreetNumEntries) return;
+#if LOTS_PROJECT
+	float2 Min, Max;
+	if (!LotsRecordOf(E, Min, Max)) return;
+#else
 	float2 P[4];
 	uint Count;
 	float2 Min, Max;
@@ -242,6 +319,7 @@ void LotsStreetFillCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupInde
 	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE] = uint4(asuint(P[0]), asuint(P[1]));
 	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE + 1u] = uint4(asuint(P[2]), asuint(P[3]));
 	LotsStreetEntriesRW[E * LOTS_STREET_STRIDE + 2u] = uint4(Count, 0u, 0u, 0u);
+#endif
 	int2 First, Last;
 	LotsBinnedCells(Min, Max, First, Last);
 	for (int Y = First.y; Y <= Last.y; Y++)
@@ -307,6 +385,30 @@ uint LotsOutBase;
 StructuredBuffer<float4> LotsClearance;
 uint LotsNumClearance;
 float LotsRoadReachMax;
+#if LOTS_SEAT
+// CityEditGpu wave 12 D1 (CSCityLotsGpu.h, Seat): every piece written is seated where it now stands (LotsSeat), not at the heights its base
+// plot was laid out with. LotsSeatTerrain 1: the ground is the snapshot's terrain (CSCityLotsTerrain.ush's LayoutGround, its parameters the
+// layout's place terms: CSCityLotsLayoutGpu.h's FLotsGroundPlace); 0: the network's plane (LayoutWorldZ).
+uint LotsSeatTerrain;
+#include "CSCityLotsTerrain.ush"
+#endif
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2 (CSCityLotsGpu.h, Decoupled): the street rows of the anchors gone since the street layer was last laid out, ascending
+// (FLotsGpu::SetHidden), and how many (0: a stand-in of one).
+StructuredBuffer<uint> LotsHidden;
+uint LotsNumHidden;
+#endif
+#if LOTS_PROJECT
+// CityEditGpu wave 12 D6a (CSCityLotsGpu.h, Projected): this pass's stage: 1 the records alone, of LotsCandidates (the rows derived, then the
+// interior rows round them that are their neighbours); 2 the pieces, of the rows derived, their neighbours' records binned in LotsStreet*
+// (LotsStreetFillCS over them, an item a record). The records: stage 1 writes LotsProjectRW, stage 2 reads LotsProjectIn (never one buffer
+// bound both ways). LotsProject: x how far an edge is pushed at most (a Gap and the least depth), y what the obstacles round a plot and the
+// records' boxes are grown by (x and a Gap).
+uint LotsProjectStage;
+RWStructuredBuffer<uint4> LotsProjectRW;
+StructuredBuffer<uint4> LotsProjectIn;
+float4 LotsProject;
+#endif
 
 groupshared float2 GsV[LOTS_MAX_OBSTACLES * LOTS_MAX_VERTS];
 groupshared uint GsN[LOTS_MAX_OBSTACLES];
@@ -334,6 +436,30 @@ groupshared float GsBackLim[LOTS_COLUMNS];
 groupshared uint GsBackOpen[LOTS_COLUMNS];
 // Thread 0's count of each storey painted under a piece (LotsPieceStoreys).
 groupshared uint GsStoreys[256];
+#if LOTS_SEAT
+// CityEditGpu wave 12 D1: each road obstacle's road map slot; the ground road each column's front faces (lo's; behind its cut, lo2's),
+// ROADMAP_NONE where none does (no road, or a bridge or a tunnel).
+groupshared uint GsRoad[LOTS_MAX_OBSTACLES];
+groupshared uint GsSeatRoad[LOTS_COLUMNS];
+groupshared uint GsSeatRoad2[LOTS_COLUMNS];
+#endif
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2b: the road each column's front faces, a bridge or a tunnel too (lo's; behind its cut, lo2's), ROADMAP_NONE where none
+// does: what a street piece is attached to (LotsAttached).
+groupshared uint GsAttachRoad[LOTS_COLUMNS];
+groupshared uint GsAttachRoad2[LOTS_COLUMNS];
+#endif
+#if LOTS_PROJECT
+// CityEditGpu wave 12 D6a: stage 2's neighbours, the stage 1 records over the plot's grown strip (the row's own pieces' too): each one's
+// corners in the plot's frame, its pushes (as the record's rows 2 and 3), its record (a candidate's place in stage 1 x LOTS_PIECES + its
+// piece); how many came (past LOTS_PROJECT_NEIGHBOURS: crowded), whether a bucket was cut (crowded too).
+#define LOTS_PROJECT_NEIGHBOURS 64u
+groupshared float2 GsNbV[LOTS_PROJECT_NEIGHBOURS * 4u];
+groupshared float4 GsNbPush[LOTS_PROJECT_NEIGHBOURS * 2u];
+groupshared uint GsNbTag[LOTS_PROJECT_NEIGHBOURS];
+groupshared uint GsNbCount;
+groupshared uint GsNbCut;
+#endif
 
 // An obstacle's corners in the plot's frame (s across, t back from its base front), and whether any of it lies over the plot's strip (s within
 // HalfW, t from Reach in front to Back): what is not can bear on none of its columns, and is neither listed nor summed.
@@ -373,16 +499,17 @@ uint LotsStreetEntry(uint E, out float2 P[8], out float2 Min, out float2 Max)
 	return Count;
 }
 
-// An obstacle (in the plot's frame) into its list, with its kind (LOTS_KIND_*).
-void LotsAppend(float2 F[8], uint Count, float Extra, uint Kind)
+// An obstacle (in the plot's frame) into its list, with its kind (LOTS_KIND_*): its place in the list (LOTS_MAX_OBSTACLES or past: not kept).
+uint LotsAppend(float2 F[8], uint Count, float Extra, uint Kind)
 {
 	uint Index;
 	InterlockedAdd(GsCount, 1u, Index);
-	if (Index >= LOTS_MAX_OBSTACLES) return;
+	if (Index >= LOTS_MAX_OBSTACLES) return Index;
 	GsN[Index] = Count;
 	GsE[Index] = Extra;
 	GsK[Index] = Kind;
 	for (uint I = 0u; I < Count; I++) GsV[Index * LOTS_MAX_VERTS + I] = F[I];
+	return Index;
 }
 
 // CityEditGpu P8: how far past its road's record box (CSRoadMap.ush's row 1: its curves' control points, which hold the chords) an obstacle's box
@@ -445,7 +572,13 @@ void LotsGatherMapRoads(uint Thread, float2 BoxMin, float2 BoxMax, float2 O, flo
 			}
 			const float4 Clear = LotsClearance[Prefab];
 			if (Clear.w != 0.0) continue;
+#if LOTS_PROJECT
+			// CityEditGpu wave 12 D6a: each chord's box out to the road's setback lines (half its setback past its reach: LotsRoadReachMax the
+			// most of both), so that a column's front at a road and every ray of the projection stop at the setback line.
+			const float G = Clear.x + Clear.y;
+#else
 			const float G = Clear.x;
+#endif
 			const float RoadPad = LotsMapPad(G);
 			if (any(Box.xy - RoadPad > SHi) || any(Box.zw + RoadPad < SLo)) continue;
 			const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
@@ -474,7 +607,11 @@ void LotsGatherMapRoads(uint Thread, float2 BoxMin, float2 BoxMax, float2 O, flo
 					if (all(SMax >= BoxMin) && all(SMin <= BoxMax) && LotsInFrame(P, 4u, O, X, N, HalfW, Reach, Back, F))
 					{
 						Print += LotsMix(LotsMix4(LotsMix4(LotsStart(LOTS_SALT_ROAD), uint4(asuint(P[0]), asuint(P[1]))), uint4(asuint(P[2]), asuint(P[3]))), asuint(Clear.y));
-						LotsAppend(F, 4u, Clear.y, LOTS_KIND_ROAD);
+						const uint Index = LotsAppend(F, 4u, Clear.y, LOTS_KIND_ROAD);
+#if LOTS_SEAT
+						// CityEditGpu wave 12 D1: whose chord it is, for the seat (LotsSeatRoadOf).
+						if (Index < LOTS_MAX_OBSTACLES) GsRoad[Index] = Road;
+#endif
 					}
 				}
 				A = B;
@@ -516,15 +653,22 @@ float2 LotsShadow(uint O, float Sa, float Sb)
 	return float2(Low, High);
 }
 
-// Where the chain of roads over Start ends (each one beginning at or before where the last ends), and the extra of the last. Reserved plots
-// are no part of it: a plot's front only ever faces a road (they cut it afterwards, LotsReservedLimit).
+// CityEditGpu wave 12 D1: which obstacle the last LotsChain's chain ended at (LOTS_MAX_OBSTACLES: it went nowhere), for the seat. Nothing reads
+// it in the LOTS_SEAT 0 permutation, which then has no trace of it.
+static uint LotsChainWho;
+
+// Where the chain of roads over Start ends (each one beginning at or before where the last ends), and the extra of the last (and which
+// obstacle it is: LotsChainWho). Reserved plots are no part of it: a plot's front only ever faces a road (they cut it afterwards,
+// LotsReservedLimit).
 float LotsChain(float Start, float Sa, float Sb, uint Count, inout float Extra, out bool bOver)
 {
 	bOver = false;
+	LotsChainWho = LOTS_MAX_OBSTACLES;
 	[loop] for (uint Round = 0u; Round < 8u; Round++)
 	{
 		float Next = Start;
 		float NextExtra = Extra;
+		uint NextWho = LotsChainWho;
 		[loop] for (uint O = 0u; O < Count; O++)
 		{
 			if (GsK[O] != LOTS_KIND_ROAD) continue;
@@ -533,11 +677,13 @@ float LotsChain(float Start, float Sa, float Sb, uint Count, inout float Extra, 
 			{
 				Next = S.y;
 				NextExtra = GsE[O];
+				NextWho = O;
 			}
 		}
 		if (Next == Start) break;
 		Start = Next;
 		Extra = NextExtra;
+		LotsChainWho = NextWho;
 		bOver = true;
 	}
 	return Start;
@@ -556,8 +702,29 @@ float LotsNextStart(float From, float Sa, float Sb, uint Count)
 	return Hi;
 }
 
+#if LOTS_SEAT
+// CityEditGpu wave 12 D1: the ground road obstacle O is a chord of (its road map slot; ROADMAP_NONE for none, or a bridge's or a tunnel's: a
+// plot facing one stands on the ground).
+uint LotsSeatRoadOf(uint O)
+{
+	if (O >= LOTS_MAX_OBSTACLES) return ROADMAP_NONE;
+	const uint Road = GsRoad[O];
+	return RoadMapSkips(RoadMapFlagsOf(Road), ROADMAP_ELEVATED | ROADMAP_TUNNEL) ? ROADMAP_NONE : Road;
+}
+#endif
+
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2b: the road obstacle O is a chord of, a bridge's or a tunnel's too (ROADMAP_NONE for none).
+uint LotsAttachRoadOf(uint O)
+{
+	if (O >= LOTS_MAX_OBSTACLES) return ROADMAP_NONE;
+	return GsRoad[O];
+}
+#endif
+
 // Column K, of the roads alone: lo (where the road in front ends; -LOTS_NONE none within Reach), hi (where the next behind begins), and behind
-// that one (lo2, hi2: LOTS_NONE where nothing is cut), each road's extra (half its setback).
+// that one (lo2, hi2: LOTS_NONE where nothing is cut), each road's extra (half its setback). Seated (CityEditGpu wave 12 D1), the ground roads
+// lo and lo2 are of.
 void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 {
 	const float Sa = -0.5 * W + W * float(K) / float(LOTS_COLUMNS);
@@ -567,6 +734,7 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 	float ELo = 0.0;
 	bool bBlocked = false;
 	float Lo = LotsChain(0.0, Sa, Sb, Count, ELo, bBlocked);
+	uint WhoLo = LotsChainWho;
 	if (!bBlocked)
 	{
 		Lo = -LOTS_NONE;
@@ -578,6 +746,7 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 			{
 				Lo = S.y;
 				ELo = GsE[O];
+				WhoLo = O;
 			}
 		}
 	}
@@ -585,10 +754,12 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 	float Lo2 = LOTS_NONE;
 	float ELo2 = 0.0;
 	float Hi2 = LOTS_NONE;
+	uint WhoLo2 = LOTS_MAX_OBSTACLES;
 	if (Hi < ColBack)
 	{
 		bool bOver = false;
 		Lo2 = LotsChain(Hi, Sa, Sb, Count, ELo2, bOver);
+		WhoLo2 = LotsChainWho;
 		Hi2 = LotsNextStart(Lo2, Sa, Sb, Count);
 	}
 	GsLo[K] = Lo;
@@ -598,6 +769,14 @@ void LotsColumn(uint K, float W, float BackA, float BackB, float Reach)
 	GsELo2[K] = ELo2;
 	GsHi2[K] = Hi2;
 	GsColBack[K] = ColBack;
+#if LOTS_SEAT
+	GsSeatRoad[K] = LotsSeatRoadOf(WhoLo);
+	GsSeatRoad2[K] = LotsSeatRoadOf(WhoLo2);
+#endif
+#if LOTS_DECOUPLED
+	GsAttachRoad[K] = LotsAttachRoadOf(WhoLo);
+	GsAttachRoad2[K] = LotsAttachRoadOf(WhoLo2);
+#endif
 }
 
 float LotsEdge(uint J, float W)
@@ -607,7 +786,8 @@ float LotsEdge(uint J, float W)
 
 // The reserved plots over column K of a piece whose front lies at Front (t back from the base's front) and whose back is at most Back: where
 // the first one behind the front begins (LOTS_NONE: none), and whether one covers the front itself (the column is then closed). A reserved plot
-// only cuts: no piece faces one (CityEditGpu wave 8 L8). Within LOTS_RESERVED_SLACK it does not count.
+// only cuts: no piece faces one (CityEditGpu wave 8 L8). Within LOTS_RESERVED_SLACK of the front, the back or the column's sides it does not
+// count.
 float LotsReservedLimit(uint K, float W, float Front, float Back, out bool bCovered)
 {
 	bCovered = false;
@@ -618,13 +798,58 @@ float LotsReservedLimit(uint K, float W, float Front, float Back, out bool bCove
 	[loop] for (uint O = 0u; O < Count; O++)
 	{
 		if (GsK[O] == LOTS_KIND_ROAD) continue;
-		const float2 S = LotsShadow(O, Sa, Sb);
+		// Over the column narrowed by the slack (CityEditGpu wave 11 L): where Fit's stretch ends half a Gap from a reserved plot, that plot
+		// grown by half a Gap lies on the plot's side, and a float's rounding would decide whether the last column is closed.
+		const float2 S = LotsShadow(O, Sa + LOTS_RESERVED_SLACK, Sb - LOTS_RESERVED_SLACK);
 		if (S.y <= Front + LOTS_RESERVED_SLACK || S.x >= Back - LOTS_RESERVED_SLACK) continue;
 		if (S.x <= Front + LOTS_RESERVED_SLACK) bCovered = true;
 		else Limit = min(Limit, S.x);
 	}
 	return Limit;
 }
+
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2 (the user's answer 13 of 2026-12-08): an interior row's column whose front a street layer's piece covers (each grown
+// by a Gap, LOTS_KIND_PIECE) has its front pushed back to where the chain of pieces over it ends, as a road pushes a front: the rest stays if it
+// is deep enough. Over the column narrowed by LOTS_RESERVED_SLACK and within it of the front, as LotsReservedLimit counts them (which then sees
+// none over the front: a reserved plot over it still closes the column); eight pieces deep at most (one past them closes it there).
+float LotsPiecePush(uint K, float W, float Front, float Back)
+{
+	const float Sa = LotsEdge(K, W) + LOTS_RESERVED_SLACK;
+	const float Sb = LotsEdge(K + 1u, W) - LOTS_RESERVED_SLACK;
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint Round = 0u; Round < 8u; Round++)
+	{
+		float Next = Front;
+		[loop] for (uint O = 0u; O < Count; O++)
+		{
+			if (GsK[O] != LOTS_KIND_PIECE) continue;
+			const float2 S = LotsShadow(O, Sa, Sb);
+			if (S.y <= Front + LOTS_RESERVED_SLACK || S.x >= Back - LOTS_RESERVED_SLACK || S.x > Front + LOTS_RESERVED_SLACK) continue;
+			Next = max(Next, S.y);
+		}
+		if (Next == Front) break;
+		Front = Next;
+	}
+	return Front;
+}
+
+// CityEditGpu wave 12 D2: whether row L is among LotsHidden's (a binary search, 32 rounds at most).
+bool LotsHiddenRow(uint L)
+{
+	uint Low = 0u;
+	uint High = LotsNumHidden;
+	[loop] for (uint Round = 0u; Round < 32u && Low < High; Round++)
+	{
+		const uint Middle = Low + (High - Low) / 2u;
+		const uint Row = LotsHidden[Middle];
+		if (Row == L) return true;
+		if (Row < L) Low = Middle + 1u;
+		else High = Middle;
+	}
+	return false;
+}
+#endif
 
 struct FLotsFit
 {
@@ -650,9 +875,9 @@ FLotsFit LotsNoFit()
 	return Out;
 }
 
-// Columns K0..K1 of a layer as a piece: its front the most of its columns' (the front layer no further forward than Grow), its back the line
-// under every limit and the base's back with the most area, at LayoutLots' slants; valid when wide and deep enough.
-FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow, int Slopes)
+// Columns K0..K1 of a layer as a piece: its front the most of its columns' (the front layer never forward of its base front), its back the
+// line under every limit and the base's back with the most area, at LayoutLots' slants; valid when wide and deep enough.
+FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, int Slopes)
 {
 	FLotsFit Out = LotsNoFit();
 	Out.K0 = K0;
@@ -660,7 +885,7 @@ FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float Ba
 	float F = -LOTS_NONE;
 	for (uint K = K0; K <= K1; K++) F = max(F, Layer == 0u ? GsFrontF[K] : GsBackF[K]);
 	if (F < -0.5 * LOTS_NONE) F = 0.0;
-	if (Layer == 0u) F = max(F, -Grow);
+	if (Layer == 0u) F = max(F, 0.0);
 	const float S0 = LotsEdge(K0, W);
 	const float S1 = LotsEdge(K1 + 1u, W);
 	const float Width = S1 - S0;
@@ -693,13 +918,13 @@ FLotsFit LotsFitRun(uint Layer, uint K0, uint K1, float W, float BackA, float Ba
 
 // A run's best piece, a column at a time off its ends until one fits: the end whose loss leaves the larger piece, or with none yet, the end
 // whose front holds the rest back the most.
-FLotsFit LotsBestOf(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, float Grow, int Slopes)
+FLotsFit LotsBestOf(uint Layer, uint K0, uint K1, float W, float BackA, float BackB, int Slopes)
 {
-	FLotsFit Best = LotsFitRun(Layer, K0, K1, W, BackA, BackB, Grow, Slopes);
+	FLotsFit Best = LotsFitRun(Layer, K0, K1, W, BackA, BackB, Slopes);
 	[loop] while (!Best.bValid && K1 > K0)
 	{
-		const FLotsFit Left = LotsFitRun(Layer, K0 + 1u, K1, W, BackA, BackB, Grow, Slopes);
-		const FLotsFit Right = LotsFitRun(Layer, K0, K1 - 1u, W, BackA, BackB, Grow, Slopes);
+		const FLotsFit Left = LotsFitRun(Layer, K0 + 1u, K1, W, BackA, BackB, Slopes);
+		const FLotsFit Right = LotsFitRun(Layer, K0, K1 - 1u, W, BackA, BackB, Slopes);
 		if (Left.bValid || Right.bValid)
 		{
 			if (Left.Score >= Right.Score) return Left;
@@ -857,6 +1082,163 @@ uint LotsPieceStoreys(float2 Centre, float2 N, float Width, float Depth)
 	return Best;
 }
 
+#if LOTS_SEAT
+// CityEditGpu wave 12 D1 (CSCityLotsGpu.h, Seat): the ground's world z under a point (relative to the origin): the snapshot's terrain, or the
+// network's plane.
+float LotsSeatGround(float2 P)
+{
+	if (LotsSeatTerrain != 0u) return LayoutGround(P);
+	return LayoutWorldZ.x + LayoutWorldZ.y * P.x + LayoutWorldZ.z * P.y;
+}
+
+// CityEditGpu wave 12 D1: a curve's point at T (no precise: LotsSeatRoadZ).
+float3 LotsSeatCurvePoint(FRoadMapCurve K, float T)
+{
+	const float U = 1.0 - T;
+	return K.A * (U * U * U) + K.B * (3.0 * U * U * T) + K.C * (3.0 * U * T * T) + K.D * (T * T * T);
+}
+
+// CityEditGpu wave 12 D1: road Road's surface by a point (relative to the origin): its centre curve's world z (the road map's) on the nearest of
+// ROADMAP_MAX_STEPS equal chords (as fine as the map's own, RoadMapSteps), at the point's foot on it. Not the map's chords (RoadMapChordPoint):
+// their precise would reach back through the road to the columns' scan that chose it, which both permutations share, and 1 would then differ
+// from 0 past the seat.
+float LotsSeatRoadZ(uint Road, float2 P)
+{
+	const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+	const float2 Q = P + RoadMapShift;
+	float3 A = K.A;
+	float Nearest = LOTS_NONE;
+	float Z = A.z;
+	[loop] for (uint S = 1u; S <= ROADMAP_MAX_STEPS; S++)
+	{
+		const float3 B = S == ROADMAP_MAX_STEPS ? K.D : LotsSeatCurvePoint(K, float(S) / float(ROADMAP_MAX_STEPS));
+		const float2 D = B.xy - A.xy;
+		const float Len = dot(D, D);
+		const float U = Len > 1.0e-6 ? saturate(dot(Q - A.xy, D) / Len) : 0.0;
+		const float2 Off = Q - (A.xy + D * U);
+		const float Dist = dot(Off, Off);
+		if (Dist < Nearest)
+		{
+			Nearest = Dist;
+			Z = lerp(A.z, B.z, U);
+		}
+		A = B;
+	}
+	return Z;
+}
+
+// CityEditGpu wave 12 D1: the ground roads the front of a piece over columns K0..K1 faces at its -X and +X ends (bBack: a piece behind a cut,
+// lo2's roads): each end column's own, else the nearest one's in from it that faces one; ROADMAP_NONE at both where none does.
+uint2 LotsSeatEnds(uint K0, uint K1, bool bBack)
+{
+	uint2 Ends = uint2(ROADMAP_NONE, ROADMAP_NONE);
+	const uint Last = min(K1, LOTS_COLUMNS - 1u);
+	[loop] for (uint K = K0; K <= Last; K++)
+	{
+		const uint Road = bBack ? GsSeatRoad2[K] : GsSeatRoad[K];
+		if (Road == ROADMAP_NONE) continue;
+		if (Ends.x == ROADMAP_NONE) Ends.x = Road;
+		Ends.y = Road;
+	}
+	return Ends;
+}
+
+// CityEditGpu wave 12 D1 (CSCityLotsGpu.h, Seat): a piece on the ground (sited 1) seated where it now stands, its height kept: its NumCorners
+// corners (4 at most), its Width by Depth rectangle (Centre, its front Front), its front's ends End0 (-X) and End1 (+X), the ground roads they
+// face (Roads, LotsSeatEnds). Its front's heights: facing a road, the road's at its ends; else the ground's there. On the snapshot's terrain, a
+// piece facing a road more than 3 m above the ground under its highest corner or below that under its lowest, or one facing none whose corners'
+// ground spans more than 3 m (the user's ruling of 2026-12-08), is not built (false). With a plinth: seated at the higher of its front's heights,
+// its drops to the ground under its rectangle's corners as the layout takes them (the terrain; else facing a road its heights along the front,
+// else the plane). Without: half a metre into the ground under its lowest corner (facing a road with no terrain: the road's height between its
+// ends), no drop.
+bool LotsSeat(float2 Corners[4], uint NumCorners, float2 Centre, float2 Front, float Width, float Depth, float2 End0, float2 End1, uint2 Roads, bool bPlinth,
+	inout float4 Heights, out float Drop, out float2 Drops)
+{
+	Drop = 0.0;
+	Drops = float2(0.0, 0.0);
+	const bool bTerrain = LotsSeatTerrain != 0u;
+	const bool bRoad = Roads.x != ROADMAP_NONE && Roads.y != ROADMAP_NONE;
+	float Lowest = LOTS_NONE;
+	float Highest = -LOTS_NONE;
+	for (uint C = 0u; C < 4u; C++)
+	{
+		if (C >= NumCorners) continue;
+		const float Ground = LotsSeatGround(Corners[C]);
+		Lowest = min(Lowest, Ground);
+		Highest = max(Highest, Ground);
+	}
+	const float H0 = bRoad ? LotsSeatRoadZ(Roads.x, End0) : LotsSeatGround(End0);
+	const float H1 = bRoad ? LotsSeatRoadZ(Roads.y, End1) : LotsSeatGround(End1);
+	if (NumCorners == 0u)
+	{
+		Lowest = min(H0, H1);
+		Highest = max(H0, H1);
+	}
+	const float Middle = 0.5 * (H0 + H1);
+	if (bTerrain && bRoad && (Middle - Highest > 300.0 || Lowest - Middle > 300.0)) return false;
+	if (bTerrain && !bRoad && Highest - Lowest > 300.0) return false;
+	Heights.z = H0;
+	Heights.w = H1;
+	if (!bPlinth)
+	{
+		Heights.x = (bRoad && !bTerrain ? Middle : Lowest) - 50.0;
+		return true;
+	}
+	Heights.x = max(H0, H1);
+	const float2 X = float2(Front.y, -Front.x);
+	const float2 HalfX = X * (Width * 0.5);
+	const float2 HalfY = Front * (Depth * 0.5);
+	float2 Points[4];
+	Points[0] = Centre - HalfX + HalfY;
+	Points[1] = Centre + HalfX + HalfY;
+	Points[2] = Centre - HalfX - HalfY;
+	Points[3] = Centre + HalfX - HalfY;
+	float Under[4];
+	for (uint P = 0u; P < 4u; P++)
+	{
+		const float Along = Width > 0.0 ? dot(Points[P] - Centre, X) / Width + 0.5 : 0.5;
+		const float Ground = bRoad && !bTerrain ? lerp(H0, H1, Along) : LotsSeatGround(Points[P]);
+		Under[P] = Heights.x - Ground;
+	}
+	Drop = 0.25 * (Under[0] + Under[1] + Under[2] + Under[3]);
+	Drops.x = Width > 0.0 ? 0.5 * (Under[1] + Under[3] - Under[0] - Under[2]) / Width : 0.0;
+	Drops.y = Depth > 0.0 ? 0.5 * (Under[0] + Under[1] - Under[2] - Under[3]) / Depth : 0.0;
+	return true;
+}
+#endif
+
+#if LOTS_DECOUPLED
+// CityEditGpu wave 12 D2b: the roads the front of a piece over columns K0..K1 faces at its -X and +X ends, found as LotsSeatEnds finds them but
+// bridges and tunnels too (bBack: a piece behind a cut, lo2's roads); ROADMAP_NONE at both where none does.
+uint2 LotsAttachEnds(uint K0, uint K1, bool bBack)
+{
+	uint2 Ends = uint2(ROADMAP_NONE, ROADMAP_NONE);
+	const uint Last = min(K1, LOTS_COLUMNS - 1u);
+	[loop] for (uint K = K0; K <= Last; K++)
+	{
+		const uint Road = bBack ? GsAttachRoad2[K] : GsAttachRoad[K];
+		if (Road == ROADMAP_NONE) continue;
+		if (Ends.x == ROADMAP_NONE) Ends.x = Road;
+		Ends.y = Road;
+	}
+	return Ends;
+}
+
+// CityEditGpu wave 12 D2b (CSCityLotsGpu.h, Decoupled; the user's ruling of 2026-12-08: the plots near a road all attach to it, their height
+// checked): a street piece whose front's ends End0 (-X) and End1 (+X) face the roads Roads (LotsAttachEnds) is attached to them only where each
+// one's surface there (LotsSeatRoadZ: its centre curve's z at the end's foot) is within LOTS_ATTACH_HEIGHT of the ground the piece stands on
+// there: wholly on a terrace (sited 2), its top; else the seat's ground (LotsSeatGround: the snapshot's terrain, else the network's plane).
+// One facing no road is attached to none and is not held to it.
+bool LotsAttached(float2 End0, float2 End1, uint2 Roads, uint Site, float Top)
+{
+	if (Roads.x == ROADMAP_NONE || Roads.y == ROADMAP_NONE) return true;
+	const float Ground0 = Site == 2u ? Top : LotsSeatGround(End0);
+	const float Ground1 = Site == 2u ? Top : LotsSeatGround(End1);
+	if (abs(LotsSeatRoadZ(Roads.x, End0) - Ground0) > LOTS_ATTACH_HEIGHT) return false;
+	return abs(LotsSeatRoadZ(Roads.y, End1) - Ground1) <= LOTS_ATTACH_HEIGHT;
+}
+#endif
+
 // The building tile a point (relative to the origin) is in: squares of the world from its origin (CSCityGrid.h), counted from the origin's
 // tile so that the floats stay as exact as the point is near the origin.
 int2 LotsTileOf(float2 P)
@@ -901,6 +1283,825 @@ void LotsWriteNone(uint L, uint C, uint Piece)
 		float4(0.0, 0.0, 0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), uint2(0u, 0u), 0u);
 }
 
+#if LOTS_PROJECT
+// ---------------------------------------------------------------------------------------------------------------------
+// CityEditGpu wave 12 D6a (CSCityLotsGpu.h, Projected; the user's answers to D6 of 2026-12-09): an interior row's pieces projected onto the
+// roads' setback lines. The columns pick the pieces as ever (a front at a road stands on its setback line: the road obstacles reach to it,
+// LotsGatherMapRoads); then each piece's edges move, its front and back first, then its sides, each corner along the line of the edge next to it
+// (LotsEdgeOf), so that the sides of a row's pieces stay parallel.
+//  Stage 1 (its record for the neighbours, LotsWriteRecord): an edge with a corner whose ray meets a road inside the base plot's rectangle has
+//   its corners moved to the road, a corner whose ray meets none to that rectangle's side (never out of the base rectangle; LotsCutEdge); how
+//   far both corners of an edge can go on to a setback line (LotsPushEdge: within LotsProject.x, onto ground roads with plots along them, about
+//   as high as the ground) is that edge's push.
+//  Stage 2 (the pieces written): each push taken whole or not at all, where it keeps a Gap from every neighbour's stage 1 shape and from what
+//   each may push (LotsNeighboursClear); the sides only where the front and the back went as the record says. The shape left (convex, its
+//   corners 45 to 135 degrees) is built as the rectangle inscribed in it on the base plot's axes (the user's answer 3: no slanted walls;
+//   LotsBuild), facing the first of its edges on a street's setback line (front, back, left, right: a side's swaps width and depth).
+//  Falling back: a pushed shape that cannot be built is stage 1's (level 1); stage 1's is cut at its front and back alone (2), then not at all
+//   (3: the columns' piece); one that cannot be built even so is none.
+//  A plot with nothing over its grown frame (no road, reserved plot or building placed by hand) is the base's as it is, in both stages
+//   (LotsDeriveCS's bVerbatim), as one with too many obstacles to tell is.
+// No two pieces come within a Gap of each other, whichever order the groups run in: each takes only its stage 1 shape and the pushes its record
+// names; the stage 1 shapes keep within their base plots and a row's a Gap from each other (LotsOwnClear); a push keeps a Gap from every other
+// piece's stage 1 shape, and from each push another may take (a front or back push heeds the others' fronts and backs, a side push all four, so
+// that one of every two heeds the other), but one that comes within a Gap of its own stage 1 shape (its owner may not take it).
+// ---------------------------------------------------------------------------------------------------------------------
+
+// What a road obstacle is shrunk by for the rays to meet it (cm): a ray from a corner on a setback line, along that line, meets nothing.
+#define LOTS_PROJECT_EPS 0.25
+// How far an edge's two unit rays may differ (their cross product) and still run one way.
+#define LOTS_PROJECT_PARALLEL 1.0e-3
+// A corner's angle between 45 and 135 degrees: |cos| at most this (cos 45 degrees, rounded up).
+#define LOTS_PROJECT_COS 0.7072
+// An edge whose corners would move no further than this (cm) stays: it stands on its lines.
+#define LOTS_PROJECT_STILL 1.0
+// No obstacle (16 bits of an edge's pair), and an edge's pair where neither corner has one.
+#define LOTS_PROJECT_NOBODY 0xFFFFu
+#define LOTS_PROJECT_NOBODY2 0xFFFFFFFFu
+// A piece's flags past LotsWritePiece's (CSCityLotsGpu.h, FLotPiece): moved at all (cut or pushed); edge E on setback lines (LOTS_PIECE_ON << E:
+// front, back, left, right); pushed (LOTS_PIECE_PUSHED << E); its fallback level (2 bits); crowded (stage 2 read too many neighbours to push);
+// cut (LOTS_PIECE_EDGE_CUT << E).
+#define LOTS_PIECE_PROJECTED 32u
+#define LOTS_PIECE_ON 64u
+#define LOTS_PIECE_PUSHED 1024u
+#define LOTS_PIECE_LEVEL_SHIFT 14u
+#define LOTS_PIECE_CROWDED 65536u
+#define LOTS_PIECE_EDGE_CUT 131072u
+
+// Thread 0's: the row's pieces in the frame as stage 1 has them so far (the columns' picks, each replaced by its stage 1 shape once worked out;
+// four corners a piece: C0 back-left, C1 back-right, C2 front-right, C3 front-left), bit P of LotsShapesHas: piece P is.
+static float2 LotsShapes[12];
+static uint LotsShapesHas;
+
+// A point of the frame (s across, t back from the base front) in the world (relative to the origin), as the pieces' corners are written.
+float2 LotsWorld(float2 F, float2 O, float2 X, float2 N)
+{
+	return O + X * F.x - N * F.y;
+}
+
+// The unit vector from From to To (none where they meet).
+float2 LotsDir(float2 From, float2 To)
+{
+	const float2 D = To - From;
+	const float Len = length(D);
+	return Len > 1.0e-3 ? D / Len : float2(0.0, 0.0);
+}
+
+// Edge E's corners (x: a, y: b) and where each one's ray comes from (z, w: the far corner of the edge next to it): front (0) C3 along C0-C3, C2
+// along C1-C2; back (1) C0 along C3-C0, C1 along C2-C1; left (2) C3 along C2-C3, C0 along C1-C0; right (3) C2 along C3-C2, C1 along C0-C1.
+uint4 LotsEdgeOf(uint E)
+{
+	if (E == 0u) return uint4(3u, 2u, 0u, 1u);
+	if (E == 1u) return uint4(0u, 1u, 3u, 2u);
+	if (E == 2u) return uint4(3u, 0u, 2u, 1u);
+	return uint4(2u, 1u, 3u, 0u);
+}
+
+// Edge E's rays in shape Q (none where an edge next to it has no length).
+void LotsEdgeRays(float2 Q[4], uint E, out float2 Da, out float2 Db)
+{
+	const uint4 I = LotsEdgeOf(E);
+	Da = LotsDir(Q[I.z], Q[I.x]);
+	Db = LotsDir(Q[I.w], Q[I.y]);
+}
+
+// What edge E's corners sweep moved Move along their rays: the two (S[0] a, S[1] b), then where they go (S[2] b's, S[3] a's).
+void LotsSweepOf(float2 Q[4], uint E, float2 Move, out float2 S[4])
+{
+	const uint4 I = LotsEdgeOf(E);
+	float2 Da, Db;
+	LotsEdgeRays(Q, E, Da, Db);
+	S[0] = Q[I.x];
+	S[1] = Q[I.y];
+	S[2] = Q[I.y] + Db * Move.y;
+	S[3] = Q[I.x] + Da * Move.x;
+}
+
+// Shape Q with edge E moved Move.
+void LotsMoveEdge(inout float2 Q[4], uint E, float2 Move)
+{
+	const uint4 I = LotsEdgeOf(E);
+	float2 S[4];
+	LotsSweepOf(Q, E, Move, S);
+	Q[I.x] = S[3];
+	Q[I.y] = S[2];
+}
+
+// Edge E's push of a record's (Push: the front's a and b, the back's; Push2: the left's, the right's).
+float2 LotsPushOf(float4 Push, float4 Push2, uint E)
+{
+	if (E == 0u) return Push.xy;
+	if (E == 1u) return Push.zw;
+	if (E == 2u) return Push2.xy;
+	return Push2.zw;
+}
+
+// Shape Q with its front and back pushed as Push says, both along the sides' lines of Q as it was.
+void LotsPushEnds(inout float2 Q[4], float4 Push)
+{
+	float2 Front[4];
+	float2 Back[4];
+	LotsSweepOf(Q, 0u, Push.xy, Front);
+	LotsSweepOf(Q, 1u, Push.zw, Back);
+	Q[3] = Front[3];
+	Q[2] = Front[2];
+	Q[0] = Back[3];
+	Q[1] = Back[2];
+}
+
+// What edge E of stage 1 shape Q may be pushed over (the front's and the back's from Q, the sides' from Q with those two pushed): false for none.
+bool LotsPushArea(float2 Q[4], float4 Push, float4 Push2, uint E, out float2 Area[4])
+{
+	const float2 Move = LotsPushOf(Push, Push2, E);
+	float2 From[4] = Q;
+	if (E >= 2u) LotsPushEnds(From, Push);
+	LotsSweepOf(From, E, Move, Area);
+	return max(Move.x, Move.y) > 0.0;
+}
+
+// Obstacle Ob's corners (the rest its first) and how many.
+uint LotsObstacle(uint Ob, out float2 P[8])
+{
+	const uint Count = min(GsN[Ob], LOTS_MAX_VERTS);
+	for (uint I = 0u; I < LOTS_MAX_VERTS; I++) P[I] = GsV[Ob * LOTS_MAX_VERTS + (I < Count ? I : 0u)];
+	return Count;
+}
+
+// Whether convex quads A and B (either way round; a corner may repeat) are at least T apart along the normal of one of their sides (T below 0:
+// they overlap by -T at most along one): the separating axis test, stopping at the first axis that shows it. It finds no gap that is not there,
+// and gives the same either way round and in any frame (but for the frames' rounding): two pieces testing each other agree.
+bool LotsQuadsApart(float2 A[4], float2 B[4], float T)
+{
+	[loop] for (uint K = 0u; K < 8u; K++)
+	{
+		const uint I = K & 3u;
+		const float2 E = K < 4u ? A[(I + 1u) & 3u] - A[I] : B[(I + 1u) & 3u] - B[I];
+		const float Len = length(E);
+		if (Len < 1.0e-3) continue;
+		const float2 Axis = float2(E.y, -E.x) / Len;
+		float2 OnA = float2(LOTS_NONE, -LOTS_NONE);
+		float2 OnB = float2(LOTS_NONE, -LOTS_NONE);
+		for (uint V = 0u; V < 4u; V++)
+		{
+			const float Pa = dot(A[V], Axis);
+			const float Pb = dot(B[V], Axis);
+			OnA = float2(min(OnA.x, Pa), max(OnA.y, Pa));
+			OnB = float2(min(OnB.x, Pb), max(OnB.y, Pb));
+		}
+		if (max(OnB.x - OnA.y, OnA.x - OnB.y) >= T) return true;
+	}
+	return false;
+}
+
+// Quad A against obstacle Ob as LotsQuadsApart tests two quads. T at most 0: their boxes apart is enough (polygons apart have a side whose
+// normal parts them).
+bool LotsApartFromObstacle(float2 A[4], uint Ob, float T)
+{
+	float2 B[8];
+	const uint NumB = LotsObstacle(Ob, B);
+	if (NumB < 3u) return true;
+	if (T <= 0.0)
+	{
+		const float2 MinA = min(min(A[0], A[1]), min(A[2], A[3]));
+		const float2 MaxA = max(max(A[0], A[1]), max(A[2], A[3]));
+		float2 MinB = B[0];
+		float2 MaxB = B[0];
+		for (uint V = 1u; V < LOTS_MAX_VERTS; V++)
+		{
+			MinB = min(MinB, B[V]);
+			MaxB = max(MaxB, B[V]);
+		}
+		if (any(MinB > MaxA) || any(MinA > MaxB)) return true;
+	}
+	[loop] for (uint K = 0u; K < 4u + LOTS_MAX_VERTS; K++)
+	{
+		const bool bA = K < 4u;
+		const uint I = bA ? K : K - 4u;
+		if (!bA && I >= NumB) break;
+		const float2 E = bA ? A[(I + 1u) & 3u] - A[I] : B[I + 1u == NumB ? 0u : I + 1u] - B[I];
+		const float Len = length(E);
+		if (Len < 1.0e-3) continue;
+		const float2 Axis = float2(E.y, -E.x) / Len;
+		float2 OnA = float2(LOTS_NONE, -LOTS_NONE);
+		float2 OnB = float2(LOTS_NONE, -LOTS_NONE);
+		for (uint V = 0u; V < LOTS_MAX_VERTS; V++)
+		{
+			const float Pb = dot(B[V], Axis);
+			OnB = float2(min(OnB.x, Pb), max(OnB.y, Pb));
+			if (V >= 4u) continue;
+			const float Pa = dot(A[V], Axis);
+			OnA = float2(min(OnA.x, Pa), max(OnA.y, Pa));
+		}
+		if (max(OnB.x - OnA.y, OnA.x - OnB.y) >= T) return true;
+	}
+	return false;
+}
+
+// Where the ray P + D u (D a unit vector) meets road obstacle Ob: where it enters the obstacle as it is (its setback line, Cyrus-Beck over its
+// sides, each turned outward by its corners' middle: convex, either way round), where it meets the obstacle shrunk by LOTS_PROJECT_EPS within
+// Far; LOTS_NONE where it does not, or the obstacle has no area. A corner moved there stands on the obstacle's edge, and a ray from it along
+// that edge meets the shrunk obstacle nowhere. 0 where P is in it.
+float LotsRayEntry(uint Ob, float2 P, float2 D, float Far)
+{
+	float2 V[8];
+	const uint Count = LotsObstacle(Ob, V);
+	if (Count < 3u) return LOTS_NONE;
+	float2 Mid = float2(0.0, 0.0);
+	for (uint I = 0u; I < LOTS_MAX_VERTS; I++) if (I < Count) Mid += V[I];
+	Mid /= float(Count);
+	// Where it enters the shrunk obstacle (Enter) and leaves it (Exit), and enters the obstacle as it is (Enter0).
+	float Enter = 0.0;
+	float Exit = LOTS_NONE;
+	float Enter0 = 0.0;
+	uint Sides = 0u;
+	[loop] for (uint J = 0u; J < Count; J++)
+	{
+		const float2 A = V[J];
+		const float2 E = V[J + 1u == Count ? 0u : J + 1u] - A;
+		const float Len = length(E);
+		if (Len < 1.0e-3) continue;
+		float2 Out = float2(E.y, -E.x) / Len;
+		if (dot(Out, Mid - A) > 0.0) Out = -Out;
+		Sides++;
+		// Inside this side where Num + u Den <= 0 (the shrunk one: Num + EPS).
+		const float Num = dot(Out, P - A);
+		const float Den = dot(Out, D);
+		if (abs(Den) < 1.0e-6)
+		{
+			if (Num + LOTS_PROJECT_EPS > 0.0) return LOTS_NONE;
+			continue;
+		}
+		if (Den > 0.0)
+		{
+			Exit = min(Exit, -(Num + LOTS_PROJECT_EPS) / Den);
+		}
+		else
+		{
+			Enter = max(Enter, -(Num + LOTS_PROJECT_EPS) / Den);
+			Enter0 = max(Enter0, -Num / Den);
+		}
+	}
+	return Sides >= 3u && Enter <= Exit && Enter <= Far ? Enter0 : LOTS_NONE;
+}
+
+// The ray against every road obstacle (LotsRayEntry): where it first meets one (LOTS_NONE: none within Far), and which (LOTS_MAX_OBSTACLES:
+// none). Ties go to the larger setback, then to the lower road map slot: nothing reads which of two such it is but its setback and its road, so
+// the obstacles' order (the atomics') never shows.
+float LotsRayRoads(float2 P, float2 D, float Far, out uint Who)
+{
+	Who = LOTS_MAX_OBSTACLES;
+	float Best = LOTS_NONE;
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint Ob = 0u; Ob < Count; Ob++)
+	{
+		if (GsK[Ob] != LOTS_KIND_ROAD) continue;
+		const float U = LotsRayEntry(Ob, P, D, Far);
+		if (U >= LOTS_NONE || U > Best) continue;
+		if (U == Best && Who < LOTS_MAX_OBSTACLES && (GsE[Ob] < GsE[Who] || (GsE[Ob] == GsE[Who] && GsRoad[Ob] >= GsRoad[Who]))) continue;
+		Best = U;
+		Who = Ob;
+	}
+	return Best;
+}
+
+// How far the ray P + D u runs before it leaves the base plot's rectangle (s within HalfW of 0, t from 0 to BackA + BackB s): 0 where it
+// leaves at once.
+float LotsStripExit(float2 P, float2 D, float HalfW, float BackA, float BackB)
+{
+	// Each side inside where G + u Den <= 0.
+	const float4 G = float4(-P.x - HalfW, P.x - HalfW, -P.y, P.y - BackB * P.x - BackA);
+	const float4 Den = float4(-D.x, D.x, -D.y, D.y - BackB * D.x);
+	float Exit = LOTS_NONE;
+	for (uint I = 0u; I < 4u; I++) if (Den[I] > 1.0e-6) Exit = min(Exit, max(-G[I], 0.0) / Den[I]);
+	return Exit;
+}
+
+// Whether no road obstacle reaches into sweep S further than LOTS_RESERVED_SLACK.
+bool LotsClearOfRoads(float2 S[4])
+{
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint Ob = 0u; Ob < Count; Ob++) if (GsK[Ob] == LOTS_KIND_ROAD && !LotsApartFromObstacle(S, Ob, -LOTS_RESERVED_SLACK)) return false;
+	return true;
+}
+
+// An edge whose two rays run one way D, its sweep S reaching into a road: how far back along D its new side (S[3] to S[2]) has to go for no road
+// obstacle reaching into the sweep to lie behind it between the rays (a curve bending toward the piece, a second road at a junction): the most,
+// over each such obstacle's outline cut to the strip between the rays, of the new side's u less the outline's. LOTS_NONE where one lies behind
+// the old side (S[0] to S[1]): it is in the piece itself.
+float LotsChordRetreat(float2 S[4], float2 D)
+{
+	const float2 Across = float2(-D.y, D.x);
+	const float Va = dot(S[3], Across);
+	const float Vb = dot(S[2], Across);
+	if (abs(Vb - Va) < 1.0e-3) return LOTS_NONE;
+	const float Lo = min(Va, Vb);
+	const float Hi = max(Va, Vb);
+	float Retreat = 0.0;
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint Ob = 0u; Ob < Count; Ob++)
+	{
+		if (GsK[Ob] != LOTS_KIND_ROAD || LotsApartFromObstacle(S, Ob, -LOTS_RESERVED_SLACK)) continue;
+		float2 B[8];
+		const uint NumB = LotsObstacle(Ob, B);
+		[loop] for (uint J = 0u; J < NumB; J++)
+		{
+			const float2 P = B[J];
+			const float2 Q = B[J + 1u == NumB ? 0u : J + 1u];
+			const float Vp = dot(P, Across);
+			const float Dv = dot(Q, Across) - Vp;
+			float T0 = 0.0;
+			float T1 = 1.0;
+			if (abs(Dv) < 1.0e-6)
+			{
+				if (Vp < Lo || Vp > Hi) continue;
+			}
+			else
+			{
+				const float Ta = (Lo - Vp) / Dv;
+				const float Tb = (Hi - Vp) / Dv;
+				T0 = max(T0, min(Ta, Tb));
+				T1 = min(T1, max(Ta, Tb));
+				if (T0 > T1) continue;
+			}
+			for (uint K = 0u; K < 2u; K++)
+			{
+				const float2 R = lerp(P, Q, K == 0u ? T0 : T1);
+				const float F = saturate((dot(R, Across) - Va) / (Vb - Va));
+				const float U = dot(R, D);
+				if (U < lerp(dot(S[0], D), dot(S[1], D), F) - LOTS_RESERVED_SLACK) return LOTS_NONE;
+				Retreat = max(Retreat, lerp(dot(S[3], D), dot(S[2], D), F) - U);
+			}
+		}
+	}
+	return Retreat;
+}
+
+// Sweep S of edge E of shape Q moved Move kept out of the roads: as it is where none reaches into it (LotsClearOfRoads); else, the edge's rays
+// running one way (D), with its new side drawn back along them as far as it has to go (LotsChordRetreat: it still faces the road, a little
+// triangle left between them); else false.
+bool LotsKeepOutOfRoads(float2 Q[4], uint E, bool bOneWay, float2 D, inout float2 Move, inout float2 S[4])
+{
+	[loop] for (uint Round = 0u; Round < 2u; Round++)
+	{
+		if (LotsClearOfRoads(S)) return true;
+		if (Round == 1u || !bOneWay) return false;
+		const float Retreat = LotsChordRetreat(S, D);
+		if (Retreat > min(Move.x, Move.y)) return false;
+		Move -= Retreat;
+		LotsSweepOf(Q, E, Move, S);
+	}
+	return false;
+}
+
+// Whether a path comes onto or near the convex quad P (world, relative to the origin) as LotsSite takes a rectangle: an end in it, or within
+// its reach (half its width and the clearance) of a side.
+bool LotsQuadOnPath(float2 P[4])
+{
+	const float2 Min = min(min(P[0], P[1]), min(P[2], P[3]));
+	const float2 Max = max(max(P[0], P[1]), max(P[2], P[3]));
+	const uint NumPaths = min(LotsNumPaths, LOTS_MAX_PATHS);
+	[loop] for (uint I = 0u; I < NumPaths; I++)
+	{
+		const uint4 R0 = LotsPaths[I * LOTS_PATH_STRIDE];
+		const float2 A = asfloat(R0.xy);
+		const float2 B = asfloat(R0.zw);
+		const float Reach = asfloat(LotsPaths[I * LOTS_PATH_STRIDE + 1u].x) + LotsSizes2.z;
+		if (any(max(A, B) + Reach < Min) || any(min(A, B) - Reach > Max)) continue;
+		if (LotsInQuad(A, P[0], P[1], P[2], P[3]) || LotsInQuad(B, P[0], P[1], P[2], P[3])) return true;
+		for (uint E = 0u; E < 4u; E++) if (LotsSegmentGap(A, B, P[E], P[(E + 1u) & 3u]) < Reach) return true;
+	}
+	return false;
+}
+
+// Whether a 4 m cell the building maps mark not to be built (its density 255, CSCityLotsLayout.usf's) has its middle in the convex quad P
+// (world, relative to the origin): 32 cells each way at most (a push is far smaller).
+bool LotsQuadNotBuilt(float2 P[4])
+{
+	if (LotsBuildingOn == 0u) return false;
+	const float2 Min = min(min(P[0], P[1]), min(P[2], P[3]));
+	const float2 Max = max(max(P[0], P[1]), max(P[2], P[3]));
+	const int2 First = LotsBuildingCellOf(Min);
+	const int2 Last = min(LotsBuildingCellOf(Max), First + int2(31, 31));
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int Cx = First.x; Cx <= Last.x; Cx++)
+		{
+			const float2 Middle = (float2(int2(Cx, Y) - LotsBuildingOriginCell) + 0.5) * LOTS_BUILDING_CELL;
+			if (!LotsInQuad(Middle, P[0], P[1], P[2], P[3])) continue;
+			if (LotsBuildingByte(LotsBuildingWord(int2(Cx, Y)), LOTS_MAP_DENSITY) == 255u) return true;
+		}
+	}
+	return false;
+}
+
+// Whether points P (world; each taken in toward Centre by the site's inset, as LotsSite reads a rectangle's corners) stand where a piece sited
+// Site (2: on the terrace at Top) does: on no terrace for the ground, all on its terrace for a terrace.
+bool LotsTerraceMatch(float2 P[4], float2 Centre, uint Site, float Top)
+{
+	if (LotsTerraceOn == 0u) return true;
+	for (uint J = 0u; J < 4u; J++)
+	{
+		const int Level = LotsTerraceAt(P[J] + LotsDir(P[J], Centre) * LotsSizes2.w);
+		const bool bOnOne = Level != LOTS_TERRACE_NONE;
+		if (Site == 2u ? (!bOnOne || float(Level) * LotsTerraceStep != Top) : bOnOne) return false;
+	}
+	return true;
+}
+
+// Whether sweep S (the frame) keeps out of the reserved plots and the buildings placed by hand (in one by LOTS_RESERVED_SLACK at most: they come
+// grown by half a Gap, as the columns read them) and clear of the paths (LotsQuadOnPath).
+bool LotsSweepClear(float2 S[4], float2 O, float2 X, float2 N)
+{
+	const uint Count = min(GsCount, LOTS_MAX_OBSTACLES);
+	[loop] for (uint Ob = 0u; Ob < Count; Ob++) if (GsK[Ob] != LOTS_KIND_ROAD && !LotsApartFromObstacle(S, Ob, -LOTS_RESERVED_SLACK)) return false;
+	float2 W[4];
+	for (uint C = 0u; C < 4u; C++) W[C] = LotsWorld(S[C], O, X, N);
+	return !LotsQuadOnPath(W);
+}
+
+// Whether sweep S keeps a Gap from the row's other pieces as stage 1 has them so far (LotsShapes).
+bool LotsOwnClear(float2 S[4], uint Piece)
+{
+	[loop] for (uint P = 0u; P < LOTS_PIECES; P++)
+	{
+		if (P == Piece || (LotsShapesHas & (1u << P)) == 0u) continue;
+		float2 Q[4];
+		for (uint C = 0u; C < 4u; C++) Q[C] = LotsShapes[P * 4u + C];
+		if (!LotsQuadsApart(S, Q, LotsSizes.z - LOTS_RESERVED_SLACK)) return false;
+	}
+	return true;
+}
+
+// Whether road obstacle Ob is a street's a piece may face and be pushed to: a ground road with plots along it (not a bridge, a tunnel or a
+// garage's driveway).
+bool LotsFrontRoad(uint Ob)
+{
+	if (Ob >= LOTS_MAX_OBSTACLES) return false;
+	const uint Flags = RoadMapFlagsOf(GsRoad[Ob]);
+	return (Flags & ROADMAP_PLOTS) != 0u && !RoadMapSkips(Flags, ROADMAP_ELEVATED | ROADMAP_TUNNEL);
+}
+
+// Whether an edge's rays Da and Db run one way and, if so, whether moving its corners Move along them turns it 45 degrees at most (its corners
+// part along them no more than the edge, A to B, is long across them).
+bool LotsOneWay(float2 Da, float2 Db, float2 A, float2 B, float2 Move, out bool bTurnOk)
+{
+	const bool bOneWay = abs(LotsCross(Da, Db)) < LOTS_PROJECT_PARALLEL && dot(Da, Db) > 0.0;
+	bTurnOk = !bOneWay || abs(Move.x - Move.y) <= abs(LotsCross(B - A, Da)) + 0.01;
+	return bOneWay;
+}
+
+// Stage 1's cut of edge E of piece Piece's shape Q: where a ray of its meets a road before it leaves the base plot's rectangle (HalfW, BackA,
+// BackB), each corner moved to its road, or to that rectangle's side where it meets none (never out of the base rectangle); the edge turning 45
+// degrees at most, the sweep out of the roads (LotsKeepOutOfRoads), out of the reserved plots and the buildings placed by hand and clear of the
+// paths (LotsSweepClear), a Gap from the row's other pieces (LotsOwnClear); else it does not move. bApply false: it does not move, only tells
+// whether it stands on setback lines (each corner's ray meeting a road within a centimetre). bOn: both corners end on setback lines; Who: the
+// obstacles they end on (a's, then b's from bit 16; LOTS_PROJECT_NOBODY for none).
+float2 LotsCutEdge(float2 Q[4], uint E, uint Piece, bool bApply, float HalfW, float BackA, float BackB, float2 O, float2 X, float2 N, out bool bOn, out uint Who)
+{
+	bOn = false;
+	Who = LOTS_PROJECT_NOBODY2;
+	const uint4 I = LotsEdgeOf(E);
+	float2 Da, Db;
+	LotsEdgeRays(Q, E, Da, Db);
+	if (all(Da == 0.0) || all(Db == 0.0)) return float2(0.0, 0.0);
+	const float Sa = bApply ? LotsStripExit(Q[I.x], Da, HalfW, BackA, BackB) : 0.0;
+	const float Sb = bApply ? LotsStripExit(Q[I.y], Db, HalfW, BackA, BackB) : 0.0;
+	uint Wa, Wb;
+	const float Ua = LotsRayRoads(Q[I.x], Da, Sa + 1.0, Wa);
+	const float Ub = LotsRayRoads(Q[I.y], Db, Sb + 1.0, Wb);
+	const bool bHitA = Ua < LOTS_NONE;
+	const bool bHitB = Ub < LOTS_NONE;
+	if (!bHitA && !bHitB) return float2(0.0, 0.0);
+	const bool bLines = bHitA && bHitB;
+	const uint Pair = (bHitA ? Wa : LOTS_PROJECT_NOBODY) | ((bHitB ? Wb : LOTS_PROJECT_NOBODY) << 16u);
+	float2 Move = float2(bHitA ? min(Ua, Sa) : Sa, bHitB ? min(Ub, Sb) : Sb);
+	if (max(Move.x, Move.y) <= LOTS_PROJECT_STILL)
+	{
+		bOn = bLines;
+		Who = Pair;
+		return float2(0.0, 0.0);
+	}
+	bool bTurnOk;
+	const bool bOneWay = LotsOneWay(Da, Db, Q[I.x], Q[I.y], Move, bTurnOk);
+	if (!bTurnOk) return float2(0.0, 0.0);
+	float2 S[4];
+	LotsSweepOf(Q, E, Move, S);
+	if (!LotsKeepOutOfRoads(Q, E, bOneWay, Da, Move, S)) return float2(0.0, 0.0);
+	if (!LotsSweepClear(S, O, X, N) || !LotsOwnClear(S, Piece)) return float2(0.0, 0.0);
+	bOn = bLines;
+	Who = Pair;
+	return Move;
+}
+
+// Stage 1's push of edge E of shape Q: how far each corner can go on along its ray to a setback line, where both meet one within LotsProject.x,
+// each a street's (LotsFrontRoad) whose surface there is about as high as the ground the piece stands on (LotsAttached: Site and Top its stage 1
+// rectangle's); the edge turning 45 degrees at most, the sweep out of the roads, clear as a cut's and of the building maps' cells not to be built
+// (LotsQuadNotBuilt), the corners it takes standing where the piece is sited (LotsTerraceMatch, in toward Centre). (0, 0) where it cannot, or
+// stands on the lines already. Who as LotsCutEdge's (a push ends on setback lines).
+float2 LotsPushEdge(float2 Q[4], uint E, uint Site, float Top, float2 Centre, float2 O, float2 X, float2 N, out uint Who)
+{
+	Who = LOTS_PROJECT_NOBODY2;
+	const uint4 I = LotsEdgeOf(E);
+	float2 Da, Db;
+	LotsEdgeRays(Q, E, Da, Db);
+	if (all(Da == 0.0) || all(Db == 0.0)) return float2(0.0, 0.0);
+	uint Wa, Wb;
+	const float Ua = LotsRayRoads(Q[I.x], Da, LotsProject.x, Wa);
+	const float Ub = LotsRayRoads(Q[I.y], Db, LotsProject.x, Wb);
+	if (Ua >= LOTS_NONE || Ub >= LOTS_NONE || max(Ua, Ub) <= LOTS_PROJECT_STILL) return float2(0.0, 0.0);
+	if (!LotsFrontRoad(Wa) || !LotsFrontRoad(Wb)) return float2(0.0, 0.0);
+	float2 Move = float2(Ua, Ub);
+	if (!LotsAttached(LotsWorld(Q[I.x] + Da * Ua, O, X, N), LotsWorld(Q[I.y] + Db * Ub, O, X, N), uint2(GsRoad[Wa], GsRoad[Wb]), Site, Top)) return float2(0.0, 0.0);
+	bool bTurnOk;
+	const bool bOneWay = LotsOneWay(Da, Db, Q[I.x], Q[I.y], Move, bTurnOk);
+	if (!bTurnOk) return float2(0.0, 0.0);
+	float2 S[4];
+	LotsSweepOf(Q, E, Move, S);
+	if (!LotsKeepOutOfRoads(Q, E, bOneWay, Da, Move, S) || !LotsSweepClear(S, O, X, N)) return float2(0.0, 0.0);
+	float2 W[4];
+	for (uint C = 0u; C < 4u; C++) W[C] = LotsWorld(S[C], O, X, N);
+	if (LotsQuadNotBuilt(W)) return float2(0.0, 0.0);
+	float2 Taken[4];
+	Taken[0] = W[2];
+	Taken[1] = W[3];
+	Taken[2] = W[2];
+	Taken[3] = W[3];
+	if (!LotsTerraceMatch(Taken, Centre, Site, Top)) return float2(0.0, 0.0);
+	Who = Wa | (Wb << 16u);
+	return Move;
+}
+
+// Whether shape Q (the frame) can be a piece: convex, each side a centimetre long or more, each corner 45 to 135 degrees.
+bool LotsShapeValid(float2 Q[4])
+{
+	float First = 0.0;
+	for (uint I = 0u; I < 4u; I++)
+	{
+		const float2 In = Q[I] - Q[(I + 3u) & 3u];
+		const float2 Out = Q[(I + 1u) & 3u] - Q[I];
+		const float LenIn = length(In);
+		const float LenOut = length(Out);
+		if (LenIn < 1.0 || LenOut < 1.0) return false;
+		const float Turn = LotsCross(In, Out);
+		if (I == 0u) First = Turn;
+		if (Turn == 0.0 || (Turn > 0.0) != (First > 0.0)) return false;
+		if (abs(dot(In, Out)) > LOTS_PROJECT_COS * LenIn * LenOut) return false;
+	}
+	return true;
+}
+
+// A shape built (LotsBuild): whether it can be, the edge it faces (4: none), its inscribed rectangle (Centre relative to the origin, its Front,
+// Width along that), its site and terrace top, its heights, drops and room as LotsWritePiece takes them.
+struct FLotsBuilt
+{
+	bool bOk;
+	uint Facing;
+	float2 Centre;
+	float2 Front;
+	float Width;
+	float Depth;
+	uint Site;
+	float Top;
+	float4 Heights;
+	float2 Drops;
+	float Drop;
+	float Room;
+};
+
+FLotsBuilt LotsNotBuilt(float2 N)
+{
+	FLotsBuilt Out;
+	Out.bOk = false;
+	Out.Facing = 4u;
+	Out.Centre = float2(0.0, 0.0);
+	Out.Front = N;
+	Out.Width = 0.0;
+	Out.Depth = 0.0;
+	Out.Site = 0u;
+	Out.Top = 0.0;
+	Out.Heights = float4(0.0, 0.0, 0.0, 0.0);
+	Out.Drops = float2(0.0, 0.0);
+	Out.Drop = 0.0;
+	Out.Room = 0.0;
+	return Out;
+}
+
+// Shape Q (the frame; On: its edges on setback lines, Who: their corners' obstacles) as a piece: valid (LotsShapeValid); its rectangle the one
+// inscribed in it on the frame's axes (across from the latter of its left corners to the former of its right ones, back from the deeper of its
+// front corners to the shallower of its back ones); facing the first edge on a street's setback lines (LotsFrontRoad at both corners; front,
+// back, left, right: a side's swaps width and depth) it is wide and deep enough facing, else the frame's front facing no road (the base
+// plot's way, the user's answer 2 failing); at least the least width along its front and the least depth; sited (LotsSite, the shape's corners
+// where it is: LotsTerraceMatch); its storeys (LotsPieceStoreys); on the ground seated (LotsSeat) at the facing edge's ends on their roads
+// (facing none: at the rectangle's front corners, on the ground). Base: the base plot's (base z, height, its front's heights at its ends);
+// BaseDrops: its (drop, drop along X, along N, front room). Its room: two half setbacks of the facing edge's roads (facing none: the base's).
+FLotsBuilt LotsBuild(float2 Q[4], uint On, uint4 Who, float2 O, float2 X, float2 N, float HalfW, float W, float4 Base, float4 BaseDrops, float2 BaseCentre,
+	bool bPlinth)
+{
+	FLotsBuilt Out = LotsNotBuilt(N);
+	if (!LotsShapeValid(Q)) return Out;
+	const float SL = max(Q[0].x, Q[3].x);
+	const float SR = min(Q[1].x, Q[2].x);
+	const float TF = max(Q[2].y, Q[3].y);
+	const float TB = min(Q[0].y, Q[1].y);
+	const float Across = SR - SL;
+	const float Deep = TB - TF;
+	uint Facing = 4u;
+	float Width = Across;
+	float Depth = Deep;
+	for (uint E = 0u; E < 4u; E++)
+	{
+		if (Facing < 4u || (On & (1u << E)) == 0u) continue;
+		if (!LotsFrontRoad(Who[E] & 0xFFFFu) || !LotsFrontRoad(Who[E] >> 16u)) continue;
+		const float Wide = E >= 2u ? Deep : Across;
+		const float Far = E >= 2u ? Across : Deep;
+		if (Wide < LotsSizes.x - 0.01 || Far < LotsSizes.y - 0.01) continue;
+		Facing = E;
+		Width = Wide;
+		Depth = Far;
+	}
+	if (Width < LotsSizes.x - 0.01 || Depth < LotsSizes.y - 0.01) return Out;
+	const float2 Centre = O + X * (0.5 * (SL + SR)) - N * (TF + 0.5 * Deep);
+	float2 Front = N;
+	if (Facing == 1u) Front = -N;
+	else if (Facing == 2u) Front = -X;
+	else if (Facing == 3u) Front = X;
+	float Top = 0.0;
+	const uint Site = LotsSite(Centre, Front, Width, Depth, Top);
+	if (Site == 0u) return Out;
+	float2 Corners[4];
+	for (uint C = 0u; C < 4u; C++) Corners[C] = LotsWorld(Q[C], O, X, N);
+	if (!LotsTerraceMatch(Corners, Centre, Site, Top)) return Out;
+	float4 Heights = float4(Base.x, Base.y, lerp(Base.z, Base.w, (SL + HalfW) / max(W, 1.0)), lerp(Base.z, Base.w, (SR + HalfW) / max(W, 1.0)));
+	const uint Storeys = LotsPieceStoreys(Centre, Front, Width, Depth);
+	if (Storeys > 0u) Heights.y = float(Storeys) * LotsStoreyHeight;
+	// The base plot's drop where the rectangle stands, and its slopes along the rectangle's own axes.
+	const float2 Moved = Centre - BaseCentre;
+	float Drop = BaseDrops.x + BaseDrops.y * dot(Moved, X) + BaseDrops.z * dot(Moved, N);
+	const float2 Slope = X * BaseDrops.y + N * BaseDrops.z;
+	float2 Drops = float2(dot(Slope, float2(Front.y, -Front.x)), dot(Slope, Front));
+	float Room = BaseDrops.w;
+	// Its front's ends (LotsSeat's End0 at -X and End1 at +X of its own axes: the facing edge's corners) and the roads they face.
+	uint2 Ends = uint2(3u, 2u);
+	uint2 Roads = uint2(ROADMAP_NONE, ROADMAP_NONE);
+	if (Facing < 4u)
+	{
+		if (Facing == 1u) Ends = uint2(1u, 0u);
+		else if (Facing == 2u) Ends = uint2(0u, 3u);
+		else if (Facing == 3u) Ends = uint2(2u, 1u);
+		const uint WhoA = Who[Facing] & 0xFFFFu;
+		const uint WhoB = Who[Facing] >> 16u;
+		const uint Start = LotsEdgeOf(Facing).x;
+		Roads = uint2(LotsSeatRoadOf(Ends.x == Start ? WhoA : WhoB), LotsSeatRoadOf(Ends.y == Start ? WhoA : WhoB));
+		Room = 2.0 * max(GsE[WhoA], GsE[WhoB]);
+	}
+	if (Site == 1u && !LotsSeat(Corners, 4u, Centre, Front, Width, Depth, Corners[Ends.x], Corners[Ends.y], Roads, bPlinth, Heights, Drop, Drops)) return Out;
+	if (Site == 2u)
+	{
+		Heights.x = bPlinth ? Top : Top - 50.0;
+		Heights.z = Top;
+		Heights.w = Top;
+		if (bPlinth)
+		{
+			Drop = 0.0;
+			Drops = float2(0.0, 0.0);
+		}
+	}
+	Out.bOk = true;
+	Out.Facing = Facing;
+	Out.Centre = Centre;
+	Out.Front = Front;
+	Out.Width = Width;
+	Out.Depth = Depth;
+	Out.Site = Site;
+	Out.Top = Top;
+	Out.Heights = Heights;
+	Out.Drops = Drops;
+	Out.Drop = Drop;
+	Out.Room = Room;
+	return Out;
+}
+
+// A piece's stage 1 (LotsStage1): whether it is (else none in both stages); its shape (the frame); its edges on setback lines and its edges cut
+// (bits); their corners' obstacles (as LotsCutEdge's); its fallback level (0; 2: its front and back cut alone; 3: none cut); it built; its pushes
+// (as its record's) and their corners' obstacles.
+struct FLotsStage
+{
+	bool bOk;
+	float2 Q[4];
+	uint On;
+	uint Cut;
+	uint4 Who;
+	uint Level;
+	FLotsBuilt Built;
+	float4 Push;
+	float4 Push2;
+	uint4 PushWho;
+};
+
+// Piece Piece's stage 1: its shape as the columns picked it (LotsShapes) cut, all four edges, else the front and back alone, else none, the
+// first that builds (LotsBuild); then its pushes, the front's and the back's from that shape, the sides' from it with those two pushed.
+FLotsStage LotsStage1(uint Piece, float HalfW, float W, float BackA, float BackB, float2 O, float2 X, float2 N, float4 Base, float4 BaseDrops, float2 BaseCentre,
+	bool bPlinth)
+{
+	FLotsStage Out;
+	Out.bOk = false;
+	for (uint C = 0u; C < 4u; C++) Out.Q[C] = LotsShapes[Piece * 4u + C];
+	Out.On = 0u;
+	Out.Cut = 0u;
+	Out.Who = uint4(LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2);
+	Out.Level = 3u;
+	Out.Built = LotsNotBuilt(N);
+	Out.Push = float4(0.0, 0.0, 0.0, 0.0);
+	Out.Push2 = float4(0.0, 0.0, 0.0, 0.0);
+	Out.PushWho = Out.Who;
+	if ((LotsShapesHas & (1u << Piece)) == 0u) return Out;
+	[loop] for (uint Try = 0u; Try < 3u && !Out.bOk; Try++)
+	{
+		const uint Level = Try == 0u ? 0u : Try + 1u;
+		float2 Q[4];
+		for (uint C2 = 0u; C2 < 4u; C2++) Q[C2] = LotsShapes[Piece * 4u + C2];
+		uint On = 0u;
+		uint Cut = 0u;
+		uint4 Who = uint4(LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2, LOTS_PROJECT_NOBODY2);
+		[loop] for (uint E = 0u; E < 4u; E++)
+		{
+			bool bOn;
+			uint Pair;
+			const float2 Move = LotsCutEdge(Q, E, Piece, Level == 0u || (Level == 2u && E < 2u), HalfW, BackA, BackB, O, X, N, bOn, Pair);
+			if (max(Move.x, Move.y) > 0.0)
+			{
+				LotsMoveEdge(Q, E, Move);
+				Cut |= 1u << E;
+			}
+			if (bOn) On |= 1u << E;
+			Who[E] = Pair;
+		}
+		const FLotsBuilt Built = LotsBuild(Q, On, Who, O, X, N, HalfW, W, Base, BaseDrops, BaseCentre, bPlinth);
+		if (!Built.bOk) continue;
+		Out.bOk = true;
+		Out.Q = Q;
+		Out.On = On;
+		Out.Cut = Cut;
+		Out.Who = Who;
+		Out.Level = Level;
+		Out.Built = Built;
+	}
+	if (!Out.bOk) return Out;
+	float2 From[4] = Out.Q;
+	[loop] for (uint E2 = 0u; E2 < 4u; E2++)
+	{
+		if (E2 == 2u) LotsPushEnds(From, Out.Push);
+		uint Pair;
+		const float2 Move = LotsPushEdge(From, E2, Out.Built.Site, Out.Built.Top, Out.Built.Centre, O, X, N, Pair);
+		if (E2 == 0u) Out.Push.xy = Move;
+		else if (E2 == 1u) Out.Push.zw = Move;
+		else if (E2 == 2u) Out.Push2.xy = Move;
+		else Out.Push2.zw = Move;
+		Out.PushWho[E2] = Pair;
+	}
+	return Out;
+}
+
+// Stage 1's record of candidate C's piece (LOTS_PROJECT_STRIDE rows; the records are cleared first: a piece that is not leaves its own 0).
+void LotsWriteRecord(uint C, uint Piece, float2 C0, float2 C1, float2 C2, float2 C3, float4 Push, float4 Push2, uint Flags)
+{
+	const uint Row = (C * LOTS_PIECES + Piece) * LOTS_PROJECT_STRIDE;
+	LotsProjectRW[Row] = uint4(asuint(C0), asuint(C1));
+	LotsProjectRW[Row + 1u] = uint4(asuint(C2), asuint(C3));
+	LotsProjectRW[Row + 2u] = asuint(Push);
+	LotsProjectRW[Row + 3u] = asuint(Push2);
+	LotsProjectRW[Row + 4u] = uint4(4u, Flags, 0u, 0u);
+}
+
+// Stage 2: whether sweep S (the frame) of a push of mine (Tag: my record; bSide: a side's) may be taken: a Gap from every neighbour's stage 1
+// shape (the row's other pieces' too), and from what each may push (LotsPushArea; a front or back push of mine heeds their fronts' and backs'
+// alone, a side push all four), but for an area that comes nearer my stage 1 shape Mine than a Gap less a centimetre: its owner may not take it
+// (its first rule keeps it out by half a centimetre more readily than this lets it be, which the frames' rounding never undoes).
+bool LotsNeighboursClear(float2 S[4], uint Tag, bool bSide, float2 Mine[4])
+{
+	const float Gap = LotsSizes.z;
+	const uint Count = min(GsNbCount, LOTS_PROJECT_NEIGHBOURS);
+	[loop] for (uint Nb = 0u; Nb < Count; Nb++)
+	{
+		if (GsNbTag[Nb] == Tag) continue;
+		float2 Q[4];
+		for (uint C = 0u; C < 4u; C++) Q[C] = GsNbV[Nb * 4u + C];
+		if (!LotsQuadsApart(S, Q, Gap - LOTS_RESERVED_SLACK)) return false;
+		const float4 Push = GsNbPush[Nb * 2u];
+		const float4 Push2 = GsNbPush[Nb * 2u + 1u];
+		[loop] for (uint E = 0u; E < (bSide ? 4u : 2u); E++)
+		{
+			float2 Area[4];
+			if (!LotsPushArea(Q, Push, Push2, E, Area)) continue;
+			if (LotsQuadsApart(S, Area, Gap - LOTS_RESERVED_SLACK)) continue;
+			if (!LotsQuadsApart(Area, Mine, Gap - 2.0 * LOTS_RESERVED_SLACK)) continue;
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
 [numthreads(64, 1, 1)]
 void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 {
@@ -916,19 +2117,31 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float W = asfloat(B1.x);
 	const float BackA = asfloat(B1.y);
 	const float BackB = asfloat(B1.z);
-	const float Grow = asfloat(B1.w);
 	const uint RowFlags = LotsBase[BaseRow + 4u].w;
 	// A row with no plot (a row is a candidate's address, CSCityLotsLayoutGpu.h): no pieces.
 	if ((RowFlags & 1u) == 0u)
 	{
+#if LOTS_PROJECT
+		// CityEditGpu wave 12 D6a: written by stage 2 alone (stage 1's rows past those derived are only their neighbours: their pieces stay).
+		if (Thread == 0u && LotsProjectStage == 2u) for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+#else
 		if (Thread == 0u && LotsBaseMode != 2u) for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+#endif
 		return;
 	}
 	// The interior layer's row (CityEditGpu wave 9 L8): nothing is in its base (no road, no reserved plot: lo0 and hi0 none, its fingerprint
-	// that of nothing), so the base pass keeps nothing of it; it looks a little way in front only (it never comes forward: its Grow is 0), and
-	// its pieces' backs take LotsInterior.y slants each way of flat.
+	// that of nothing), so the base pass keeps nothing of it; it looks a little way in front only (no row's plot comes forward), and its pieces'
+	// backs take LotsInterior.y slants each way of flat.
 	const bool bInterior = (RowFlags & 2u) != 0u;
 	if (bInterior && LotsBaseMode == 2u) return;
+#if LOTS_PROJECT
+	// CityEditGpu wave 12 D6a: projected, the street layer has no pieces (the interior layer's are projected onto the roads instead).
+	if (!bInterior)
+	{
+		if (Thread == 0u && LotsProjectStage == 2u) for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+		return;
+	}
+#endif
 	const float Reach = bInterior ? LotsInterior.x : LotsSizes.w;
 	const bool bBaseMode = LotsBaseMode != 0u && !bInterior;
 	const int Slopes = bInterior ? int(clamp(LotsInterior.y, 0.0, float(LOTS_SLOPES / 2))) : LOTS_SLOPES / 2;
@@ -939,16 +2152,32 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		GsPrint[0] = 0u;
 		GsPrint[1] = 0u;
 		GsHand = 0u;
+#if LOTS_PROJECT
+		GsNbCount = 0u;
+		GsNbCut = 0u;
+#endif
 	}
 	GroupMemoryBarrierWithGroupSync();
 
 	// Its strip: across it, from Reach in front of its base front to its deepest back; in the world, the box round it.
 	const float HalfW = 0.5 * W;
 	const float Back = max(BackA - BackB * HalfW, BackA + BackB * HalfW);
+#if LOTS_PROJECT
+	// CityEditGpu wave 12 D6a: the obstacles and the neighbours as far round it as a piece's edge may be pushed and a Gap past that
+	// (LotsProject.y), every way; the columns still over the strip alone (an obstacle off it casts no shadow on them).
+	const float FrameW = HalfW + LotsProject.y;
+	const float FrameReach = max(Reach, LotsProject.y);
+	const float FrameBack = Back + LotsProject.y;
+	const float2 Q0 = O - X * FrameW + N * FrameReach;
+	const float2 Q1 = O + X * FrameW + N * FrameReach;
+	const float2 Q2 = O + X * FrameW - N * FrameBack;
+	const float2 Q3 = O - X * FrameW - N * FrameBack;
+#else
 	const float2 Q0 = O - X * HalfW + N * Reach;
 	const float2 Q1 = O + X * HalfW + N * Reach;
 	const float2 Q2 = O + X * HalfW - N * Back;
 	const float2 Q3 = O - X * HalfW - N * Back;
+#endif
 	const float2 BoxMin = min(min(Q0, Q1), min(Q2, Q3));
 	const float2 BoxMax = max(max(Q0, Q1), max(Q2, Q3));
 
@@ -967,6 +2196,48 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	{
 		const int2 Cell = CellMin + int2(int(I % Across), int(I / Across));
 		const uint Bucket = LotsBucket(Cell);
+#if LOTS_PROJECT
+		// CityEditGpu wave 12 D6a: stage 2's neighbours, the stage 1 records over the grown strip, each once (in the first of its cells the box's
+		// share, as the roads are), in the plot's frame; past LOTS_PROJECT_NEIGHBOURS of them, or past a bucket's LOTS_MAX_BUCKET items or the
+		// items the grid holds: crowded (nothing pushed). The obstacles are stage 1's: bCut stays theirs.
+		if (LotsProjectStage != 2u || LotsStreetOn == 0u) continue;
+		const uint NbFirst = LotsStreetOffsets[Bucket];
+		const uint NbEnd = LotsStreetOffsets[Bucket + 1u];
+		const uint NbLast = min(min(NbEnd, NbFirst + LOTS_MAX_BUCKET), LotsStreetCapacity);
+		if (NbLast < NbEnd) InterlockedOr(GsNbCut, 1u);
+		[loop] for (uint S = NbFirst; S < NbLast; S++)
+		{
+			const uint E = LotsStreetItems[S];
+			const uint Row = E * LOTS_PROJECT_STRIDE;
+			const uint4 R0 = LotsProjectIn[Row];
+			const uint4 R1 = LotsProjectIn[Row + 1u];
+			float2 NbMin;
+			float2 NbMax;
+			if (!LotsRecordBox(R0, R1, LotsProjectIn[Row + 4u], LotsProject.y, NbMin, NbMax)) continue;
+			int2 OMin;
+			int2 OMax;
+			LotsBinnedCells(NbMin, NbMax, OMin, OMax);
+			if (any(Cell < OMin) || any(Cell > OMax)) continue;
+			if (any(Cell != max(OMin, CellMin))) continue;
+			if (any(NbMax < BoxMin) || any(NbMin > BoxMax)) continue;
+			uint Slot;
+			InterlockedAdd(GsNbCount, 1u, Slot);
+			if (Slot >= LOTS_PROJECT_NEIGHBOURS) continue;
+			float2 P[4];
+			P[0] = asfloat(R0.xy);
+			P[1] = asfloat(R0.zw);
+			P[2] = asfloat(R1.xy);
+			P[3] = asfloat(R1.zw);
+			for (uint V = 0u; V < 4u; V++)
+			{
+				const float2 D = P[V] - O;
+				GsNbV[Slot * 4u + V] = float2(dot(D, X), -dot(D, N));
+			}
+			GsNbPush[Slot * 2u] = asfloat(LotsProjectIn[Row + 2u]);
+			GsNbPush[Slot * 2u + 1u] = asfloat(LotsProjectIn[Row + 3u]);
+			GsNbTag[Slot] = E;
+		}
+#else
 		// An interior row's: the street layer's pieces as they now stand, each grown by a Gap (CityEditGpu wave 9 L8), each once as the roads
 		// are. They are in no base: one over the strip keeps the plot from being the base's as it is.
 		if (!bInterior || LotsStreetOn == 0u) continue;
@@ -992,9 +2263,14 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			GsHand = 1u;
 			LotsAppend(F, Count, 0.0, LOTS_KIND_PIECE);
 		}
+#endif
 	}
 	// CityEditGpu P8: the roads from the road map, each chord once.
+#if LOTS_PROJECT
+	LotsGatherMapRoads(Thread, BoxMin, BoxMax, O, X, N, FrameW, FrameReach, FrameBack, Print, bCut);
+#else
 	LotsGatherMapRoads(Thread, BoxMin, BoxMax, O, X, N, HalfW, Reach, Back, Print, bCut);
+#endif
 	// The reserved plots: a street's go into the fingerprint, as the base had them; a building's placed by hand into no base pass (the base
 	// never changes with them), and over the strip it keeps the plot from being the base's as it is.
 	const uint NumReserved = min(LotsNumReserved, LOTS_MAX_RESERVED);
@@ -1022,7 +2298,11 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		if (Count < 3u || any(RMax < BoxMin) || any(RMin > BoxMax)) continue;
 		float2 F[8];
+#if LOTS_PROJECT
+		if (!LotsInFrame(P, Count, O, X, N, FrameW, FrameReach, FrameBack, F)) continue;
+#else
 		if (!LotsInFrame(P, Count, O, X, N, HalfW, Reach, Back, F)) continue;
+#endif
 		if (bHand) GsHand = 1u;
 		else Print += H;
 		LotsAppend(F, Count, 0.0, bHand ? LOTS_KIND_BUILDING : LOTS_KIND_STREET);
@@ -1043,7 +2323,18 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		const uint4 Kept = bInterior ? uint4(1u, 0u, 0u, 0u) : LotsAux[AuxRow + 8u];
 		bVerbatim = (Kept.x == Printed.x && Kept.y == Printed.y && GsHand == 0u) || bOverflow || Kept.z != 0u;
 	}
-	const bool bColumns = bBaseMode ? !bOverflow : !bVerbatim;
+#if LOTS_PROJECT
+	// CityEditGpu wave 12 D6a: a plot with anything over its grown frame worked out again (the roads round it reach further than its
+	// fingerprint, and its neighbours bear on it), but where its obstacles are too many to tell. One with nothing there (no road, no reserved
+	// plot, no building placed by hand: nothing cuts or pushes it) is the base's plot as it is, its corners the base's (the user's words of
+	// 2026-12-09: the base stays, only its corners near a road are projected onto it; the columns would square a turned plot off).
+	bVerbatim = bOverflow || GsCount == 0u;
+#endif
+	bool bColumns = bBaseMode ? !bOverflow : !bVerbatim;
+#if LOTS_SEAT
+	// Seated (CityEditGpu wave 12 D1), a plot kept as it is needs its columns too: the roads its front faces.
+	if (!bOverflow) bColumns = true;
+#endif
 	if (bColumns && Thread < LOTS_COLUMNS) LotsColumn(Thread, W, BackA, BackB, Reach);
 	GroupMemoryBarrierWithGroupSync();
 	if (Thread != 0u) return;
@@ -1077,6 +2368,28 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	}
 	// A new base's pass alone (CSCityLotsLayoutGpu.h): its pieces come with the derive after it.
 	if (LotsBaseMode == 2u) return;
+#if LOTS_DECOUPLED
+	// CityEditGpu wave 12 D2 (the user's answer 6 of 2026-12-08): a street row of an anchor gone since the street layer was last laid out whose
+	// road has left its front (no column has a road in front within a Gap of where its base front faced one: lo - lo0, or with none in the
+	// base lo and that road's half setback; or none is in front at all) stands no more, the base under it shown (the interior ring derives it
+	// again) until the street layer is laid out along the roads as they are then. Too many obstacles to tell: kept as it is.
+	if (!bInterior && !bOverflow && LotsHiddenRow(L))
+	{
+		float Nearest = -LOTS_NONE;
+		for (uint K = 0u; K < LOTS_COLUMNS; K++)
+		{
+			const float Lo = GsLo[K];
+			if (Lo < -0.5 * LOTS_NONE) continue;
+			const float Lo0 = asfloat(LotsAux[AuxRow + K / 4u][K & 3u]);
+			Nearest = max(Nearest, Lo0 > -0.5 * LOTS_NONE ? Lo - Lo0 : Lo + GsELo[K]);
+		}
+		if (Nearest < -LotsSizes.z)
+		{
+			for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+			return;
+		}
+	}
+#endif
 
 	// What changed of its columns (a later pass): the front each asks for, where each is cut, which have room.
 	bool bSame = bVerbatim;
@@ -1093,15 +2406,34 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			const float Hi0 = bInterior ? LOTS_NONE : asfloat(HiRow[K & 3u]);
 			const float Lo = GsLo[K];
 			const float Hi = GsHi[K];
-			// The front: as far from its road as the base was from its own; none in the base: the road's whole setback; none now: nothing.
+			// The front: as far from its road as the base was from its own; none in the base: the road's whole setback; none now: nothing. Never
+			// forward of the base front (the user's ruling of 2026-12-07): a road moved away leaves the plot where it is.
 			float Front = -LOTS_NONE;
+#if LOTS_PROJECT
+			// CityEditGpu wave 12 D6a: the road's box reaches its setback line already (LotsGatherMapRoads).
+			if (Lo > -0.5 * LOTS_NONE) Front = Lo;
+#else
 			if (Lo > -0.5 * LOTS_NONE) Front = Lo0 > -0.5 * LOTS_NONE ? Lo - Lo0 : Lo + GsELo[K];
+#endif
 			const bool bCut = Hi < Hi0 - 0.5 && Hi < GsColBack[K];
 			const float Sa = LotsEdge(K, W);
 			const float Sb = LotsEdge(K + 1u, W);
 			const float Shallow = min(BackA + BackB * Sa, BackA + BackB * Sb);
 			// A reserved plot over the front closes the column; one behind it cuts it there (CityEditGpu wave 8 L8: no piece faces one).
-			const float FrontAt = max(Front < -0.5 * LOTS_NONE ? 0.0 : Front, -Grow);
+			float FrontAt = max(Front < -0.5 * LOTS_NONE ? 0.0 : Front, 0.0);
+#if LOTS_DECOUPLED && !LOTS_PROJECT
+			// CityEditGpu wave 12 D2: a street piece over an interior row's front pushes it back (LotsPiecePush), the road it faced none.
+			if (bInterior)
+			{
+				const float Pushed = LotsPiecePush(K, W, FrontAt, GsColBack[K]);
+				if (Pushed > FrontAt)
+				{
+					FrontAt = Pushed;
+					Front = Pushed;
+					GsSeatRoad[K] = ROADMAP_NONE;
+				}
+			}
+#endif
 			bool bCovered = false;
 			const float Reserved = LotsReservedLimit(K, W, FrontAt, GsColBack[K], bCovered);
 			GsFrontF[K] = Front;
@@ -1114,7 +2446,11 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			// Behind a road that cut it: facing it, its front at that road's kerb and setback (cut by a reserved plot alone, what is behind
 			// faces no road and goes).
 			const bool bBehind = bCut && GsLo2[K] < GsColBack[K];
+#if LOTS_PROJECT
+			GsBackF[K] = bBehind ? GsLo2[K] : LOTS_NONE;
+#else
 			GsBackF[K] = bBehind ? GsLo2[K] + GsELo2[K] : LOTS_NONE;
+#endif
 			float BackLim = bBehind && GsHi2[K] < LOTS_NONE ? GsHi2[K] : LOTS_NONE;
 			bool bBackCovered = false;
 			if (bBehind) BackLim = min(BackLim, LotsReservedLimit(K, W, GsBackF[K], GsColBack[K], bBackCovered));
@@ -1123,11 +2459,25 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			GsBackOpen[K] = bBehind && !bBackCovered && BackRoom >= LotsSizes.y ? 1u : 0u;
 		}
 		if (FrontAll < -0.5 * LOTS_NONE) FrontAll = 0.0;
-		bSame = bAllOpen && !bAnyCut && max(FrontAll, -Grow) == 0.0;
+		bSame = bAllOpen && !bAnyCut && max(FrontAll, 0.0) == 0.0;
 	}
+#if LOTS_PROJECT
+	// CityEditGpu wave 12 D6a: as it is only where bVerbatim has it (a setback line in reach pushes a plot its columns would keep).
+	bSame = bVerbatim;
+#endif
 
 	if (bSame)
 	{
+#if LOTS_PROJECT
+		// CityEditGpu wave 12 D6a: nothing over its frame, or too many obstacles to tell, kept as it is (stage 2): stage 1 records it, pushing
+		// nothing, for its neighbours (none of whose pushes can reach a plot with no road in its frame: a push ends on a setback line in reach).
+		if (LotsProjectStage == 1u)
+		{
+			if (B4.z >= 4u) LotsWriteRecord(C, 0u, asfloat(B5.xy), asfloat(B5.zw), asfloat(B6.xy), asfloat(B6.zw), float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0),
+				LOTS_PIECE_BASE | (bOverflow ? LOTS_PIECE_OVERFLOW : 0u));
+			return;
+		}
+#endif
 		// The base plot as it is, sited.
 		float2 Front = N;
 		const float Width = asfloat(B7.z);
@@ -1140,6 +2490,32 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		float2 Drops = float2(DropX, DropY);
 		float BaseDrop = Drop;
 		uint Flags = LOTS_PIECE_BASE | (bOverflow ? LOTS_PIECE_OVERFLOW : 0u);
+#if LOTS_DECOUPLED
+		// CityEditGpu wave 12 D2b: a street plot its road is not about as high as is attached to none: not written, the base under it shown (the
+		// interior ring derives it again). Too many obstacles to tell: as it is.
+		if (!bInterior && !bOverflow && Site != 0u && !LotsAttached(O - X * HalfW, O + X * HalfW, LotsAttachEnds(0u, LOTS_COLUMNS - 1u, false), Site, Top))
+		{
+			for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+			return;
+		}
+#endif
+#if LOTS_SEAT
+		// CityEditGpu wave 12 D1: seated where it stands, its front at its base front (too many obstacles to tell: as it was laid out).
+		if (Site == 1u && !bOverflow)
+		{
+			float2 Corners[4];
+			Corners[0] = asfloat(B5.xy);
+			Corners[1] = asfloat(B5.zw);
+			Corners[2] = asfloat(B6.xy);
+			Corners[3] = asfloat(B6.zw);
+			if (!LotsSeat(Corners, min(B4.z, 4u), BaseCentre, Front, Width, Depth, O - X * HalfW, O + X * HalfW, LotsSeatEnds(0u, LOTS_COLUMNS - 1u, false), bPlinth,
+				Heights, BaseDrop, Drops))
+			{
+				for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++) LotsWriteNone(L, C, Piece);
+				return;
+			}
+		}
+#endif
 		if (Site == 2u)
 		{
 			Heights.x = bPlinth ? Top : Top - 50.0;
@@ -1179,7 +2555,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		uint E = K;
 		while (E + 1u < LOTS_COLUMNS && GsFrontOpen[E + 1u] != 0u) E++;
-		const FLotsFit Fit = LotsBestOf(0u, K, E, W, BackA, BackB, Grow, Slopes);
+		const FLotsFit Fit = LotsBestOf(0u, K, E, W, BackA, BackB, Slopes);
 		if (Fit.bValid && NumRuns < 8u) Runs[NumRuns++] = Fit;
 		K = E + 1u;
 	}
@@ -1211,7 +2587,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		}
 		uint E = K;
 		while (E + 1u < LOTS_COLUMNS && GsBackOpen[E + 1u] != 0u) E++;
-		const FLotsFit Fit = LotsBestOf(1u, K, E, W, BackA, BackB, Grow, Slopes);
+		const FLotsFit Fit = LotsBestOf(1u, K, E, W, BackA, BackB, Slopes);
 		if (Fit.bValid && (!bChosen[2] || Fit.Score > Chosen[2].Score))
 		{
 			Chosen[2] = Fit;
@@ -1220,6 +2596,97 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		K = E + 1u;
 	}
 
+#if LOTS_PROJECT
+	// CityEditGpu wave 12 D6a: the columns' picks projected, each in turn (LotsStage1), its stage 1 shape then standing for it among the row's
+	// (LotsShapes): stage 1 writes their records; stage 2 works stage 1 out again (the same, bit for bit: the same code over the same obstacles,
+	// their order never showing) and writes the pieces, taking their pushes where they may be taken (LotsNeighboursClear).
+	LotsShapesHas = 0u;
+	for (uint Pick2 = 0u; Pick2 < LOTS_PIECES; Pick2++)
+	{
+		const FLotsFit Fit = Chosen[Pick2];
+		const float S0 = LotsEdge(Fit.K0, W);
+		const float S1 = LotsEdge(Fit.K1 + 1u, W);
+		LotsShapes[Pick2 * 4u] = float2(S0, Fit.A + Fit.B * S0);
+		LotsShapes[Pick2 * 4u + 1u] = float2(S1, Fit.A + Fit.B * S1);
+		LotsShapes[Pick2 * 4u + 2u] = float2(S1, Fit.F);
+		LotsShapes[Pick2 * 4u + 3u] = float2(S0, Fit.F);
+		if (bChosen[Pick2]) LotsShapesHas |= 1u << Pick2;
+	}
+	const bool bCrowded = GsNbCount > LOTS_PROJECT_NEIGHBOURS || GsNbCut != 0u;
+	const float4 BaseHeights = float4(BaseZ, Height, FHS, FHE);
+	const float4 BaseDrops = float4(Drop, DropX, DropY, FrontRoom);
+	[loop] for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++)
+	{
+		const FLotsStage S = LotsStage1(Piece, HalfW, W, BackA, BackB, O, X, N, BaseHeights, BaseDrops, BaseCentre, bPlinth);
+		if (!S.bOk)
+		{
+			LotsShapesHas &= ~(1u << Piece);
+			if (LotsProjectStage == 2u) LotsWriteNone(L, C, Piece);
+			continue;
+		}
+		for (uint Corner = 0u; Corner < 4u; Corner++) LotsShapes[Piece * 4u + Corner] = S.Q[Corner];
+		uint Flags = LOTS_PIECE_CUT | (Piece == 2u ? LOTS_PIECE_BACK : 0u) | S.Cut * LOTS_PIECE_EDGE_CUT;
+		if (LotsProjectStage == 1u)
+		{
+			LotsWriteRecord(C, Piece, LotsWorld(S.Q[0], O, X, N), LotsWorld(S.Q[1], O, X, N), LotsWorld(S.Q[2], O, X, N), LotsWorld(S.Q[3], O, X, N), S.Push, S.Push2,
+				Flags | S.On * LOTS_PIECE_ON | (S.Level << LOTS_PIECE_LEVEL_SHIFT));
+			continue;
+		}
+		// Stage 2: its front's and back's pushes from its stage 1 shape, then (both gone as its record says) its sides' from what that left.
+		float2 Q[4] = S.Q;
+		uint On = S.On;
+		uint4 Who = S.Who;
+		uint Pushed = 0u;
+		bool bEnds = true;
+		const uint Tag = C * LOTS_PIECES + Piece;
+		[loop] for (uint E = 0u; E < 4u && !bCrowded; E++)
+		{
+			if (E >= 2u && !bEnds) break;
+			const float2 Move = LotsPushOf(S.Push, S.Push2, E);
+			if (max(Move.x, Move.y) <= 0.0) continue;
+			float2 From[4];
+			for (uint F = 0u; F < 4u; F++) From[F] = E < 2u ? S.Q[F] : Q[F];
+			float2 Sweep[4];
+			LotsSweepOf(From, E, Move, Sweep);
+			if (!LotsNeighboursClear(Sweep, Tag, E >= 2u, S.Q))
+			{
+				if (E < 2u) bEnds = false;
+				continue;
+			}
+			const uint4 I = LotsEdgeOf(E);
+			Q[I.x] = Sweep[3];
+			Q[I.y] = Sweep[2];
+			Pushed |= 1u << E;
+			On |= 1u << E;
+			Who[E] = S.PushWho[E];
+		}
+		// A pushed shape that cannot be built falls back to its stage 1 shape (level 1).
+		FLotsBuilt Built = S.Built;
+		uint Level = S.Level;
+		if (Pushed != 0u)
+		{
+			const FLotsBuilt Moved = LotsBuild(Q, On, Who, O, X, N, HalfW, W, BaseHeights, BaseDrops, BaseCentre, bPlinth);
+			if (Moved.bOk)
+			{
+				Built = Moved;
+			}
+			else
+			{
+				Q = S.Q;
+				On = S.On;
+				Pushed = 0u;
+				Level = 1u;
+			}
+		}
+		if (Built.Site == 2u) Flags |= LOTS_PIECE_TERRACE;
+		if (S.Cut != 0u || Pushed != 0u) Flags |= LOTS_PIECE_PROJECTED;
+		Flags |= On * LOTS_PIECE_ON | Pushed * LOTS_PIECE_PUSHED | (Level << LOTS_PIECE_LEVEL_SHIFT) | (bCrowded ? LOTS_PIECE_CROWDED : 0u);
+		uint2 PieceId = Id;
+		if (Piece > 0u) PieceId = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_ID), Id.x), Id.y), Piece);
+		LotsWritePiece(L, C, Piece, LotsWorld(Q[0], O, X, N), LotsWorld(Q[1], O, X, N), LotsWorld(Q[2], O, X, N), LotsWorld(Q[3], O, X, N), 4u, Built.Centre, Built.Front,
+			Built.Width, Built.Depth, Built.Heights, float2(Built.Room, Built.Drop), Built.Drops, PieceId, Flags);
+	}
+#else
 	[loop] for (uint Piece = 0u; Piece < LOTS_PIECES; Piece++)
 	{
 		if (!bChosen[Piece])
@@ -1256,6 +2723,30 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		float Top = 0.0;
 		const uint Site = LotsSite(Centre, N, Width, Depth, Top);
 		uint Flags = LOTS_PIECE_CUT | (Piece == 2u ? LOTS_PIECE_BACK : 0u);
+#if LOTS_DECOUPLED
+		// CityEditGpu wave 12 D2b: a street piece its road is not about as high as is attached to none: not written.
+		if (!bInterior && Site != 0u && !LotsAttached(C3, C2, LotsAttachEnds(Fit.K0, Fit.K1, Piece == 2u), Site, Top))
+		{
+			LotsWriteNone(L, C, Piece);
+			continue;
+		}
+#endif
+#if LOTS_SEAT
+		// CityEditGpu wave 12 D1: seated where it now stands, facing the roads its columns' fronts face.
+		if (Site == 1u)
+		{
+			float2 Corners[4];
+			Corners[0] = C0;
+			Corners[1] = C1;
+			Corners[2] = C2;
+			Corners[3] = C3;
+			if (!LotsSeat(Corners, 4u, Centre, N, Width, Depth, C3, C2, LotsSeatEnds(Fit.K0, Fit.K1, Piece == 2u), bPlinth, Heights, PieceDrop, Drops))
+			{
+				LotsWriteNone(L, C, Piece);
+				continue;
+			}
+		}
+#endif
 		if (Site == 2u)
 		{
 			Heights.x = bPlinth ? Top : Top - 50.0;
@@ -1272,6 +2763,7 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		if (Piece > 0u) PieceId = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_ID), Id.x), Id.y), Piece);
 		LotsWritePiece(L, C, Piece, C0, C1, C2, C3, Site == 0u ? 0u : 4u, Centre, N, Width, Depth, Heights, float2(Room, PieceDrop), Drops, PieceId, Flags);
 	}
+#endif
 }
 
 #endif

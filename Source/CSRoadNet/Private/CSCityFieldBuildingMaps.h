@@ -6,7 +6,9 @@
 // CSCityLotsLayout.usf, CSCityLots.usf).
 //
 // A cell's word (0 in a byte: not painted there; the plots then go by the network's settings, or by its seed):
-//  - byte 0, density: the share of a plot's frontage its building takes, in % (1..100);
+//  - byte 0, density: the share of a plot's frontage its building takes, in % (1..100); or no-build (BuildingNoBuild; CityEditGpu wave 12 D3,
+//    the user's answer 11: a value of its own, painted with the brush's Shift or a box), which the facing layer (CSCity.LotsFacingField,
+//    CSCityLotsLayoutGpu.h) builds nothing over and the layout without it takes for a whole plot's width;
 //  - byte 1, size: a plot's frontage (m, 1..255);
 //  - byte 2, storeys (1..255);
 //  - byte 3, facing: the way a building's front faces, (b - 1) * 360 / 255 degrees of UE yaw (0 = +X, 90 = +Y).
@@ -31,9 +33,13 @@ inline constexpr int32 NumBuildingMaps = 4;
 inline constexpr int32 BuildingPageCells = 16;
 inline constexpr int32 BuildingPageWords = BuildingPageCells * BuildingPageCells;
 
+// The density map's no-build byte (above): what a density below 0 is kept as, and what it gives back (-1).
+inline constexpr uint8 BuildingNoBuild = 255;
+
 // The map a channel paints; false for the field's other channels.
 bool BuildingMapOf(ECSCityFieldChannel Channel, EBuildingMap& OutMap);
-// A value as its map keeps it (density in %, size in m, storeys, facing in degrees; at or below 0, or a facing below 0: 0, taken off), and back.
+// A value as its map keeps it (density in %, below 0 no-build; size in m, storeys, facing in degrees; 0 or not a number, a size or storeys
+// below 0, a facing below 0: 0, taken off), and back.
 uint8 BuildingMapByte(EBuildingMap Map, double Value);
 double BuildingMapValue(EBuildingMap Map, uint8 Byte);
 
