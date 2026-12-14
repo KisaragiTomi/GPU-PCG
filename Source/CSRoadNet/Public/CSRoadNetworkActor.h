@@ -605,6 +605,10 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
 	int32 BuildingPagesSwappedIn = 0;
 
+	/** The building cells the last Paint Base From Roads gave no-build (those with nothing painted). */
+	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
+	int32 BaseCellsPainted = 0;
+
 	/** Show and animate passenger cars, simulated and drawn on the GPU (on by default: CityEditGpu C4, the game thread does no work a car).
 	 *  Switching this off pauses the preview without rebuilding roads. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, BlueprintSetter = SetShowTraffic, Category = "CS2 Road|Traffic", meta = (DisplayName = "Show Traffic"))
@@ -820,6 +824,15 @@ public:
 	 *  level has none. Needs only the road map (any build of the roads), whose bridges and tunnels it leaves out. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Ground")
 	void FillGroundHeightMap();
+
+	/** For now (CityEditGpu wave 12, the user's of 2026-12-11; CityEditGpu_Plan.md item 17: where the base lies is to be painted): paints, once,
+	 *  where the base lies from the roads there are. Over the cells the base is laid out over (its box, Lots.BaseArea, rounded out to whole 64 m
+	 *  cells), every building cell with nothing painted on any of the four maps that lies past the ground kit's Reach of every ground road and in
+	 *  no area the roads close in (nor in a band of GroundBandWidth wider than Reach) takes density no-build; what is painted stays. The base is
+	 *  laid out again there; nothing follows the roads after: a road moved later leaves the cells as they are. Undoable; saved with the level.
+	 *  Makes a field if the level has none. */
+	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Lots")
+	void PaintBaseFromRoads();
 
 	// UCSRoadNetTools' conversions (there, the details panel stays free of them), editor only: false or null with
 	// LastError set.

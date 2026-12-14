@@ -13,6 +13,8 @@
 #include "CSCityFarView.h"
 #include "Async/ParallelFor.h"
 #include "CSCityFieldActor.h"
+// CityEditGpu wave 12 (PaintBaseFromRoads)
+#include "CSCityFieldBuildingMaps.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityGrid.h"
 #include "CSCityGround.h"
@@ -558,6 +560,19 @@ FBox2D CSRoadNetworkActor_DefaultBaseArea(const CSRoad::FSavedNetwork& Network, 
 		Box.Max[Axis] += Shift;
 	}
 	return Box;
+}
+
+// Lots.BaseArea (the network's own x and y, m, either corner first) through the network's transform: the base's box in the world (cm). Not
+// valid when the box is not set or has no area (no base): what the layout and PaintBaseFromRoads take.
+FBox2D CSRoadNetworkActor_BaseBoxWorld(const FBox2D& Area, const FTransform& NetworkToWorld)
+{
+	FBox2D Out(ForceInit);
+	FBox2D Set(ForceInit);
+	Set += Area.Min;
+	Set += Area.Max;
+	if (!Area.bIsValid || Set.Max.X <= Set.Min.X || Set.Max.Y <= Set.Min.Y) return Out;
+	for (const FVector2D& At : { Set.Min, FVector2D(Set.Max.X, Set.Min.Y), Set.Max, FVector2D(Set.Min.X, Set.Max.Y) }) Out += FVector2D(NetworkToWorld.TransformPosition(FVector(At.X * 100.0, At.Y * 100.0, 0.0)));
+	return Out;
 }
 
 // CityEditGpu wave 9 L8 (CSCityLotsGpu.h): the interior layer's rows of the base tiles within Ring of Tiles, but for Done's (whose rows are all
@@ -3777,12 +3792,7 @@ void ACSRoadNetworkActor::BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>&
 				if (GIsEditor && GetWorld() && !GetWorld()->IsGameWorld()) MarkPackageDirty();
 			}
 		}
-		FBox2D Set(ForceInit);
-		Set += Lots.BaseArea.Min;
-		Set += Lots.BaseArea.Max;
-		auto Corner = [&BaseArea, &NetworkToWorld](double X, double Y) { BaseArea += FVector2D(NetworkToWorld.TransformPosition(FVector(X, Y, 0.0))); };
-		const bool bSetArea = Set.Max.X > Set.Min.X && Set.Max.Y > Set.Min.Y;
-		if (Lots.BaseArea.bIsValid && bSetArea) for (const FVector2D& At : { Set.Min, FVector2D(Set.Max.X, Set.Min.Y), Set.Max, FVector2D(Set.Min.X, Set.Max.Y) }) Corner(At.X * 100.0, At.Y * 100.0);
+		BaseArea = CSRoadNetworkActor_BaseBoxWorld(Lots.BaseArea, NetworkToWorld);
 	}
 	// CityEditGpu wave 12 D6a-3 (CSCityLotsGpu.h, Projected): decoupled with CSCity.LotsProjectToRoads and a base over an area, the derives cut or
 	// push the base's plots near a road to its setback line and there is no street layer: no anchor laid out (none made for a road whose prefab
@@ -7219,6 +7229,50 @@ private:
 		return Found;
 	}
 };
+
+// The buckets the fill finds the pieces near a cell by (world cm).
+constexpr double CSRoadNetworkActor_NearBucketCm = 3200.0;
+
+// The fill's pieces: the road map's ground roads (CSCity::GroundFillPieces: no bridge, no tunnel), each with the step its levels go by from the
+// kit's shape (ACSRoadNetworkActor::FillGroundHeightMap).
+void CSRoadNetworkActor_FillPieces(const CSRoad::FRoadMapMirror& Mirror, const CSCity::FGroundKitShape& Shape, TArray<FCSRoadNetworkActor_FillPiece>& Out)
+{
+	TArray<CSCity::FGroundRoad> Roads;
+	CSCity::GroundFillPieces(Mirror, Roads);
+	const double Flight = FMath::Max(Shape.StairRise, 1.0);
+	for (const CSCity::FGroundRoad& Road : Roads)
+	{
+		FCSRoadNetworkActor_FillPiece& Piece = Out.AddDefaulted_GetRef();
+		Piece.A = FVector2D(Road.A);
+		Piece.B = FVector2D(Road.B);
+		Piece.ZA = Road.A.Z;
+		Piece.ZB = Road.B.Z;
+		Piece.HalfWidth = Road.HalfWidth;
+		const double Grade = Road.Grade >= 0.0 ? Road.Grade : FMath::Abs(Road.B.Z - Road.A.Z) / FMath::Max(FVector2D::Distance(Piece.A, Piece.B), 1.0);
+		Piece.bSteep = Grade >= Shape.StepSlope;
+		Piece.Step = Piece.bSteep ? FMath::Max(Shape.LevelStep, FMath::CeilToDouble(Grade * Shape.LevelSpacing / Flight - 0.01) * Flight) : Shape.LevelStep;
+	}
+}
+
+// Each piece in the buckets (CSRoadNetworkActor_NearBucketCm) its box meets with its half width and Reach (cm) round it, and the box of them
+// all: where the cells within Reach of a piece lie.
+void CSRoadNetworkActor_FillNear(TConstArrayView<FCSRoadNetworkActor_FillPiece> Pieces, double Reach, TMultiMap<FIntPoint, int32>& Near, FBox2D& Over)
+{
+	constexpr double BucketCm = CSRoadNetworkActor_NearBucketCm;
+	for (int32 Index = 0; Index < Pieces.Num(); Index++)
+	{
+		const FCSRoadNetworkActor_FillPiece& Piece = Pieces[Index];
+		FBox2D Box(ForceInit);
+		Box += Piece.A;
+		Box += Piece.B;
+		Box = Box.ExpandBy(Piece.HalfWidth + Reach);
+		Over += Box;
+		for (int32 Y = FMath::FloorToInt32(Box.Min.Y / BucketCm); Y <= FMath::FloorToInt32(Box.Max.Y / BucketCm); Y++)
+		{
+			for (int32 X = FMath::FloorToInt32(Box.Min.X / BucketCm); X <= FMath::FloorToInt32(Box.Max.X / BucketCm); X++) Near.Add(FIntPoint(X, Y), Index);
+		}
+	}
+}
 }
 
 void ACSRoadNetworkActor::FillGroundHeightMap()
@@ -7245,22 +7299,8 @@ void ACSRoadNetworkActor::FillGroundHeightMap()
 		return;
 	}
 	const CSCity::FGroundKitShape Shape = CSCity::GroundKitShape(*Kit);
-	TArray<CSCity::FGroundRoad> Roads;
-	CSCity::GroundFillPieces(RoadMap->GetMirror(), Roads);
 	TArray<FCSRoadNetworkActor_FillPiece> Pieces;
-	const double Flight = FMath::Max(Shape.StairRise, 1.0);
-	for (const CSCity::FGroundRoad& Road : Roads)
-	{
-		FCSRoadNetworkActor_FillPiece& Piece = Pieces.AddDefaulted_GetRef();
-		Piece.A = FVector2D(Road.A);
-		Piece.B = FVector2D(Road.B);
-		Piece.ZA = Road.A.Z;
-		Piece.ZB = Road.B.Z;
-		Piece.HalfWidth = Road.HalfWidth;
-		const double Grade = Road.Grade >= 0.0 ? Road.Grade : FMath::Abs(Road.B.Z - Road.A.Z) / FMath::Max(FVector2D::Distance(Piece.A, Piece.B), 1.0);
-		Piece.bSteep = Grade >= Shape.StepSlope;
-		Piece.Step = Piece.bSteep ? FMath::Max(Shape.LevelStep, FMath::CeilToDouble(Grade * Shape.LevelSpacing / Flight - 0.01) * Flight) : Shape.LevelStep;
-	}
+	CSRoadNetworkActor_FillPieces(RoadMap->GetMirror(), Shape, Pieces);
 	if (Pieces.Num() == 0)
 	{
 		LastError = TEXT("Fill Ground Height Map: no roads");
@@ -7277,23 +7317,11 @@ void ACSRoadNetworkActor::FillGroundHeightMap()
 	}
 
 	// The cells within Reach of a piece, and the pieces near each 32 m bucket of them.
-	constexpr double BucketCm = 3200.0;
+	constexpr double BucketCm = CSRoadNetworkActor_NearBucketCm;
 	const double Reach = Shape.Reach;
 	FBox2D Over(ForceInit);
 	TMultiMap<FIntPoint, int32> Near;
-	for (int32 Index = 0; Index < Pieces.Num(); Index++)
-	{
-		const FCSRoadNetworkActor_FillPiece& Piece = Pieces[Index];
-		FBox2D Box(ForceInit);
-		Box += Piece.A;
-		Box += Piece.B;
-		Box = Box.ExpandBy(Piece.HalfWidth + Reach);
-		Over += Box;
-		for (int32 Y = FMath::FloorToInt32(Box.Min.Y / BucketCm); Y <= FMath::FloorToInt32(Box.Max.Y / BucketCm); Y++)
-		{
-			for (int32 X = FMath::FloorToInt32(Box.Min.X / BucketCm); X <= FMath::FloorToInt32(Box.Max.X / BucketCm); X++) Near.Add(FIntPoint(X, Y), Index);
-		}
-	}
+	CSRoadNetworkActor_FillNear(Pieces, Reach, Near, Over);
 	// CityEditGpu wave 11 T (CSCityGround.h): with CSCity.GroundEnclosed, the cells past Reach the ground takes as level 0 too, within the
 	// enclosures and the bands (FCSRoadNetworkActor_FillFar); the cells looked at take them in.
 	FBox2D Region = Over;
@@ -7387,6 +7415,103 @@ void ACSRoadNetworkActor::FillGroundHeightMap()
 	const FString FarNote = Far ? FString::Printf(TEXT(", %d of them past Reach in the enclosures and bands"), Far->Cells.load(std::memory_order_relaxed)) : FString();
 	UE_LOG(LogCSRoadNet, Log, TEXT("%s: the ground's height map filled from %d road pieces: %d cells painted (%.0f m2)%s; %.0f ms"), *GetName(), Pieces.Num(), Set,
 		Set * FMath::Square(CSCity::TerraceCellCm * 0.01), *FarNote, (FPlatformTime::Seconds() - StartTime) * 1000.0);
+}
+
+void ACSRoadNetworkActor::PaintBaseFromRoads()
+{
+	// CityEditGpu wave 12 (the user's of 2026-12-11, CityEditGpu_Plan.md item 17: where the base lies is painted, the box does not follow the
+	// roads; for now painted once from the roads there are, and saved): the cells FillGroundHeightMap would leave unpainted with
+	// CSCity.GroundEnclosed on (past the kit's Reach of every ground road, in no area the roads close in, in no band wider than Reach; the
+	// enclosures made here whatever the switch says) take density no-build over the cells the base is laid out over, the base laid out again
+	// there.
+	const double StartTime = FPlatformTime::Seconds();
+	BaseCellsPainted = 0;
+	UWorld* World = GetWorld();
+	const UCSCityGroundKit* Kit = GroundKit ? GroundKit.Get() : UCSCityGroundKit::Default();
+	const FBox2D Box = CSRoadNetworkActor_BaseBoxWorld(Lots.BaseArea, GetActorTransform());
+	if (!World || !Box.bIsValid || !RoadMap || !Kit || !RoadMap->CatchUpMirror())
+	{
+		LastError = !World ? TEXT("Paint Base From Roads: no world")
+			: !Box.bIsValid ? TEXT("Paint Base From Roads: no base box (Lots.BaseArea not set, or of no area)")
+			: !RoadMap ? TEXT("Paint Base From Roads: build the roads first (they come from the road map)")
+			: !Kit ? TEXT("Paint Base From Roads: no ground kit (and the default one is missing)")
+			: TEXT("Paint Base From Roads: the road map's copy on the CPU did not come back; press it again");
+		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: %s"), *GetName(), *LastError);
+		return;
+	}
+	const CSCity::FGroundKitShape Shape = CSCity::GroundKitShape(*Kit);
+	TArray<FCSRoadNetworkActor_FillPiece> Pieces;
+	CSRoadNetworkActor_FillPieces(RoadMap->GetMirror(), Shape, Pieces);
+	if (Pieces.Num() == 0)
+	{
+		LastError = TEXT("Paint Base From Roads: no ground roads");
+		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: %s"), *GetName(), *LastError);
+		return;
+	}
+	const double Reach = Shape.Reach;
+	FBox2D Over(ForceInit);
+	TMultiMap<FIntPoint, int32> Near;
+	CSRoadNetworkActor_FillNear(Pieces, Reach, Near, Over);
+	FCSRoadNetworkActor_FillFar Far;
+	bool bTooBig = false;
+	const bool bFar = Far.Make(RoadMap->GetMirror(), CSRoadNetworkActor_BandCm(GroundBandWidth), Pieces, Reach, Over, bTooBig);
+	// Without the enclosures their insides would be taken for open land: nothing painted rather.
+	if (bTooBig)
+	{
+		LastError = TEXT("Paint Base From Roads: the roads' enclosures and bands span too much ground to look through; nothing painted");
+		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: %s"), *GetName(), *LastError);
+		return;
+	}
+	ACSCityFieldActor* Field = ACSCityFieldActor::Find(World);
+	if (!Field) Field = World->SpawnActor<ACSCityFieldActor>();
+	if (!Field)
+	{
+		LastError = TEXT("Paint Base From Roads: no city field, and none could be made");
+		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: %s"), *GetName(), *LastError);
+		return;
+	}
+
+	// The building cells the base is laid out over, each no-build where no road serves it: its box's whole 64 m cells (InteriorRegionOver,
+	// relative to the layout's origin, a whole number of 64 m pages: the same cells of the world), past the box by up to a cell; a plot whose
+	// middle is in them stands.
+	constexpr double CellCm = ACSCityFieldActor::CellCm;
+	const FBox2D Cells = CSCity::InteriorRegionOver(Box).Bounds();
+	const FIntPoint First = Cells.bIsValid ? FIntPoint(FMath::FloorToInt32(Cells.Min.X / CellCm), FMath::FloorToInt32(Cells.Min.Y / CellCm)) : FIntPoint::ZeroValue;
+	const FIntPoint Size = Cells.bIsValid ? FIntPoint(FMath::FloorToInt32(Cells.Max.X / CellCm), FMath::FloorToInt32(Cells.Max.Y / CellCm)) - First : FIntPoint::ZeroValue;
+	if (Size.X <= 0 || Size.Y <= 0 || int64(Size.X) * int64(Size.Y) > int64(MAX_int32))
+	{
+		LastError = TEXT("Paint Base From Roads: the base box is too big to paint at once");
+		UE_LOG(LogCSRoadNet, Warning, TEXT("%s: %s"), *GetName(), *LastError);
+		return;
+	}
+	TArray<int16> Words;
+	Words.SetNumZeroed(Size.X * Size.Y);
+	ParallelFor(Size.Y, [&](int32 Row)
+	{
+		TArray<int32, TInlineAllocator<64>> Found;
+		FIntPoint Bucket(MAX_int32, MAX_int32);
+		for (int32 Column = 0; Column < Size.X; Column++)
+		{
+			const FVector2D P((First.X + Column + 0.5) * CellCm, (First.Y + Row + 0.5) * CellCm);
+			const FIntPoint Here(FMath::FloorToInt32(P.X / CSRoadNetworkActor_NearBucketCm), FMath::FloorToInt32(P.Y / CSRoadNetworkActor_NearBucketCm));
+			if (Here != Bucket)
+			{
+				Bucket = Here;
+				Found.Reset();
+				Near.MultiFind(Here, Found);
+			}
+			bool bServed = false;
+			for (int32 I = 0; I < Found.Num() && !bServed; I++) bServed = CSRoadNetworkActor_SegmentDist(P, Pieces[Found[I]].A, Pieces[Found[I]].B) - Pieces[Found[I]].HalfWidth <= Reach;
+			const int32 FarAt = !bServed && bFar ? Far.At(P) : INDEX_NONE;
+			if (FarAt != INDEX_NONE && Far.Buckets[FarAt].bFar) bServed = Far.Default(P, FarAt);
+			if (!bServed) Words[Row * Size.X + Column] = int16(CSCity::BuildingNoBuild);
+		}
+	});
+	BaseCellsPainted = Field->FillEmptyBuildingCells(First, Size, Words);
+	if (LastError.StartsWith(TEXT("Paint Base From Roads"))) LastError.Reset();
+	UE_LOG(LogCSRoadNet, Log, TEXT("%s: the base painted from %d road pieces over its cells (%.0f, %.0f)-(%.0f, %.0f) m: %d cells given no-build (%.2f km2)%s; %.0f ms"), *GetName(),
+		Pieces.Num(), Cells.Min.X * 0.01, Cells.Min.Y * 0.01, Cells.Max.X * 0.01, Cells.Max.Y * 0.01, BaseCellsPainted, BaseCellsPainted * FMath::Square(CellCm * 0.01) * 1e-6,
+		bFar ? TEXT("") : TEXT(" (no enclosure)"), (FPlatformTime::Seconds() - StartTime) * 1000.0);
 }
 
 void ACSRoadNetworkActor::ClearBuildingTiles()

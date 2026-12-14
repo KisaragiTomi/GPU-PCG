@@ -76,9 +76,14 @@ UCSCityFacadeKit* UCSCityFacadeKit::Default()
 namespace CSCity
 {
 // A bank's rows in the prepare pass's FacadeBanks and its words in the banks' stats (CSCityFacade.usf's FACADE_BANK_F, FACADE_BANK_STATS;
-// they come from here). CityEditGpu wave 12 W2: a row of its corner pieces' widths, and a word of its buildings too narrow for two bays.
+// they come from here). CityEditGpu wave 12 W2: a row of its corner pieces' widths, a word of its buildings too narrow for two bays, and
+// one of those dropped as too narrow for their corners (FFacadeBankResult::Dropped).
 inline constexpr int32 FacadeBankRows = 6;
-inline constexpr int32 FacadeBankStatWords = 10;
+inline constexpr int32 FacadeBankStatWords = 11;
+// What a building's mass row 0's top 3 bits hold when it was dropped as too narrow for its corners (CSCityFacade.usf's FACADE_MASS_DROPPED;
+// FFacadeMassing::bDropped): past the corner style it was made to take + 1.
+inline constexpr uint32 FacadeMassDropped = 7u;
+static_assert(uint32(FacadePlainCorner) + 1u < FacadeMassDropped && FacadeMassDropped < 8u, "past the corner styles + 1, in 3 bits");
 // The passes' dispatches are rows of this many groups of 64 (CSCityFacade.usf's FACADE_GROUP_ROW, FacadeThreadIndex): no dimension of one
 // has more than D3D12's 65535 groups however many threads it runs.
 inline constexpr uint32 FacadeGroupRow = 4096;
@@ -96,6 +101,7 @@ static void CSCityFacade_Environment(FShaderCompilerEnvironment& OutEnvironment,
 	OutEnvironment.SetDefine(TEXT("FACADE_PASS"), Pass);
 	OutEnvironment.SetDefine(TEXT("FACADE_BANK_F"), CSCity::FacadeBankRows);
 	OutEnvironment.SetDefine(TEXT("FACADE_BANK_STATS"), CSCity::FacadeBankStatWords);
+	OutEnvironment.SetDefine(TEXT("FACADE_MASS_DROPPED"), CSCity::FacadeMassDropped);
 	OutEnvironment.SetDefine(TEXT("FACADE_GROUP_ROW"), CSCity::FacadeGroupRow);
 }
 
@@ -1188,6 +1194,8 @@ bool CSCityFacade_ParseCounts(FFacadeJob& Job)
 		Result.LeftOut = int32(Stats[8]);
 		if (Result.LeftOut > 0) UE_LOG(LogCSRoadNet, Warning, TEXT("CSCityFacade: %d buildings left out of a write's bank %d: past the most bays a bank may run in one (%u)"), Result.LeftOut, Bank, Stats[1]);
 		Result.Narrow = int32(Stats[9]);
+		Result.Dropped = int32(Stats[10]);
+		if (Result.Dropped > 0) UE_LOG(LogCSRoadNet, Verbose, TEXT("CSCityFacade: %d buildings of a write's bank %d dropped: their corners take a whole side of their box"), Result.Dropped, Bank);
 		Result.Bounds = Result.Buildings > 0 ? FBox(FVector(CSCityFacade_Unordered(~Stats[2]), CSCityFacade_Unordered(~Stats[3]), CSCityFacade_Unordered(~Stats[4])),
 			FVector(CSCityFacade_Unordered(Stats[5]), CSCityFacade_Unordered(Stats[6]), CSCityFacade_Unordered(Stats[7]))) : FBox(ForceInit);
 		if (Job.HasAttach(Bank)) Job.AttachTotal += Result.Tries;
@@ -1656,13 +1664,15 @@ FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 	Out.GridY = int32((Rows[0].X >> 7) & 127u);
 	Out.Shape = ECSCityMassShape((Rows[0].X >> 14) & 7u);
 	Out.Stack = ECSCityMassStack((Rows[0].X >> 17) & 7u);
-	const int32 Tiers = int32((Rows[0].X >> 20) & 3u);
+	// The style its corners were made to take, + 1 (CityEditGpu wave 12 W2: 0 none), or FacadeMassDropped: no tiers then.
+	const uint32 Corners = Rows[0].X >> 29;
+	Out.bDropped = Corners == FacadeMassDropped;
+	Out.CornerFallback = Out.bDropped ? INDEX_NONE : int32(Corners) - 1;
+	const int32 Tiers = Out.bDropped ? 0 : int32((Rows[0].X >> 20) & 3u);
 	Out.Storeys = int32(Rows[0].Y);
 	Out.OverhangFaces = Rows[0].Z & 15u;
 	Out.OverhangDepth = int32(Rows[0].Z >> 4);
 	Out.Style = int32(Rows[1].Z);
-	// The style its corners were made to take, + 1 (CityEditGpu wave 12 W2: 0 none).
-	Out.CornerFallback = int32(Rows[0].X >> 29) - 1;
 	auto In = [](uint32 Rect, int32 I, int32 J) { return I >= int32(Rect & 255u) && I < int32((Rect >> 8) & 255u) && J >= int32((Rect >> 16) & 255u) && J < int32(Rect >> 24); };
 	const uint32 Clips[3] = { Rows[2].X, Rows[2].Z, Rows[3].X };
 	const uint32 Ranges[3] = { Rows[2].Y, Rows[2].W, Rows[3].Y };

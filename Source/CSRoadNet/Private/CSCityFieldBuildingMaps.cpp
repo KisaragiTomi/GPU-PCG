@@ -303,6 +303,46 @@ void ACSCityFieldActor::FillBuildingMap(const FBox2D& Box, uint8 Layer, double V
 	Changed(Box);
 }
 
+int32 ACSCityFieldActor::FillEmptyBuildingCells(const FIntPoint& First, const FIntPoint& Size, TConstArrayView<int16> Words)
+{
+	if (Size.X <= 0 || Size.Y <= 0 || Words.Num() != Size.X * Size.Y) return 0;
+	// The cells given a word whose word the CPU's copy, caught up, holds 0: what the pass writes unless something is painted there first.
+	EnsureCpuCopy();
+	TArray<int16> Given(Words.GetData(), Words.Num());
+	int32 Count = 0;
+	FIntPoint Key(MAX_int32, MAX_int32);
+	const FCSCityBuildingPage* Page = nullptr;
+	for (int32 Y = 0; Y < Size.Y; Y++)
+	{
+		for (int32 X = 0; X < Size.X; X++)
+		{
+			int16& Word = Given[Y * Size.X + X];
+			if (Word == 0) continue;
+			const int32 CellX = First.X + X;
+			const int32 CellY = First.Y + Y;
+			if (CSCityFieldBuildingMaps_Page(CellX, CellY) != Key)
+			{
+				Key = CSCityFieldBuildingMaps_Page(CellX, CellY);
+				Page = BuildingPages.Find(Key);
+			}
+			const int32 Index = CSCityFieldBuildingMaps_Index(CellX, CellY);
+			if (Page && Page->Cells.IsValidIndex(Index) && Page->Cells[Index] != 0u) Word = 0;
+			else Count++;
+		}
+	}
+	if (Count == 0) return 0;
+	Modify();
+	CSCity::FPageDab Dab;
+	Dab.Shape = CSCity::FPageDab::EShape::Fill;
+	Dab.First = First;
+	Dab.Last = First + Size - FIntPoint(1, 1);
+	Dab.Fill = Given;
+	Dab.Mask = 0xFFFFu;
+	if (!WriteBox(CSCity::EPageKind::Building, Dab)) return 0;
+	Changed(FBox2D(FVector2D(First) * CSCityFieldBuildingMaps_CellCm, FVector2D(First + Size) * CSCityFieldBuildingMaps_CellCm));
+	return Count;
+}
+
 bool ACSCityFieldActor::PaintBuildingDab(const FVector2D& World)
 {
 	CSCity::EBuildingMap Which;

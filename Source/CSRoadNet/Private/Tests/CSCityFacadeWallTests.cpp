@@ -117,7 +117,8 @@ int32 FacadeWallTests_Round(float Length, float Unit, int32 Lo, int32 Hi)
 // The grid the prepare pass gives a building of Kit's and what its outer corners take, with no field (CSCityFacade.usf's FacadeRoundCount,
 // MassLeastGrid, MassUsualStyle and MassEat): its bays across and deep; the style every outer corner was made to take (FFacadeMassing's
 // CornerFallback: INDEX_NONE for none); the bays each outer corner takes off the walls along X and along Y, which its cuts are drawn by;
-// and whether two bays of 0.8 of the kit's do not fit the box across or deep (its bank's Narrow counts it).
+// whether two bays of 0.8 of the kit's do not fit the box across or deep (its bank's Narrow counts it); and whether it is dropped, its
+// corners taking every bay of a side of the grid it falls back on (FFacadeMassing::bDropped: no fallback, no bays taken then).
 struct FFacadeWallTestsGrid
 {
 	int32 NX = 0;
@@ -126,11 +127,15 @@ struct FFacadeWallTestsGrid
 	int32 EatX = 0;
 	int32 EatY = 0;
 	bool bNarrow = false;
+	bool bDropped = false;
 	// Worked out with the box a millionth narrower or wider it comes to another: the GPU, whose divisions may be a few ulp out, may have it
 	// either way.
 	bool bAmbiguous = false;
 
-	bool Same(const FFacadeWallTestsGrid& Other) const { return NX == Other.NX && NY == Other.NY && Fallback == Other.Fallback && EatX == Other.EatX && EatY == Other.EatY && bNarrow == Other.bNarrow; }
+	bool Same(const FFacadeWallTestsGrid& Other) const
+	{
+		return NX == Other.NX && NY == Other.NY && Fallback == Other.Fallback && EatX == Other.EatX && EatY == Other.EatY && bNarrow == Other.bNarrow && bDropped == Other.bDropped;
+	}
 };
 
 FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, const CSCity::FFacadeBuilding& Building, float Scale)
@@ -148,7 +153,8 @@ FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, 
 	const float Two = FacadeWallTests_Mul(FacadeWallTests_Mul(2.0f, Bay), 0.8f);
 	Out.bNarrow = !(Two <= Width) || !(Two <= Depth);
 	// The fewest bays from the count rounded up whose walls keep theirs, across then deep; else the grid as rounded, two bays at least, and
-	// where its corners take more than that leaves, a style that takes none on its narrower cells.
+	// where its corners take more than that leaves, a style that takes none on its narrower cells, or where they take a whole side, none:
+	// it is dropped (the user's answer of 2026-12-11 to W2's second question).
 	const int32 LeastX = FacadeLeastBays(Kit, Corner(Usual), Width);
 	const int32 LeastY = LeastX > 0 ? FacadeLeastBays(Kit, Corner(Usual), Depth) : 0;
 	int32 Style = Usual;
@@ -163,7 +169,14 @@ FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, 
 		Out.NY = FMath::Max(FacadeWallTests_Round(Depth, Bay, 1, FacadeWallTests_MaxBays), FacadeWallTests_MinWall);
 		const float CellX = Width / float(Out.NX);
 		const float CellY = Depth / float(Out.NY);
-		if (FacadeWallTests_MinWall + 2 * FacadeCornerBays(Corner(Usual), CellX) > Out.NX || FacadeWallTests_MinWall + 2 * FacadeCornerBays(Corner(Usual), CellY) > Out.NY)
+		const int32 EndsX = 2 * FacadeCornerBays(Corner(Usual), CellX);
+		const int32 EndsY = 2 * FacadeCornerBays(Corner(Usual), CellY);
+		if (EndsX >= Out.NX || EndsY >= Out.NY)
+		{
+			Out.bDropped = true;
+			return Out;
+		}
+		if (FacadeWallTests_MinWall + EndsX > Out.NX || FacadeWallTests_MinWall + EndsY > Out.NY)
 		{
 			const float Cell = FMath::Min(CellX, CellY);
 			const int32 Square = int32(ECSCityCornerStyle::Square);
@@ -621,21 +634,24 @@ TArray<CSCity::FFacadeMassing> FacadeWallTests_Mass(const CSCity::FFacadeKitShap
 
 // What FacadeWallTests_Check found of a batch past its own tests: the buildings massed otherwise than round 1 had them; those W2 leaves alone
 // (round 1's grid, no corner taking a bay, no size drawn again by either rules, room for the same shapes by both); those whose outer corners
-// were made to take a style that takes no bays, and those that keep corners that take some; those whose box two bays of 0.8 of the kit's do
-// not fit across or deep; the narrowest bay of the others over the kit's; and those with a step of a draw too close to call.
+// were made to take a style that takes no bays, and those that keep corners that take some; those dropped, their corners taking a whole side;
+// those whose box two bays of 0.8 of the kit's do not fit across or deep; the narrowest bay of the others over the kit's; and those with a
+// step of a draw too close to call.
 struct FFacadeWallTestsTally
 {
 	int32 Changed = 0;
 	int32 Alone = 0;
 	int32 Fallbacks = 0;
 	int32 Eaten = 0;
+	int32 Dropped = 0;
 	int32 Narrow = 0;
 	double Narrowest = TNumericLimits<double>::Max();
 	int32 Ambiguous = 0;
 };
 
 // Each building's massing (Massing, in Buildings' order) as the rules have it: the grid and the corners' fallback the GPU gave are the
-// prepare pass's (FacadeWallTests_Grid), no bay under 0.8 of the kit's in a box two of those fit; every wall of every tier keeps two bays
+// prepare pass's (FacadeWallTests_Grid), a building dropped where it says (with its grid and storeys, no tiers) and no other, no bay under
+// 0.8 of the kit's in a box two of those fit; every wall of every tier keeps two bays
 // besides what the outer corners at its ends take; the shape is the one asked for where the grid has room for it (else a box), a shape
 // drawn one it has room for; the stacking is the one asked for or none; the massing is W2's draw (FacadeWallTests_Massing); and a building
 // W2 leaves alone is massed as round 1 had it. The first few failures are told.
@@ -657,9 +673,10 @@ FFacadeWallTestsTally FacadeWallTests_Check(FAutomationTestBase& Test, const FSt
 		if (Told++ >= 8) return;
 		const CSCity::FFacadeBuilding& Asked = Buildings[Index];
 		const CSCity::FFacadeMassing& Got = Massing[Index];
-		Test.AddInfo(FString::Printf(TEXT("%s, %s: building %d, %.0f x %.0f cm, corner style %d, seed %u, asked shape %d stacking %d overhang %d%s; want %d x %d bays, fallback %d, corners taking %d and %d bays; got %d x %d bays, %d storeys, fallback %d, shape %d stacking %d, %d tiers, faces %u by %d"),
+		Test.AddInfo(FString::Printf(TEXT("%s, %s: building %d, %.0f x %.0f cm, corner style %d, seed %u, asked shape %d stacking %d overhang %d%s; want %d x %d bays, fallback %d%s, corners taking %d and %d bays; got %d x %d bays, %d storeys, fallback %d%s, shape %d stacking %d, %d tiers, faces %u by %d"),
 			*Case, What, Index, Asked.Block.Width, Asked.Block.Depth, int32(Asked.CornerStyle), Asked.Seed, int32(Asked.Shape), int32(Asked.Stack), int32(Asked.Overhang), Asked.bLockMassing ? TEXT(", locked") : TEXT(""),
-			Want.NX, Want.NY, Want.Fallback, Want.EatX, Want.EatY, Got.GridX, Got.GridY, Got.Storeys, Got.CornerFallback, int32(Got.Shape), int32(Got.Stack), Got.Tiers.Num(), Got.OverhangFaces, Got.OverhangDepth));
+			Want.NX, Want.NY, Want.Fallback, Want.bDropped ? TEXT(", dropped") : TEXT(""), Want.EatX, Want.EatY, Got.GridX, Got.GridY, Got.Storeys, Got.CornerFallback, Got.bDropped ? TEXT(", dropped") : TEXT(""),
+			int32(Got.Shape), int32(Got.Stack), Got.Tiers.Num(), Got.OverhangFaces, Got.OverhangDepth));
 	};
 	const float Bay = float(Kit.Bay);
 	const FFacadeWallTestsRules Before{};
@@ -674,6 +691,18 @@ FFacadeWallTestsTally FacadeWallTests_Check(FAutomationTestBase& Test, const FSt
 			continue;
 		}
 		const int32 S = FacadeWallTests_Round(float(Building.Block.Height), float(Kit.Storey), 1, 255);
+		if (G.bDropped || M.bDropped)
+		{
+			if (G.bDropped && M.bDropped && M.GridX == G.NX && M.GridY == G.NY && M.Storeys == S && M.CornerFallback == INDEX_NONE && M.Tiers.Num() == 0)
+			{
+				Tally.Dropped++;
+				Tally.Narrow += G.bNarrow ? 1 : 0;
+				continue;
+			}
+			Grid++;
+			Tell(G.bDropped ? TEXT("not dropped as its corners take a whole side, or not its grid") : TEXT("dropped, its corners leaving every side a wall"), Index, G);
+			continue;
+		}
 		if (M.GridX != G.NX || M.GridY != G.NY || M.Storeys != S || M.CornerFallback != G.Fallback || M.Tiers.Num() == 0)
 		{
 			Grid++;
@@ -749,8 +778,8 @@ FFacadeWallTestsTally FacadeWallTests_Check(FAutomationTestBase& Test, const FSt
 	Test.TestEqual(Case + TEXT(": buildings W2 leaves alone massed otherwise than round 1"), Moved, 0);
 	// Nearly every draw is worked out: the checks above are not left empty.
 	Test.TestTrue(Case + TEXT(": few draws too close to call"), Tally.Ambiguous * 100 <= Buildings.Num());
-	Test.AddInfo(FString::Printf(TEXT("%s: %d buildings, %d massed otherwise than round 1 (%.1f %%); %d left alone by W2, all kept; %d keep corners that take bays, %d made to take a style that takes none; %d too narrow for two bays of 0.8 of the kit's, the narrowest bay of the others %.3f of the kit's; %d too close to call"),
-		*Case, Buildings.Num(), Tally.Changed, 100.0 * Tally.Changed / FMath::Max(Buildings.Num() - Tally.Ambiguous, 1), Tally.Alone, Tally.Eaten, Tally.Fallbacks, Tally.Narrow,
+	Test.AddInfo(FString::Printf(TEXT("%s: %d buildings, %d massed otherwise than round 1 (%.1f %%); %d left alone by W2, all kept; %d keep corners that take bays, %d made to take a style that takes none, %d dropped, their corners taking a whole side; %d too narrow for two bays of 0.8 of the kit's, the narrowest bay of the others %.3f of the kit's; %d too close to call"),
+		*Case, Buildings.Num(), Tally.Changed, 100.0 * Tally.Changed / FMath::Max(Buildings.Num() - Tally.Ambiguous, 1), Tally.Alone, Tally.Eaten, Tally.Fallbacks, Tally.Dropped, Tally.Narrow,
 		Tally.Narrowest < TNumericLimits<double>::Max() ? Tally.Narrowest : 0.0, Tally.Ambiguous));
 	return Tally;
 }
@@ -923,8 +952,9 @@ bool FCSCityFacadeWallSmallTest::RunTest(const FString& Parameters)
 // kits whose own corner is a round piece a bay wide, two bays wide, two bays wide with a square corner besides, and a kit with a pilaster
 // of its own and round pieces a bay and two bays wide for the Round and RoundLarge styles, which its buildings ask for in turn; all with
 // even odds, on boxes of 4.39 to 30.38 m across by 4.63 to 30.03 m deep (none a whole count of bays, none on a tie), of 3 and 8 storeys.
-// Each is checked as FacadeWallTests_Check does; some keep corners that take bays and some are made to take a style that takes none. Then
-// boxes that come to what they must whatever their seed, and the bank's count of the boxes too narrow for two bays of 0.8 of its kit's.
+// Each is checked as FacadeWallTests_Check does; some keep corners that take bays, some are made to take a style that takes none and some,
+// their corners taking a whole side, are dropped (the user's answer of 2026-12-11 to W2's second question). Then boxes that come to what they
+// must whatever their seed, and the bank's count of the boxes too narrow for two bays of 0.8 of its kit's.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeWallCornersTest, "PCGPlugins.CSRoadNet.City.FacadeWall.Corners",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -966,6 +996,7 @@ bool FCSCityFacadeWallCornersTest::RunTest(const FString& Parameters)
 		const FString Case = FString::Printf(TEXT("corners %s"), Each.Name);
 		const FFacadeWallTestsTally Tally = FacadeWallTests_Check(*this, Case, *Each.Kit, Buildings, FacadeWallTests_Mass(*Each.Kit, Buildings));
 		TestTrue(Case + TEXT(": some made to take a style that takes no bays"), Tally.Fallbacks > 0);
+		TestTrue(Case + TEXT(": some dropped, their corners taking a whole side"), Tally.Dropped > 0);
 		if (Each.bBoth) TestTrue(Case + TEXT(": many keep corners that take bays"), Tally.Eaten * 10 > Buildings.Num());
 		else TestTrue(Case + TEXT(": many left alone by W2, to keep"), Tally.Alone * 10 > Buildings.Num());
 	}
@@ -985,14 +1016,19 @@ bool FCSCityFacadeWallCornersTest::RunTest(const FString& Parameters)
 		for (const FFacadeMassing& Got : Massing) if (!Want(Got)) return false;
 		return true;
 	};
-	auto Grid = [](int32 NX, int32 NY, int32 Fallback) { return [NX, NY, Fallback](const FFacadeMassing& Got) { return Got.GridX == NX && Got.GridY == NY && Got.CornerFallback == Fallback; }; };
+	auto Grid = [](int32 NX, int32 NY, int32 Fallback) { return [NX, NY, Fallback](const FFacadeMassing& Got) { return !Got.bDropped && Got.GridX == NX && Got.GridY == NY && Got.CornerFallback == Fallback; }; };
+	auto Dropped = [](int32 NX, int32 NY) { return [NX, NY](const FFacadeMassing& Got) { return Got.bDropped && Got.GridX == NX && Got.GridY == NY && Got.CornerFallback == INDEX_NONE && Got.Tiers.Num() == 0; }; };
 	const ECSCityCornerStyle Own = ECSCityCornerStyle::Auto;
 	const ECSCityMassShape Box = ECSCityMassShape::Box;
 	TestTrue(TEXT("round a bay, 18 x 10 m: 6 x 4 bays, the corners' two walls 2.5 m bays, its corners kept"), Every(Round, 1800.0, 1000.0, Own, Box, Grid(6, 4, INDEX_NONE)));
-	TestTrue(TEXT("round a bay, 18 x 9 m: no room for 4 bays deep, 6 x 3 and the plain corner"), Every(Round, 1800.0, 900.0, Own, Box, Grid(6, 3, FacadePlainCorner)));
+	TestTrue(TEXT("round a bay, 18 x 9 m: no room for 4 bays deep, its sides a bay of wall, 6 x 3 and the plain corner"), Every(Round, 1800.0, 900.0, Own, Box, Grid(6, 3, FacadePlainCorner)));
+	TestTrue(TEXT("round a bay, a drum of 6 x 6 m: 2 x 2, all corner, dropped"), Every(Round, 600.0, 600.0, Own, Box, Dropped(2, 2)));
+	TestTrue(TEXT("round a bay, a capsule of 12 x 6 m: 4 x 2, its sides all corner, dropped"), Every(Round, 1200.0, 600.0, Own, Box, Dropped(4, 2)));
 	TestTrue(TEXT("round two bays, 18 x 18 m: 6 x 6, its corners kept"), Every(Large, 1800.0, 1800.0, Own, Box, Grid(6, 6, INDEX_NONE)));
-	TestTrue(TEXT("round two bays, 18 x 12 m: no room for 6 bays deep, 6 x 4 and the plain corner"), Every(Large, 1800.0, 1200.0, Own, Box, Grid(6, 4, FacadePlainCorner)));
-	TestTrue(TEXT("round two bays and a square corner, 18 x 12 m: the square one"), Every(Square, 1800.0, 1200.0, Own, Box, Grid(6, 4, int32(ECSCityCornerStyle::Square))));
+	TestTrue(TEXT("round two bays, 18 x 14 m: no room for 6 bays deep, its sides a bay of wall, 6 x 5 and the plain corner"), Every(Large, 1800.0, 1400.0, Own, Box, Grid(6, 5, FacadePlainCorner)));
+	TestTrue(TEXT("round two bays, 18 x 12 m: 6 x 4, its sides all corner, dropped"), Every(Large, 1800.0, 1200.0, Own, Box, Dropped(6, 4)));
+	TestTrue(TEXT("round two bays and a square corner, 18 x 14 m: the square one"), Every(Square, 1800.0, 1400.0, Own, Box, Grid(6, 5, int32(ECSCityCornerStyle::Square))));
+	TestTrue(TEXT("round two bays and a square corner, 18 x 12 m: its sides all corner, dropped all the same"), Every(Square, 1800.0, 1200.0, Own, Box, Dropped(6, 4)));
 	TestTrue(TEXT("a pilaster, Round asked of 18 x 9 m: the kit's own"), Every(Styles, 1800.0, 900.0, ECSCityCornerStyle::Round, Box, Grid(6, 3, 0)));
 	TestTrue(TEXT("a pilaster, RoundLarge asked of 18 x 18 m: kept"), Every(Styles, 1800.0, 1800.0, ECSCityCornerStyle::RoundLarge, Box, Grid(6, 6, INDEX_NONE)));
 	TestTrue(TEXT("round a bay, an L asked of 18 x 18 m: no room for a cut with its walls three bays each, a box"), Every(Round, 1800.0, 1800.0, Own, ECSCityMassShape::L, [](const FFacadeMassing& Got)
@@ -1007,10 +1043,22 @@ bool FCSCityFacadeWallCornersTest::RunTest(const FString& Parameters)
 	for (const FVector2D& Size : Sizes) Narrow.Add(FacadeWallTests_Box(Narrow.Num(), Size.X, Size.Y, 3, FacadeWallTests_Hash(uint32(Narrow.Num()) + 0x61C88647u), Box, ECSCityMassStack::None));
 	TArray<FFacadeMassing> Given;
 	const TArray<FFacadeBankResult> Results = FacadeBanksForTest({ FacadeWallTests_Kit() }, Narrow, nullptr, &Given);
-	if (TestEqual(TEXT("narrow: one bank"), Results.Num(), 1)) TestEqual(TEXT("narrow: the boxes too narrow for two bays counted"), Results[0].Narrow, 3);
+	if (TestEqual(TEXT("narrow: one bank"), Results.Num(), 1))
+	{
+		TestEqual(TEXT("narrow: the boxes too narrow for two bays counted"), Results[0].Narrow, 3);
+		TestEqual(TEXT("narrow: none dropped, the kit's corners taking no bays of them"), Results[0].Dropped, 0);
+	}
 	bool bTwo = Given.Num() == Narrow.Num();
 	for (const FFacadeMassing& Got : Given) bTwo &= Got.GridX >= 2 && Got.GridY >= 2;
 	TestTrue(TEXT("narrow: two bays all the same"), bTwo);
+
+	// The bank counts the buildings it dropped apart from its own, which it alone lists: of a drum, a capsule, a box that keeps its corners
+	// and one that falls back, with corners two bays wide, two dropped and two listed.
+	TArray<FFacadeBuilding> Mixed;
+	const FVector2D MixedSizes[] = { FVector2D(1200.0, 1200.0), FVector2D(1800.0, 1200.0), FVector2D(1800.0, 1800.0), FVector2D(1800.0, 1400.0) };
+	for (const FVector2D& Size : MixedSizes) Mixed.Add(FacadeWallTests_Box(Mixed.Num(), Size.X, Size.Y, 3, FacadeWallTests_Hash(uint32(Mixed.Num()) + 0x7F4A7C15u), Box, ECSCityMassStack::None));
+	const TArray<FFacadeBankResult> Counted = FacadeBanksForTest({ Large }, Mixed);
+	if (TestEqual(TEXT("dropped: one bank"), Counted.Num(), 1)) TestTrue(TEXT("dropped: two counted, the other two its buildings with their bays"), Counted[0].Dropped == 2 && Counted[0].Buildings == 2 && Counted[0].Threads == 6 * 6 + 6 * 5);
 	return true;
 }
 

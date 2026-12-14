@@ -760,7 +760,10 @@ void ACSCityStreetActor::DescribeMassing()
 		const TArray<CSCity::FFacadeMassing> Massing = CSCity::MassFacades(Banks[Bank]->Shape, Buildings, FieldGpu, Bank, Banks.Num() - 1);
 		for (int32 I = 0; I < Massing.Num() && I < State.BuildingLines.Num(); I++)
 		{
-			if (!Plots.IsValidIndex(State.BuildingLines[I]) || Massing[I].Tiers.Num() == 0) continue;
+			if (!Plots.IsValidIndex(State.BuildingLines[I])) continue;
+			// Dropped by its own bank as too narrow for its corners (FFacadeMassing::bDropped): no tiers in any.
+			if (Massing[I].bDropped && Massing[I].Style == Bank) Plots[State.BuildingLines[I]] += TEXT(", dropped: its corners take a whole side");
+			if (Massing[I].Tiers.Num() == 0) continue;
 			FString& Line = Plots[State.BuildingLines[I]];
 			Line += FString::Printf(TEXT(", %s%s"), CSCityStreet_ShapeName(Massing[I].Shape), CSCityStreet_StackName(Massing[I].Stack));
 			if (Massing[I].Style > 0) Line += FString::Printf(TEXT(", style %d"), Massing[I].Style);

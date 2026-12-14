@@ -2,7 +2,8 @@
 // of it; everything else happens here:
 //
 // FacadePrepareCS, a thread per building, once a write whatever its banks (a bank is a kit: the write's own, then a style kit each,
-// CSCityFacade.h): has its walls' cells vote for a building style, which is its bank; rounds its box to that kit's bays and storeys;
+// CSCityFacade.h): has its walls' cells vote for a building style, which is its bank; rounds its box to that kit's bays and storeys
+// (MassLeastGrid: room for its walls, else corners that take no bays, else, its corners taking a whole side, it is dropped as too narrow);
 // draws its footprint and stacking from that kit's odds, reads which faces the city's field wants standing out (ACSCityFieldActor) and
 // writes its massing: its grid, the rectangles cut out of it and, per tier, the storeys it spans and the rectangle it keeps, with its
 // kit's storey heights (what the other buildings' cover queries read). No grid is stored: FacadeAt answers from those. It also merges
@@ -305,6 +306,16 @@ RWBuffer<float4> FacadeRows4;
 // when its box has no room for the bays its corners' pieces take: MassLeastGrid).
 #define FACADE_CORNER_PLAIN FACADE_STYLES
 
+// A building dropped as too narrow (MassLeastGrid: its corners take every bay of a side of its box, which has no wall at all; the user's
+// answer of 2026-12-11 to CityEditGpu wave 12 W2's second question, a drum or a capsule counting as too narrow): its mass row 0's top 3
+// bits, past the style its corners were made to take + 1. No bank lists it (FacadeBankScanCS) and no cover query sees it (FacadeOtherDropped):
+// nothing of it is written and it holds nothing. C++ sets it (CSCityFacade.cpp's FacadeMassDropped).
+#if !defined(FACADE_MASS_DROPPED)
+#error FACADE_MASS_DROPPED comes from CSCityFacade.cpp
+#elif FACADE_MASS_DROPPED <= FACADE_CORNER_PLAIN + 1 || FACADE_MASS_DROPPED > 7
+#error FACADE_MASS_DROPPED must lie past the corner styles + 1, in 3 bits
+#endif
+
 static const int FacadeOutX[4] = { 0, 1, 0, -1 };
 static const int FacadeOutY[4] = { 1, 0, -1, 0 };
 // The way each side is walked, cell to cell.
@@ -455,6 +466,12 @@ float FacadeStoreyBase(int S)
 }
 
 #if FACADE_PASS != FACADE_PASS_MASS
+// Whether a building of the write was dropped as too narrow (FACADE_MASS_DROPPED): it holds nothing.
+bool FacadeOtherDropped(uint B)
+{
+	return (FacadeMass[B * 4u].x >> 29) == uint(FACADE_MASS_DROPPED);
+}
+
 // Another building of the write as an upright box in the write's frame (centre, half sizes along its X, Y and up, its X), by its own
 // kit's storeys, whichever bank draws it (its massing rows have them): from a metre under its base to the top of its parapet; an air
 // block's from its soffits to its parapet.
@@ -707,7 +724,8 @@ static float4 MStyleCorners;              // the corner styles' (square, chamfer
 // of every tier, the footprint's (an L's, U's or T's notches and wings, a courtyard's inner walls) and the stacking's (a setback, a tower on
 // its podium, the base under an overhang). An inner corner takes none; nor does a pilaster, whose end bays give it their width.
 // FacadePrepareCS first gives the box room for it (MassLeastGrid): more, narrower bays (no narrower than 0.8 of the kit's), else every
-// outer corner the kit's square one (or its own, or none) taking no bays, and at least two bays across and deep. Then it draws a
+// outer corner the kit's square one (or its own, or none) taking no bays, and at least two bays across and deep; a box whose corners take
+// every bay of a side even then (a drum, a capsule's ends, a side a bay deep) is dropped as too narrow (FACADE_MASS_DROPPED). Then it draws a
 // footprint's cuts among the sizes that keep it, makes a box of a shape the grid has no room to cut so, and drops a stacking whose tiers do
 // not keep it (the whole footprint one tier); a footprint that still does not (a corner painted on it that takes more bays than the
 // building's own) is a box. Windows are drawn as ever: a wall's bays are window bays, not windows.
@@ -1073,8 +1091,11 @@ uint MassFallbackStyle()
 // FacadeRoundCount rounded it before: more bays along an axis whose walls need them, as long as each stays 0.8 of the kit's or more. Where
 // either axis cannot have that, the grid stays as it was rounded, at least two bays across and deep, and every outer corner of the building
 // takes a style that takes no bays (MassFallbackStyle; style is still the building's, all its corners the one). A box across or deep that
-// two bays of 0.8 of the kit's do not fit is counted in the bank's stats (it has two all the same).
-void MassLeastGrid(uint Bank)
+// two bays of 0.8 of the kit's do not fit is counted in the bank's stats (it has two all the same). True where the corners its own style
+// gives take every bay of a side on that grid, which has no wall at all there (a drum, a capsule's ends): the building is dropped as too
+// narrow (FACADE_MASS_DROPPED; the user, 2026-12-11: such a building is too narrow, drop it), counted in its bank's stats too. A wall a
+// bay long or more takes the fallback (W2's second question was about none at all).
+bool MassLeastGrid(uint Bank)
 {
 	const int AskedX = GNX;
 	const int AskedY = GNY;
@@ -1102,10 +1123,14 @@ void MassLeastGrid(uint Bank)
 			N = Least;
 		}
 	}
-	if (bRoom) return;
+	if (bRoom) return false;
 	MassSetBays(max(AskedX, FACADE_MIN_WALL), max(AskedY, FACADE_MIN_WALL));
 	const int2 Need = MassBoxNeed();
 	if (Need.x > GNX || Need.y > GNY) GForcedStyle = MassFallbackStyle() + 1u;
+	// Need is FACADE_MIN_WALL past what the corners take off the side that loses most.
+	const bool bDropped = Need.x - FACADE_MIN_WALL >= GNX || Need.y - FACADE_MIN_WALL >= GNY;
+	if (bDropped) InterlockedAdd(FacadeBankStatsRW[Bank * FACADE_BANK_STATS + 10u], 1u);
+	return bDropped;
 }
 
 // The corner style the building's outer corners take where the field has none of their own: the one they were made to take, the one asked
@@ -1131,10 +1156,11 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	FacadeLoadBank(Style);
 	const float Height = asfloat(FacadeBuildingsU[Building].y);
 	// Rounded as FMath::RoundToInt32 does (half up, exactly: FacadeRoundCount), not as HLSL's round (half to even); FACADE_MAX_STOREYS at most.
-	// Then room for the box's walls (MassLeastGrid).
+	// Then room for the box's walls (MassLeastGrid). A building dropped there still has its massing drawn as one that falls back (what its
+	// rows hold is never read but by the CPU's readback), but none of its box in its bank's.
 	FacadeSetGrid(FacadeRoundCount(GWidth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(GDepth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(Height, MStorey, 1, FACADE_MAX_STOREYS), MGround, MStorey);
-	MassLeastGrid(Style);
-	FacadeMergeBox(Style, BaseZ);
+	const bool bDropped = MassLeastGrid(Style);
+	if (!bDropped) FacadeMergeBox(Style, BaseZ);
 	const int NX = GNX;
 	const int NY = GNY;
 	const int S = GS;
@@ -1372,9 +1398,11 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 		GRange[T] = 0u;
 	}
 	// Its bank (its style) with its kit's parapet, and that kit's storey heights: what the other buildings' cover queries read of it
-	// (FacadeOtherBox, FacadeOtherOf). The front row is under 64 (FACADE_MAX_BAYS), so its 7 bits end at bit 28, the corners' style over them.
+	// (FacadeOtherBox, FacadeOtherOf). The front row is under 64 (FACADE_MAX_BAYS), so its 7 bits end at bit 28, the corners' style over them
+	// (FACADE_MASS_DROPPED for a building dropped).
 	const uint Out = Building * 4u;
-	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22) | (GForcedStyle << 29), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
+	const uint Corners = bDropped ? uint(FACADE_MASS_DROPPED) : GForcedStyle;
+	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << 7) | (Shape << 14) | (Stack << 17) | (uint(GTiers) << 20) | (uint(FrontRow) << 22) | (Corners << 29), uint(S), GFaces | (uint(GOverhangDepth) << 4), uint(DoorI + 1));
 	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, asuint(MParapet));
 	FacadeMassOut[Out + 2u] = uint4(GClip[0], GRange[0], GClip[1], GRange[1]);
 	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], asuint(MStorey), asuint(MGround));
@@ -1507,14 +1535,14 @@ float2 FacadeOtherSpanAt(FFacadeOther O, float2 P)
 }
 
 // Whether an upright box of the write (centre, half sizes along its X, Y and up, its X) meets what another building holds: past
-// the boxes' own test, its corners (a centimetre in) and middle against the other's massing.
+// the boxes' own test, its corners (a centimetre in) and middle against the other's massing. A building dropped holds nothing.
 bool FacadeOthersHoldBox(float3 C, float3 H, float2 X)
 {
 	const float2 Y = float2(-X.y, X.x);
 	const float3 In = max(H - 1.0, 0.0);
 	[loop] for (uint B = 0u; B < FacadeNumBuildings; B++)
 	{
-		if (B == GBuilding) continue;
+		if (B == GBuilding || FacadeOtherDropped(B)) continue;
 		float3 BC;
 		float3 BH;
 		float2 BX;
@@ -1534,14 +1562,14 @@ bool FacadeOthersHoldBox(float3 C, float3 H, float2 X)
 }
 
 // The heights (write frame) the other buildings hold over a level rectangle of the write (centre, half sizes along its X and Y, its
-// X), at its corners and middle, taken together: x > y where none holds any.
+// X), at its corners and middle, taken together: x > y where none holds any. A building dropped holds nothing.
 float2 FacadeOthersSpan(float2 C, float2 H, float2 X)
 {
 	const float2 Y = float2(-X.y, X.x);
 	float2 Span = float2(1e9, -1e9);
 	[loop] for (uint B = 0u; B < FacadeNumBuildings; B++)
 	{
-		if (B == GBuilding) continue;
+		if (B == GBuilding || FacadeOtherDropped(B)) continue;
 		float3 BC;
 		float3 BH;
 		float2 BX;
@@ -3229,11 +3257,11 @@ void FacadeAttachWriteCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupI
 #endif
 
 #if FACADE_PASS == FACADE_PASS_BANK_SCAN
-// A thread a bank: its buildings in the write's order into its list (FacadeBankListRW from Bank x FacadeNumBuildings on), each with the
-// thread its first bay is (a running sum of the bays, FacadeBankFirstRW), then how many there are and their bays (its stats' first two
-// words; the prepare pass wrote the box), the buildings that would take it past FACADE_MAX_THREADS left out (its stats' last word), and
-// its dispatch: 64 threads a group, in rows of FACADE_GROUP_ROW groups (so that no dimension has more than 65535, D3D12's limit). A loop
-// over the write's buildings: a tile's at most.
+// A thread a bank: its buildings in the write's order into its list (FacadeBankListRW from Bank x FacadeNumBuildings on; none dropped as
+// too narrow, FACADE_MASS_DROPPED), each with the thread its first bay is (a running sum of the bays, FacadeBankFirstRW), then how many
+// there are and their bays (its stats' first two words; the prepare pass wrote the box), the buildings that would take it past
+// FACADE_MAX_THREADS left out (its stats' word 8), and its dispatch: 64 threads a group, in rows of FACADE_GROUP_ROW groups (so that no
+// dimension has more than 65535, D3D12's limit). A loop over the write's buildings: a tile's at most.
 [numthreads(64, 1, 1)]
 void FacadeBankScanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 {
@@ -3245,8 +3273,8 @@ void FacadeBankScanCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	uint LeftOut = 0u;
 	for (uint B = 0u; B < FacadeNumBuildings; B++)
 	{
-		if (FacadeMass[B * 4u + 1u].z != Bank) continue;
 		const uint Grid = FacadeMass[B * 4u].x;
+		if (FacadeMass[B * 4u + 1u].z != Bank || (Grid >> 29) == uint(FACADE_MASS_DROPPED)) continue;
 		const uint Bays = (Grid & 127u) * ((Grid >> 7) & 127u);
 		if (Threads + Bays > FACADE_MAX_THREADS)
 		{

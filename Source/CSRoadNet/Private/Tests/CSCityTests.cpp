@@ -376,13 +376,16 @@ bool FCSCityFacadeLayoutTest::RunTest(const FString& Parameters)
 	CSCity::FFacadeBuilding Low = Building;
 	Low.Block.Height = 100.0;
 	TestEqual(TEXT("lower than a storey: one"), CSCity::LayoutFacade(Kit, Low).Massing.Storeys, 1);
-	// Narrower than two bays of 0.8 of the kit's (CityEditGpu wave 12 W2): two bays all the same, its corners, which would take one of
-	// those each, none at all (the plain corner), every bay a wall.
+	// Narrower than two bays of 0.8 of the kit's (CityEditGpu wave 12 W2): two bays all the same. 2 m deep, its 40 cm corners take none of
+	// those and stay; 60 cm deep, they would take one each, the whole side: dropped (the user's answer of 2026-12-11 to W2's second question).
 	CSCity::FFacadeBuilding Narrow = Building;
+	Narrow.Block.Depth = 200.0;
+	const CSCity::FFacadeLayout Two = CSCity::LayoutFacade(Kit, Narrow);
+	TestTrue(TEXT("narrower than two bays: two, its own corners"), Two.Massing.GridY == 2 && !Two.Massing.bDropped && Two.Massing.CornerFallback == INDEX_NONE && Two.Corners == 4u * 4u);
 	Narrow.Block.Depth = 60.0;
 	const CSCity::FFacadeLayout Thin = CSCity::LayoutFacade(Kit, Narrow);
-	TestTrue(TEXT("narrower than two bays: two, the plain corner"), Thin.Massing.GridY == 2 && Thin.Massing.CornerFallback == CSCity::FacadePlainCorner);
-	TestTrue(TEXT("narrower than two bays: every bay a wall, no corner pieces"), Thin.FacadeCells == 3u * 12u && Thin.Corners == 0u);
+	TestTrue(TEXT("its corners taking both its bays deep: dropped, two all the same"), Thin.Massing.bDropped && Thin.Massing.GridY == 2 && Thin.Massing.Tiers.Num() == 0);
+	TestEqual(TEXT("its corners taking both its bays deep: nothing"), Thin.Modules(), 0u);
 	TestEqual(TEXT("an empty box: nothing"), CSCity::LayoutFacade(Kit, CSCity::FFacadeBuilding()).Modules(), 0u);
 
 	CSCity::FFacadeKitShape Tall = Kit;
@@ -559,9 +562,10 @@ bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 
 // Outer corners that take whole bays (round or cut off): the wall gives up those bays, the piece is stretched to them along
 // both sides, the roof tiles leave its square to the corner's roof piece. A box whose walls those would leave under two bays
-// of their own, with no room for more bays no narrower than 0.8 of the kit's (CityEditGpu wave 12 W2: a drum, a side a bay
-// deep), has the plain corner: no corner pieces, every bay a wall, tiles everywhere. A piece narrower than the bays stays a
-// pilaster, and with a roof piece the tiles fill the rest of its bays exactly.
+// of their own, with no room for more bays no narrower than 0.8 of the kit's (CityEditGpu wave 12 W2), has the plain corner:
+// no corner pieces, every bay a wall, tiles everywhere; where they would leave a side no wall at all (a drum, a capsule's
+// ends, a side a bay deep) it is dropped, nothing of it written (the user's answer of 2026-12-11 to W2's second question). A
+// piece narrower than the bays stays a pilaster, and with a roof piece the tiles fill the rest of its bays exactly.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeRoundCornersTest, "PCGPlugins.CSRoadNet.City.FacadeRoundCorners",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -608,29 +612,29 @@ bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("two bays: facade cells"), Two.FacadeCells, 3u * 8u);
 	TestEqual(TEXT("two bays: roof tiles leave 2 x 2 bays a corner"), Two.Roofs, 36u - 16u);
 	TestEqual(TEXT("two bays: a roof piece a corner"), Two.RoofCorners, 4u);
-	// On 18 x 12 m the sides would be all corner, and six bays deep narrower than 0.8 of the kit's: the plain corner.
-	const FFacadeLayout Plain = LayoutFacade(Big, Building);
-	TestTrue(TEXT("two bays on 18 x 12 m: 6 x 4, the plain corner"), Plain.Massing.GridX == 6 && Plain.Massing.GridY == 4 && Plain.Massing.CornerFallback == FacadePlainCorner);
-	TestTrue(TEXT("two bays on 18 x 12 m: every bay a wall, no corner pieces, tiles everywhere"), Plain.FacadeCells == 3u * 20u && Plain.Corners == 0u && Plain.RoofCorners == 0u && Plain.Roofs == 24u);
+	// On 18 x 14 m the sides would keep a bay of wall of five, and six bays deep would be narrower than 0.8 of the kit's: the plain corner.
+	FFacadeBuilding Short = Building;
+	Short.Block.Depth = 1400.0;
+	const FFacadeLayout Plain = LayoutFacade(Big, Short);
+	TestTrue(TEXT("two bays on 18 x 14 m: 6 x 5, the plain corner"), !Plain.Massing.bDropped && Plain.Massing.GridX == 6 && Plain.Massing.GridY == 5 && Plain.Massing.CornerFallback == FacadePlainCorner);
+	TestTrue(TEXT("two bays on 18 x 14 m: every bay a wall, no corner pieces, tiles everywhere"), Plain.FacadeCells == 3u * 22u && Plain.Corners == 0u && Plain.RoofCorners == 0u && Plain.Roofs == 30u);
 
-	// A drum, 12 x 12 m with the 6 m radius, would have no walls at all: six bays a side would be narrower than 0.8 of the kit's, so
-	// a box of 4 x 4 with the plain corner.
+	// No wall at all, nothing written: on 18 x 12 m the sides all corner (a capsule's ends); a drum, 12 x 12 m with the 6 m radius; a side
+	// too short for its two corners, 3 m deep, given two bays which those would take whole.
+	const FFacadeLayout Capsule = LayoutFacade(Big, Building);
+	TestTrue(TEXT("two bays on 18 x 12 m: 6 x 4, dropped"), Capsule.Massing.bDropped && Capsule.Massing.GridX == 6 && Capsule.Massing.GridY == 4 && Capsule.Massing.Tiers.Num() == 0);
+	TestEqual(TEXT("two bays on 18 x 12 m: nothing"), Capsule.Modules(), 0u);
 	FFacadeBuilding Drum = Building;
 	Drum.Block.Width = 1200.0;
 	Drum.Block.Depth = 1200.0;
 	const FFacadeLayout Round = LayoutFacade(Big, Drum);
-	TestTrue(TEXT("drum: 4 x 4, the plain corner"), Round.Massing.GridX == 4 && Round.Massing.GridY == 4 && Round.Massing.CornerFallback == FacadePlainCorner);
-	TestEqual(TEXT("drum: every bay a wall"), Round.FacadeCells, 3u * 16u);
-	TestEqual(TEXT("drum: no corner pieces"), Round.Corners, 0u);
-	TestEqual(TEXT("drum: no quarters"), Round.RoofCorners, 0u);
-	TestEqual(TEXT("drum: tiles everywhere"), Round.Roofs, 16u);
-
-	// A side too short for its two corners, 3 m deep: given two bays, which those would take whole, and the plain corner.
+	TestTrue(TEXT("drum: 4 x 4, dropped"), Round.Massing.bDropped && Round.Massing.GridX == 4 && Round.Massing.GridY == 4 && Round.Massing.CornerFallback == INDEX_NONE);
+	TestEqual(TEXT("drum: nothing"), Round.Modules(), 0u);
 	FFacadeBuilding Thin = Building;
 	Thin.Block.Depth = 300.0;
 	const FFacadeLayout Slim = LayoutFacade(Kit, Thin);
-	TestTrue(TEXT("a bay deep: 6 x 2, the plain corner"), Slim.Massing.GridX == 6 && Slim.Massing.GridY == 2 && Slim.Massing.CornerFallback == FacadePlainCorner);
-	TestTrue(TEXT("a bay deep: every bay a wall, no corner pieces"), Slim.FacadeCells == 3u * 16u && Slim.Corners == 0u && Slim.Boxes[int32(EFacadeSlot::Corner)].Num() == 0);
+	TestTrue(TEXT("a bay deep: 6 x 2, dropped"), Slim.Massing.bDropped && Slim.Massing.GridX == 6 && Slim.Massing.GridY == 2);
+	TestTrue(TEXT("a bay deep: nothing"), Slim.Modules() == 0u && Slim.Boxes[int32(EFacadeSlot::Corner)].Num() == 0);
 
 	// A pilaster with a roof piece: in a 300 cm bay a 100 cm piece keeps its size, and tiles fill the rest of the bay.
 	FFacadeKitShape Thinner = Kit;

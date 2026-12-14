@@ -181,7 +181,7 @@ enum class EFacadeCornerPiece : uint8 { Corner, Roof, Parapet, Plinth };
 int32 FacadeCornerSlot(ECSCityCornerStyle Style, EFacadeCornerPiece Piece);
 // The plain corner, after the corner styles: no piece at all, the walls running to the corner (CSCityFacade.usf's FACADE_CORNER_PLAIN), what
 // a building's outer corners take when its box has no room for the bays their pieces take and neither the kit's square corner nor its own
-// takes none (FFacadeMassing::CornerFallback).
+// takes none (FFacadeMassing::CornerFallback), unless they take a whole side of it: then it is dropped (FFacadeMassing::bDropped).
 inline constexpr int32 FacadePlainCorner = FacadeCornerStyles + 1;
 
 // A kit's attachments as the passes read them (CSCityFacadeAttach.cpp; CSCityFacade.usf has the rows' layout): the pieces that
@@ -290,7 +290,8 @@ float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
 int32 FacadeCornerBays(float Corner, float Cell);
 // The bays the prepare pass gives a box Length long along an axis whose four corners are Corner wide, from the count it rounds Length to
 // the kit's bays: the fewest from that up whose walls keep two bays besides what the corners take, any past the rounded count no narrower
-// than 0.8 of the kit's bay; 0 when there is none such (it then gives the corners a style that takes no bays).
+// than 0.8 of the kit's bay; 0 when there is none such (it then gives the corners a style that takes no bays, or drops the building where
+// they would take a whole side: FFacadeMassing::bDropped).
 int32 FacadeLeastBays(const FFacadeKitShape& Shape, float Corner, float Length);
 // The least size across and deep of a building of the kit whose corners take Style (a style it has no piece for: its own), from which up
 // the prepare pass always finds it room (FacadeLeastBays) and two bays of 0.8 of the kit's fit (user ruling 2026-12-10: a building too
@@ -381,8 +382,13 @@ struct FFacadeMassing
 	int32 Style = 0;
 	// The corner style every outer corner of it was made to take, its box having no room for the bays its corners' pieces take
 	// (CityEditGpu wave 12 W2, CSCityFacade.usf's MassLeastGrid): 0 the kit's own, 1 to FacadeCornerStyles ECSCityCornerStyle's, FacadePlainCorner
-	// none at all; INDEX_NONE when its corners are their own (asked for or the field's).
+	// none at all; INDEX_NONE when its corners are their own (asked for or the field's), or it was dropped.
 	int32 CornerFallback = INDEX_NONE;
+	// Dropped as too narrow: on the grid it was rounded to (two bays at least), the outer corners its own style gives took every bay of a
+	// side of its box, which had no wall at all (a drum, a capsule's ends, a side a bay deep; the user's answer of 2026-12-11 to CityEditGpu
+	// wave 12 W2's second question: 「这种情况算宽度不够直接丢弃」). Nothing of it is written and it holds nothing the others keep out of (no
+	// tiers here); its grid and storeys are the rounded ones. A box FacadeLeastSize or more across and deep never is.
+	bool bDropped = false;
 	TArray<FFacadeTier> Tiers;
 
 	bool At(int32 Tier, int32 I, int32 J) const { return Tiers.IsValidIndex(Tier) && I >= 0 && J >= 0 && I < GridX && J < GridY && Tiers[Tier].Cells[J * GridX + I] != 0; }
@@ -459,6 +465,8 @@ struct FFacadeBankResult
 	// Its buildings whose box two bays of 0.8 of its kit's bay do not fit across or deep, given two all the same (CityEditGpu wave 12 W2:
 	// FacadeLeastSize keeps the ones laid out by hand, the streets' and the air blocks' clear of it).
 	int32 Narrow = 0;
+	// Its buildings dropped as too narrow for their corners (FFacadeMassing::bDropped), none of them among Buildings.
+	int32 Dropped = 0;
 	FBox Bounds = FBox(ForceInit);
 	uint32 Counts[FacadeAllSlots] = {};
 	uint32 Tries = 0;

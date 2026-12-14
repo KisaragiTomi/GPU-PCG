@@ -685,6 +685,11 @@ public:
 	// runs (CSCityFieldBrush.usf's fill); how many cells it was given a level for (a network gives levels only to cells with none: those it
 	// sets). Undoable; whatever stands there is told.
 	int32 FillEmptyTerraceCells(const FIntPoint& First, const FIntPoint& Size, TConstArrayView<int16> Levels);
+	// CityEditGpu wave 12 (ACSRoadNetworkActor::PaintBaseFromRoads): the building cells of a rectangle (First, Size 4 m cells each way) given a
+	// word in Words, row by row (its low 16 bits: the density byte and the size byte; 0: left as it is), take it where nothing is painted on any
+	// of the four maps; what is painted stays. One pass on the GPU (CSCityFieldBrush.usf's fill); how many cells it gave a word to (those with
+	// nothing painted in the CPU's copy, caught up first). Undoable; whatever stands there is told.
+	int32 FillEmptyBuildingCells(const FIntPoint& First, const FIntPoint& Size, TConstArrayView<int16> Words);
 
 	// CityEditGpu A1: the terrace cells on the GPU as the ground's passes read them (CSCityTerraceGpu.h): every page as TerraceAt has it,
 	// the outlines worked out first if the terraces changed; the last copy where nothing changed since, else one made from it with the pages

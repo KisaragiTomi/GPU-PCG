@@ -158,7 +158,8 @@ bool FCSCityFacadeBanksOnceTest::RunTest(const FString& Parameters)
 
 // The GPU rounds a building's box to its kit's bays and storeys as FMath::RoundToInt32 does: halves up (bays at 1.5, 2.5, 3.5, storeys at
 // 1.5 and 2.5, all exact in a float), clamped to 2..64 bays (two at least across and deep: CityEditGpu wave 12 W2; this kit's corners take
-// no bays, so none is given more), at least a storey; and a thousand random sizes as the CPU rounds them.
+// no bays, so none is given more), at least a storey; and a thousand random sizes as the CPU rounds them. A box under 1.07 m across or deep,
+// whose two bays its 40 cm corners take whole, is dropped (FFacadeMassing::bDropped) with the grid it was rounded to all the same.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeGpuRoundingTest, "PCGPlugins.CSRoadNet.City.FacadeGpuRounding",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -208,6 +209,7 @@ bool FCSCityFacadeGpuRoundingTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("halves up: 3.5 bays are 4"), Massing[1].GridX, 4);
 	TestEqual(TEXT("halves up: 2.5 storeys are 3"), Massing[1].Storeys, 3);
 	TestEqual(TEXT("less than half a bay: two all the same"), Massing[3].GridX, 2);
+	TestTrue(TEXT("a metre across: its corners take both its bays, dropped"), Massing[3].bDropped && !Massing[2].bDropped);
 	TestEqual(TEXT("less than half a storey: one"), Massing[3].Storeys, 1);
 	TestEqual(TEXT("more than 64 bays: 64"), Massing[4].GridX, 64);
 	return true;
