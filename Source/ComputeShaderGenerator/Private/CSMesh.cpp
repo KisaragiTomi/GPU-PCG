@@ -1163,20 +1163,29 @@ bool ReadGraphSync(const TCHAR* Name, TFunctionRef<void(FRDGBuilder& GraphBuilde
 }
 
 bool ReadUintBufferSync(const TRefCountPtr<FRDGPooledBuffer>& Buffer, uint32 NumUints,
-	ECSGpuStreamRole FinalAccessRole, TArray<uint32>& OutValues)
+	ECSGpuStreamRole FinalAccessRole, TArray<uint32>& OutValues, uint32 OffsetBytes)
 {
 	OutValues.Reset();
-	if (!IsInGameThread() || !Buffer.IsValid() || NumUints == 0) return false;
+	if (!IsInGameThread() || !Buffer.IsValid() || NumUints == 0 || (OffsetBytes & 3u) != 0) return false;
 
 	TArray<uint32> Values;
 	Values.SetNumUninitialized(int32(NumUints));
 	const bool bRead = ReadGraphSync(TEXT("CSMesh.ReadbackUints"),
-		[&Buffer, NumUints, FinalAccessRole, &Values](FRDGBuilder& GraphBuilder, TArray<FGraphRead>& OutReads)
+		[&Buffer, NumUints, FinalAccessRole, OffsetBytes, &Values](FRDGBuilder& GraphBuilder, TArray<FGraphRead>& OutReads)
 		{
 			FRDGBufferRef Registered = GraphBuilder.RegisterExternalBuffer(Buffer);
 			CSGpuMeshStreams::SetStreamAccessFinal(GraphBuilder, Registered, FinalAccessRole);
+			// The readback copies from a buffer's start: uints further in are copied out first.
+			FRDGBufferRef From = Registered;
+			if (OffsetBytes > 0)
+			{
+				FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), NumUints);
+				Desc.Usage |= EBufferUsageFlags::SourceCopy;
+				From = GraphBuilder.CreateBuffer(Desc, TEXT("CSMesh.ReadbackUintsAt"));
+				AddCopyBufferPass(GraphBuilder, From, 0, Registered, OffsetBytes, uint64(NumUints) * sizeof(uint32));
+			}
 			FGraphRead& Read = OutReads.AddDefaulted_GetRef();
-			Read.Buffer = Registered;
+			Read.Buffer = From;
 			Read.Bytes = NumUints * uint32(sizeof(uint32));
 			Read.Dest = Values.GetData();
 		});

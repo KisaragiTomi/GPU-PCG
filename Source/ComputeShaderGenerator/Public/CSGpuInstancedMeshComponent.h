@@ -154,7 +154,14 @@ struct FCSGpuInstancedBaseMesh
 struct FCSGpuInstanceSourceGPU
 {
 	TRefCountPtr<FRDGPooledBuffer> PackedInstances; // Buffer<float4>, 5 per instance
-	TRefCountPtr<FRDGPooledBuffer> Counter;         // Buffer<uint>, [0] = instance count
+	TRefCountPtr<FRDGPooledBuffer> Counter;         // Buffer<uint>, the instance count at CounterOffset
+	/**
+	 * Where the count is in Counter, in bytes (a multiple of 4); 0: at its start, the counter buffer the producer keeps for it. The city's
+	 * writes keep theirs in the row past Capacity of their own rows, Counter being PackedInstances (CityEditGpu item 14, 2026-12-14): a
+	 * counter buffer of its own took a 64 KiB page of the RDG pool for its 4 B. The cull and Nanite passes read it through a view that
+	 * starts there (CSGpuInstancedCountSRV), so their shaders read [0] either way.
+	 */
+	uint32 CounterOffset = 0;
 	/**
 	 * Buffer<float>, CS_GPU_INSTANCED_CUSTOM_DATA_FLOATS per instance。**可空** ——
 	 * 只有需要逐实例 custom data 的生产者（藤蔓的叶 / 花）才填，别的留空即可，

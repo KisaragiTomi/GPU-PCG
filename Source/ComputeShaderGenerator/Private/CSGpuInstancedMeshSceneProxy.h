@@ -101,6 +101,12 @@ FRDGBufferRef CSGpuInstancedRegisterProducerBuffer(FRDGBuilder& GraphBuilder, co
 void CSGpuInstancedHandOffProducerBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef Buffer);
 
 /**
+ * A GPU instance source's count as the cull and Nanite passes read it (Buffer<uint>, [0]): Counter viewed from OffsetBytes on
+ * (FCSGpuInstanceSourceGPU::CounterOffset), one uint long; from 0, the whole buffer as before.
+ */
+FRDGBufferSRVRef CSGpuInstancedCountSRV(FRDGBuilder& GraphBuilder, FRDGBufferRef Counter, uint32 OffsetBytes);
+
+/**
  * 点云源 -> GPU 实例数据（CSGpuInstancedMesh.usf 的 PackPointInstancesCS）。
  *
  * 两条路共用这一个入口：经典路每帧在剔除前打进 SourceInstances 槽，Nanite 路在 GPU-Scene 写入前

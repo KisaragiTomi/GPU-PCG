@@ -429,9 +429,8 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 			if (Counts[Prop] == 0) continue;
 			Used.Add(Prop);
 			Rows[Prop] = GraphBuilder.RegisterExternalBuffer(Slot.Rows, TEXT("CSCityGroundProps.Rows"));
-			Counters[Prop] = GraphBuilder.RegisterExternalBuffer(Slot.Counter, TEXT("CSCityGroundProps.Counter"));
-			// The component never clears it: a write starts from none.
-			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counters[Prop], PF_R32_UINT)), 0u);
+			// A write starts from none, through a counter of the graph's; what it comes to goes into the rows' count after it.
+			Counters[Prop] = CreateCounter(GraphBuilder, TEXT("CSCityGroundProps.Counter"));
 		}
 		const uint32 NumCells = Cells();
 		if (NumCells > 0 && Props > 0 && (Used.Num() > 0 || bReadRows))
@@ -565,11 +564,11 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 				AddEnqueueCopyPass(GraphBuilder, WrittenReadback[Prop], Counters[Prop], sizeof(uint32));
 			}
 		}
-		// The instanced components' passes only read them, and leave their state to whoever wrote them.
+		// Each prop's count into its rows. The instanced components' passes only read them, and leave their state to whoever wrote them.
 		for (const int32 Prop : Used)
 		{
+			CopyCount(GraphBuilder, Rows[Prop], SlotOf(Prop).Capacity, Counters[Prop], 0u);
 			GraphBuilder.SetBufferAccessFinal(Rows[Prop], ERHIAccess::SRVMask);
-			GraphBuilder.SetBufferAccessFinal(Counters[Prop], ERHIAccess::SRVMask);
 		}
 		GraphBuilder.Execute();
 		for (int32 Prop = 0; Prop < Props; Prop++) Landed[Prop] = SlotOf(Prop);

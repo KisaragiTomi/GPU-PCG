@@ -150,6 +150,8 @@ namespace
 
 		FRDGBufferRef Rows = nullptr;
 		FRDGBufferRef Count = nullptr;
+		// Where in Count the count is (FCSGpuInstanceSourceGPU::CounterOffset); 0 but for a producer's that keeps it in its rows.
+		uint32 CountOffset = 0;
 		FRDGBufferRef CustomData = nullptr;
 		// 生产者自己的那两条（读完要交回外部访问状态，见下面 AddPass 之后）。临时建的行 / custom data 不算。
 		FRDGBufferRef ProducerRows = nullptr;
@@ -163,6 +165,7 @@ namespace
 			ProducerRows = CSGpuInstancedRegisterProducerBuffer(GraphBuilder, Feed.Packed.PackedInstances);
 			Rows = ProducerRows;
 			Count = GraphBuilder.RegisterExternalBuffer(Feed.Packed.Counter);
+			CountOffset = Feed.Packed.CounterOffset;
 			if (Feed.Packed.CustomData.IsValid())
 			{
 				ProducerCustomData = CSGpuInstancedRegisterProducerBuffer(GraphBuilder, Feed.Packed.CustomData);
@@ -204,7 +207,7 @@ namespace
 
 		FCSGpuInstancedNaniteWriteCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FCSGpuInstancedNaniteWriteCS::FParameters>();
 		PassParameters->SrcInstances = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Rows, PF_A32B32G32R32F));
-		PassParameters->SrcInstanceCount = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Count, PF_R32_UINT));
+		PassParameters->SrcInstanceCount = CSGpuInstancedCountSRV(GraphBuilder, Count, CountOffset);
 		PassParameters->SrcCustomData = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(CustomData, PF_R32_FLOAT));
 		PassParameters->bSrcHasCustomData = bHasCustomData ? 1u : 0u;
 		PassParameters->SrcMaxInstances = MaxSourceInstances;

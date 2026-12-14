@@ -109,6 +109,8 @@ struct FFarBakeShared
 	{
 		TRefCountPtr<FRDGPooledBuffer> Rows;
 		TRefCountPtr<FRDGPooledBuffer> Counter;
+		// Where in Counter the count is (FCSGpuInstanceSourceGPU::CounterOffset: a city write's is in its rows, past the capacity).
+		uint32 CounterOffset = 0;
 		uint32 RowBytes = 0;
 		FRHIGPUBufferReadback* RowsReadback = nullptr;
 		FRHIGPUBufferReadback* CounterReadback = nullptr;
@@ -178,7 +180,16 @@ struct FFarBakeShared
 			Copy.RowsReadback = new FRHIGPUBufferReadback(TEXT("CSCity.FarBakeRows"));
 			Copy.CounterReadback = new FRHIGPUBufferReadback(TEXT("CSCity.FarBakeCounter"));
 			AddEnqueueCopyPass(GraphBuilder, Copy.RowsReadback, Rows, Copy.RowBytes);
-			AddEnqueueCopyPass(GraphBuilder, Copy.CounterReadback, Counter, sizeof(uint32));
+			// The readback copies from a buffer's start: a count further in is copied out first.
+			FRDGBufferRef Count = Counter;
+			if (Copy.CounterOffset > 0)
+			{
+				FRDGBufferDesc CountDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
+				CountDesc.Usage |= EBufferUsageFlags::SourceCopy;
+				Count = GraphBuilder.CreateBuffer(CountDesc, TEXT("CSCity.FarBakeCount"));
+				AddCopyBufferPass(GraphBuilder, Count, 0, Counter, Copy.CounterOffset, sizeof(uint32));
+			}
+			AddEnqueueCopyPass(GraphBuilder, Copy.CounterReadback, Count, sizeof(uint32));
 			// The instanced components' passes only read them, and leave their state to whoever wrote them (CSCityFacade.cpp): left as found.
 			GraphBuilder.SetBufferAccessFinal(Rows, ERHIAccess::SRVMask);
 			GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
@@ -668,6 +679,7 @@ void FFarBake::Gather(const FFacadePage& Page, TArray<UMaterialInterface*>& OutM
 		FFarBakeShared::FCopy& Copy = Into.Copies.AddDefaulted_GetRef();
 		Copy.Rows = Source.PackedInstances;
 		Copy.Counter = Source.Counter;
+		Copy.CounterOffset = Source.CounterOffset;
 		Copy.RowBytes = RowBytes;
 	}
 	Stats.Families = Into.Families.Num();

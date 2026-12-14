@@ -204,6 +204,17 @@ void CSGpuInstancedHandOffProducerBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRe
 	if (Buffer) GraphBuilder.UseExternalAccessMode(Buffer, ERHIAccess::SRVMask);
 }
 
+FRDGBufferSRVRef CSGpuInstancedCountSRV(FRDGBuilder& GraphBuilder, FRDGBufferRef Counter, uint32 OffsetBytes)
+{
+	FRDGBufferSRVDesc Desc(Counter, PF_R32_UINT);
+	if (OffsetBytes > 0)
+	{
+		Desc.StartOffsetBytes = OffsetBytes;
+		Desc.NumElements = 1;
+	}
+	return GraphBuilder.CreateSRV(Desc);
+}
+
 void CSGpuInstancedAddPackPointsPass(
 	FRDGBuilder& GraphBuilder,
 	FGlobalShaderMap* ShaderMap,
@@ -715,6 +726,8 @@ void FCSGpuInstancedMeshSceneProxy::RunCulling(FRDGBuilder& GraphBuilder, const 
 	// CPU value is the LIVE row count, not the capacity — the source buffer ratchets, so the rows
 	// past the live count are the previous instance set and would draw as ghosts.
 	FRDGBufferRef InstanceCount = nullptr;
+	// Where in it the count is (FCSGpuInstanceSourceGPU::CounterOffset): a city write's is in its rows, which is the buffer ProducerRows took back.
+	const uint32 InstanceCountOffset = GpuSource.IsValid() ? GpuSource.CounterOffset : 0u;
 	if (GpuSource.IsValid()) InstanceCount = GraphBuilder.RegisterExternalBuffer(GpuSource.Counter);
 	else if (GpuPointSource.IsValid()) InstanceCount = GraphBuilder.RegisterExternalBuffer(GpuPointSource.Counter);
 	else if (!bLeanCount)
@@ -768,7 +781,7 @@ void FCSGpuInstancedMeshSceneProxy::RunCulling(FRDGBuilder& GraphBuilder, const 
 		Params->SrcInstances = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(SourceInstances, PF_A32B32G32R32F));
 		// 计数 buffer 与 uniform 二选一，另一个在那个 permutation 里不存在，留空即可。
 		if (bCountUniform) Params->SrcInstanceCountValue = Layout.NumSourceInstances;
-		else Params->SrcInstanceCount = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InstanceCount, PF_R32_UINT));
+		else Params->SrcInstanceCount = CSGpuInstancedCountSRV(GraphBuilder, InstanceCount, InstanceCountOffset);
 		Params->RWClusterVisible = ClusterVisibleUAV;
 		if (bOutputSourceIndex)
 		{

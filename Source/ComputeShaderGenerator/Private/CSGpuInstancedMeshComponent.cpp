@@ -834,7 +834,7 @@ void UCSGpuInstancedMeshComponent::SetInstanceSourceGPU(const FCSGpuInstanceSour
 	// stand-in takes them and rewrites its GPU-Scene slots, so that the handover still counts as a change notice.
 	const FCSGpuInstanceSourceGPU& Held = GpuInstanceSource;
 	const bool bBoundsOnly = Held.IsValid() && !GpuPointSource.IsValid() && IsRegistered() && !bGpuMeshDirty
-		&& Held.PackedInstances == InSource.PackedInstances && Held.Counter == InSource.Counter && Held.CustomData == InSource.CustomData
+		&& Held.PackedInstances == InSource.PackedInstances && Held.Counter == InSource.Counter && Held.CounterOffset == InSource.CounterOffset && Held.CustomData == InSource.CustomData
 		&& Held.CustomDataFloats == InSource.CustomDataFloats && Held.Capacity == InSource.Capacity && Held.bNotifiesChanges == InSource.bNotifiesChanges && (IsNaniteRenderPath() || GpuLayout.IsValid());
 	if (bBoundsOnly)
 	{
@@ -908,7 +908,9 @@ int32 UCSGpuInstancedMeshComponent::DebugReadDrawnInstanceCountSync() const
 	TArray<uint32> Values;
 	// AuxVertex 的常态访问是 SRVMask —— 实例计数器平时就停在那里（生产者的
 	// `SetBufferAccessFinal(CounterRef, ERHIAccess::SRVMask)`），读完必须放回去。
-	if (!CSMeshReadback::ReadUintBufferSync(Counter, 1u, ECSGpuStreamRole::AuxVertex, Values) || Values.IsEmpty())
+	// A city write's count is in its rows, past the capacity (FCSGpuInstanceSourceGPU::CounterOffset).
+	const uint32 CounterOffset = GpuInstanceSource.IsValid() ? GpuInstanceSource.CounterOffset : 0u;
+	if (!CSMeshReadback::ReadUintBufferSync(Counter, 1u, ECSGpuStreamRole::AuxVertex, Values, CounterOffset) || Values.IsEmpty())
 	{
 		// **读不到不能当 0**：那会让"擦掉之后 GPU 计数器必须归零"这条断言在回读管线自己坏掉时
 		// 假绿 —— 正是这一族 bug 最典型的失效方式。

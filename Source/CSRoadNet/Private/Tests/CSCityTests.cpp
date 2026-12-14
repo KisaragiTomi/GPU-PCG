@@ -1347,6 +1347,8 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 	{
 		const UCSGpuInstancedMeshComponent* Component = nullptr;
 		const FRDGPooledBuffer* Rows = nullptr;
+		const FRDGPooledBuffer* Counter = nullptr;
+		uint32 CounterOffset = 0;
 		uint32 Capacity = 0;
 		FBox Bounds = FBox(ForceInit);
 		const FPrimitiveSceneProxy* StandIn = nullptr;
@@ -1365,6 +1367,8 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 			FHeld& One = Out.AddDefaulted_GetRef();
 			One.Component = Component;
 			One.Rows = Source.PackedInstances.GetReference();
+			One.Counter = Source.Counter.GetReference();
+			One.CounterOffset = Source.CounterOffset;
 			One.Capacity = Source.Capacity;
 			One.Bounds = Source.LocalBounds;
 			One.StandIn = Component->GetNaniteComponent() ? Component->GetNaniteComponent()->GetSceneProxy() : nullptr;
@@ -1386,8 +1390,12 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 		int32 Outside = 0;
 		int32 OffGrid = 0;
 		int32 OffStep = 0;
+		int32 CountApart = 0;
 		for (const FHeld& One : State)
 		{
+			// The count in the rows, in the row past the capacity, inside the buffer (CityEditGpu item 14: no counter buffer of its own).
+			const uint64 CountAt = uint64(One.Capacity) * CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f);
+			CountApart += One.Counter == One.Rows && One.CounterOffset == CountAt && One.Rows && One.Rows->GetSize() >= CountAt + sizeof(uint32) ? 0 : 1;
 			const int32 Live = FMath::Min(One.Drawn, One.Instances.Num() / CS_GPU_INSTANCED_ROW_FLOAT4S);
 			for (int32 Instance = 0; Instance < Live; Instance++)
 			{
@@ -1395,12 +1403,14 @@ bool FCSCityStableFacadeWritesTest::RunTest(const FString& Parameters)
 				Outside += One.Bounds.IsInsideOrOn(FVector(Sphere.X, Sphere.Y, Sphere.Z)) ? 0 : 1;
 			}
 			for (const double Value : { One.Bounds.Min.X, One.Bounds.Min.Y, One.Bounds.Min.Z, One.Bounds.Max.X, One.Bounds.Max.Y, One.Bounds.Max.Z }) OffGrid += OnGrid(Value) ? 0 : 1;
-			OffStep += IsStep(One.Capacity) && One.Capacity >= uint32(One.Drawn) && (!bMade || One.Capacity >= uint32(One.Drawn + One.Drawn / 4)) ? 0 : 1;
+			// The rows take a step with the row past the capacity, where their count is (CityEditGpu item 14).
+			OffStep += IsStep(One.Capacity + 1) && One.Capacity >= uint32(One.Drawn) && (!bMade || One.Capacity >= uint32(One.Drawn + One.Drawn / 4)) ? 0 : 1;
 		}
 		TestTrue(Case + TEXT(": components written"), State.Num() > 0);
 		TestEqual(Case + TEXT(": modules outside their component's box"), Outside, 0);
 		TestEqual(Case + TEXT(": box sides off the 16 m grid"), OffGrid, 0);
 		TestEqual(Case + TEXT(": capacities off the steps or short of the count"), OffStep, 0);
+		TestEqual(Case + TEXT(": counts not in their rows"), CountApart, 0);
 	};
 
 	Network->WriteBuildingTileForTest(Tile, Lots);

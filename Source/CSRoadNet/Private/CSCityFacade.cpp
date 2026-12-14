@@ -460,14 +460,45 @@ void GrowSlot(FFacadeGpu::FSlot& Slot, uint32 Count)
 		return;
 	}
 	if (Slot.Rows.IsValid() && Slot.Capacity >= Count) return;
-	const uint32 Capacity = Align(Count + Count / 4, 16u);
-	FRDGBufferDesc RowsDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), Capacity * CS_GPU_INSTANCED_ROW_FLOAT4S);
-	RowsDesc.Usage |= EBufferUsageFlags::SourceCopy;
-	Slot.Rows = AllocatePooledBuffer(RowsDesc, TEXT("CSCity.Rows"));
-	FRDGBufferDesc CounterDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
-	CounterDesc.Usage |= EBufferUsageFlags::SourceCopy;
-	Slot.Counter = AllocatePooledBuffer(CounterDesc, TEXT("CSCity.Counter"));
+	// A quarter more and the row the count takes, to 16 rows.
+	const uint32 Capacity = Align(Count + Count / 4 + 1, 16u) - 1;
+	Slot.Rows = AllocateRows(Capacity);
 	Slot.Capacity = Capacity;
+}
+
+uint32 CountOffset(uint32 Capacity)
+{
+	return Capacity * CS_GPU_INSTANCED_ROW_FLOAT4S * uint32(sizeof(FVector4f));
+}
+
+TRefCountPtr<FRDGPooledBuffer> AllocateRows(uint32 Capacity)
+{
+	FRDGBufferDesc RowsDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), (Capacity + 1) * CS_GPU_INSTANCED_ROW_FLOAT4S);
+	RowsDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	return AllocatePooledBuffer(RowsDesc, TEXT("CSCity.Rows"));
+}
+
+FRDGBufferRef CreateCounter(FRDGBuilder& GraphBuilder, const TCHAR* Name)
+{
+	FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
+	Desc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef Counter = GraphBuilder.CreateBuffer(Desc, Name);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), 0u);
+	return Counter;
+}
+
+void SetCount(FRDGBuilder& GraphBuilder, FRDGBufferRef Rows, uint32 Capacity, uint32 Value)
+{
+	FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
+	Desc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef One = GraphBuilder.CreateBuffer(Desc, TEXT("CSCity.Count"));
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(One, PF_R32_UINT)), Value);
+	CopyCount(GraphBuilder, Rows, Capacity, One, 0u);
+}
+
+void CopyCount(FRDGBuilder& GraphBuilder, FRDGBufferRef Rows, uint32 Capacity, FRDGBufferRef From, uint32 Index)
+{
+	AddCopyBufferPass(GraphBuilder, Rows, CountOffset(Capacity), From, uint64(Index) * sizeof(uint32), sizeof(uint32));
 }
 
 void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool bFollowParent, const FVector& Origin, const FBox& Bounds, UStaticMesh* Mesh, uint32 Count, const FFacadeGpu::FSlot& Landed, TObjectPtr<UCSGpuInstancedMeshComponent>& Component,
@@ -504,23 +535,25 @@ void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool 
 	else if (!Component->GetComponentLocation().Equals(Origin, 0.01) || !Component->GetComponentQuat().Equals(FQuat::Identity, 1e-6)) Component->SetWorldLocationAndRotation(Origin, FQuat::Identity);
 	FCSGpuInstanceSourceGPU Source;
 	Source.PackedInstances = Landed.Rows;
-	Source.Counter = Landed.Counter;
+	// The count is in the rows, past the capacity.
+	Source.Counter = Landed.Rows;
+	Source.CounterOffset = CountOffset(Landed.Capacity);
 	Source.Capacity = Landed.Capacity;
 	Source.LocalBounds = Bounds.IsValid ? Bounds : FBox(FVector(-100.0), FVector(100.0));
 	// Every write lands here and says so.
 	Source.bNotifiesChanges = true;
 	const FCSGpuInstanceSourceGPU& Held = Component->GetInstanceSourceGPU();
-	const bool bSame = Held.PackedInstances == Source.PackedInstances && Held.Counter == Source.Counter && Held.Capacity == Source.Capacity && Held.LocalBounds.Equals(Source.LocalBounds) && Held.bNotifiesChanges;
+	const bool bSame = Held.PackedInstances == Source.PackedInstances && Held.Counter == Source.Counter && Held.CounterOffset == Source.CounterOffset && Held.Capacity == Source.Capacity && Held.LocalBounds.Equals(Source.LocalBounds) && Held.bNotifiesChanges;
 	if (bSame) Component->NotifyInstanceSourceChanged();
 	else Component->SetInstanceSourceGPU(Source);
 }
 
 // A family's rows on the render thread (CityEditGpu C7): its keys' runs back to back in the order they came (one key: its run is the whole
-// buffer), the counter its component draws by, the rows' capacity, and a serial that moves whenever the rows are another buffer.
+// buffer), the rows' capacity (past it, the count its component draws by: CountOffset), and a serial that moves whenever the rows are
+// another buffer.
 struct FFacadeFamilyGpu
 {
 	TRefCountPtr<FRDGPooledBuffer> Rows;
-	TRefCountPtr<FRDGPooledBuffer> Counter;
 	uint32 Capacity = 0;
 	uint32 Serial = 0;
 	TArray<TPair<FIntPoint, uint32>> Runs;
@@ -673,37 +706,18 @@ FIntVector CSCityFacade_Groups(uint32 Threads)
 	return FIntVector(int32(FMath::Min(Groups, FacadeGroupRow)), int32(FMath::Min(FMath::DivideAndRoundUp(Groups, FacadeGroupRow), 65535u)), 1);
 }
 
-// A facade slot's capacity for Count instances (CityEditGpu A10): steps of 2^k and 1.5 x 2^k from 32, the smallest with a quarter more room
-// than Count; what it holds is kept while Count stays between a quarter of it and all of it. A component is given a new source, and on the
-// Nanite path a new proxy (its GPU-Scene slots are the capacity), only when its capacity moves; a write of about the same size keeps it.
+// A facade family's capacity for Count instances (CityEditGpu A10): rows in steps of 2^k and 1.5 x 2^k from 32, the smallest with a quarter
+// more room than Count, less the row the count takes (item 14: within the step, so that rows a whole number of 64 KiB pages take no other);
+// what it holds is kept while Count stays between a quarter of it and all of it. A component is given a new source, and on the Nanite path
+// a new proxy (its GPU-Scene slots are the capacity), only when its capacity moves; a write of about the same size keeps it.
 uint32 CSCityFacade_Capacity(uint32 Held, uint32 Count)
 {
 	if (Count == 0) return 0;
 	if (Held >= Count && uint64(Count) * 4u >= Held) return Held;
-	const uint64 Wanted = uint64(Count) + Count / 4u;
+	const uint64 Wanted = uint64(Count) + Count / 4u + 1u;
 	uint64 Step = 32;
 	while (Step < Wanted) Step = (Step & (Step - 1)) == 0 ? Step + Step / 2 : Step / 3 * 4;
-	return uint32(FMath::Min<uint64>(Step, MAX_uint32));
-}
-
-// A facade slot's buffers for Count instances, at CSCityFacade_Capacity (render thread): kept as they are while the capacity holds, let go
-// with none. (The ground's writes grow theirs by GrowSlot.)
-void CSCityFacade_GrowSlot(FFacadeGpu::FSlot& Slot, uint32 Count)
-{
-	const uint32 Capacity = CSCityFacade_Capacity(Slot.Rows.IsValid() ? Slot.Capacity : 0u, Count);
-	if (Capacity == 0)
-	{
-		Slot = FFacadeGpu::FSlot();
-		return;
-	}
-	if (Slot.Rows.IsValid() && Slot.Capacity == Capacity) return;
-	FRDGBufferDesc RowsDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), Capacity * CS_GPU_INSTANCED_ROW_FLOAT4S);
-	RowsDesc.Usage |= EBufferUsageFlags::SourceCopy;
-	Slot.Rows = AllocatePooledBuffer(RowsDesc, TEXT("CSCity.Rows"));
-	FRDGBufferDesc CounterDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
-	CounterDesc.Usage |= EBufferUsageFlags::SourceCopy;
-	Slot.Counter = AllocatePooledBuffer(CounterDesc, TEXT("CSCity.Counter"));
-	Slot.Capacity = Capacity;
+	return uint32(FMath::Min<uint64>(Step, MAX_uint32) - 1u);
 }
 
 // The box a slot's component is given (CityEditGpu A10), in its space (the write's origin, unturned): what the write's buildings may fill
@@ -1261,23 +1275,17 @@ FRDGBufferRef CSCityFacade_PlaceRun(FRDGBuilder& GraphBuilder, FFacadeFamilyGpu&
 	constexpr uint64 RowBytes = CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f);
 	OutFirst = 0;
 	OutLength = 0;
-	// New rows come with a counter of their own: until the write lands, the component draws the rows it has by their own counter (the old
-	// rows by the new count would draw rows past what they hold).
+	// New rows come with a count of their own (past their capacity): until the write lands, the component draws the rows it has by their
+	// own count (the old rows by the new count would draw rows past what they hold).
 	auto Allocate = [&Family](uint32 Capacity)
 	{
-		FRDGBufferDesc RowsDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), Capacity * CS_GPU_INSTANCED_ROW_FLOAT4S);
-		RowsDesc.Usage |= EBufferUsageFlags::SourceCopy;
-		Family.Rows = AllocatePooledBuffer(RowsDesc, TEXT("CSCity.Rows"));
-		FRDGBufferDesc CounterDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1);
-		CounterDesc.Usage |= EBufferUsageFlags::SourceCopy;
-		Family.Counter = AllocatePooledBuffer(CounterDesc, TEXT("CSCity.Counter"));
+		Family.Rows = AllocateRows(Capacity);
 		Family.Capacity = Capacity;
 		Family.Serial++;
 	};
 	auto Release = [&Family]()
 	{
 		Family.Rows = nullptr;
-		Family.Counter = nullptr;
 		Family.Capacity = 0;
 		Family.Runs.Reset();
 		Family.Total = 0;
@@ -1634,17 +1642,15 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 			}
 		}
 	}
-	// Each family's counter: several keys, every run it holds; one key, what the write appended (as before C7, past its count if the write
-	// found more than it counted, within the capacity's room).
+	// Each family's count (in its rows, past the capacity): several keys, every run it holds; one key, what the write appended (as before
+	// C7, past its count if the write found more than it counted, within the capacity's room).
 	for (const TPair<int32, FRDGBufferRef>& Pair : Touched)
 	{
 		const FFacadeFamilyGpu& Rows = Page.Families.FindChecked(Pair.Key);
-		if (!Pair.Value || !Rows.Counter.IsValid()) continue;
-		const FRDGBufferRef Counter = GraphBuilder.RegisterExternalBuffer(Rows.Counter, TEXT("CSCityFacade.Counter"));
-		if (Job.bManyKeys) AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), Rows.Total);
-		else AddCopyBufferPass(GraphBuilder, Counter, 0, Cursor, uint64(Pair.Key) * sizeof(uint32), sizeof(uint32));
+		if (!Pair.Value) continue;
+		if (Job.bManyKeys) SetCount(GraphBuilder, Pair.Value, Rows.Capacity, Rows.Total);
+		else CopyCount(GraphBuilder, Pair.Value, Rows.Capacity, Cursor, uint32(Pair.Key));
 		// The instanced components' passes only read them, and leave their state to whoever wrote them.
-		GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
 		GraphBuilder.SetBufferAccessFinal(Pair.Value, ERHIAccess::SRVMask);
 	}
 	if (Job.ReadBank >= 0 && Job.ReadBank < Banks)
@@ -1668,7 +1674,6 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 		FFacadeFamilyLanded& Landed = Job.FamiliesLanded.AddDefaulted_GetRef();
 		Landed.Family = Pair.Key;
 		Landed.Rows.Rows = Rows.Rows;
-		Landed.Rows.Counter = Rows.Counter;
 		Landed.Rows.Capacity = Rows.Capacity;
 		Landed.Serial = Rows.Serial;
 		if (Job.bManyKeys) Landed.Count = Rows.Total;
@@ -1816,17 +1821,14 @@ struct FFacadeRemoval : public FGpuWrite
 			uint32 First = 0;
 			uint32 Length = 0;
 			const FRDGBufferRef Buffer = CSCityFacade_PlaceRun(GraphBuilder, Rows, Key, 0u, /*bManyKeys*/ true, First, Length);
-			if (Buffer && Rows.Counter.IsValid())
+			if (Buffer)
 			{
-				const FRDGBufferRef Counter = GraphBuilder.RegisterExternalBuffer(Rows.Counter, TEXT("CSCityFacade.Counter"));
-				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), Rows.Total);
-				GraphBuilder.SetBufferAccessFinal(Counter, ERHIAccess::SRVMask);
+				SetCount(GraphBuilder, Buffer, Rows.Capacity, Rows.Total);
 				GraphBuilder.SetBufferAccessFinal(Buffer, ERHIAccess::SRVMask);
 			}
 			FFacadeFamilyLanded& Landed = FamiliesLanded.AddDefaulted_GetRef();
 			Landed.Family = Family;
 			Landed.Rows.Rows = Rows.Rows;
-			Landed.Rows.Counter = Rows.Counter;
 			Landed.Rows.Capacity = Rows.Capacity;
 			Landed.Serial = Rows.Serial;
 			Landed.Count = Rows.Total;

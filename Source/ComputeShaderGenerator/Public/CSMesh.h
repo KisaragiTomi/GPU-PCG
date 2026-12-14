@@ -668,11 +668,12 @@ namespace CSMeshReadback
 	 * 分别停在 SRVMask（实例计数器，`AuxVertex`）或 IndirectArgs 上 —— **不放回去，下一帧的
 	 * 剔除 pass / 间接绘制会在错误的状态上撞见它们**（既有的石阶回读就是这么写的）。
 	 *
-	 * A call of ReadGraphSync (one flush).
+	 * A call of ReadGraphSync (one flush). OffsetBytes (a multiple of 4): where the uints start, as a GPU instance source's count in
+	 * its rows (FCSGpuInstanceSourceGPU::CounterOffset); they are copied out of the buffer first.
 	 */
 	COMPUTESHADERGENERATOR_API bool ReadUintBufferSync(
 		const TRefCountPtr<FRDGPooledBuffer>& Buffer, uint32 NumUints,
-		ECSGpuStreamRole FinalAccessRole, TArray<uint32>& OutValues);
+		ECSGpuStreamRole FinalAccessRole, TArray<uint32>& OutValues, uint32 OffsetBytes = 0);
 }
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnCSMeshChanged, UCSMesh*);

@@ -527,8 +527,8 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 			}
 			bAny = true;
 			RowBuffers[Slot] = GraphBuilder.RegisterExternalBuffer(One.Rows, TEXT("CSCityGround.Rows"));
-			CounterBuffers[Slot] = GraphBuilder.RegisterExternalBuffer(One.Counter, TEXT("CSCityGround.Counter"));
-			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(CounterBuffers[Slot], PF_R32_UINT)), 0u);
+			// The write appends through a counter of the graph's; what it comes to goes into the rows' count after it.
+			CounterBuffers[Slot] = CreateCounter(GraphBuilder, TEXT("CSCityGround.Counter"));
 		}
 		if (bAny)
 		{
@@ -579,8 +579,8 @@ struct FGroundJob : public FGpuWrite, public FGroundGpuInputs
 				RowsReadback[Slot] = new FRHIGPUBufferReadback(TEXT("CSCityGround.RowsReadback"));
 				AddEnqueueCopyPass(GraphBuilder, RowsReadback[Slot], RowBuffers[Slot], Counts[Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S * sizeof(FVector4f));
 			}
+			CopyCount(GraphBuilder, RowBuffers[Slot], Gpu->Slots[Slot].Capacity, CounterBuffers[Slot], 0u);
 			GraphBuilder.SetBufferAccessFinal(RowBuffers[Slot], ERHIAccess::SRVMask);
-			GraphBuilder.SetBufferAccessFinal(CounterBuffers[Slot], ERHIAccess::SRVMask);
 		}
 		if (EdgeBuffer && NumEdges > 0)
 		{

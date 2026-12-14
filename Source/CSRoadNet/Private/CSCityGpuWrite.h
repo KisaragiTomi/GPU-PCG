@@ -50,10 +50,11 @@ FFieldBinding BindField(FRDGBuilder& GraphBuilder, const FFacadeFieldGpu* Field)
 class FFacadeGpu
 {
 public:
+	// Rows for Capacity instances and, in the row past them, the count their component draws by (CountOffset; CityEditGpu item 14: a
+	// counter buffer of its own took a 64 KiB page of the RDG pool for its 4 B).
 	struct FSlot
 	{
 		TRefCountPtr<FRDGPooledBuffer> Rows;
-		TRefCountPtr<FRDGPooledBuffer> Counter;
 		uint32 Capacity = 0;
 	};
 	// Render thread only.
@@ -71,6 +72,18 @@ public:
 // A slot's buffers grown to take Count modules (a quarter more, so that a building or two more does not grow them again) or, with
 // none, let go. Render thread.
 void GrowSlot(FFacadeGpu::FSlot& Slot, uint32 Count);
+
+// Where the count of rows for Capacity instances is (FFacadeGpu::FSlot, FCSGpuInstanceSourceGPU::CounterOffset): the row past them, in
+// bytes. The capacities leave that row inside the step they take, so a buffer a whole number of 64 KiB pages takes no other.
+uint32 CountOffset(uint32 Capacity);
+// Rows for Capacity instances and their count. Render thread.
+TRefCountPtr<FRDGPooledBuffer> AllocateRows(uint32 Capacity);
+// A counter for a write to append through, at 0: what it comes to goes into the rows' count by CopyCount (a typed UAV cannot start
+// inside the rows). Graph.
+FRDGBufferRef CreateCounter(FRDGBuilder& GraphBuilder, const TCHAR* Name);
+// The count of Rows (for Capacity instances) set to Value, or copied from the uint at Index of From. Graph.
+void SetCount(FRDGBuilder& GraphBuilder, FRDGBufferRef Rows, uint32 Capacity, uint32 Value);
+void CopyCount(FRDGBuilder& GraphBuilder, FRDGBufferRef Rows, uint32 Capacity, FRDGBufferRef From, uint32 Index);
 
 // One write on its way.
 struct FGpuWrite
