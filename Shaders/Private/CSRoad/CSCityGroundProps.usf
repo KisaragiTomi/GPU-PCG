@@ -7,9 +7,10 @@
 // cell's point, jittered by the world's hash, takes the field's tags there (PropTagsAt, the twin of CSCity::GroundPropTagsAt: the type of the
 // cell it is in; the density and the dirt of the four cells round it, each with the set's defaults where unset, interpolated, the dirt then
 // made a tag), tries the odds (density x the type's AttemptsPerM2 x the cell's square metres), picks a prop by weight from the (type, dirt)
-// bucket, scores it (PropScore, the twin of CSCity::GroundPropScore; v1: KerbDist is the ground's RoadDist, WallDist its PlotDist, Dirt the
+// bucket, scores it (PropScore, the twin of CSCity::GroundPropScore; v1: KerbDist is the ground's RoadDist, WallDist the distance to the
+// nearest building's ground floor (PropPlotDist: CityEditGpu item 15, CSCityGroundQuery.ush's GroundLotWallDist), Dirt the
 // interpolated dirt, the zone Forecourt) and stays at the odds times the score, if the ground is free for the prop's footprint: on the map,
-// its reach off the levels' edges, off the roads and the plots by its type's clearances and its reach, off the paths by its reach. It turns
+// its reach off the levels' edges, off the roads and the buildings by its type's clearances and its reach, off the paths by its reach. It turns
 // as its Facing says. Run as GROUND_PROPS_PASS_COUNT it only counts: each prop's candidates in the tile (the room its buffers need), the
 // tile's cells and its tries; as GROUND_PROPS_PASS_CANDIDATES it writes each cell's candidate.
 //
@@ -297,11 +298,12 @@ uint PropKey(int2 Cell)
 	return GroundHash(GroundHash(uint(Cell.x) + PropSeed * 0x9E3779B9u) ^ (uint(Cell.y) * 0x85EBCA6Bu));
 }
 
-// How far a point is from the nearest plot (negative in it), and the way to it, by its distance's slope.
+// How far a point is from the nearest building's ground floor (negative in it; CityEditGpu item 15: the plot's rectangle where the network has
+// none), and the way to it, by its distance's slope.
 float PropPlotDist(float2 P)
 {
 	float Best = 1e9;
-	for (uint L = 0u; L < GroundNumLots; L++) Best = min(Best, GroundLotDist(L, P));
+	for (uint L = 0u; L < GroundNumLots; L++) Best = min(Best, GroundLotWallDist(L, P));
 	return Best;
 }
 
@@ -393,14 +395,15 @@ FPropCandidate PropCandidateAt(uint Index)
 	// The ground there: its measures and the prop's score of them; kept at the odds times the score.
 	const FGroundPoint G = GroundAt(C.Local, false);
 	C.Kerb = G.RoadDist;
-	C.Wall = G.PlotDist;
+	// CityEditGpu item 15: the buildings' ground floors, not their plots' rectangles (GroundAt's PlotDist, which the ground's stairs keep to).
+	C.Wall = PropPlotDist(C.Local);
 	C.Height = G.Height;
 	C.Score = PropScore(C.Prop, C.Kerb, C.Wall, C.Dirt);
 	if (!(Try < Odds * C.Score)) return C;
 	// Room for its footprint, wherever it turns: on the map, off the levels' edges, the roads, the plots and the paths.
 	const float Reach = PropTableF[C.Prop * PROP_ROWS + 1u].w;
 	const float4 Clear = PropTypeClear[min(C.Type, PROP_TAGS - 1u)];
-	if (!G.bGround || G.TerraceEdge < Reach || G.RoadDist < Clear.y + Reach || G.PlotDist < Clear.x + Reach) return C;
+	if (!G.bGround || G.TerraceEdge < Reach || G.RoadDist < Clear.y + Reach || C.Wall < Clear.x + Reach) return C;
 	if (GroundNumPaths > 0u && GroundPathDist(C.Local) < Reach) return C;
 	C.Yaw = PropYaw(C.Prop, C.Key, C.Local, G.ToRoad, C.Kerb, C.Wall);
 	C.Priority = GroundHash(C.Key ^ 0x2C1B3C6Du);

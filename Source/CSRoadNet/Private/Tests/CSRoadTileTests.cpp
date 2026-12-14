@@ -8,6 +8,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityGrid.h"
 #include "CSCityGround.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityPathActor.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMesh.h"
@@ -715,6 +716,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoWaitTest, "PCGPlugins.CSRoadNet.T
 
 bool FCSRoadTilesNoWaitTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1070,6 +1073,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesNoRoadLeftTest, "PCGPlugins.CSRoadN
 
 bool FCSRoadTilesNoRoadLeftTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1166,6 +1171,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadTilesPreviewOnlyForRoadsTest, "PCGPlugin
 
 bool FCSRoadTilesPreviewOnlyForRoadsTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

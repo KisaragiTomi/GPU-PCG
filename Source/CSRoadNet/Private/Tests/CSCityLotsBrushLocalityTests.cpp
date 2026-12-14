@@ -19,6 +19,7 @@
 #include "CSCityFieldBuildingMaps.h"
 #include "CSCityLayout.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadTestUtils.h"
@@ -634,6 +635,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsBrushLocalitySizeTest, "PCGPlugins.C
 
 bool FCSCityLotsBrushLocalitySizeTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsBrushLocalityTests_Pin Pin;
 	if (!CSCityLotsBrushLocalityTests_Begin(*this, Pin)) return true;
 	const FCSCityLotsBrushLocalityTests_Stroke Stroke{ ECSCityFieldChannel::BuildingSize, 30.0f, 6.5f, FVector2D(35200.0, 4600.0), FVector2D(40000.0, 4600.0), 13 };
@@ -680,6 +683,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsBrushLocalityDensityTest, "PCGPlugin
 
 bool FCSCityLotsBrushLocalityDensityTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsBrushLocalityTests_Pin Pin;
 	if (!CSCityLotsBrushLocalityTests_Begin(*this, Pin)) return true;
 	const FCSCityLotsBrushLocalityTests_Stroke Stroke{ ECSCityFieldChannel::BuildingDensity, 50.0f, 6.0f, FVector2D(36400.0, 4000.0), FVector2D(39200.0, 4000.0), 8 };
@@ -713,6 +718,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsBrushLocalityStoreysTest, "PCGPlugin
 
 bool FCSCityLotsBrushLocalityStoreysTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsBrushLocalityTests_Pin Pin;
 	if (!CSCityLotsBrushLocalityTests_Begin(*this, Pin)) return true;
 	const FCSCityLotsBrushLocalityTests_Stroke Stroke{ ECSCityFieldChannel::BuildingStoreys, 30.0f, 6.0f, FVector2D(36400.0, 4000.0), FVector2D(39200.0, 4000.0), 8 };
@@ -756,6 +763,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsBrushLocalityFacingTest, "PCGPlugins
 
 bool FCSCityLotsBrushLocalityFacingTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsBrushLocalityTests_Pin Pin;
 	if (!CSCityLotsBrushLocalityTests_Begin(*this, Pin)) return true;
 	const FCSCityLotsBrushLocalityTests_Stroke Stroke{ ECSCityFieldChannel::BuildingFacing, 110.0f, 10.5f, FVector2D(35200.0, 5000.0), FVector2D(36800.0, 5000.0), 5 };

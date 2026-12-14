@@ -755,24 +755,27 @@ bool FCSCityGroundEnclosedFillTest::RunTest(const FString& Parameters)
 }
 
 // CityEditGpu wave 12 (the user's of 2026-12-11: where the base lies painted from the roads there are, for now; ACSRoadNetworkActor::
-// PaintBaseFromRoads), with CSCity.LotsBaseDecoupled 1 and CSCity.GroundEnclosed 0 (the enclosures are made whatever it says): the loop of 300 m
-// and 300 m east of it a lone road of 100 m, the base's box from (-200, -150) to (800, 450) m (its cells, whole 64 m ones, from (-256, -192) to
-// (832, 512) m), a cube to build with (no plot vacant). Every building cell of the base's with nothing painted past the kit's Reach (60 m) of
-// the roads and out of the loop takes density no-build: 130 m south of the loop, 150 m west, between the loop and the lone road, 120 m off the
-// lone road, 80 m past its end, past the box in its cells; none in the loop's middle (150 m from its sides), 30 m off the roads, 40 m past the
-// end, past the base's cells. A cell past Reach with its storeys painted, and one with its density, keep their words. The base laid out again:
-// no plot whose middle lies 110 m and more from every road out of the loop (some before), plots in the loop and by the lone road still. Pressed
-// again, it gives nothing.
+// PaintBaseFromRoads; since CityEditGpu_Plan.md item 17, the user's ruling of 2026-12-14, it paints where the base is, nothing painted being no
+// base), with CSCity.LotsBaseDecoupled 1, CSCity.LotsBasePaintedOnly 1 and CSCity.GroundEnclosed 0 (the enclosures are made whatever it says):
+// the loop of 300 m and 300 m east of it a lone road of 100 m, the base's box from (-200, -150) to (800, 450) m (its cells, whole 64 m ones, from
+// (-256, -192) to (832, 512) m), a cube to build with (no plot vacant). Before: a cell 20 m south of the loop with its storeys painted, one 20 m
+// off the lone road with its density; no base plot (no slot over cells all painted). Every building cell of the base's with nothing painted
+// within the kit's Reach (60 m) of the roads or in the loop takes density 100: the loop's middle (150 m from its sides), 30 m off the roads, 40 m
+// past the lone road's end; none 130 m south of the loop, 150 m west, between the loop and the lone road, 120 m off the lone road, 80 m past
+// its end, past the box in its cells, past the base's cells. The two cells painted before keep their words. The base laid out again: plots in
+// the loop and by the lone road, every one's middle on a painted cell, none whose middle lies 110 m and more from every road out of the loop.
+// Pressed again, it gives nothing.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBaseFromRoadsTest, "PCGPlugins.CSRoadNet.City.BaseFromRoads",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityBaseFromRoadsTest::RunTest(const FString& Parameters)
 {
 	const FCSCityGroundEnclosedTests_Switch Decoupled(TEXT("CSCity.LotsBaseDecoupled"), 1);
+	const FCSCityGroundEnclosedTests_Switch PaintedOnly(TEXT("CSCity.LotsBasePaintedOnly"), 1);
 	const FCSCityGroundEnclosedTests_Switch Enclosed(TEXT("CSCity.GroundEnclosed"), 0);
-	if (!Decoupled.Var || Decoupled.Var->GetInt() != 1)
+	if (!Decoupled.Var || Decoupled.Var->GetInt() != 1 || !PaintedOnly.Var || PaintedOnly.Var->GetInt() != 1)
 	{
-		AddWarning(TEXT("CSCity.LotsBaseDecoupled does not hold 1 (skipped)"));
+		AddWarning(TEXT("CSCity.LotsBaseDecoupled or CSCity.LotsBasePaintedOnly does not hold 1 (skipped)"));
 		return true;
 	}
 	UWorld* World = nullptr;
@@ -794,9 +797,9 @@ bool FCSCityBaseFromRoadsTest::RunTest(const FString& Parameters)
 	CSCityGroundEnclosedTests_Build(Network);
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
 
-	// Painted first, past Reach: a cell's storeys, another's density.
-	const FVector2D StoreysAt(-15000.0, 20000.0);
-	const FVector2D DensityAt(-15000.0, 25000.0);
+	// Painted first, within Reach: a cell's storeys, another's density.
+	const FVector2D StoreysAt(10000.0, -2000.0);
+	const FVector2D DensityAt(66000.0, 2000.0);
 	Field->SetBuildingStoreysInBox(StoreysAt, StoreysAt + FVector2D(1.0), 5);
 	Field->SetBuildingDensityInBox(DensityAt, DensityAt + FVector2D(1.0), 50.0f);
 	Field->EnsureCpuCopy();
@@ -833,43 +836,40 @@ bool FCSCityBaseFromRoadsTest::RunTest(const FString& Parameters)
 			OutFar += !bInSquare && RoadDistance(Lot.Centre, 0, 5) >= 11000.0 ? 1 : 0;
 		}
 	};
-	int32 FarBefore = 0;
-	int32 LoopBefore = 0;
-	int32 LoneBefore = 0;
-	Count(Network->BaseLotsForTest(), FarBefore, LoopBefore, LoneBefore);
-	AddInfo(FString::Printf(TEXT("before: %d base plots far from the roads, %d in the loop, %d by the lone road"), FarBefore, LoopBefore, LoneBefore));
-	TestTrue(TEXT("before: base plots far from the roads"), FarBefore > 0);
+	const int32 BaseBefore = Network->BaseLotsForTest().Num();
+	AddInfo(FString::Printf(TEXT("before: %d base plots"), BaseBefore));
+	TestEqual(TEXT("before: base plots (nothing painted but two cells)"), BaseBefore, 0);
 	const int32 RelaidBefore = Network->LotRelayoutsForTest().X;
 
 	Network->PaintBaseFromRoads();
 	TestEqual(TEXT("painted: error"), Network->LastError, FString());
-	TestTrue(FString::Printf(TEXT("painted: cells given no-build (%d)"), Network->BaseCellsPainted), Network->BaseCellsPainted > 0);
+	TestTrue(FString::Printf(TEXT("painted: cells given density 100 (%d)"), Network->BaseCellsPainted), Network->BaseCellsPainted > 0);
 	Field->EnsureCpuCopy();
 	CSCityGroundEnclosedTests_Build(Network);
 	struct FProbe
 	{
 		const TCHAR* Name;
 		FVector2D At;
-		bool bNoBuild;
+		bool bBuilt;
 	};
 	const FProbe Probes[] = {
-		{ TEXT("the loop's middle"), FVector2D(15000.0, 15000.0), false },
-		{ TEXT("30 m south of the loop"), FVector2D(15000.0, -3000.0), false },
-		{ TEXT("130 m south of the loop"), FVector2D(15000.0, -13000.0), true },
-		{ TEXT("150 m west of the loop"), FVector2D(-15000.0, 10000.0), true },
-		{ TEXT("between the loop and the lone road"), FVector2D(45000.0, 15000.0), true },
-		{ TEXT("30 m off the lone road"), FVector2D(65000.0, 3000.0), false },
-		{ TEXT("120 m off the lone road"), FVector2D(65000.0, 12000.0), true },
-		{ TEXT("40 m past the lone road's end"), FVector2D(74000.0, 0.0), false },
-		{ TEXT("80 m past the lone road's end"), FVector2D(78000.0, 0.0), true },
-		{ TEXT("past the box in its cells, west"), FVector2D(-25000.0, 10000.0), true },
-		{ TEXT("past the box in its cells, north"), FVector2D(15000.0, 50000.0), true },
+		{ TEXT("the loop's middle"), FVector2D(15000.0, 15000.0), true },
+		{ TEXT("30 m south of the loop"), FVector2D(15000.0, -3000.0), true },
+		{ TEXT("130 m south of the loop"), FVector2D(15000.0, -13000.0), false },
+		{ TEXT("150 m west of the loop"), FVector2D(-15000.0, 10000.0), false },
+		{ TEXT("between the loop and the lone road"), FVector2D(45000.0, 15000.0), false },
+		{ TEXT("30 m off the lone road"), FVector2D(65000.0, 3000.0), true },
+		{ TEXT("120 m off the lone road"), FVector2D(65000.0, 12000.0), false },
+		{ TEXT("40 m past the lone road's end"), FVector2D(74000.0, 0.0), true },
+		{ TEXT("80 m past the lone road's end"), FVector2D(78000.0, 0.0), false },
+		{ TEXT("past the box in its cells, west"), FVector2D(-25000.0, 10000.0), false },
+		{ TEXT("past the box in its cells, north"), FVector2D(15000.0, 50000.0), false },
 		{ TEXT("past the base's cells, west"), FVector2D(-27000.0, 10000.0), false },
 		{ TEXT("past the base's cells, east"), FVector2D(85000.0, 10000.0), false } };
 	for (const FProbe& Probe : Probes)
 	{
 		const uint32 Cell = Word(Probe.At);
-		TestEqual(FString::Printf(TEXT("painted: %s (%.0f, %.0f) m"), Probe.Name, Probe.At.X * 0.01, Probe.At.Y * 0.01), Cell, Probe.bNoBuild ? uint32(CSCity::BuildingNoBuild) : 0u);
+		TestEqual(FString::Printf(TEXT("painted: %s (%.0f, %.0f) m"), Probe.Name, Probe.At.X * 0.01, Probe.At.Y * 0.01), Cell, Probe.bBuilt ? 100u : 0u);
 	}
 	TestEqual(TEXT("painted: the storeys' cell as it was"), Word(StoreysAt), StoreysWord);
 	TestEqual(TEXT("painted: the density's cell as it was"), Word(DensityAt), DensityWord);
@@ -893,11 +893,19 @@ bool FCSCityBaseFromRoadsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("after: base plots far from the roads"), FarAfter, 0);
 	TestTrue(TEXT("after: base plots in the loop"), LoopAfter > 0);
 	TestTrue(TEXT("after: base plots by the lone road"), LoneAfter > 0);
+	// Every plot over painted cells (its middle's, at least).
+	int32 Unpainted = 0;
+	for (const CSCity::FLot& Lot : BaseAfter)
+	{
+		if (Word(Lot.Centre) != 0u) continue;
+		if (Unpainted++ < 4) AddInfo(FString::Printf(TEXT("after: plot %llx at (%.0f, %.0f) m over a cell with nothing painted"), Lot.Id, Lot.Centre.X * 0.01, Lot.Centre.Y * 0.01));
+	}
+	TestEqual(FString::Printf(TEXT("after: base plots whose middle has nothing painted (of %d)"), BaseAfter.Num()), Unpainted, 0);
 
 	// Again: nothing more to give.
 	Network->PaintBaseFromRoads();
 	TestEqual(TEXT("again: error"), Network->LastError, FString());
-	TestEqual(TEXT("again: cells given no-build"), Network->BaseCellsPainted, 0);
+	TestEqual(TEXT("again: cells given density 100"), Network->BaseCellsPainted, 0);
 	return true;
 }
 

@@ -11,6 +11,7 @@
 #include "CSCityFacadeResidency.h"
 #include "CSCityFarView.h"
 #include "CSCityFieldActor.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuInstancedNaniteComponent.h"
 #include "CSMesh.h"
@@ -527,6 +528,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewUnloadTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityFarViewUnloadTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -600,6 +603,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewSwapInTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityFarViewSwapInTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -673,6 +678,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewOffTest, "PCGPlugins.CSRoadNet.Ci
 
 bool FCSCityFarViewOffTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -776,6 +783,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewWaitTest, "PCGPlugins.CSRoadNet.C
 
 bool FCSCityFarViewWaitTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -944,6 +953,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewVisitTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityFarViewVisitTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1071,6 +1082,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewStaleTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityFarViewStaleTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1213,6 +1226,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewBudgetTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityFarViewBudgetTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1374,6 +1389,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFarViewSplitTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityFarViewSplitTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

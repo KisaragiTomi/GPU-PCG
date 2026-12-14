@@ -2,8 +2,11 @@
 // table (for the props' building styles; the ground's own passes read nothing of the field but its terraces), the map's levels (their edges
 // and cells), and the paths with the stairs listed along them, as FCSCityGroundCommon binds them (CSCityGroundGpuInputs.h); and GroundAt, the
 // map's height at a point and how far it is from the roads, the plots and the levels' edges, with GroundPathDist and what they are made of.
-// Included by CSCityGround.usf, whose passes and slots stay there, and by CSCityGroundProps.usf.
+// Included by CSCityGround.usf, whose passes and slots stay there, and by CSCityGroundProps.usf. CityEditGpu item 15: the plots' ground
+// floors (GroundLotShapes, CSCityLotShape.ush), which only the props read (GroundLotWallDist).
 #pragma once
+
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotShape.ush"
 
 // As CSCity::TerraceCellCm.
 #define TERRACE_CELL 50.0
@@ -20,8 +23,10 @@
 StructuredBuffer<float4> GroundSurfaces;       // 4 per quad of the roads' surfaces as their meshes lie: its corners round it (xyz, relative to the origin)
 StructuredBuffer<float4> GroundBorders;        // 2 per piece of their outer edges: its ends (xyz)
 StructuredBuffer<uint> GroundRoadInfo;         // CityEditGpu C3 (P2): how many quads and pieces there are (0, 1; CSCityGroundRoads.ush's info)
-StructuredBuffer<float4> GroundLots;           // 2 per plot: (middle xy, front xy), (half width, half depth, 0, 0): what stands there, which no
-                                               // stair is cut into and the ground props keep clear of
+StructuredBuffer<float4> GroundLots;           // 2 per plot: (middle xy, front xy), (half width, half depth, its ground floor's place + 1, 0):
+                                               // what stands there, which no stair is cut into and the ground props keep clear of
+StructuredBuffer<uint4> GroundLotShapes;       // CityEditGpu item 15: the network's plots' ground floors (CSCityLotShape.ush); only the props
+uint GroundLotShapesSize;                      // read them (GroundLotWallDist). How many there are (0: none)
 StructuredBuffer<uint> GroundFieldTable;       // as FacadeFieldTable: where the props' passes find a cell's building style (GroundFieldIndex)
 StructuredBuffer<float4> GroundTerraceEdges;   // 3 per edge: (a xy, b xy), (the edge before's direction, the edge after's; 0 where none), (top on the left, on the right, 0, 0)
 StructuredBuffer<uint> GroundTerraceTable;     // the field's terrace pages (GroundTerraceLevel): an entry a page of GroundTerracePages' box
@@ -466,6 +471,25 @@ float GroundLotDist(uint L, float2 P)
 	const float4 L1 = GroundLots[L * 2u + 1u];
 	const float2 AxisX = float2(L0.w, -L0.z);
 	const float2 Local = float2(dot(P - L0.xy, AxisX), dot(P - L0.xy, L0.zw));
+	const float2 Q = abs(Local) - L1.xy;
+	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
+}
+
+// CityEditGpu item 15 (2026-12-14): how far a point is from what stands on a plot (negative in it), as the ground props keep off and face it:
+// its building's ground floor where the pool has it written (CSCityLotShape.ush: a notch, a courtyard, the room under an overhang and a
+// building dropped as too narrow are free ground), else the plot's rectangle. The ground's own passes keep to the rectangle (GroundAt).
+float GroundLotWallDist(uint L, float2 P)
+{
+	const float4 L0 = GroundLots[L * 2u];
+	const float4 L1 = GroundLots[L * 2u + 1u];
+	const float2 AxisX = float2(L0.w, -L0.z);
+	const float2 Local = float2(dot(P - L0.xy, AxisX), dot(P - L0.xy, L0.zw));
+	const uint Place = uint(max(L1.z, 0.0));
+	if (Place > 0u && Place <= GroundLotShapesSize)
+	{
+		const uint4 Shape = GroundLotShapes[Place - 1u];
+		if ((Shape.w & LOT_SHAPE_SET) != 0u) return LotShapeDist(Local, L1.xy, Shape);
+	}
 	const float2 Q = abs(Local) - L1.xy;
 	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
 }

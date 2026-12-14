@@ -127,6 +127,8 @@ public:
 		SHADER_PARAMETER(FIntPoint, LotsBuildingOriginCell)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
 		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
+		// CityEditGpu_Plan.md item 17 (FFacingInteriorLayout::bPaintedOnly; the facing permutation only).
+		SHADER_PARAMETER(uint32, LayoutPaintedOnly)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -840,7 +842,7 @@ TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityI
 }
 
 TSharedRef<FLotsLayoutInputs> PackFacingInteriorLayout(double FieldAngle, const FInteriorRegion& Region, const FLotSettings& Settings, double InteriorDepth, double Vacancy,
-	const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap)
+	const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, bool bPaintedOnly)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackFacingInteriorLayout);
 	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
@@ -893,6 +895,7 @@ TSharedRef<FLotsLayoutInputs> PackFacingInteriorLayout(double FieldAngle, const 
 	// a Gap apart (a metre spared) give way to one another within that many tiles.
 	Facing->Reach = FMath::Max(InteriorFacingReadCm, InteriorFacingMarginCm + double(In.SideReach));
 	Facing->ResolveRings = FMath::FloorToInt32((2.0 * (InteriorFacingMarginCm + Setback + Depth + HalfWidest) + Gap + 100.0) / InteriorFacingTileCm) + 1;
+	Facing->bPaintedOnly = bPaintedOnly;
 	In.NumAnchors = uint32(Facing->Tiles.Num()) * Facing->PerTile;
 	In.NumAddresses = In.NumAnchors * Interior->Room;
 	In.CandidateCells = int64(In.NumAddresses) * CSCityLotsLayout_BoxCells(FMath::Max(1.5 * Frontage, Widest) - Gap + Depth + 2.0 * In.RivalGrow);
@@ -1132,6 +1135,7 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LotsBuildingOriginCell = OriginCell;
 		Params->LayoutFacingTiles = FacingList;
 		Params->LayoutFacingPerTile = FacingAnchors;
+		Params->LayoutPaintedOnly = Facing && Facing->bPaintedOnly ? 1u : 0u;
 		FCSCityLotsLayoutSlotsCS::FPermutationDomain Permutation;
 		Permutation.Set<FCSCityLotsLayoutSlotsCS::FFacingDim>(Facing != nullptr);
 		TShaderMapRef<FCSCityLotsLayoutSlotsCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);

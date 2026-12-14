@@ -8,6 +8,7 @@
 
 #include "CSCityLotHints.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -194,6 +195,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHintsCapTest, "PCGPlugins.CSRoadNet.C
 
 bool FCSCityLotHintsCapTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

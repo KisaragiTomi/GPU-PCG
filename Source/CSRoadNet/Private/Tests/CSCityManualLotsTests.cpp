@@ -10,6 +10,7 @@
 #include "CSCityLotEditActor.h"
 #include "CSCityLotHandleActor.h"
 #include "CSCityLotHandles.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityManualFacades.h"
 #include "CSCityManualLot.h"
 #include "CSCityManualLots.h"
@@ -102,6 +103,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualLotsTableTest, "PCGPlugins.CSRoadN
 
 bool FCSCityManualLotsTableTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -155,6 +158,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualLotsUndoTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityManualLotsUndoTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -197,6 +202,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualFacadesTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityManualFacadesTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -254,6 +261,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualLotsSiteTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityManualLotsSiteTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -316,6 +325,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualLotsCutPlotsTest, "PCGPlugins.CSRo
 
 bool FCSCityManualLotsCutPlotsTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -385,6 +396,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHandlesTest, "PCGPlugins.CSRoadNet.Ci
 
 bool FCSCityLotHandlesTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -486,6 +499,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityManualLookTest, "PCGPlugins.CSRoadNet.Ci
 
 bool FCSCityManualLookTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;
 	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
@@ -576,6 +591,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHandlePanelTest, "PCGPlugins.CSRoadNe
 
 bool FCSCityLotHandlePanelTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -15,6 +15,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSMeshWrite.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
@@ -1164,6 +1165,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityAirBlocksRoadMapGroupTest, "PCGPlugins.C
 
 bool FCSCityAirBlocksRoadMapGroupTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

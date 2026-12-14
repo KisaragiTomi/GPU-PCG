@@ -291,6 +291,17 @@ TAutoConsoleVariable<int32> CVarCSCityLotsProjectToRoads(
 	TEXT("afresh at its next build after it flips."),
 	ECVF_Default);
 
+// CityEditGpu_Plan.md item 17 (the user's ruling of 2026-12-14): 1 by default; 0 keeps the base laid over unpainted cells as before.
+TAutoConsoleVariable<int32> CVarCSCityLotsBasePaintedOnly(
+	TEXT("CSCity.LotsBasePaintedOnly"),
+	1,
+	TEXT("1 (the default), with CSCity.LotsBaseDecoupled 1, CSCity.LotsFacingField 1 and a base over an area: the base lies only over the building ")
+	TEXT("cells painted on any of the four building maps (CSCityLotsGpu.h, PaintedOnly; a level with no maps painted has no base): a cell with ")
+	TEXT("nothing painted is no-build to it, a facing slot over one unused and no plot pushed onto a road over one. The box (Lots.BaseArea) only ")
+	TEXT("bounds it from outside; the density map's no-build still takes it off painted cells. 0: unpainted cells laid out as fully dense, as before. ")
+	TEXT("A network lays its base out afresh at its next build after it flips."),
+	ECVF_Default);
+
 // CityEditGpu wave 12 D5 (CSCity.LotsReport, at the end of this file): the bytes the plots' jobs have read back from the GPU since the editor
 // started and how many reads, counted as their copies are added (render thread).
 std::atomic<uint64> CSCityLots_ReadbackBytes { 0 };
@@ -447,6 +458,11 @@ bool LotsProjectToRoads()
 	return CVarCSCityLotsProjectToRoads.GetValueOnAnyThread() != 0;
 }
 
+bool LotsBasePaintedOnly()
+{
+	return CVarCSCityLotsBasePaintedOnly.GetValueOnAnyThread() != 0;
+}
+
 int32 LotsGridCells(const FVector2D& RelMin, const FVector2D& RelMax)
 {
 	const int64 X = FMath::FloorToInt64(RelMax.X / LotsGridCellCm) - FMath::FloorToInt64(RelMin.X / LotsGridCellCm) + 2;
@@ -580,8 +596,10 @@ struct FCSCityLots_Obstacles
 	// street rows it hides while their roads have left them (FLotsGpu::SetHidden, ascending).
 	bool bDecoupled = false;
 	TArray<uint32> Hidden;
-	// CityEditGpu wave 12 D6a: whether the derive projects (CSCity.LotsProjectToRoads: the shader's LOTS_PROJECT 1, decoupled only).
+	// CityEditGpu wave 12 D6a: whether the derive projects (CSCity.LotsProjectToRoads: the shader's LOTS_PROJECT 1, decoupled only);
+	// CityEditGpu_Plan.md item 17, whether its pushes keep off the cells with nothing painted (CSCity.LotsBasePaintedOnly: LotsProject.z 1).
 	bool bProject = false;
+	bool bPaintedOnly = false;
 };
 
 // Rows to derive as a list made on the GPU (a relayout's changed rows): at most Capacity of them, their count Counts[CountAt].
@@ -806,6 +824,7 @@ void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapG
 			: GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), 1u), TEXT("CSCityLots.NoRecords")));
 		Params->LotsProjectIn = bWrite ? CSCityLots_None4(GraphBuilder, TEXT("CSCityLots.NoRecordsIn")) : GraphBuilder.CreateSRV(Project->Records);
 		Params->LotsProject = CSCityLots_ProjectOf(In.Settings);
+		Params->LotsProject.Z = In.bPaintedOnly ? 1.0f : 0.0f;
 		float ReachMax = In.Roads.ReachMax;
 		for (const FVector4f& One : Clearance) if (One.W == 0.0f) ReachMax = FMath::Max(ReachMax, One.X + One.Y);
 		Params->LotsRoadReachMax = ReachMax;
@@ -1787,10 +1806,11 @@ void FLotsGpu::SetRoadSource(FLotsRoadSource&& Source)
 	RoadSource = MoveTemp(Source);
 }
 
-void FLotsGpu::SetDecoupled(bool bOn, const FLotsLayoutPlace& Ground, bool bProject)
+void FLotsGpu::SetDecoupled(bool bOn, const FLotsLayoutPlace& Ground, bool bProject, bool bPainted)
 {
 	bDecoupled = bOn;
 	bProjected = bOn && bProject;
+	bPaintedOnly = bProjected && bPainted;
 	SeatGround = bOn ? Ground : FLotsLayoutPlace();
 	if (!bOn) HiddenRows.Reset();
 }
@@ -1848,6 +1868,8 @@ void FLotsGpu::Derive(TArray<int32>&& Lots, bool bBase, const TSharedPtr<FTerrac
 	// CityEditGpu wave 12 D6a: decoupled, projected as the network has it (SetDecoupled: CSCity.LotsProjectToRoads and a base over an area; at
 	// the top of CSCityLotsGpu.h, Projected).
 	Obstacles.bProject = Obstacles.bDecoupled && bProjected;
+	// CityEditGpu_Plan.md item 17: its pushes keep off the cells with nothing painted (at the top of CSCityLotsGpu.h, PaintedOnly).
+	Obstacles.bPaintedOnly = Obstacles.bProject && bPaintedOnly;
 	Job->bBase = bBase;
 	Job->Result.BaseSerial = Serial;
 	// The street layer's rows first, then the interior layer's (CityEditGpu wave 9 L8): the street pieces this derive leaves cut those.

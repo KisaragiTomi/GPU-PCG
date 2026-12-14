@@ -116,6 +116,10 @@ struct FFacadeResidencyPlan;
 // CityEditGpu wave 12 N2
 class FFarView;
 struct FFarViewContext;
+// CityEditGpu item 15
+class FFacadeShapePool;
+struct FFacadeShapesOut;
+struct FGroundLot;
 }
 class UCSCityFacadeKit;
 class UCSCityGroundKit;
@@ -316,6 +320,13 @@ struct FCSCityBuildingTile
 	int32 Buildings = 0;
 	// Air blocks over the street whose middle lies in it (written with its buildings).
 	int32 AirBlocks = 0;
+	// CityEditGpu item 15: its plots' ground floors in the network's pool (BuildingShapes): ShapeCount of them, those of its plots a write takes
+	// (CSCity::FacadeTakes) in their order from ShapeFirst, in a room of ShapeRoom (a power of two; 0: none held); bShapes, written there with
+	// its plots (by its kit's modules: never with whole meshes, nor without a kit).
+	uint32 ShapeFirst = 0;
+	uint32 ShapeRoom = 0;
+	uint32 ShapeCount = 0;
+	bool bShapes = false;
 };
 
 UCLASS()
@@ -605,7 +616,7 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
 	int32 BuildingPagesSwappedIn = 0;
 
-	/** The building cells the last Paint Base From Roads gave no-build (those with nothing painted). */
+	/** The building cells the last Paint Base From Roads painted to be built (density 100; those with nothing painted). */
 	UPROPERTY(VisibleAnywhere, Transient, NonTransactional, Category = "CS2 Road|Stats")
 	int32 BaseCellsPainted = 0;
 
@@ -825,12 +836,13 @@ public:
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Ground")
 	void FillGroundHeightMap();
 
-	/** For now (CityEditGpu wave 12, the user's of 2026-12-11; CityEditGpu_Plan.md item 17: where the base lies is to be painted): paints, once,
-	 *  where the base lies from the roads there are. Over the cells the base is laid out over (its box, Lots.BaseArea, rounded out to whole 64 m
-	 *  cells), every building cell with nothing painted on any of the four maps that lies past the ground kit's Reach of every ground road and in
-	 *  no area the roads close in (nor in a band of GroundBandWidth wider than Reach) takes density no-build; what is painted stays. The base is
-	 *  laid out again there; nothing follows the roads after: a road moved later leaves the cells as they are. Undoable; saved with the level.
-	 *  Makes a field if the level has none. */
+	/** For now (CityEditGpu wave 12, the user's of 2026-12-11; CityEditGpu_Plan.md item 17: where the base lies is painted, the user's ruling of
+	 *  2026-12-14: nothing painted, no base): paints, once, where the base lies from the roads there are. Over the cells the base is laid out
+	 *  over (its box, Lots.BaseArea, rounded out to whole 64 m cells), every building cell with nothing painted on any of the four maps that lies
+	 *  within the ground kit's Reach of a ground road, in an area the roads close in or in a band of GroundBandWidth wider than Reach (where Fill
+	 *  Ground Height Map paints the ground) takes density 100 (built, as wide as with nothing painted before); the cells past them are left
+	 *  unpainted (no base), what is painted stays. The base is laid out again there; nothing follows the roads after: a road moved later leaves
+	 *  the cells as they are. Undoable; saved with the level. Makes a field if the level has none. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Lots")
 	void PaintBaseFromRoads();
 
@@ -946,6 +958,9 @@ public:
 	// for. And how many times each kind of those inputs (CSCity::EGroundInput) was uploaded.
 	bool GroundTileInputsForTest(const FIntPoint& Key, bool bResident, CSCity::FGroundTile& Out) const;
 	TArray<int32> GroundInputUploadsForTest() const;
+	// CityEditGpu item 15. Tests: the plots' ground floors the network's pool holds (CSCityLotShape.ush; a plot's place there is its
+	// FGroundLot::Shape), read back once the GPU is idle; none without a pool.
+	TArray<FUintVector4> BuildingShapesForTest() const;
 	// CityEditGpu G3. Tests: the tiles the last scan of a write not of props only found the ground of changed; the ground tiles written that no
 	// list from the GPU named (never any); whether a scan is on its way.
 	TArray<FIntPoint> GroundDirtyTilesForTest() const;
@@ -1304,6 +1319,26 @@ private:
 	// By (column, row) of the world, BuildingTileCm a tile.
 	UPROPERTY(Transient, NonTransactional)
 	TMap<FIntPoint, FCSCityBuildingTile> BuildingTiles;
+	// CityEditGpu item 15 (2026-12-14): the plots' ground floors as the building tiles' writes draw them (CSCityFacade.h's FFacadeShapePool),
+	// which the ground props keep off and face; each tile's room in it (FCSCityBuildingTile::ShapeFirst), handed out by size, a power of two
+	// (BuildingShapesFree: the rooms let go, by size; BuildingShapesEnd: past the last handed out). Plain members: kept out of undo, copies
+	// and saves (a copy writes its tiles anew).
+	TSharedPtr<CSCity::FFacadeShapePool, ESPMode::ThreadSafe> BuildingShapes;
+	TArray<TArray<uint32>> BuildingShapesFree;
+	uint32 BuildingShapesEnd = 0;
+	// A tile's plots' ground floors to be written with them (bModules: by its kit's modules): its room held, another taken as they need (let
+	// go: none to write), and the ground told to look again round them (AddGroundChange).
+	CSCity::FFacadeShapesOut HoldBuildingShapes(FCSCityBuildingTile& Tile, const TArray<const CSCity::FLot*>& TileLots, bool bModules);
+	void FreeBuildingShapes(FCSCityBuildingTile& Tile);
+	// Every room let go, and the pool (the tiles gone with them).
+	void ResetBuildingShapes();
+	// An unloaded page's tile (nothing of it drawn): its plots' ground floors written all the same, as its page's write would draw them.
+	void WriteBuildingTileShapes(const FIntPoint& Key, FCSCityBuildingTile& Tile, const TArray<const CSCity::FLot*>& TileLots,
+		TConstArrayView<TSharedRef<const CSCity::FFacadeKitTables>> Kits, bool bMeshes);
+	// What a building tile's plots are to the ground: CSCity::GroundLot each, with its ground floor's place where the tile has them written.
+	void GroundLotsOf(const FIntPoint& Key, TConstArrayView<CSCity::FLot> TileLots, TArray<CSCity::FGroundLot>& Out) const;
+	// What a building page's rows are relative to: its middle (world, unturned), at the network's height (BuildingPageFor).
+	FVector BuildingPageOrigin(const FIntPoint& PageKey, double TileCm) const;
 	// The size BuildingTiles are of (cm; 0: none yet).
 	double BuildingTilesCm = 0.0;
 
@@ -1521,8 +1556,11 @@ private:
 	TArray<const UCSCityFacadeKit*> ResolveStyleKits() const;
 
 	// CityEditGpu A1: the boxes of what changed in the field, a terrace or a path since the last ground write (FieldChanged), whose tiles that
-	// write's scan looks at (WriteGroundTiles). They go with the ground.
+	// write's scan looks at (WriteGroundTiles). They go with the ground. CityEditGpu item 15: and round the plots of the building tiles written
+	// (HoldBuildingShapes).
 	TArray<FBox2D> GroundFieldBoxes;
+	// One more of them: a great many (a long wait for the ground: its building tiles pending) as one round them all.
+	void AddGroundChange(const FBox2D& Box);
 
 	// CityEditGpu G2: the ground's inputs kept on the GPU (CSCityGroundResident.h), each changed only where what it is made from changed (by
 	// owner: CityEditGpu G3, wave 6 G6), which every ground tile written takes its slices of (WriteGroundTiles). They go with the ground.

@@ -17,6 +17,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityGroundCommon, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundBorders)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundRoadInfo)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundLots)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, GroundLotShapes)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundFieldTable)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, GroundTerraceEdges)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, GroundTerraceTable)
@@ -38,6 +39,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityGroundCommon, )
 	SHADER_PARAMETER(FVector4f, GroundTile)
 	SHADER_PARAMETER(uint32, GroundNumX)
 	SHADER_PARAMETER(uint32, GroundNumLots)
+	SHADER_PARAMETER(uint32, GroundLotShapesSize)
 	SHADER_PARAMETER(uint32, GroundNumThreads)
 	SHADER_PARAMETER(uint32, GroundNumEdgeThreads)
 	SHADER_PARAMETER_ARRAY(FVector4f, GroundSlotMin, [CSCity::GroundSlots])
@@ -72,6 +74,8 @@ struct FGroundGpuInputs
 	TArray<FVector4f> Paths;
 	// The field's copy on the GPU: only the props' passes set it (their building styles); a ground write leaves it null.
 	TSharedPtr<FFacadeFieldGpu> Field;
+	// CityEditGpu item 15: the plots' ground floors (FGroundTile::LotShapes): as the field, only the props' passes set it.
+	TSharedPtr<FFacadeShapePool, ESPMode::ThreadSafe> LotShapes;
 	// CityEditGpu G2: the inputs kept on the GPU (FGroundTile::Inputs, CSCityGroundResident.h) and the tile's key among them: with them the
 	// three arrays of rows above stay empty and FillCommon packs the tile's slices on the GPU instead. How many elements of each kind
 	// (EGroundInput) the passes read, either way.

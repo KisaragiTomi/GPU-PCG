@@ -118,6 +118,8 @@ struct FCSRoadGroundWrite
 	TSharedPtr<CSCity::FGroundRoadRoom> RoadRoom;
 	// CityEditGpu wave 11 T: the network's enclosures the rows bind (FCSRoadGroundDirty::Enclosure; null: none).
 	TSharedPtr<CSCity::FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
+	// CityEditGpu item 15: the network's plots' ground floors (ACSRoadNetworkActor::BuildingShapes; null: none), which the props read.
+	TSharedPtr<CSCity::FFacadeShapePool, ESPMode::ThreadSafe> LotShapes;
 };
 
 // CityEditGpu G3: a ground tile a scan found changed and not written yet: its ground, its props; its window's lowest and highest levels (its
@@ -1325,6 +1327,7 @@ void ACSRoadNetworkActor::DestroyContent()
 	if (GroundMeshes) GroundMeshes->Clear();
 	if (BuildingPages) BuildingPages->Clear();
 	BuildingTiles.Reset();
+	ResetBuildingShapes();
 	BuildingTilesCm = 0.0;
 	UnloadedBuildingPages.Reset();
 	SwappingInPages.Reset();
@@ -1399,16 +1402,7 @@ void ACSRoadNetworkActor::FieldChanged(const FBox2D& Box)
 	if (bBatchBuildings) FieldBoxes.Add(Box);
 	// CityEditGpu A1: the ground tiles the box reaches look again at what bears on them (WriteGroundTiles); a great many boxes (a long
 	// wait for the ground: its building tiles pending) as one round them all.
-	if (bBatchBuildings && bBuildGround && Box.bIsValid)
-	{
-		GroundFieldBoxes.Add(Box);
-		if (GroundFieldBoxes.Num() > 64)
-		{
-			FBox2D All(ForceInit);
-			for (const FBox2D& One : GroundFieldBoxes) All += One;
-			GroundFieldBoxes = { All };
-		}
-	}
+	if (bBatchBuildings && bBuildGround && Box.bIsValid) AddGroundChange(Box);
 	RequestRebuild();
 }
 
@@ -3740,6 +3734,7 @@ void ACSRoadNetworkActor::BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>&
 		// CityEditGpu C7: what the tiles drew stays with their pages, which retire whole. CityEditGpu wave 11 U: the unloaded pages' keys are of
 		// the size before; the new pages are decided on as their tiles are first written (the old ones far off go as soon as that scan lands).
 		BuildingTiles.Reset();
+		ResetBuildingShapes();
 		BuildingTilesCm = TileCm;
 		UnloadedBuildingPages.Reset();
 		SwappingInPages.Reset();
@@ -3837,6 +3832,10 @@ void ACSRoadNetworkActor::BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>&
 	// CityEditGpu wave 12 D3 (CSCityLotsGpu.h, Facing): the interior layer laid out as the facing layer, when there is one.
 	const bool bFacing = CSCity::LotsFacingField() && (bDecoupled ? BaseArea.bIsValid : Lots.bInterior);
 	if (bFacing) Sign(bFacing);
+	// CityEditGpu_Plan.md item 17 (CSCityLotsGpu.h, PaintedOnly; the user's ruling of 2026-12-14): decoupled, the facing layer lays the base
+	// only over the cells the building maps paint, and the derives push no plot over a cell with nothing painted (CSCity.LotsBasePaintedOnly).
+	const bool bPaintedOnly = bDecoupled && bFacing && CSCity::LotsBasePaintedOnly();
+	if (bPaintedOnly) Sign(bPaintedOnly);
 	const uint64 Signature = SignatureHash.Finalize().Hash;
 	// What the tiles are written from besides their plots, in the GPU's fingerprints as their seed: a kit, a style kit or a mesh changed writes
 	// every tile again, the plots as they are.
@@ -4384,7 +4383,8 @@ void ACSRoadNetworkActor::BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>&
 				Region = CSCity::InteriorRegionOver(Area);
 			}
 			// CityEditGpu wave 12 D3: or the facing layer's (CSCityLotsGpu.h, Facing), along the facing map over the same region.
-			if (bFacing) Interior = CSCity::PackFacingInteriorLayout(double(Lots.FieldAngle), Region, Settings, InteriorDepth, double(Lots.Vacancy), LayoutPlace, Frame.Origin, SlotRoom, SizeCapCm);
+			if (bFacing) Interior = CSCity::PackFacingInteriorLayout(double(Lots.FieldAngle), Region, Settings, InteriorDepth, double(Lots.Vacancy), LayoutPlace, Frame.Origin, SlotRoom, SizeCapCm,
+				bPaintedOnly);
 			else Interior = CSCity::PackInteriorLayout(InteriorField, Region, Settings, InteriorDepth, double(Lots.Vacancy), LayoutPlace, Frame.Origin, SlotRoom, SizeCapCm);
 			Interior->TileFrame = Layout->TileFrame;
 			Interior->TileOrigin = Layout->TileOrigin;
@@ -4512,7 +4512,7 @@ void ACSRoadNetworkActor::BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>&
 	// CityEditGpu wave 12 D2 (CSCityLotsGpu.h, Decoupled): the ground the derives from now on seat on, and the street rows they hide: those of
 	// the anchors gone since the street layer was last laid out (a road dragged off: the base under them shows once it has left them).
 	// CityEditGpu wave 12 D6a-3: projected, none hidden (no street row; a base laid out afresh hides none); the derives project as this build has it.
-	OnGpu.Plots->SetDecoupled(bDecoupled, OnGpu.SeatGround, bProjected);
+	OnGpu.Plots->SetDecoupled(bDecoupled, OnGpu.SeatGround, bProjected, bPaintedOnly);
 	if (bDecoupled && !bProjected) OnGpu.Plots->SetHidden(OnGpu.ReslotGone.Array());
 	// CityEditGpu C2 (CSCityAirLotsGpu.h): with air blocks, the anchors on the GPU, each by its input key: a table of its own with a new base or
 	// frame (every anchor put), else what came and went. Only the zoned roads' (CityEditGpu wave 12 D2b: decoupled, the others' anchors are
@@ -5170,16 +5170,18 @@ int32 ACSRoadNetworkActor::WritePendingBuildingTiles()
 		if (Here.Num() == 0) State.TileLots.Remove(Key);
 		else State.TileLots.Add(Key, Here);
 		FCSCityBuildingTile& Tile = BuildingTiles.FindOrAdd(Key);
-		// An unloaded page's tile stands on the CPU as a written one would, nothing of it on the GPU: its page writes it as it swaps in.
+		// An unloaded page's tile stands on the CPU as a written one would, nothing of it drawn: its page writes it as it swaps in. CityEditGpu
+		// item 15: its plots' ground floors are written all the same, for the ground props round it.
+		TArray<const CSCity::FLot*> Pointers;
+		Pointers.Reserve(Here.Num());
+		for (const CSCity::FLot& Lot : Here) Pointers.Add(&Lot);
 		if (Index < ToWrite)
 		{
-			TArray<const CSCity::FLot*> Pointers;
-			Pointers.Reserve(Here.Num());
-			for (const CSCity::FLot& Lot : Here) Pointers.Add(&Lot);
 			TArray<const CSCity::FAirLot*> AirPointers;
 			if (HereAir) for (const CSCity::FAirLot& One : *HereAir) AirPointers.Add(&One);
 			WriteBuildingTile(Key, Tile, Pointers, AirPointers, OnGpu.KitBanks, Meshes);
 		}
+		else WriteBuildingTileShapes(Key, Tile, Pointers, OnGpu.KitBanks, Meshes.Num() > 0);
 		Tile.Hash = Print;
 		Tile.Buildings = Here.Num();
 		Tile.AirBlocks = Meshes.Num() == 0 && HereAir ? HereAir->Num() : 0;
@@ -5403,7 +5405,12 @@ void ACSRoadNetworkActor::WriteBuildingTile(const FIntPoint& Key, FCSCityBuildin
 	FIntPoint PageKey;
 	FCSMeshTile* Page = BuildingPageFor(Key, &PageKey);
 	CSCity::FFacadePage* Held = Page ? CSRoadNetworkActor_Page(*Page) : nullptr;
-	if (!Held) return;
+	// CityEditGpu item 15: nothing written, no ground floors either (its plots are their rectangles to the ground props).
+	if (!Held)
+	{
+		FreeBuildingShapes(Tile);
+		return;
+	}
 	if (Meshes.Num() == 0)
 	{
 		// The kit's modules: the tile's runs in its page's components, written on the GPU relative to the page's middle.
@@ -5414,15 +5421,19 @@ void ACSRoadNetworkActor::WriteBuildingTile(const FIntPoint& Key, FCSCityBuildin
 		Buildings.Reserve(TileLots.Num() + TileAir.Num());
 		for (const CSCity::FLot* Lot : TileLots) Buildings.Add(CSCity::LotBuilding(*Lot));
 		for (const CSCity::FAirLot* One : TileAir) Buildings.Add(CSCity::AirBuilding(*One));
-		// The kits' tables as the build found them (CityEditGpu A5); none, the tile's runs go.
-		if (Kits.Num() > 0) CSCity::WriteFacade(*Held, Key, FVector::ZeroVector, Kits, Buildings);
+		// The kits' tables as the build found them (CityEditGpu A5); none, the tile's runs go. CityEditGpu item 15: its plots' ground floors
+		// with them (its plots come first in Buildings).
+		const CSCity::FFacadeShapesOut Shapes = HoldBuildingShapes(Tile, TileLots, Kits.Num() > 0);
+		if (Kits.Num() > 0) CSCity::WriteFacade(*Held, Key, FVector::ZeroVector, Kits, Buildings, nullptr, Shapes);
 		else CSCity::RemoveFacadeKey(*Held, Key);
 		if (bHadInstances) SyncPageCompanions(PageKey);
 		// Nothing drawn and nothing on its way: the page goes.
 		if (Page->Companions.Num() == 0 && CSCity::FacadePageKeys(*Held) == 0) BuildingPages->Remove(PageKey);
 		return;
 	}
-	// Whole meshes, one a plot: components of the tile's own, which its page keeps too (so that they retire with it).
+	// Whole meshes, one a plot: components of the tile's own, which its page keeps too (so that they retire with it). CityEditGpu item 15: a
+	// whole mesh has no ground floor the network knows: its plot is its rectangle to the ground props.
+	FreeBuildingShapes(Tile);
 	CSCity::RemoveFacadeKey(*Held, Key);
 	const FString Name = FString::Printf(TEXT("BuildingTile_%d_%d"), Key.X, Key.Y);
 	TArray<TArray<FTransform>> ByMesh;
@@ -5560,7 +5571,7 @@ FCSMeshTile* ACSRoadNetworkActor::BuildingPageFor(const FIntPoint& Tile, FIntPoi
 	Setup.Parent = Content->GetRootComponent();
 	Setup.Name = FString::Printf(TEXT("BuildingTile_P%d_%d"), PageKey.X, PageKey.Y);
 	Setup.bManyKeys = true;
-	Setup.Origin = FVector((PageKey.X + 0.5) * Tiles * TileCm, (PageKey.Y + 0.5) * Tiles * TileCm, GetActorLocation().Z);
+	Setup.Origin = BuildingPageOrigin(PageKey, TileCm);
 	Setup.OnComponents = [Self = TWeakObjectPtr<ACSRoadNetworkActor>(this), PageKey](TConstArrayView<UCSGpuInstancedMeshComponent*>)
 	{
 		if (ACSRoadNetworkActor* Network = Self.Get()) Network->SyncPageCompanions(PageKey);
@@ -5593,6 +5604,7 @@ void ACSRoadNetworkActor::SyncPageCompanions(const FIntPoint& PageKey)
 
 void ACSRoadNetworkActor::DestroyBuildingTile(const FIntPoint& Key, FCSCityBuildingTile& Tile)
 {
+	FreeBuildingShapes(Tile);
 	for (UCSGpuInstancedMeshComponent* Component : Tile.Instances) if (Component) Component->DestroyComponent();
 	Tile.Instances.Reset();
 	if (!BuildingPages || BuildingPageTilesInUse <= 0) return;
@@ -5611,6 +5623,134 @@ void ACSRoadNetworkActor::EnsureBuildingPages(double TileCm)
 	// No page, none retired: the page size can be taken (nothing laid out by another is left to cover). CityEditGpu wave 11 U: nor any unloaded,
 	// whose keys are of the size there is.
 	if (!BuildingPages || BuildingPageTilesInUse <= 0 || (BuildingPages->Num() == 0 && BuildingPages->NumRetired() == 0 && UnloadedBuildingPages.Num() == 0)) SyncBuildingPages(TileCm);
+}
+
+FVector ACSRoadNetworkActor::BuildingPageOrigin(const FIntPoint& PageKey, double TileCm) const
+{
+	const int32 Tiles = FMath::Max(BuildingPageTilesInUse, 1);
+	return FVector((PageKey.X + 0.5) * Tiles * TileCm, (PageKey.Y + 0.5) * Tiles * TileCm, GetActorLocation().Z);
+}
+
+// CityEditGpu item 15 (2026-12-14): the plots' ground floors (CSCityFacade.h's FFacadeShapePool, CSCityLotShape.ush), which the ground props keep
+// off and face instead of the plots' rectangles. Rules:
+//  - A building tile written by its kit's modules writes its plots' ground floors with them: its prepare pass puts each into the tile's room
+//    of the network's pool, the plots a write takes in their order (CSCity::FacadeTakes). A tile of an unloaded page, which nothing draws, has
+//    only that pass run (WriteBuildingTileShapes), from what its page would be written relative to (BuildingPageOrigin), so that both give the
+//    same. Whole meshes, or no kit: none, every plot its rectangle.
+//  - The ground takes each plot's place in the pool with it (GroundLotsOf: FGroundLot::Shape); only the props read what is there. A room is
+//    a power of two (16 at least), kept while the tile's plots fit it and are not under a quarter of it, let go with the tile.
+//  - The writes and the ground's passes go in order on the render thread, so a ground write after a tile's has its ground floors (the ground
+//    waits for the building tiles: WriteGroundAfterLots).
+//  - A tile written makes the ground look again round its plots (GroundLotReach past them: AddGroundChange): the props' fingerprint hashes
+//    each plot's ground floor (CSCityGroundFingerprint.h), so only where one stands otherwise (a style or corner style painted under it) are
+//    the props written again; the ground's fingerprint never takes them in, so its mesh is not.
+CSCity::FFacadeShapesOut ACSRoadNetworkActor::HoldBuildingShapes(FCSCityBuildingTile& Tile, const TArray<const CSCity::FLot*>& TileLots, bool bModules)
+{
+	uint32 Count = 0;
+	FBox2D Round(ForceInit);
+	for (const CSCity::FLot* Lot : TileLots)
+	{
+		if (!bModules || !CSCity::FacadeTakes(CSCity::LotBlock(*Lot))) continue;
+		Count++;
+		const FVector2D Front = Lot->Front.GetSafeNormal();
+		const FVector2D Half(0.5 * Lot->Width, 0.5 * Lot->Depth);
+		const FVector2D Extent(Half.X * FMath::Abs(Front.Y) + Half.Y * FMath::Abs(Front.X), Half.X * FMath::Abs(Front.X) + Half.Y * FMath::Abs(Front.Y));
+		Round += FBox2D(Lot->Centre - Extent, Lot->Centre + Extent);
+	}
+	if (Count == 0)
+	{
+		FreeBuildingShapes(Tile);
+		return CSCity::FFacadeShapesOut();
+	}
+	const uint32 Room = FMath::RoundUpToPowerOfTwo(FMath::Max(Count, 16u));
+	if (Tile.ShapeRoom < Count || Tile.ShapeRoom > Room * 4u)
+	{
+		FreeBuildingShapes(Tile);
+		const int32 Size = int32(FMath::FloorLog2(Room));
+		if (BuildingShapesFree.Num() <= Size) BuildingShapesFree.SetNum(Size + 1);
+		if (BuildingShapesFree[Size].Num() > 0) Tile.ShapeFirst = BuildingShapesFree[Size].Pop(EAllowShrinking::No);
+		else
+		{
+			Tile.ShapeFirst = BuildingShapesEnd;
+			BuildingShapesEnd += Room;
+		}
+		Tile.ShapeRoom = Room;
+	}
+	if (!BuildingShapes) BuildingShapes = MakeShared<CSCity::FFacadeShapePool, ESPMode::ThreadSafe>();
+	Tile.ShapeCount = Count;
+	Tile.bShapes = true;
+	if (bBuildGround) AddGroundChange(Round.ExpandBy(CSCity::GroundLotReach));
+	CSCity::FFacadeShapesOut Out;
+	Out.Pool = BuildingShapes;
+	Out.First = Tile.ShapeFirst;
+	Out.Count = Count;
+	return Out;
+}
+
+void ACSRoadNetworkActor::FreeBuildingShapes(FCSCityBuildingTile& Tile)
+{
+	if (Tile.ShapeRoom > 0u)
+	{
+		const int32 Size = int32(FMath::FloorLog2(Tile.ShapeRoom));
+		if (BuildingShapesFree.Num() <= Size) BuildingShapesFree.SetNum(Size + 1);
+		BuildingShapesFree[Size].Add(Tile.ShapeFirst);
+	}
+	Tile.ShapeFirst = 0u;
+	Tile.ShapeRoom = 0u;
+	Tile.ShapeCount = 0u;
+	Tile.bShapes = false;
+}
+
+void ACSRoadNetworkActor::ResetBuildingShapes()
+{
+	for (TPair<FIntPoint, FCSCityBuildingTile>& Pair : BuildingTiles)
+	{
+		Pair.Value.ShapeFirst = 0u;
+		Pair.Value.ShapeRoom = 0u;
+		Pair.Value.ShapeCount = 0u;
+		Pair.Value.bShapes = false;
+	}
+	BuildingShapes.Reset();
+	BuildingShapesFree.Reset();
+	BuildingShapesEnd = 0u;
+}
+
+void ACSRoadNetworkActor::WriteBuildingTileShapes(const FIntPoint& Key, FCSCityBuildingTile& Tile, const TArray<const CSCity::FLot*>& TileLots,
+	TConstArrayView<TSharedRef<const CSCity::FFacadeKitTables>> Kits, bool bMeshes)
+{
+	const CSCity::FFacadeShapesOut Shapes = HoldBuildingShapes(Tile, TileLots, Kits.Num() > 0 && !bMeshes);
+	if (Shapes.Count == 0u) return;
+	TArray<CSCity::FFacadeBuilding> Buildings;
+	Buildings.Reserve(TileLots.Num());
+	for (const CSCity::FLot* Lot : TileLots) Buildings.Add(CSCity::LotBuilding(*Lot));
+	const double TileCm = BuildingTilesCm > 0.0 ? BuildingTilesCm : BuildingTileCm();
+	CSCity::WriteFacadeShapes(GetWorld(), BuildingPageOrigin(CSRoadNetworkActor_PageOf(Key, FMath::Max(BuildingPageTilesInUse, 1)), TileCm), Kits, Buildings, Shapes);
+}
+
+void ACSRoadNetworkActor::GroundLotsOf(const FIntPoint& Key, TConstArrayView<CSCity::FLot> TileLots, TArray<CSCity::FGroundLot>& Out) const
+{
+	// The places only where the tile's ground floors were written from these plots: as many taken as it wrote.
+	const FCSCityBuildingTile* Tile = BuildingTiles.Find(Key);
+	uint32 Taken = 0;
+	if (Tile && Tile->bShapes) for (const CSCity::FLot& Lot : TileLots) if (CSCity::FacadeTakes(CSCity::LotBlock(Lot))) Taken++;
+	const bool bShapes = Tile && Tile->bShapes && Taken == Tile->ShapeCount;
+	int64 Next = bShapes ? int64(Tile->ShapeFirst) : 0;
+	Out.Reserve(Out.Num() + TileLots.Num());
+	for (const CSCity::FLot& Lot : TileLots)
+	{
+		CSCity::FGroundLot& One = Out.Add_GetRef(CSCity::GroundLot(Lot));
+		if (bShapes && CSCity::FacadeTakes(CSCity::LotBlock(Lot))) One.Shape = Next++;
+	}
+}
+
+void ACSRoadNetworkActor::AddGroundChange(const FBox2D& Box)
+{
+	if (!Box.bIsValid) return;
+	GroundFieldBoxes.Add(Box);
+	if (GroundFieldBoxes.Num() <= 64) return;
+	FBox2D All(ForceInit);
+	for (const FBox2D& One : GroundFieldBoxes) All += One;
+	GroundFieldBoxes = { All };
 }
 
 FBox2D ACSRoadNetworkActor::BuildingPageBox(const FIntPoint& PageKey) const
@@ -6258,12 +6398,7 @@ int32 ACSRoadNetworkActor::WriteGroundTiles(const TArray<TArray<FVector2D>>& Res
 	const double LotReach = CSCity::GroundLotReach;
 	TMap<FIntPoint, TArray<CSCity::FGroundLot>> LotsByTile;
 	LotsByTile.Reserve(LotState->TileLots.Num());
-	for (const TPair<FIntPoint, TArray<CSCity::FLot>>& Pair : LotState->TileLots)
-	{
-		TArray<CSCity::FGroundLot>& Into = LotsByTile.Add(Pair.Key);
-		Into.Reserve(Pair.Value.Num());
-		for (const CSCity::FLot& Lot : Pair.Value) Into.Add(CSCity::GroundLot(Lot));
-	}
+	for (const TPair<FIntPoint, TArray<CSCity::FLot>>& Pair : LotState->TileLots) GroundLotsOf(Pair.Key, Pair.Value, LotsByTile.Add(Pair.Key));
 	// CityLotEdit: and what the field's manual buildings keep (its CPU's copy: a network builds only once their moves are back, IsReadbackPending).
 	TArray<TArray<FVector2D>> ReservedAll = Reserved;
 	if (Field) Field->ManualReservations(ReservedAll);
@@ -6361,6 +6496,8 @@ int32 ACSRoadNetworkActor::WriteGroundTiles(const TArray<TArray<FVector2D>>& Res
 	Write->RoadMap = RoadMap ? TSharedPtr<const CSRoad::FRoadMapGpuData>(RoadMap->GetData()) : TSharedPtr<const CSRoad::FRoadMapGpuData>();
 	Write->RoadRoom = Dirty.RoadRoom;
 	Write->Enclosure = Dirty.Enclosure;
+	// CityEditGpu item 15: the plots' ground floors, for the props.
+	Write->LotShapes = BuildingShapes;
 	Dirty.Write = Write;
 	// CityEditGpu wave 11 T: the tiles listed: where the map is painted, and under the boxes of the enclosures and the bands as their last update
 	// landed told them (none without the enclosures: the painted tiles alone, as before).
@@ -6482,6 +6619,7 @@ int32 ACSRoadNetworkActor::WriteGroundTiles(const TArray<TArray<FVector2D>>& Res
 		// CityEditGpu C3 (P2): the roads as the writes take them, from the map. Wave 11 T: with the enclosures they bind.
 		In.RoadMap = Write->RoadMap;
 		In.Enclosure = Write->Enclosure;
+		In.LotShapes = Write->LotShapes;
 		Desc.AddPass = [In](FRDGBuilder& GraphBuilder, TConstArrayView<CSCity::FGpuDirtyCandidate> Scanned, const CSCity::FGpuDirtyPassBuffers& Buffers)
 		{
 			CSCity::AddGroundFingerprintPass(GraphBuilder, In, Scanned, Buffers);
@@ -6624,16 +6762,7 @@ void ACSRoadNetworkActor::GroundEnclosureLanded(uint32 DirtyId, const CSCity::FG
 	// The flips, widened by the band, are looked at again by the next write (as the field's changes are: FieldChanged); a great many boxes as
 	// one round them all.
 	const bool bFlips = Flips.bIsValid && bBatchBuildings && bBuildGround;
-	if (bFlips)
-	{
-		GroundFieldBoxes.Add(Flips.ExpandBy(Band));
-		if (GroundFieldBoxes.Num() > 64)
-		{
-			FBox2D All(ForceInit);
-			for (const FBox2D& One : GroundFieldBoxes) All += One;
-			GroundFieldBoxes = { All };
-		}
-	}
+	if (bFlips) AddGroundChange(Flips.ExpandBy(Band));
 	// Those come since: watched in turn.
 	if (Dirty.EnclosureWatch->InFlight == 0 && Dirty.Enclosure->HasPending()) WatchGroundEnclosure();
 	const FString FlipsNote = bFlips ? FString::Printf(TEXT(", flips over (%.0f, %.0f) - (%.0f, %.0f)"), Flips.Min.X, Flips.Min.Y, Flips.Max.X, Flips.Max.Y) : FString();
@@ -6746,8 +6875,9 @@ void ACSRoadNetworkActor::WriteGroundTile(const FIntPoint& Key, const FCSRoadGro
 	Input.RoadMap = Write.RoadMap;
 	Input.RoadRoom = Write.RoadRoom ? Write.RoadRoom->Get() : FUintVector2(0u, 0u);
 	Input.RoadRoomSink = Write.RoadRoom;
-	// CityEditGpu wave 11 T: and the enclosures the scan hashed them with.
+	// CityEditGpu wave 11 T: and the enclosures the scan hashed them with. CityEditGpu item 15: and the plots' ground floors, for its props.
 	Input.Enclosure = Write.Enclosure;
+	Input.LotShapes = Write.LotShapes;
 	FCSCityGroundTile& Tile = GroundTiles.FindOrAdd(Key);
 	if (What.bGround)
 	{
@@ -6826,10 +6956,21 @@ bool ACSRoadNetworkActor::GroundTileInputsForTest(const FIntPoint& Key, bool bRe
 		TArray<FIntPoint> Tiles;
 		LotState->TileLots.GetKeys(Tiles);
 		Tiles.Sort([](const FIntPoint& A, const FIntPoint& B) { return A.Y != B.Y ? A.Y < B.Y : A.X < B.X; });
-		for (const FIntPoint& Tile : Tiles) for (const CSCity::FLot& Lot : LotState->TileLots[Tile]) AddLot(CSCity::GroundLot(Lot));
+		TArray<CSCity::FGroundLot> Ground;
+		for (const FIntPoint& Tile : Tiles)
+		{
+			Ground.Reset();
+			GroundLotsOf(Tile, LotState->TileLots[Tile], Ground);
+			for (const CSCity::FGroundLot& Lot : Ground) AddLot(Lot);
+		}
 	}
 	for (const TArray<FVector2D>& Plot : Cache.Reserved) AddLot(CSRoadNetworkActor_ReservedLot(Plot));
 	return true;
+}
+
+TArray<FUintVector4> ACSRoadNetworkActor::BuildingShapesForTest() const
+{
+	return BuildingShapes ? BuildingShapes->ReadForTest() : TArray<FUintVector4>();
 }
 
 TArray<int32> ACSRoadNetworkActor::GroundInputUploadsForTest() const
@@ -7233,6 +7374,10 @@ private:
 // The buckets the fill finds the pieces near a cell by (world cm).
 constexpr double CSRoadNetworkActor_NearBucketCm = 3200.0;
 
+// The density byte Paint Base From Roads gives a cell a road serves (CityEditGpu_Plan.md item 17): 100 %, a slot's whole width, as a cell with
+// nothing painted was built before the user's ruling of 2026-12-14.
+constexpr int32 CSRoadNetworkActor_BaseDensity = 100;
+
 // The fill's pieces: the road map's ground roads (CSCity::GroundFillPieces: no bridge, no tunnel), each with the step its levels go by from the
 // kit's shape (ACSRoadNetworkActor::FillGroundHeightMap).
 void CSRoadNetworkActor_FillPieces(const CSRoad::FRoadMapMirror& Mirror, const CSCity::FGroundKitShape& Shape, TArray<FCSRoadNetworkActor_FillPiece>& Out)
@@ -7420,10 +7565,10 @@ void ACSRoadNetworkActor::FillGroundHeightMap()
 void ACSRoadNetworkActor::PaintBaseFromRoads()
 {
 	// CityEditGpu wave 12 (the user's of 2026-12-11, CityEditGpu_Plan.md item 17: where the base lies is painted, the box does not follow the
-	// roads; for now painted once from the roads there are, and saved): the cells FillGroundHeightMap would leave unpainted with
-	// CSCity.GroundEnclosed on (past the kit's Reach of every ground road, in no area the roads close in, in no band wider than Reach; the
-	// enclosures made here whatever the switch says) take density no-build over the cells the base is laid out over, the base laid out again
-	// there.
+	// roads; for now painted once from the roads there are, and saved). Since the user's ruling of 2026-12-14 (a cell with nothing painted has
+	// no base: CSCityLotsGpu.h, PaintedOnly) the other way round: the cells FillGroundHeightMap paints with CSCity.GroundEnclosed on (within the
+	// kit's Reach of a ground road, in an area the roads close in, in a band wider than Reach; the enclosures made here whatever the switch
+	// says) take density 100 over the cells the base is laid out over, those past them none, the base laid out again there.
 	const double StartTime = FPlatformTime::Seconds();
 	BaseCellsPainted = 0;
 	UWorld* World = GetWorld();
@@ -7471,9 +7616,9 @@ void ACSRoadNetworkActor::PaintBaseFromRoads()
 		return;
 	}
 
-	// The building cells the base is laid out over, each no-build where no road serves it: its box's whole 64 m cells (InteriorRegionOver,
-	// relative to the layout's origin, a whole number of 64 m pages: the same cells of the world), past the box by up to a cell; a plot whose
-	// middle is in them stands.
+	// The building cells the base is laid out over, each built (density 100) where a road serves it: its box's whole 64 m cells
+	// (InteriorRegionOver, relative to the layout's origin, a whole number of 64 m pages: the same cells of the world), past the box by up to a
+	// cell; a plot whose middle is in them stands.
 	constexpr double CellCm = ACSCityFieldActor::CellCm;
 	const FBox2D Cells = CSCity::InteriorRegionOver(Box).Bounds();
 	const FIntPoint First = Cells.bIsValid ? FIntPoint(FMath::FloorToInt32(Cells.Min.X / CellCm), FMath::FloorToInt32(Cells.Min.Y / CellCm)) : FIntPoint::ZeroValue;
@@ -7504,12 +7649,12 @@ void ACSRoadNetworkActor::PaintBaseFromRoads()
 			for (int32 I = 0; I < Found.Num() && !bServed; I++) bServed = CSRoadNetworkActor_SegmentDist(P, Pieces[Found[I]].A, Pieces[Found[I]].B) - Pieces[Found[I]].HalfWidth <= Reach;
 			const int32 FarAt = !bServed && bFar ? Far.At(P) : INDEX_NONE;
 			if (FarAt != INDEX_NONE && Far.Buckets[FarAt].bFar) bServed = Far.Default(P, FarAt);
-			if (!bServed) Words[Row * Size.X + Column] = int16(CSCity::BuildingNoBuild);
+			if (bServed) Words[Row * Size.X + Column] = int16(CSRoadNetworkActor_BaseDensity);
 		}
 	});
 	BaseCellsPainted = Field->FillEmptyBuildingCells(First, Size, Words);
 	if (LastError.StartsWith(TEXT("Paint Base From Roads"))) LastError.Reset();
-	UE_LOG(LogCSRoadNet, Log, TEXT("%s: the base painted from %d road pieces over its cells (%.0f, %.0f)-(%.0f, %.0f) m: %d cells given no-build (%.2f km2)%s; %.0f ms"), *GetName(),
+	UE_LOG(LogCSRoadNet, Log, TEXT("%s: the base painted from %d road pieces over its cells (%.0f, %.0f)-(%.0f, %.0f) m: %d cells given density 100 (%.2f km2)%s; %.0f ms"), *GetName(),
 		Pieces.Num(), Cells.Min.X * 0.01, Cells.Min.Y * 0.01, Cells.Max.X * 0.01, Cells.Max.Y * 0.01, BaseCellsPainted, BaseCellsPainted * FMath::Square(CellCm * 0.01) * 1e-6,
 		bFar ? TEXT("") : TEXT(" (no enclosure)"), (FPlatformTime::Seconds() - StartTime) * 1000.0);
 }
@@ -7520,6 +7665,7 @@ void ACSRoadNetworkActor::ClearBuildingTiles()
 	// Every page goes with its components and its tiles' whole-mesh instances, the retired ones too (and the unloaded ones are forgotten).
 	if (BuildingPages) BuildingPages->Clear();
 	BuildingTiles.Reset();
+	ResetBuildingShapes();
 	UnloadedBuildingPages.Reset();
 	SwappingInPages.Reset();
 	if (LotState) LotState->Reset();

@@ -274,9 +274,10 @@ TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityI
 // CityEditGpu wave 12 D3: the interior layer packed as the facing layer (CSCityLotsInterior.h, FFacingInteriorLayout): the world's tiles over
 // Region (relative to Origin), unpainted facing FieldAngle + 90 degrees, each line's plots on one side, InteriorDepth deep, a Gap behind them
 // the next line; Settings' frontage, Gap, heights, least size and seed, Vacancy, Place, SlotRoom and SizeCap as PackInteriorLayout. No road,
-// no reserved plot is in it: a pure function of the building maps (laid out on the GPU from them).
+// no reserved plot is in it: a pure function of the building maps (laid out on the GPU from them). bPaintedOnly (CityEditGpu_Plan.md item 17;
+// CSCityLotsGpu.h, PaintedOnly): no plot where nothing is painted.
 TSharedRef<FLotsLayoutInputs> PackFacingInteriorLayout(double FieldAngle, const FInteriorRegion& Region, const FLotSettings& Settings, double InteriorDepth, double Vacancy,
-	const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0);
+	const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0, bool bPaintedOnly = false);
 
 // What a layout keeps on the GPU between laying it out and laying parts of it out again (FLotsGpu's; render thread): its inputs and their
 // grids, the slots, the candidates, each row's registry.

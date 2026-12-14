@@ -20,6 +20,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsGpu.h"
 #include "CSCityLotsInterior.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadTestUtils.h"
@@ -459,6 +460,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsDensityTest, "PCGPlugin
 
 bool FCSCityLotsAttributeMapsDensityTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	FCSCityLotsAttributeMapsTests_Scene Scene;
@@ -559,6 +562,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsSizeTest, "PCGPlugins.C
 
 bool FCSCityLotsAttributeMapsSizeTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	auto Along = [](int32 K) { return CSCityLotsAttributeMapsTests_Along(K); };
@@ -668,6 +673,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsSizeSmallTest, "PCGPlug
 
 bool FCSCityLotsAttributeMapsSizeSmallTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	FCSCityLotsAttributeMapsTests_Scene Scene;
@@ -726,6 +733,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsStoreysTest, "PCGPlugin
 
 bool FCSCityLotsAttributeMapsStoreysTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	FCSCityLotsAttributeMapsTests_Scene Scene;
@@ -812,6 +821,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsFacingTest, "PCGPlugins
 
 bool FCSCityLotsAttributeMapsFacingTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	FCSCityLotsAttributeMapsTests_Scene Scene;
@@ -882,6 +893,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsAttributeMapsUndoTest, "PCGPlugins.C
 
 bool FCSCityLotsAttributeMapsUndoTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	const FCSCityLotsAttributeMapsTests_Pin Pin;
 	if (!CSCityLotsAttributeMapsTests_Begin(*this, Pin)) return true;
 	if (!GEditor)

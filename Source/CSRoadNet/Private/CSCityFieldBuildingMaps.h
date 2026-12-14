@@ -5,7 +5,9 @@
 // lay out or build anything (the user's rulings of 2026-11-06 and 11-23); the plots' passes read a copy of the pool (FBuildingMapsGpu:
 // CSCityLotsLayout.usf, CSCityLots.usf).
 //
-// A cell's word (0 in a byte: not painted there; the plots then go by the network's settings, or by its seed):
+// A cell's word (0 in a byte: not painted there; the plots then go by the network's settings, or by its seed). CityEditGpu_Plan.md item 17 (the
+// user's ruling of 2026-12-14; CSCityLotsGpu.h, PaintedOnly): a cell with all four 0 has no decoupled base over it, the base lying only where
+// something is painted.
 //  - byte 0, density: the share of a plot's frontage its building takes, in % (1..100); or no-build (BuildingNoBuild; CityEditGpu wave 12 D3,
 //    the user's answer 11: a value of its own, painted with the brush's Shift or a box), which the facing layer (CSCity.LotsFacingField,
 //    CSCityLotsLayoutGpu.h) builds nothing over and the layout without it takes for a whole plot's width;

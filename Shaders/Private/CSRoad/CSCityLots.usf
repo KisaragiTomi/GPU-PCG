@@ -403,7 +403,8 @@ uint LotsNumHidden;
 // interior rows round them that are their neighbours); 2 the pieces, of the rows derived, their neighbours' records binned in LotsStreet*
 // (LotsStreetFillCS over them, an item a record). The records: stage 1 writes LotsProjectRW, stage 2 reads LotsProjectIn (never one buffer
 // bound both ways). LotsProject: x how far an edge is pushed at most (a Gap and the least depth), y what the obstacles round a plot and the
-// records' boxes are grown by (x and a Gap).
+// records' boxes are grown by (x and a Gap), z 1 when a push keeps off the building cells with nothing painted too (CityEditGpu_Plan.md item
+// 17; CSCityLotsGpu.h, PaintedOnly: LotsQuadNotBuilt), else 0.
 uint LotsProjectStage;
 RWStructuredBuffer<uint4> LotsProjectRW;
 StructuredBuffer<uint4> LotsProjectIn;
@@ -1673,11 +1674,13 @@ bool LotsQuadOnPath(float2 P[4])
 	return false;
 }
 
-// Whether a 4 m cell the building maps mark not to be built (its density 255, CSCityLotsLayout.usf's) has its middle in the convex quad P
-// (world, relative to the origin): 32 cells each way at most (a push is far smaller).
+// Whether a 4 m cell the building maps mark not to be built (its density 255, CSCityLotsLayout.usf's; CityEditGpu_Plan.md item 17, with
+// LotsProject.z 1 also one with nothing painted on any map, as with no maps at all) has its middle in the convex quad P (world, relative to the
+// origin): 32 cells each way at most (a push is far smaller).
 bool LotsQuadNotBuilt(float2 P[4])
 {
-	if (LotsBuildingOn == 0u) return false;
+	const bool bPaintedOnly = LotsProject.z != 0.0;
+	if (LotsBuildingOn == 0u) return bPaintedOnly;
 	const float2 Min = min(min(P[0], P[1]), min(P[2], P[3]));
 	const float2 Max = max(max(P[0], P[1]), max(P[2], P[3]));
 	const int2 First = LotsBuildingCellOf(Min);
@@ -1688,7 +1691,8 @@ bool LotsQuadNotBuilt(float2 P[4])
 		{
 			const float2 Middle = (float2(int2(Cx, Y) - LotsBuildingOriginCell) + 0.5) * LOTS_BUILDING_CELL;
 			if (!LotsInQuad(Middle, P[0], P[1], P[2], P[3])) continue;
-			if (LotsBuildingByte(LotsBuildingWord(int2(Cx, Y)), LOTS_MAP_DENSITY) == 255u) return true;
+			const uint Word = LotsBuildingWord(int2(Cx, Y));
+			if (LotsBuildingByte(Word, LOTS_MAP_DENSITY) == 255u || (bPaintedOnly && Word == 0u)) return true;
 		}
 	}
 	return false;

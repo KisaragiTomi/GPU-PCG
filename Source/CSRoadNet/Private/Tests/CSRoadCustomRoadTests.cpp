@@ -2,6 +2,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSRoadNet.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -25,6 +26,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSRoadCustomRoadsTest, "PCGPlugins.CSRoadNet.A
 
 bool FCSRoadCustomRoadsTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -1,0 +1,58 @@
+// A plot's ground floor (CityEditGpu item 15, 2026-12-14; CSCityFacade.h's FFacadeShapePool): what CSCityFacade.usf's FacadePrepareCS
+// writes into its network's pool for each plot it puts together, and what the ground props keep off and face (CSCityGroundQuery.ush's
+// GroundLotWallDist). A uint4: the rectangle its lowest tier keeps, the two rectangles cut out of its footprint (CSCityFacade.usf's
+// FacadeRect: first and past-last column, then first and past-last row, a byte each; 0: none), and its grid's columns and rows (a byte each)
+// with the flags below. The grid fills the plot's box: a column is the box's width over the columns, counted from its left side (the
+// building's X, its front turned clockwise), a row its depth over the rows, counted from its back; the plot's frame is CSCityGroundQuery.ush's
+// GroundLotDist's.
+
+#pragma once
+
+#define LOT_SHAPE_SET (1u << 16)        // written: the plot's building was put together
+#define LOT_SHAPE_DROPPED (1u << 17)    // dropped as too narrow (CSCityFacade.usf's FACADE_MASS_DROPPED): nothing stands on the plot
+
+// How far P is from the box Lo to Hi (negative in it). Sides at +-1e9 stand for none: only the nearer side of each axis is ever taken.
+float LotShapeBoxDist(float2 P, float2 Lo, float2 Hi)
+{
+	const float2 Q = max(Lo - P, P - Hi);
+	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
+}
+
+// A rectangle of cells in the plot's frame (from its middle): Half the box's half size, Cell a column's and a row's size. bOpen: its sides on
+// the grid's edge pushed out to no end (a cut's: the side a notch or courtyard opens onto is no wall).
+void LotShapeRect(uint Rect, float2 Half, float2 Cell, bool bOpen, uint2 Grid, out float2 Lo, out float2 Hi)
+{
+	const uint4 R = uint4(Rect & 255u, (Rect >> 8) & 255u, (Rect >> 16) & 255u, Rect >> 24);
+	Lo = -Half + float2(float(R.x), float(R.z)) * Cell;
+	Hi = -Half + float2(float(R.y), float(R.w)) * Cell;
+	if (!bOpen) return;
+	if (R.x == 0u) Lo.x = -1e9;
+	if (R.y >= Grid.x) Hi.x = 1e9;
+	if (R.z == 0u) Lo.y = -1e9;
+	if (R.w >= Grid.y) Hi.y = 1e9;
+}
+
+// How far a point is from a plot's ground floor (negative in it): Local in the plot's frame, Half its half width and depth. The lowest
+// tier's rectangle less the cuts (a lower bound off the floor, exact but near a cut's inner corners; inside it only the sign is kept to);
+// 1e9 for a building dropped.
+float LotShapeDist(float2 Local, float2 Half, uint4 Shape)
+{
+	const uint2 Grid = uint2(Shape.w & 255u, (Shape.w >> 8) & 255u);
+	if ((Shape.w & LOT_SHAPE_DROPPED) != 0u || Shape.x == 0u || Grid.x == 0u || Grid.y == 0u) return 1e9;
+	const float2 Cell = 2.0 * Half / float2(Grid);
+	float2 Lo;
+	float2 Hi;
+	LotShapeRect(Shape.x, Half, Cell, false, Grid, Lo, Hi);
+	float Dist = LotShapeBoxDist(Local, Lo, Hi);
+	if (Shape.y != 0u)
+	{
+		LotShapeRect(Shape.y, Half, Cell, true, Grid, Lo, Hi);
+		Dist = max(Dist, -LotShapeBoxDist(Local, Lo, Hi));
+	}
+	if (Shape.z != 0u)
+	{
+		LotShapeRect(Shape.z, Half, Cell, true, Grid, Lo, Hi);
+		Dist = max(Dist, -LotShapeBoxDist(Local, Lo, Hi));
+	}
+	return Dist;
+}

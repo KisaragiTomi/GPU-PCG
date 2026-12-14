@@ -7,7 +7,8 @@
 // draws its footprint and stacking from that kit's odds, reads which faces the city's field wants standing out (ACSCityFieldActor) and
 // writes its massing: its grid, the rectangles cut out of it and, per tier, the storeys it spans and the rectangle it keeps, with its
 // kit's storey heights (what the other buildings' cover queries read). No grid is stored: FacadeAt answers from those. It also merges
-// the box its modules may fill into its bank's (FacadeBankStatsRW, atomics), which the CPU gives each bank's components.
+// the box its modules may fill into its bank's (FacadeBankStatsRW, atomics), which the CPU gives each bank's components, and (CityEditGpu
+// item 15) writes a plot's ground floor into its network's pool when asked (FacadeShapesOut, CSCityLotShape.ush), for the ground props.
 //
 // FacadeBankScanCS, a thread per bank: lists the bank's buildings in the write's order with the thread each one's first bay is (a
 // running sum) and sets the bank's dispatch, so that every pass after it runs the bank's threads only (indirect in the count graph,
@@ -48,6 +49,7 @@
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/PCGPlugins/Shaders/Private/CSGpuSharedLayout.ush"
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotShape.ush"
 
 #define FACADE_PASS_MASS 0
 #define FACADE_PASS_COUNT 1
@@ -154,6 +156,9 @@ uint4 FacadePipeCounts;                     // thin pipes beside the main one at
 #if FACADE_PASS == FACADE_PASS_MASS
 StructuredBuffer<float4> FacadeBanks;       // FACADE_BANK_F a bank: what the massing and the box take of its kit (FacadeLoadBank)
 RWStructuredBuffer<uint4> FacadeMassOut;
+RWStructuredBuffer<uint4> FacadeShapesOut;  // CityEditGpu item 15: the first FacadeShapesCount buildings' ground floors (CSCityLotShape.ush),
+uint FacadeShapesFirst;                     // each at FacadeShapesFirst + its index: a network's pool (CSCityFacade.h's FFacadeShapePool)
+uint FacadeShapesCount;                     // 0: none written
 #else
 StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadePrepareCS writes them
 #endif
@@ -1406,6 +1411,9 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	FacadeMassOut[Out + 1u] = uint4(GCut0, GCut1, Style, asuint(MParapet));
 	FacadeMassOut[Out + 2u] = uint4(GClip[0], GRange[0], GClip[1], GRange[1]);
 	FacadeMassOut[Out + 3u] = uint4(GClip[2], GRange[2], asuint(MStorey), asuint(MGround));
+	// CityEditGpu item 15: a plot's ground floor for the ground props (CSCityLotShape.ush): its lowest tier's cells (tier 0 starts at the ground
+	// storey), less the cuts; a building dropped stands nowhere.
+	if (Building < FacadeShapesCount) FacadeShapesOut[FacadeShapesFirst + Building] = uint4(GClip[0], GCut0, GCut1, uint(NX) | (uint(NY) << 8) | LOT_SHAPE_SET | (bDropped ? LOT_SHAPE_DROPPED : 0u));
 }
 
 #else // The cell passes.

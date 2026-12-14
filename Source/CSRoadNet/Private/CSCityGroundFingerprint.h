@@ -11,7 +11,11 @@
 //    every tile (the kit's shape and materials, the tile size, the terrace step, whether there are terraces). Record offsets are not in it:
 //    an element moved to another slot (a set's free list) is the same input.
 //  - The props' lane is the ground's, the prop layers' cells and the field's building styles within PropReach of the tile, and PropSeed
-//    (the prop set's table). So a tile whose ground changes has its props written too.
+//    (the prop set's table). So a tile whose ground changes has its props written too. CityEditGpu item 15 (2026-12-14): and each plot's
+//    ground floor as the props read it (LotShapes; CSCityLotShape.ush), with that plot's term: a building tile written again with its plots
+//    as they were but standing otherwise (another style or corner style painted under it) writes the props round it again, not the ground.
+//    The ground's lane hashes the plots as before (its records of 2): a plot's ground floor, and its place in the pool, are no input of the
+//    ground's passes.
 //  - The payload is the window's lowest and highest levels (TerraceNone: no cell), which the tile's bounds take (GroundTerraceRange), and the
 //    road rows' flags (CSCity::GroundRoadFlag).
 //  - The copies a scan hashes (the inputs' snapshot, the terraces', the field's, the prop layers') are those the writes it decides are made
@@ -43,6 +47,7 @@ class FTerraceFieldGpu;
 class FFacadeFieldGpu;
 class FPropFieldGpu;
 class FGroundEnclosureGpu;
+class FFacadeShapePool;
 
 // A ground tile's lanes.
 enum class EGroundLane : uint8 { Ground, Props };
@@ -63,6 +68,8 @@ struct FGroundFingerprintInputs
 	TSharedPtr<const CSRoad::FRoadMapGpuData> RoadMap;
 	// CityEditGpu wave 11 T: the network's enclosures the rows bind (null: none).
 	TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
+	// CityEditGpu item 15: the network's plots' ground floors (null: none, every plot its rectangle).
+	TSharedPtr<FFacadeShapePool, ESPMode::ThreadSafe> LotShapes;
 };
 
 // Render thread, in a scan's graph (FGpuDirtyScanDesc::AddPass): the fingerprints and payloads of the candidates, tiles of In's.

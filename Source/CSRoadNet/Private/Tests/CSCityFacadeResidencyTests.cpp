@@ -11,6 +11,7 @@
 #include "CSCityFacadeResidency.h"
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityManualFacades.h"
 #include "CSCityManualLot.h"
 #include "CSCityStreetActor.h"
@@ -384,6 +385,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeResidencyUnloadTest, "PCGPlugins.C
 
 bool FCSCityFacadeResidencyUnloadTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -492,6 +495,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeResidencySwapInTest, "PCGPlugins.C
 
 bool FCSCityFacadeResidencySwapInTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -543,6 +548,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeResidencyPoolTest, "PCGPlugins.CSR
 
 bool FCSCityFacadeResidencyPoolTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -620,6 +627,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeResidencyNoViewsTest, "PCGPlugins.
 
 bool FCSCityFacadeResidencyNoViewsTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -838,6 +847,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeResidencyTileSizeTest, "PCGPlugins
 
 bool FCSCityFacadeResidencyTileSizeTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

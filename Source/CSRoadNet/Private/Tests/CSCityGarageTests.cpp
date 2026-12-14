@@ -5,6 +5,7 @@
 #include "CSCityBuildingActor.h"
 #include "CSCityGarage.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadNetworkFile.h"
 #include "CSRoadSplineActor.h"
@@ -169,6 +170,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGarageNetworkTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityGarageNetworkTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

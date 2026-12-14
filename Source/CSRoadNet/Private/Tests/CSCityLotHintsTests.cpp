@@ -9,6 +9,7 @@
 #include "Containers/Ticker.h"
 #include "CSCityLayout.h"
 #include "CSCityLotHints.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMesh.h"
 #include "CSMeshWrite.h"
@@ -230,6 +231,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHintsBoxesTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityLotHintsBoxesTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -260,6 +263,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHintsDragTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityLotHintsDragTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -366,6 +371,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotHintsLifeTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityLotHintsLifeTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	// The worlds that show hints.
 	UWorld* Game = UWorld::CreateWorld(EWorldType::Game, false);
 	if (TestNotNull(TEXT("a game world"), Game))

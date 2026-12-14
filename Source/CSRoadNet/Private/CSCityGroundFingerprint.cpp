@@ -1,6 +1,7 @@
 #include "CSCityGroundFingerprint.h"
 
 #include "ComputeShaderGenerateHelper.h"
+#include "CSCityFacade.h"
 #include "CSCityFieldProps.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityGround.h"
@@ -55,6 +56,8 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FpFingerprints)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, FpPayloads)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FpRoadPrints)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FpLotShapes)
+		SHADER_PARAMETER(uint32, FpLotShapesSize)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -134,6 +137,11 @@ void AddGroundFingerprintPass(FRDGBuilder& GraphBuilder, const FGroundFingerprin
 	Params->FpFieldBox = Field.Box;
 	Params->FpFieldOn = Field.On;
 	Params->FpFieldStylesOn = Field.StylesOn;
+	// CityEditGpu item 15: the plots' ground floors as they are now on the render thread (as the props' writes after the scan bind them).
+	const FRDGBufferRef Shapes = In.LotShapes ? In.LotShapes->Read(GraphBuilder) : nullptr;
+	static const TArray<FUintVector4> NoShapes = { FUintVector4(0u, 0u, 0u, 0u) };
+	Params->FpLotShapes = Shapes ? GraphBuilder.CreateSRV(Shapes) : CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, NoShapes, TEXT("CSCityGroundFingerprint.NoLotShapes"), false, true).SRV;
+	Params->FpLotShapesSize = Shapes ? In.LotShapes->Size() : 0u;
 	const FPropFieldBinding Props = BindPropField(GraphBuilder, In.PropField.Get());
 	Params->FpPropTable = Props.Table;
 	Params->FpPropCells = Props.Cells;

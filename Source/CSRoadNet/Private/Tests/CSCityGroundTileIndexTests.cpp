@@ -11,6 +11,7 @@
 #include "CSCityGroundKit.h"
 #include "CSCityGroundResident.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityPathActor.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
@@ -353,6 +354,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundLotsByBuildingTileTest, "PCGPlugin
 
 bool FCSCityGroundLotsByBuildingTileTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;

@@ -51,6 +51,9 @@
 //  - Room: a tile has PerTile anchors (as many pieces as its middles can be, a line's spacing apart: at most 256), each one side's room; a
 //    piece past them is none (counted as the layout's Cut).
 //  - 「不建」 (the answer 11): the density map's no-build byte (CSCityFieldBuildingMaps.h) under a slot's band leaves it unused (this layer only).
+//  - Nothing painted (CityEditGpu_Plan.md item 17, the user's ruling of 2026-12-14: 「没画的地方不铺」; decoupled only, FFacingInteriorLayout's
+//    bPaintedOnly, CSCity.LotsBasePaintedOnly): a cell with nothing painted on any of the four maps under a slot's band leaves it unused, as
+//    no-build does; with no maps, every slot. The base's box only bounds it from outside.
 //  - Laid out again where the maps change (FLotsGpu::Reslot): the tiles whose lines read there are traced and their slots and candidates made
 //    again, the rings round them whose plots can give way to theirs give way again (FacingRelayoutTiles); the rest stands as it was, the same
 //    bits as laying all of it out again.
@@ -180,6 +183,9 @@ struct FFacingInteriorLayout
 	// round one whose plots can give way to its plots.
 	double Reach = 0.0;
 	int32 ResolveRings = 1;
+	// CityEditGpu_Plan.md item 17 (CSCityLotsGpu.h, PaintedOnly): whether a slot over a building cell with nothing painted is unused, as over
+	// the density map's no-build (CSCityLotsLayout.usf's LayoutPaintedOnly).
+	bool bPaintedOnly = false;
 };
 
 // The interior layer as the layout takes it (FLotsLayoutInputs::Interior): the field that writes the pieces' points, the table of pieces

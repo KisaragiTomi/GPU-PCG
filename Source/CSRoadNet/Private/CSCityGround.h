@@ -152,6 +152,8 @@ class FRoadMapGpuData;
 namespace CSCity
 {
 class FTerraceFieldGpu;
+// CityEditGpu item 15: CSCityFacade.h
+class FFacadeShapePool;
 // CityEditGpu G2
 class FGroundInputsSnapshot;
 // CityEditGpu wave 6 G6
@@ -216,12 +218,17 @@ struct FGroundRoad
 };
 
 // What stands on a rectangle of ground: stairs are not cut into it, and the ground props keep their type's BuildingClearance from it.
+// CityEditGpu item 15: from its building's ground floor, where the network's pool has it (FGroundTile::LotShapes; CSCityLotShape.ush),
+// the rectangle standing for it where not.
 struct FGroundLot
 {
 	FVector2D Centre = FVector2D::ZeroVector;
 	FVector2D Front = FVector2D::UnitY();
 	double HalfWidth = 0.0;
 	double HalfDepth = 0.0;
+	// Its ground floor's place in the pool (INDEX_NONE: none, as for the city's reserved blocks). 64 bits: no padding, so the sets' sources
+	// compare byte for byte (CSCityGroundResident.cpp).
+	int64 Shape = INDEX_NONE;
 };
 FGroundLot GroundLot(const FLot& Lot);
 // How far past a plot's radius the ground tiles that take it reach (cm; GroundLotTiles, CSCityGroundResident.h): what a plot bears on lies
@@ -288,6 +295,8 @@ struct FGroundTile
 	// CityEditGpu wave 11 T: the network's enclosures (CSCityGroundEnclosure.h), brought up to RoadMap and bound by the rows (their codes,
 	// bands and flags); null (CSCity.GroundEnclosed off): none, the rows as before.
 	TSharedPtr<FGroundEnclosureGpu, ESPMode::ThreadSafe> Enclosure;
+	// CityEditGpu item 15: the network's plots' ground floors, which its plots' Shape index (null: none; only the props read them).
+	TSharedPtr<FFacadeShapePool, ESPMode::ThreadSafe> LotShapes;
 };
 
 // The terraces' edges and the paths of a world, gathered once for the tiles of a write to take theirs from (CityEditGpu A1): every edge of

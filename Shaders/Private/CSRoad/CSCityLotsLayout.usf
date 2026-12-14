@@ -17,8 +17,9 @@
 // LAYOUT_FACING 1 (CityEditGpu wave 12 D3, the facing layer: CSCityLotsInterior.h's FFacingInteriorLayout), passes 0, 2 (the candidates' grid),
 // 3, 4 and 5: the layout's anchors come a tile's in a row (CSCityLotsInterior.usf's InteriorFacingCS), each with one side, and only the tiles
 // listed (LayoutFacingTiles) are worked, a thread or a group each of their anchors or addresses; a slot over no-build (the density map's
-// LAYOUT_DENSITY_NONE) is unused; a candidate's virtual roads are its own tile's anchors' points (no road segment, no grid of them), the steps
-// between them kept clear of whole (LayoutTry), claiming nothing.
+// LAYOUT_DENSITY_NONE; CityEditGpu_Plan.md item 17, with LayoutPaintedOnly a cell with nothing painted too) is unused; a candidate's virtual
+// roads are its own tile's anchors' points (no road segment, no grid of them), the steps between them kept clear of whole (LayoutTry),
+// claiming nothing.
 
 #include "/Engine/Public/Platform.ush"
 
@@ -624,6 +625,9 @@ uint LayoutNumAnchors;
 float4 LayoutSlotSizes;
 uint4 LayoutSlotFlags;                         // bFill, laying out again, the boxes, the reslot's serial (0: none)
 float LayoutSideReach;                         // how far from an anchor its plots and what they read lie
+// CityEditGpu_Plan.md item 17 (CSCityLotsGpu.h, PaintedOnly; the facing layer only): 1 when a building cell with nothing painted on any map is
+// no-build to the slots (with no maps, every cell), else 0.
+uint LayoutPaintedOnly;
 
 // Where the anchor is a distance along it (its points' running length in w), the segment searched from Cursor on (moved on, never back).
 void LayoutAlong(uint First, uint Count, float Distance, inout uint Cursor, out float2 P, out float2 Normal)
@@ -675,7 +679,7 @@ void LayoutUseSlot(uint Address, uint Anchor, uint Side, uint K, float At, float
 	float Score = 0.0;
 	uint Painted = 0u;
 #if LAYOUT_FACING
-	bool bNoBuild = false;
+	bool bNoBuild = LayoutPaintedOnly != 0u && LotsBuildingOn == 0u;
 #endif
 	if (LotsBuildingOn != 0u)
 	{
@@ -694,7 +698,7 @@ void LayoutUseSlot(uint Address, uint Anchor, uint Side, uint K, float At, float
 				const uint Word = LotsBuildingWord(LotsBuildingCellOf(P + Normal * (SideSign * (Inner + (float(J) + 0.5) * Band / float(NumT)))));
 				const uint Dense = LotsBuildingByte(Word, LOTS_MAP_DENSITY);
 #if LAYOUT_FACING
-				if (Dense == LAYOUT_DENSITY_NONE) bNoBuild = true;
+				if (Dense == LAYOUT_DENSITY_NONE || (LayoutPaintedOnly != 0u && Word == 0u)) bNoBuild = true;
 #endif
 				Percent += Dense == 0u ? 100u : Dense;
 				const uint Yaw = LotsBuildingByte(Word, LOTS_MAP_FACING);
@@ -717,7 +721,8 @@ void LayoutUseSlot(uint Address, uint Anchor, uint Side, uint K, float At, float
 		}
 	}
 #if LAYOUT_FACING
-	// The facing layer (the user's answer 11): no-build painted anywhere over the slot's band (its plot's whole depth there) leaves it unused.
+	// The facing layer (the user's answer 11): no-build painted anywhere over the slot's band (its plot's whole depth there) leaves it unused;
+	// CityEditGpu_Plan.md item 17 (LayoutPaintedOnly), so does a cell there with nothing painted.
 	if (bNoBuild)
 	{
 		LayoutPutSlot(Address, uint4(Anchor, Side, K, 0u), uint4(0u, 0u, 0u, 0u), uint4(LAYOUT_FACING_NEUTRAL, 0u, 0u, 0u), bRelayout, bChanged);

@@ -158,8 +158,11 @@
 #include "CoreMinimal.h"
 #include "CSCityFacadeKit.h"
 #include "CSCityLayout.h"
+#include "RenderGraphDefinitions.h"
+#include "RenderGraphResources.h"
 
 class AActor;
+class FRDGBuilder;
 class UCSGpuInstancedMeshComponent;
 class USceneComponent;
 
@@ -522,17 +525,59 @@ struct FFacadeFamilyForTest
 };
 TArray<FFacadeFamilyForTest> FacadePageFamiliesForTest(const FFacadePage& Page);
 
+// CityEditGpu item 15 (2026-12-14; CSCityLotShape.ush): a road network's plots' ground floors as its writes' prepare passes draw them, a
+// uint4 each (the lowest tier's rectangle, the two cuts, the grid), which the ground props keep off and face instead of the plots' boxes
+// (CSCityGroundQuery.ush's GroundLotWallDist). The network hands out ranges of it (a building tile's plots) and never reads it; the buffer
+// lives on the render thread, where every write and read of it is queued in order, so a write asked for before a ground write is in it when
+// that one's passes run. It only grows: what it held is kept (a range let go is given again).
+class FFacadeShapePool
+{
+public:
+	~FFacadeShapePool();
+	// Render thread: the buffer in GraphBuilder, grown first (zeros, then what it held) to hold Needed at least; or as it is (null: none yet).
+	FRDGBufferRef Ensure(FRDGBuilder& GraphBuilder, uint32 Needed);
+	FRDGBufferRef Read(FRDGBuilder& GraphBuilder) const;
+	// Render thread: how many ground floors it holds.
+	uint32 Size() const { return Words; }
+	// Tests, from the game thread, each waiting for the GPU: Rows put in from its first ground floor on (grown to hold them), and every
+	// ground floor it holds read back.
+	void WriteForTest(TConstArrayView<FUintVector4> Rows);
+	TArray<FUintVector4> ReadForTest() const;
+
+private:
+	TRefCountPtr<FRDGPooledBuffer> Buffer;
+	uint32 Words = 0;
+};
+
+// Where a write's prepare pass puts the ground floors of its first Count buildings, in their order: Pool, from First on (no pool: nowhere).
+struct FFacadeShapesOut
+{
+	TSharedPtr<FFacadeShapePool, ESPMode::ThreadSafe> Pool;
+	uint32 First = 0;
+	uint32 Count = 0;
+};
+
+// Whether a write takes a building in: a box with no width, depth or height it leaves out, so the buildings it puts together (and their
+// ground floors) are those it takes, in their order.
+inline bool FacadeTakes(const FBlock& Block) { return Block.Width > 0.0 && Block.Depth > 0.0 && Block.Height > 0.0; }
+
 // Writes Buildings as Key of Page with Banks, the banks' tables (FindKitBanks: the write's own kit's first, then a style kit's each): its
 // rows land in each family's run of Key (a family a (bank, slot), several keys a (bank, slot, mesh)), and each family's component is
 // made the first time it has rows, given new rows or told they changed, or destroyed once none are left. Until then what was drawn stays
 // drawn; a later write of the key supersedes one still on its way. The field is the one in the owner's world. Origin: one key, what the
 // rows are relative to (world, unturned); several, the page's. OnMassing: each building's massing once landed, in Buildings' order.
+// Shapes (CityEditGpu item 15): where the ground floors of the first buildings it takes go (a network's plots), written by its prepare pass.
 //
 // Each building votes on the GPU for the building style most of the cells along its walls have (ties to the lower number; an unset cell,
 // or a style past Banks, counts for 0, the write's own kit, so a building only touching a painted patch stays it), and is put together from
 // that bank's kit alone (one job for every bank, CityEditGpu B6).
 void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings,
-	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr);
+	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr, const FFacadeShapesOut& Shapes = FFacadeShapesOut());
+// CityEditGpu item 15: only the prepare pass of such a write in World, for the ground floors it writes into Shapes: a network's building tile
+// that is not drawn (its page unloaded) still has its plots' ground floors for the ground props. Nothing comes back or lands.
+// Origin: what such a write's rows would be relative to (its page's, for a page of many keys), so that both draw the same ground floors.
+void WriteFacadeShapes(const UWorld* World, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings,
+	const FFacadeShapesOut& Shapes);
 // Key's rows taken out: a write of it on its way comes to nothing. One key, or the page's last: every component destroyed at once. Else
 // the other keys' runs close up on the GPU (no wait), and what the families come to lands as a write's does.
 void RemoveFacadeKey(FFacadePage& Page, const FIntPoint& Key);

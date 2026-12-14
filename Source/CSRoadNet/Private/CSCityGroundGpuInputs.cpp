@@ -1,6 +1,7 @@
 #include "CSCityGroundGpuInputs.h"
 
 #include "ComputeShaderGenerateHelper.h"
+#include "CSCityFacade.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityGrid.h"
 #include "CSCityTerraceGpu.h"
@@ -111,6 +112,12 @@ void FGroundGpuInputs::FillCommon(FRDGBuilder& GraphBuilder, const FGroundRoadRo
 	Out.GroundStairCount = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, NoStairCount, TEXT("CSCityGround.NoStairCount"), false, true).SRV;
 	Out.GroundStairCapacity = CSCityGround_StairCapacity;
 	Out.GroundStairsOn = 0u;
+	// CityEditGpu item 15: the plots' ground floors as they are now on the render thread (the writes asked for before this one's are in them);
+	// none, a row that reads as none (CSCityLotShape.ush): every plot its rectangle.
+	const FRDGBufferRef Shapes = LotShapes ? LotShapes->Read(GraphBuilder) : nullptr;
+	static const TArray<FUintVector4> NoShapes = { FUintVector4(0u, 0u, 0u, 0u) };
+	Out.GroundLotShapes = Shapes ? GraphBuilder.CreateSRV(Shapes) : CSHelper::CreateUploadedStructuredBuffer<FUintVector4>(GraphBuilder, NoShapes, TEXT("CSCityGround.NoLotShapes"), false, true).SRV;
+	Out.GroundLotShapesSize = Shapes ? LotShapes->Size() : 0u;
 	const FFieldBinding Binding = BindField(GraphBuilder, Field.Get());
 	Out.GroundFieldTable = Binding.Table;
 	Out.GroundFieldBox = Binding.Box;
@@ -150,7 +157,8 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 		const FVector2D Centre = Lot.Centre - Middle;
 		const FVector2D Front = Lot.Front.GetSafeNormal();
 		Job.Lots.Add(FVector4f(float(Centre.X), float(Centre.Y), float(Front.X), float(Front.Y)));
-		Job.Lots.Add(FVector4f(float(Lot.HalfWidth), float(Lot.HalfDepth), 0.0f, 0.0f));
+		// CityEditGpu item 15: its ground floor's place in the pool, plus 1, as a float (exact to 2^24; 0: none).
+		Job.Lots.Add(FVector4f(float(Lot.HalfWidth), float(Lot.HalfDepth), float(Lot.Shape + 1), 0.0f));
 	}
 	Job.TerraceEdges.Reserve(Tile.TerraceEdges.Num() * 3);
 	for (const FGroundTerraceEdge& Edge : Tile.TerraceEdges)

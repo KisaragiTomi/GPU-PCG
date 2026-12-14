@@ -9,6 +9,7 @@
 #include "CSCityGround.h"
 #include "CSCityGroundKit.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityPathActor.h"
 #include "CSCityStreetActor.h"
 #include "CSCityTerrace.h"
@@ -561,6 +562,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundNetworkTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -4,6 +4,7 @@
 
 #include "CSCityBuildingActor.h"
 #include "CSCityLayout.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSCityStreetActor.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMeshWrite.h"
@@ -166,6 +167,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityStreetOnRoadTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityStreetOnRoadTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

@@ -1,7 +1,8 @@
 // CityEditGpu wave 12 D6a (CSCityLotsGpu.h, Projected; the user's answers of 2026-12-09, Saved/CityEditGpu_Wave12/D/design.md 12): the plots
 // near a road are cut or pushed to its setback line, the rest stand as the base has them. Each test sets CSCity.LotsSeatInDerive,
-// CSCity.LotsBaseDecoupled, CSCity.LotsFacingField and CSCity.LotsProjectToRoads to 1 by code and puts them back after (one set with a higher
-// priority, as the console's, skips the test with a warning). A network at the world's origin, no terrain (the ground: its plane), the
+// CSCity.LotsBaseDecoupled, CSCity.LotsFacingField and CSCity.LotsProjectToRoads to 1 by code, CSCity.LotsBasePaintedOnly to 0 (the base over
+// cells with nothing painted, as before CityEditGpu_Plan.md item 17; City.LotsBasePaintedOnly turns it to 1), and puts them back after (one
+// set with a higher priority, as the console's, skips the test with a warning). A network at the world's origin, no terrain (the ground: its plane), the
 // engine's cube as every building (no kit: the least plot Lots.MinWidth, 10 m), no vacancy, no ground. FieldAngle 0 and nothing painted: the
 // base is the facing layer (CSCityLotsAttributeMapsTests.cpp): every plot faces +y, its line along x at y = (k + 1/2) 20 m, its plots south of
 // it, 18 m deep, their fronts 1.33 m back from it, in 16 m slots from x = 0, 14 m wide; over Lots.BaseArea (0, 0)-(191, 63) the rows k = 1 to
@@ -40,13 +41,16 @@
 
 namespace
 {
-// The four switches each test sets to 1, put back after.
+// The four switches each test sets to 1, put back after; CityEditGpu_Plan.md item 17, CSCity.LotsBasePaintedOnly set to 0 the same way (the
+// base laid over cells with nothing painted, as before the user's ruling of 2026-12-14: these tests paint nothing; City.LotsBasePaintedOnly
+// turns it to 1 itself, Set).
 class FCSCityLotsProjectTests_Pin
 {
 public:
 	FCSCityLotsProjectTests_Pin()
 	{
-		for (const TCHAR* Name : { TEXT("CSCity.LotsSeatInDerive"), TEXT("CSCity.LotsBaseDecoupled"), TEXT("CSCity.LotsFacingField"), TEXT("CSCity.LotsProjectToRoads") }) Pin(Name);
+		for (const TCHAR* Name : { TEXT("CSCity.LotsSeatInDerive"), TEXT("CSCity.LotsBaseDecoupled"), TEXT("CSCity.LotsFacingField"), TEXT("CSCity.LotsProjectToRoads") }) Pin(Name, 1);
+		Pin(TEXT("CSCity.LotsBasePaintedOnly"), 0);
 	}
 	~FCSCityLotsProjectTests_Pin()
 	{
@@ -55,21 +59,34 @@ public:
 	FCSCityLotsProjectTests_Pin(const FCSCityLotsProjectTests_Pin&) = delete;
 	FCSCityLotsProjectTests_Pin& operator=(const FCSCityLotsProjectTests_Pin&) = delete;
 
-	// Whether all four are there (else an error) and hold 1 (else a warning: one set with a higher priority stays); false: skipped.
+	// Whether all five are there (else an error) and hold what they were set to (else a warning: one set with a higher priority stays); false:
+	// skipped.
 	bool Holds(FAutomationTestBase& Test) const
 	{
-		if (Pins.Num() < 4)
+		if (Pins.Num() < 5)
 		{
-			Test.AddError(TEXT("CSCity.LotsSeatInDerive, CSCity.LotsBaseDecoupled, CSCity.LotsFacingField or CSCity.LotsProjectToRoads is missing"));
+			Test.AddError(TEXT("CSCity.LotsSeatInDerive, CSCity.LotsBaseDecoupled, CSCity.LotsFacingField, CSCity.LotsProjectToRoads or CSCity.LotsBasePaintedOnly is missing"));
 			return false;
 		}
 		for (const FPin& One : Pins)
 		{
-			if (One.Var->GetInt() == 1) continue;
-			Test.AddWarning(FString::Printf(TEXT("%s does not hold 1 (set with a higher priority): skipped"), One.Name));
+			if (One.Var->GetInt() == One.Value) continue;
+			Test.AddWarning(FString::Printf(TEXT("%s does not hold %d (set with a higher priority): skipped"), One.Name, One.Value));
 			return false;
 		}
 		return true;
+	}
+
+	// A pinned switch set to Value from now on (put back after as the others); false, with a warning, where it does not hold it.
+	bool Set(FAutomationTestBase& Test, const TCHAR* Name, int32 Value)
+	{
+		FPin* One = Pins.FindByPredicate([Name](const FPin& Each) { return FCString::Strcmp(Each.Name, Name) == 0; });
+		if (!One) return false;
+		One->Value = Value;
+		One->Var->Set(Value, ECVF_SetByCode);
+		if (One->Var->GetInt() == Value) return true;
+		Test.AddWarning(FString::Printf(TEXT("%s does not hold %d (set with a higher priority): skipped"), Name, Value));
+		return false;
 	}
 
 private:
@@ -78,15 +95,16 @@ private:
 		const TCHAR* Name = nullptr;
 		IConsoleVariable* Var = nullptr;
 		int32 Was = 0;
+		int32 Value = 0;
 	};
-	TArray<FPin, TInlineAllocator<4>> Pins;
+	TArray<FPin, TInlineAllocator<5>> Pins;
 
-	void Pin(const TCHAR* Name)
+	void Pin(const TCHAR* Name, int32 Value)
 	{
 		IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name);
 		if (!Var) return;
-		Pins.Add({ Name, Var, Var->GetInt() });
-		Var->Set(1, ECVF_SetByCode);
+		Pins.Add({ Name, Var, Var->GetInt(), Value });
+		Var->Set(Value, ECVF_SetByCode);
 	}
 };
 
@@ -1242,6 +1260,98 @@ bool FCSCityLotsProjectDefaultAreaTest::RunTest(const FString& Parameters)
 	if (!CSCityLotsProjectTests_Build(*this, TEXT("side set"), Network)) return false;
 	Box(TEXT("side set"), FBox2D(FVector2D(-200.0, -150.0), FVector2D(400.0, 450.0)));
 	Layers(TEXT("side set"), true, true);
+	return true;
+}
+
+// CityEditGpu_Plan.md item 17 (CSCityLotsGpu.h, PaintedOnly; the user's ruling of 2026-12-14: the base lies only where it is painted, the box
+// only bounds it from outside). The scene laid out with CSCity.LotsBasePaintedOnly 0 (its 36 plots, as before), then the switch set to 1: the
+// base laid out afresh, nothing painted, no plot. Density 100 over every building cell from (-64, -64) to (256, 128) m: the base laid out again
+// there, every plot as with the switch at 0, bit for bit (100 % is what a cell with nothing painted was taken for). The density taken off east
+// of x = 96 m (nothing painted there): the plots of the six slots west of it alone (16 m slots from x = 0), bit for bit. A street whose setback
+// line lies 6 m north of the last row's fronts: the last row's plots pushed on to it. The density taken off from y = 68 m north, west of 96 m
+// (the strip the pushes sweep, which no slot reads: the last row's fronts at 68.67 m, their bands read from 1.8 m behind them): the base as it
+// was, the last row as the base has it (no push over a cell with nothing painted). Painted again: every plot as it stood pushed, bit for bit.
+// Every plot derived again after each edit writes no tile.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLotsBasePaintedOnlyTest, "PCGPlugins.CSRoadNet.City.LotsBasePaintedOnly",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityLotsBasePaintedOnlyTest::RunTest(const FString& Parameters)
+{
+	FCSCityLotsProjectTests_Pin Pin;
+	if (!CSCityLotsProjectTests_Begin(*this, Pin)) return true;
+	FCSCityLotsProjectTests_Scene Scene;
+	if (!CSCityLotsProjectTests_Make(*this, TEXT("SM_CSCityLotsBasePaintedOnly"), FBox2D(FVector2D(0.0, 0.0), FVector2D(191.0, 63.0)), 36, Scene)) return false;
+	ACSRoadNetworkActor* Network = Scene.Network;
+	ACSCityFieldActor* Field = Scene.Field;
+	FString Why;
+
+	// Nothing painted.
+	if (!Pin.Set(*this, TEXT("CSCity.LotsBasePaintedOnly"), 1)) return true;
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("nothing painted"), Network)) return false;
+	TestEqual(TEXT("nothing painted: the base laid out afresh"), Network->LotBasesForTest(), 2);
+	TestEqual(TEXT("nothing painted: base plots"), Network->InteriorLotsForTest(true).Num(), 0);
+	TestEqual(TEXT("nothing painted: plots"), Network->LotsForTest().Num(), 0);
+
+	// Density 100 over all of it: the base as before, bit for bit.
+	const FVector2D PaintMin(-6400.0, -6400.0);
+	const FVector2D PaintMax(25599.0, 12799.0);
+	Field->SetBuildingDensityInBox(PaintMin, PaintMax, 100.0f);
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("painted"), Network)) return false;
+	TestEqual(TEXT("painted: laid out again, not afresh"), Network->LotBasesForTest(), 2);
+	bool bSame = CSCityLotsProjectTests_Same(Network->InteriorLotsForTest(true), Scene.Base, Why);
+	TestTrue(FString::Printf(TEXT("painted: the base as with nothing painted before, bit for bit (%s)"), *Why), bSame);
+	bSame = CSCityLotsProjectTests_SameShapes(Network->LotsForTest(), Scene.Base, Why);
+	TestTrue(FString::Printf(TEXT("painted: no road, every plot as the base has it (%s)"), *Why), bSame);
+	CSCityLotsProjectTests_Rederive(*this, TEXT("painted"), Network);
+
+	// Taken off east of 96 m.
+	Field->SetBuildingDensityInBox(FVector2D(9600.0, PaintMin.Y), PaintMax, 0.0f);
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("west"), Network)) return false;
+	const TArray<CSCity::FLot> West = Scene.Base.FilterByPredicate([](const CSCity::FLot& Lot) { return Lot.Centre.X < 9600.0; });
+	TestEqual(TEXT("west: the first base's plots west of 96 m"), West.Num(), 18);
+	bSame = CSCityLotsProjectTests_Same(Network->InteriorLotsForTest(true), West, Why);
+	TestTrue(FString::Printf(TEXT("west: those plots alone, bit for bit (%s)"), *Why), bSame);
+	CSCityLotsProjectTests_Rederive(*this, TEXT("west"), Network);
+
+	// A street 6 m north of the last row's fronts.
+	const TArray<CSCity::FLot> Last = CSCityLotsProjectTests_LastRow(West);
+	if (!TestEqual(TEXT("the last row's plots west of 96 m"), Last.Num(), 6)) return false;
+	const double FrontY = CSCityLotsProjectTests_FrontY(Last[0]);
+	const double Reach = CSCityLotsProjectTests_Reach(Network, TEXT("Small Road"));
+	const double Line = FrontY + 600.0;
+	ACSRoadSplineActor* Street = CSCityLotsProjectTests_Road(Scene.World, Network, { FVector(-4000.0, Line + Reach, 0.0), FVector(23000.0, Line + Reach, 0.0) });
+	if (!TestNotNull(TEXT("street"), Street)) return false;
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("street"), Network)) return false;
+	CSCityLotsProjectTests_CheckReach(*this, Network, TEXT("Small Road"), Reach);
+	const TArray<CSCity::FLot> Pushed = Network->LotsForTest();
+	CSCityLotsProjectTests_Sound(*this, TEXT("street"), Scene, Pushed, 1);
+	auto OnLine = [Line](const TArray<CSCity::FLot>& Lots, const CSCity::FLot& Was)
+	{
+		const FBox2D Box(Was.Corners);
+		return CSCityLotsProjectTests_DiffersBox(Lots, Was.Id, FBox2D(Box.Min, FVector2D(Box.Max.X, Line)), FVector2D(0.0, 1.0));
+	};
+	CSCityLotsProjectTests_ExpectAll(*this, TEXT("street: the last row pushed on to its setback line"), Last, [&](const CSCity::FLot& Was) { return OnLine(Pushed, Was); });
+	CSCityLotsProjectTests_Rederive(*this, TEXT("street"), Network);
+
+	// The strip the pushes sweep taken off.
+	const FVector2D StripMin(PaintMin.X, 6800.0);
+	const FVector2D StripMax(9599.0, PaintMax.Y);
+	TestTrue(FString::Printf(TEXT("the strip from 68 m: north of the last row's fronts (%.2f m)"), FrontY * 0.01), FrontY > 6800.0 && FrontY < 7200.0);
+	Field->SetBuildingDensityInBox(StripMin, StripMax, 0.0f);
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("strip taken off"), Network)) return false;
+	bSame = CSCityLotsProjectTests_Same(Network->InteriorLotsForTest(true), West, Why);
+	TestTrue(FString::Printf(TEXT("strip taken off: the base as it was, bit for bit (%s)"), *Why), bSame);
+	const TArray<CSCity::FLot> Unpushed = Network->LotsForTest();
+	CSCityLotsProjectTests_Sound(*this, TEXT("strip taken off"), Scene, Unpushed, 1);
+	CSCityLotsProjectTests_ExpectAll(*this, TEXT("strip taken off: the last row as the base has it"), Last, [&](const CSCity::FLot& Was) { return CSCityLotsProjectTests_AsBase(Unpushed, Was); });
+	CSCityLotsProjectTests_Rederive(*this, TEXT("strip taken off"), Network);
+
+	// Painted again.
+	Field->SetBuildingDensityInBox(StripMin, StripMax, 100.0f);
+	if (!CSCityLotsProjectTests_Build(*this, TEXT("painted again"), Network)) return false;
+	bSame = CSCityLotsProjectTests_Same(Network->LotsForTest(), Pushed, Why);
+	TestTrue(FString::Printf(TEXT("painted again: every plot as it stood pushed, bit for bit (%s)"), *Why), bSame);
+	CSCityLotsProjectTests_Rederive(*this, TEXT("painted again"), Network);
 	return true;
 }
 

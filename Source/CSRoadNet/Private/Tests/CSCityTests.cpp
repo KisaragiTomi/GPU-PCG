@@ -11,6 +11,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsLayoutGpu.h"
+#include "CSCityLotsUnpaintedPin.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuInstancedNaniteComponent.h"
 #include "CSMesh.h"
@@ -1448,6 +1449,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityInstancedBuildingsTest, "PCGPlugins.CSRo
 
 bool FCSCityInstancedBuildingsTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -1740,6 +1743,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityActorTest, "PCGPlugins.CSRoadNet.City.Ac
 
 bool FCSCityActorTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -2067,6 +2072,8 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityLocalUpdateTest, "PCGPlugins.CSRoadNet.C
 
 bool FCSCityLocalUpdateTest::RunTest(const FString& Parameters)
 {
+	const FCSCityLotsUnpaintedPin Unpainted;
+	if (!Unpainted.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

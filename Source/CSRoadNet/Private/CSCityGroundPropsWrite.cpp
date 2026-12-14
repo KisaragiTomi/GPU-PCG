@@ -627,6 +627,8 @@ struct FGroundPropsJob : public FGpuWrite, public FGroundGpuInputs
 void CSCityGroundPropsWrite_Inputs(const FGroundPropTable& Table, const FGroundTile& Tile, FGroundPropsJob& Job)
 {
 	CSCityGround_Inputs(FGroundKitShape(), Tile, Job);
+	// CityEditGpu item 15: the plots' ground floors, which the props keep off and face.
+	Job.LotShapes = Tile.LotShapes;
 	Job.Table = CSCityGroundPropsWrite_Table(Table);
 	Job.NumProps = uint32(Table.Props.Num());
 	Job.Margin = GroundPropMargin(Table);

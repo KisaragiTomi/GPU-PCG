@@ -81,6 +81,14 @@
 //    tiles whose lines or slots read what changed traced again (a serial of their own, InteriorReslotSerial), the tiles round them whose plots
 //    can give way to theirs giving way again (FacingRelayoutTiles), every other row as it was; the rows that come out otherwise are written,
 //    as ever. A layout whose maps are those of a layout laid out afresh comes out the same, bit for bit.
+//  - PaintedOnly (CityEditGpu_Plan.md item 17, the user's ruling of 2026-12-14: where the base lies is painted, the box only bounds it from
+//    outside; CSCity.LotsBasePaintedOnly, LotsBasePaintedOnly). 0: all as the rest of this file has it. 1, the default, with Decoupled and
+//    Facing over a base area (the network's decision, signed: a network lays its base out afresh at its next build after the switch flips):
+//    a building cell with nothing painted on any of the four maps (CSCityFieldBuildingMaps.h; a level with no maps has none painted) is
+//    no-build to the base. A facing slot with any such cell over its band is unused, as over the density map's no-build (CSCityLotsLayout.usf's
+//    LayoutUseSlot), and a projected push sweeps over none (CSCityLots.usf's LotsQuadNotBuilt; SetDecoupled). The density map's no-build stays
+//    what it was, painted not to be built (the way to take the base off painted cells). The street layer, the coupled base and the interior
+//    layer's waves are not touched: a network with no base area keeps its street layer, painted or not.
 //
 // Edits: only the plots near what changed are derived again, from the base against the obstacles as they are now (LotsDeriveCS, a thread
 // group a plot), and stay on the GPU as the current set:
@@ -445,6 +453,9 @@ bool LotsFacingField();
 // CityEditGpu wave 12 D6a: whether a decoupled base's plots are projected onto the roads' setback lines, the street layer none
 // (CSCity.LotsProjectToRoads; at the top of this file, Projected).
 bool LotsProjectToRoads();
+// CityEditGpu_Plan.md item 17: whether a decoupled facing base lies only over the cells the building maps paint (CSCity.LotsBasePaintedOnly; at
+// the top of this file, PaintedOnly).
+bool LotsBasePaintedOnly();
 
 // One network's plots on the GPU (above). Game thread, but for what its commands do on the render thread.
 class FLotsGpu
@@ -529,9 +540,10 @@ public:
 	// CityEditGpu wave 12 D2 (at the top of this file, Decoupled): bOn, every derive from now on seats its pieces on Ground (the snapshot's
 	// terrain as it is now, the kit's plinth; in place of the street layer's Place) and leaves out the street rows SetHidden names whose roads
 	// have left their fronts; CityEditGpu wave 12 D6a, with bProject (the network's: CSCity.LotsProjectToRoads and a base over an area) it
-	// projects (at the top of this file, Projected). Every build sets it. SetHidden: the rows of the street layer's anchors Gone (input keys:
-	// those gone since its last reslot; none once a reslot starts, which empties them).
-	void SetDecoupled(bool bOn, const FLotsLayoutPlace& Ground, bool bProject);
+	// projects (at the top of this file, Projected); CityEditGpu_Plan.md item 17, with bPaintedOnly too (the network's: the base lies only over
+	// painted cells) its pushes sweep over no cell with nothing painted (at the top of this file, PaintedOnly). Every build sets it. SetHidden:
+	// the rows of the street layer's anchors Gone (input keys: those gone since its last reslot; none once a reslot starts, which empties them).
+	void SetDecoupled(bool bOn, const FLotsLayoutPlace& Ground, bool bProject, bool bPaintedOnly);
 	void SetHidden(TConstArrayView<uint64> Gone);
 
 	// Derives the base plots Lots (rows) again (bBase: with the base pass, which also keeps each plot's columns and fingerprint; LayOut's
@@ -627,9 +639,11 @@ private:
 	// CityEditGpu P8: the roads' source (SetRoadSource).
 	FLotsRoadSource RoadSource;
 	// CityEditGpu wave 12 D2: decoupled, the ground the derives seat on, and the street rows hidden while their roads have left (ascending);
-	// CityEditGpu wave 12 D6a: whether the derives project (SetDecoupled).
+	// CityEditGpu wave 12 D6a: whether the derives project (SetDecoupled); CityEditGpu_Plan.md item 17, whether their pushes keep off the cells
+	// with nothing painted (SetDecoupled, projected only).
 	bool bDecoupled = false;
 	bool bProjected = false;
+	bool bPaintedOnly = false;
 	FLotsLayoutPlace SeatGround;
 	TArray<uint32> HiddenRows;
 };
