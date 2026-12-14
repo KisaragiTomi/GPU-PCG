@@ -23,6 +23,9 @@ The round corner pieces say the same of their kits: uf_round_w300_l300's box is 
 (0, 300) joining the walls at (0, -22..0) and (-322..-300, 300), so those walls' outside is -Y (two turns) and the corner takes
 three, which brings the ring's centre to the box's +X, -Y corner.
 
+The LchRound kits have building_a's pillar (the CharterHillA kit's corner) as their square corners: a building too small for
+their round ones takes it instead of none at all (CityEditGpu wave 12 W2, 2026-12-14).
+
   UnrealEditor-Cmd.exe <project> -ExecutePythonScript=<this file> -unattended -RenderOffscreen
 
 Updates the kits in place; makes the level only when it does not exist (delete it to make it again).
@@ -77,11 +80,13 @@ TYPE_KITS = {
     "DA_FacadeKit_LchRound": {
         "slots": {"wall": "lch_wall", "window": "lch_window", "corner": "lch_round", "parapet": "lch_ledge", "roof": "a_roof", "ground_wall": "lch_ground",
                   "roof_corner": "lch_ceiling_r300", "parapet_corner": "lch_ledge_round"},
+        "styles": {"square_corners": {"corner": "a_pillar"}},
         "bay_width": 300.0, "storey_height": 400.0, "ground_storey_height": 800.0, "window_chance": 0.7,
     },
     "DA_FacadeKit_LchRound900": {
         "slots": {"wall": "lch_wall", "window": "lch_window", "corner": "lch_round900", "parapet": "lch_ledge", "roof": "a_roof", "ground_wall": "lch_ground",
                   "roof_corner": "lch_ceiling_r900", "parapet_corner": "lch_ledge_round900"},
+        "styles": {"square_corners": {"corner": "a_pillar"}},
         "bay_width": 300.0, "storey_height": 400.0, "ground_storey_height": 800.0, "window_chance": 0.7,
     },
     "DA_FacadeKit_CorpPlaza": {
@@ -191,10 +196,24 @@ def make_type_kits(meshes):
             module.set_editor_property("mesh", meshes[key])
             module.set_editor_property("quarter_turns", PARTS[key][2])
             kit.set_editor_property(slot, module)
+        # A corner style's pieces (square_corners, ...: CSCityFacadeKit.h's FCSCityCornerSet), placed as the kit's own corner pieces are;
+        # one left out stretches the style's corner piece there instead.
+        for prop, pieces in spec.get("styles", {}).items():
+            pieces_set = unreal.CSCityCornerSet()
+            for piece, key in pieces.items():
+                module = unreal.CSCityFacadeModule()
+                module.set_editor_property("mesh", meshes[key])
+                module.set_editor_property("quarter_turns", PARTS[key][2])
+                pieces_set.set_editor_property(piece, module)
+            kit.set_editor_property(prop, pieces_set)
         for prop, value in spec.items():
-            if prop != "slots":
+            if prop not in ("slots", "styles"):
                 kit.set_editor_property(prop, value)
         ASSETS.save_loaded_asset(kit, False)
+        for prop, pieces in spec.get("styles", {}).items():
+            for piece, key in pieces.items():
+                if kit.get_editor_property(prop).get_editor_property(piece).get_editor_property("mesh") != meshes[key]:
+                    fail("{}: {}.{} reads back wrong".format(path, prop, piece))
         kits[name] = kit
     return kits
 

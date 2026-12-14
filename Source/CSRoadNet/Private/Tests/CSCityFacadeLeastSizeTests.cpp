@@ -12,6 +12,7 @@
 #include "CSCityStreetActor.h"
 #include "CSMeshWrite.h"
 #include "Engine/World.h"
+#include "Misc/PackageName.h"
 #include "Tests/AutomationEditorCommon.h"
 
 // A building's least size (CityEditGpu wave 12 W2, the user's ruling of 2026-12-10: no wall under two bays besides what its corners take, and a
@@ -327,6 +328,68 @@ bool FCSCityStreetLeastSizeTest::RunTest(const FString& Parameters)
 	AddInfo(FString::Printf(TEXT("%d plots, %d buildings"), Plots.Num(), Street->NumBuildings));
 	TestTrue(TEXT("buildings"), Street->NumBuildings > 0);
 	TestEqual(TEXT("buildings with their corners made to fall back"), Fallen, 0);
+	return true;
+}
+
+// The kits whose own corners take bays have square corners to fall back to (CityEditGpu wave 12 W2's first question, the user's 2026-12-14
+// 「添加方角件」: MakeNCSimpleModules.py's SQUARE_CORNERS, the Night City pillar in MakeFacadeKitNC.py for the LchRound ones). A box a length
+// under the kit's least size across, with room deep, has its corners made to fall back to those rather than to none at all (the plain
+// corner); one over its least size keeps its own. The Night City kits are in the project's content, which another machine may not have.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeKitSquareCornersTest, "PCGPlugins.CSRoadNet.City.FacadeKitSquareCorners",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityFacadeKitSquareCornersTest::RunTest(const FString& Parameters)
+{
+	using namespace CSCity;
+	struct FKit { const TCHAR* Package; bool bPlugin; };
+	const FKit Kits[] = { { TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Round"), true }, { TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_RoundLarge"), true },
+		{ TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Chamfer"), true }, { TEXT("/Game/BuildingGenerator/Cyberpunk2077/Tests/FacadeKit/DA_FacadeKit_LchRound"), false },
+		{ TEXT("/Game/BuildingGenerator/Cyberpunk2077/Tests/FacadeKit/DA_FacadeKit_LchRound900"), false } };
+	for (const FKit& Entry : Kits)
+	{
+		const FString Name = FPackageName::GetShortName(Entry.Package);
+		if (!Entry.bPlugin && !FPackageName::DoesPackageExist(FString(Entry.Package)))
+		{
+			AddInfo(Name + TEXT(": not in this project's content, not looked at"));
+			continue;
+		}
+		const UCSCityFacadeKit* Kit = LoadObject<UCSCityFacadeKit>(nullptr, *FString::Printf(TEXT("%s.%s"), Entry.Package, *Name));
+		if (!TestNotNull(Name + (Entry.bPlugin ? TEXT(" (MakeNCSimpleModules.py)") : TEXT(" (MakeFacadeKitNC.py)")), Kit)) continue;
+		const TSharedRef<const FFacadeKitTables> Tables = KitTablesNow(*Kit);
+		const FFacadeKitShape& Shape = Tables->Shape;
+		const float Bay = float(Shape.Bay);
+		const float Own = FacadeCornerWidth(Shape, ECSCityCornerStyle::Auto);
+		const float Square = FacadeCornerWidth(Shape, ECSCityCornerStyle::Square);
+		const float Least = FacadeLeastSize(Shape, ECSCityCornerStyle::Auto);
+		// The last length in the centimetre under it with no room (as FacadeLeastSizeGpu finds it).
+		float Short = 0.0f;
+		for (int32 Step = 1; Step <= 64 && Short == 0.0f; Step++) if (!FacadeLeastSizeTests_Fits(Shape, Own, Least - float(Step) / 64.0f)) Short = Least - float(Step) / 64.0f;
+		AddInfo(FString::Printf(TEXT("%s: %.0f cm bays, its own corners %.2f cm, its square ones %.2f cm; its least size %.2f cm, under it %.4f cm"), *Name, Bay, Own, Square, Least, Short));
+		if (!TestTrue(Name + TEXT(": its own corners take bays"), FacadeCornerBays(Own, Bay) > 0)) continue;
+		if (!TestTrue(Name + TEXT(": square corners that take none"), Square > 0.0f && FacadeCornerBays(Square, Bay) == 0)) continue;
+		if (!TestTrue(Name + TEXT(": a length under its least size with no room"), Short > 0.0f)) continue;
+		TArray<FFacadeBuilding> Buildings;
+		auto Add = [&Buildings](float Width, float Depth)
+		{
+			const int32 Index = Buildings.Num();
+			FFacadeBuilding& Building = Buildings.AddDefaulted_GetRef();
+			Building.Block.Base = FVector(10000.0 * Index, 0.0, 0.0);
+			Building.Block.Front = FVector2D(0.0, 1.0);
+			Building.Block.Width = Width;
+			Building.Block.Depth = Depth;
+			Building.Block.Height = 1200.0;
+			Building.Seed = uint32(Index) * 7919u + 13u;
+			Building.Shape = ECSCityMassShape::Box;
+			Building.Stack = ECSCityMassStack::None;
+		};
+		Add(Least + 300.0f, Least + 300.0f);
+		Add(Short, Least + 300.0f);
+		const TArray<FFacadeMassing> Massing = MassFacades(Shape, Buildings);
+		if (!TestEqual(Name + TEXT(": a massing a building"), Massing.Num(), Buildings.Num())) continue;
+		TestEqual(Name + TEXT(": over its least size, its own corners"), Massing[0].CornerFallback, int32(INDEX_NONE));
+		TestFalse(Name + TEXT(": under it, not dropped"), Massing[1].bDropped);
+		TestEqual(Name + TEXT(": under it, every corner the square ones (not the plain corner)"), Massing[1].CornerFallback, int32(ECSCityCornerStyle::Square));
+	}
 	return true;
 }
 

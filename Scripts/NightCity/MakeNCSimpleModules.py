@@ -48,6 +48,8 @@ nc_rank.py); the shapes are boxes, nothing of Night City's meshes is copied.
                          corners; columns and soffit for overhangs
   DA_NCSimple_RoundLarge 3 m bays, round corners two bays in radius
   DA_NCSimple_Chamfer    3 m bays, corners cut off at 45 degrees
+                         These three have the Concrete kit's pilasters as their square corners: a building too small for
+                         their own corners takes those instead of none at all (CityEditGpu wave 12 W2, 2026-12-14)
   DA_NCSimple_Pilotis    6 m bays, heavy concrete with punched windows, upper storeys standing a bay out past the base
                          on 2 m columns over a ribbed soffit
   DA_NCSimple_Styles     3 m bays, pilasters of its own, and chamfered, round and large round corners for the city's field to
@@ -95,7 +97,8 @@ and cornice pieces lie in the same box.
 
 Makes the meshes that do not exist (delete one to make it again), updates the kits in place, and makes each level only
 when it does not exist. The placement profiles follow the module lists: they are written when their areas change, and
-L_NCSimplePlacement is made again then. With NCSIMPLE_STEP=placement only that step runs, on the meshes there are.
+L_NCSimplePlacement is made again then. With NCSIMPLE_STEP=placement only that step runs, on the meshes there are;
+with NCSIMPLE_STEP=kits only the kits are updated, on the meshes there are. A kit is saved only when something of it changed.
 """
 import hashlib
 import json
@@ -525,6 +528,11 @@ def build_mesh(name, boxes, materials):
     return mesh
 
 
+# The square corners of the kits whose own corners take bays (round, cut off): the Concrete kit's pilaster, cornice block and
+# plinth block. A building too small for its own corners falls back to these; without them it had none at all (the plain
+# corner: no corner, cornice or plinth piece), which looked unfinished (CityEditGpu wave 12 W2, question 1).
+SQUARE_CORNERS = {"corner": "Pillar_H400", "parapet_corner": "CornicePillar", "plinth_corner": "PlinthPillar_H100"}
+
 KITS = {
     "DA_NCSimple_Concrete": {
         "slots": {"wall": "Wall_W300_H400", "window": "Window_W300_H400", "door": "Door_W300_H400", "corner": "Pillar_H400",
@@ -547,6 +555,7 @@ KITS = {
                   "ground_wall": "GroundWall_W600_H450", "ground_window": "GroundShop_W600_H450",
                   "roof_corner": "RoofRound_R300", "parapet_corner": "CorniceRound_R300", "soffit": "Soffit_W300", "column": "Column_W150_H450",
                   "plinth": "Plinth_W300_H100", "plinth_corner": "PlinthRound_R300", "platform": "Platform_W300", "stair": "Stair_W300_D150_H75"},
+        "styles": {"square_corners": SQUARE_CORNERS},
         "bay_width": 300.0, "ground_storey_height": 450.0, "window_chance": 0.55, "column_group": 1, "ground_window_chance": 0.7,
         "column_every": 2,
     },
@@ -556,6 +565,7 @@ KITS = {
                   "ground_wall": "GroundWall_W600_H450", "ground_window": "GroundShop_W600_H450",
                   "roof_corner": "RoofRound_R600", "parapet_corner": "CorniceRound_R600",
                   "plinth": "Plinth_W300_H100", "plinth_corner": "PlinthRound_R600", "platform": "Platform_W300", "stair": "Stair_W300_D150_H75"},
+        "styles": {"square_corners": SQUARE_CORNERS},
         "bay_width": 300.0, "ground_storey_height": 450.0, "window_chance": 0.55, "column_group": 1, "ground_window_chance": 0.7,
     },
     "DA_NCSimple_Chamfer": {
@@ -564,6 +574,7 @@ KITS = {
                   "ground_wall": "GroundWall_W600_H450", "ground_window": "GroundShop_W600_H450",
                   "roof_corner": "RoofChamfer_W300", "parapet_corner": "CorniceChamfer_W300",
                   "plinth": "Plinth_W300_H100", "plinth_corner": "PlinthChamfer_W300", "platform": "Platform_W300", "stair": "Stair_W300_D150_H75"},
+        "styles": {"square_corners": SQUARE_CORNERS},
         "bay_width": 300.0, "ground_storey_height": 450.0, "window_chance": 0.55, "column_group": 1, "ground_window_chance": 0.7,
     },
     "DA_NCSimple_Pilotis": {
@@ -626,12 +637,21 @@ def make_kits(meshes):
         kit.set_editor_property("storey_height", 400.0)
         # The corner pieces, cornice and plinth placed by their origin: the pillar and the cornice stand out by their own depth.
         kit.set_editor_property("placed_by_origin", True)
-        ASSETS.save_loaded_asset(kit, False)
+        # Saved only when something changed (a property set to what it was leaves the package clean), so that the kits left as
+        # they were are not written again.
+        dirty = {package.get_path_name() for package in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()}
+        changed = kit.get_outermost().get_path_name() in dirty
+        if changed:
+            ASSETS.save_loaded_asset(kit, False)
         for slot, key in spec["slots"].items():
             if kit.get_editor_property(slot).get_editor_property("mesh") != meshes[key]:
                 fail("{}: slot {} reads back wrong".format(path, slot))
+        for prop, pieces in spec.get("styles", {}).items():
+            for piece, key in pieces.items():
+                if kit.get_editor_property(prop).get_editor_property(piece).get_editor_property("mesh") != meshes[key]:
+                    fail("{}: {}.{} reads back wrong".format(path, prop, piece))
         kits[name] = kit
-        log("kit " + kit.get_path_name())
+        log("kit {} ({})".format(kit.get_path_name(), "saved" if changed else "unchanged"))
     return kits
 
 
@@ -1760,6 +1780,9 @@ def make_placement_profiles(meshes):
 def run():
     if os.environ.get("NCSIMPLE_STEP") == "placement":
         make_placement_profiles({name: ASSETS.load_asset("{}/SM_NC_{}".format(FOLDER, name)) for name in PLACEMENT})
+        return
+    if os.environ.get("NCSIMPLE_STEP") == "kits":
+        make_kits({name: ASSETS.load_asset("{}/SM_NC_{}".format(FOLDER, name)) for name in modules()})
         return
     materials = part_materials()
     if not materials:
