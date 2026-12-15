@@ -302,6 +302,16 @@ TAutoConsoleVariable<int32> CVarCSCityLotsBasePaintedOnly(
 	TEXT("A network lays its base out afresh at its next build after it flips."),
 	ECVF_Default);
 
+// Tests (CSCityLotsRelistTests.cpp): less room in a relayout's lists than it works out (FLotsGpu::Reslot), so that one that changes more rows
+// than that falls back on reading every row back (FLotsGpu::Relist). Room it would never run out of otherwise: its bound counts every row it
+// may change.
+TAutoConsoleVariable<int32> CVarCSCityLotsRelayoutListCap(
+	TEXT("CSCity.LotsRelayoutListCap"),
+	0,
+	TEXT("Tests: above 0, the most rows each layer's list has room for when part of a base is laid out again (FLotsGpu::Reslot: the building ")
+	TEXT("maps, or a reslot); one that changes more reads every row back instead (FLotsGpu::Relist). 0 (the default): the room it works out."),
+	ECVF_Default);
+
 // CityEditGpu wave 12 D5 (CSCity.LotsReport, at the end of this file): the bytes the plots' jobs have read back from the GPU since the editor
 // started and how many reads, counted as their copies are added (render thread).
 std::atomic<uint64> CSCityLots_ReadbackBytes { 0 };
@@ -1598,6 +1608,11 @@ bool FLotsGpu::Reslot(TConstArrayView<uint64> CameKeys, TConstArrayView<FRoadLin
 	for (const FLotsAnchorPlace& Was : Emptied) Bound += 2 * int64(Was.Room);
 	Job->Pass.Boxes = Relative(Touched);
 	Job->Pass.ChangedCapacity = uint32(FMath::Clamp<int64>(Bound, 1, FMath::Max(Rows - InteriorRows, 1)));
+	if (const int32 Cap = CVarCSCityLotsRelayoutListCap.GetValueOnAnyThread(); Cap > 0)
+	{
+		Job->Pass.ChangedCapacity = FMath::Min(Job->Pass.ChangedCapacity, uint32(Cap));
+		if (Job->InteriorPass.ChangedCapacity > 0u) Job->InteriorPass.ChangedCapacity = FMath::Min(Job->InteriorPass.ChangedCapacity, uint32(Cap));
+	}
 	Job->Pass.bFreshInputs = bPack;
 	Job->Pass.Serial = PassSerial;
 	Job->Result.BaseSerial = Serial;

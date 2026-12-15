@@ -251,6 +251,7 @@
 
 #include "CoreMinimal.h"
 #include "CSCityGpuDirty.h"
+#include "CSCityGrid.h"
 #include "CSCityLayout.h"
 #include "CSCityLotsLayoutGpu.h"
 #include "CSCityManualLots.h"
@@ -284,8 +285,8 @@ inline constexpr int32 LotsMaxPaths = 4096;
 inline constexpr int32 LotsMaxRadius = 16;
 inline constexpr int32 LotsLanes = 2;
 enum class ELotsLane : uint8 { Lots, Field };
-// The obstacles' grid (the shader's LOTS_GRID_*): 32 m cells hashed into 512 x 512 buckets.
-inline constexpr double LotsGridCellCm = 3200.0;
+// The obstacles' grid (the shader's LOTS_GRID_*): the city's grid cells (32 m, CSCityGrid.h) hashed into 512 x 512 buckets.
+inline constexpr double LotsGridCellCm = GridCellCm;
 
 // What the derivation keeps to (cm), fixed with the base.
 struct FLotsGpuSettings

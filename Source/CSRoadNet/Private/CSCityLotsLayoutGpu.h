@@ -43,7 +43,7 @@
 //    before it wherever they meet (corners: the plot nearest the direction stands); and one facing it more than the plots of another road
 //    facing that road (read at their front band) by 0.25 keeps that road's claim off, running back to FillDepth (the other gives way).
 //  - Storeys: not the layout's (CSCityLotsGpu.h, the derive).
-// Laid out again where the maps changed (FLotsGpu::Relayout): only the anchor sides a box reaches get their slots and candidates made again,
+// Laid out again where the maps changed (FLotsGpu::Reslot): only the anchor sides a box reaches get their slots and candidates made again,
 // every candidate gives way again, and only the rows that come out otherwise are written and listed; the base is the same function of the
 // same inputs, so what a relayout gives is what laying out all of it again gives.
 // The roads as LayoutLots takes them: each line's segments with the steps LayoutLots splits them in (worked out here in double), binned by

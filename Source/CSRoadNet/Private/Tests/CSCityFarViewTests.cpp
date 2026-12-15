@@ -668,7 +668,7 @@ bool FCSCityFarViewSwapInTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// The far view off (CSCity.FarView 0, the default) changes nothing: in one map with it off and one with it on, built, unloaded (with it on, its
+// The far view off (CSCity.FarView 0) changes nothing: in one map with it off and one with it on, built, unloaded (with it on, its
 // far views built) and swapped in alike, the pages' components, their GPU instance data and the residency's counts are the same, and in each
 // the pages come back as built; with it off no far view is made and the content has no far view component. Then, the pages unloaded again
 // with it on, switching it off takes everything away at the next tick: the network's far view goes, with every component it drew, and the

@@ -1,7 +1,7 @@
 // CityEditGpu wave 12 N2-N5: a road network's far views (Saved/CityEditGpu_Wave12/N/design.md, 4.2, 4.3). A building page the facade residency
 // unloads (wave 11 U: CSCity::FFacadeResidency; CSCityFacade.h, "Residency") is drawn as transient Nanite static meshes baked from it
 // (CSCity::FFarBake, CSCityFarBake.h: one, or one a building tile of a page too dense), in its place, until it swaps in again. Behind
-// CSCity.FarView: at 0, the default, its network makes none and calls nothing here, and unloads and swaps in as it did before. Editor only;
+// CSCity.FarView, on by default: at 0 its network makes none and calls nothing here, and unloads and swaps in as it did before. Editor only;
 // nothing of it is saved, copied or undone.
 //
 // A record a page, by its key (the network's: BuildingPageTilesInUse building tiles a side), all plain members of the far view:

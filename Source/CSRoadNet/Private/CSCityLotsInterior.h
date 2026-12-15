@@ -20,7 +20,8 @@
 //    they now stand (a Gap round each: the street's plots come first, CSCityLotsGpu.h) cut them.
 //  - The region: the cells of InteriorRegionCellCm within Lots.InteriorReach of the roads as they are when the base is laid out (0: the
 //    snapshot's playable area, else the roads' box); a plot whose middle is off it is none.
-// Off by default (Lots.bInterior) until the user settles how far it fills and what its buildings are (CityEditGpu_Plan.md 6.13, Q1).
+// Coupled (CSCity.LotsBaseDecoupled 0), only with Lots.bInterior, off by default. Decoupled, the default, it is the base over Base Area
+// whatever that says (CSCityLotsGpu.h; the user's answers of 2026-12-08: the base's box, full facades, rectangles only).
 //
 // The facing layer (CityEditGpu wave 12 D3; CSCity.LotsFacingField, 1 by default since 2026-12-11; the user's answers 2, 3 and 11 of 2026-12-08): the interior
 // layer laid out along the building maps' facing instead of the placeholder field, wherever there is an interior layer (decoupled, the base;
@@ -60,6 +61,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "CSCityGrid.h"
 #include "RenderGraphFwd.h"
 
 namespace CSCity
@@ -75,8 +77,8 @@ inline constexpr double InteriorPieceCm = InteriorPieceSteps * InteriorStepCm;
 // A piece's rows in the table the GPU reads (CSCityLotsInterior.usf's INTERIOR_TABLE_ROWS): (its line, its index along it, its first address,
 // 0), (its id, its group).
 inline constexpr int32 InteriorTableRows = 2;
-// The region's cells (cm), relative to the origin.
-inline constexpr double InteriorRegionCellCm = 6400.0;
+// The region's cells (cm), relative to the origin: the city's pages (64 m, CSCityGrid.h).
+inline constexpr double InteriorRegionCellCm = GridPageCm;
 // CityEditGpu wave 12 D3, the facing layer (CSCityLotsInterior.usf's INTERIOR_* of InteriorFacingCS): its tiles (cm, world aligned); how far past
 // its tile a line is traced; how far past it a tile reads the facing map (the margin, a step's midpoint, the 5 cells either way a point's field
 // is summed over); its directions (15 degrees apart) and their axes; each direction's rows; a tile's anchors at most (its lines, a thread each).

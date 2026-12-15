@@ -4,7 +4,7 @@
 
 已实现的部分，规则写在各头文件开头，这里不再重复：
 
-- 共用网格：`CSCityGrid.h`。所有格子和 tile 从世界原点起、沿世界 x、y；32 m 格、64 m 页；路面 tile、楼 dirty tile、地面 data、台地 tile 的边长都取 32 m × 2^k，大的由整数个小的拼成。
+- 共用网格：`CSCityGrid.h`。所有格子和 tile 从世界原点起、沿世界 x、y；32 m 格、64 m 页；路面 tile、楼 dirty tile、地面 data、台地 tile 的边长都取 32 m × 2^k，大的由整数个小的拼成。楼块障碍格、内部层区域格、路图格的常数（`LotsGridCellCm`、`InteriorRegionCellCm`、`RoadMapCellCm`）12-15 起直接取它的 `GridCellCm`、`GridPageCm`。
 - 路面 tile 按世界坐标归属：`CSRoadTiles.h`（`FTileFrame`），路网平移、转角度也对齐世界。
 - 楼 dirty tile 按世界坐标归属，默认 256 m：`CSRoadNetworkActor.h` 的 `BuildingTileSize`、`CSCityLotsGpu.h`。
 - 地面格 36 → 32 m，地面 data 取 32 m × 2^k，台地 tile 默认 256 m（512 格）、至少 64 格：`CSCityGround.h`、`CSCityFieldActor.h`。
@@ -36,11 +36,7 @@
 
 现在地面要等楼 dirty tile 全写完才写（`CSCityLotsGpu.h`）。格线对齐以后，可以改成一块地面 data 只等碰得到它的那几块楼 dirty tile。没排。
 
-### 2.4 内部格子的常数（可选）
-
-`LotsGridCellCm`（32 m）、`InteriorRegionCellCm`（64 m）、`RoadMapCellCm`（32 m）还是各写各的数，可以改用 `CSCity::GridCellCm`、`GridPageCm`。值不变，只是以后不会再单独改出别的尺寸。
-
-### 2.5 迁移代码的去留
+### 2.4 迁移代码的去留
 
 `CSCityFieldGapStyles.cpp` 的加载时迁移和 `CSCity.GapStyles` 命令还留着。插件里有属性场的 6 个关卡 11-30 都开过：`L_NCBlocksHill`、`L_NCGroundProps` 迁移后已存盘，另外 4 个没有空地风格。另一份 PCGPlugins 副本里的关卡没查过，查完再删。
 

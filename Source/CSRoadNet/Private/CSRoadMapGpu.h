@@ -104,6 +104,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "CSCityGrid.h"
 #include "RenderGraphDefinitions.h"
 #include "RenderGraphResources.h"
 #include "ShaderParameterStruct.h"
@@ -134,7 +135,8 @@ inline constexpr uint32 RoadMapRoadStride = 49;
 inline constexpr uint32 RoadMapDeckRow = 48;
 inline constexpr uint32 RoadMapNodeStride = 10;
 inline constexpr int32 RoadMapNodeRoads = 16;
-inline constexpr double RoadMapCellCm = 3200.0;
+// The map's cells (cm): the city's grid cells (32 m, CSCityGrid.h).
+inline constexpr double RoadMapCellCm = CSCity::GridCellCm;
 inline constexpr uint32 RoadMapBuckets = 512u * 512u;
 inline constexpr uint32 RoadMapItemNode = 0x80000000u;
 inline constexpr uint32 RoadMapNodeEnd = 0x80000000u;

@@ -19,8 +19,8 @@
 
 namespace
 {
-TAutoConsoleVariable<int32> CVarCSCityFarView(TEXT("CSCity.FarView"), 0,
-	TEXT("1: a road network's building page the facade residency unloads is drawn as one transient Nanite mesh baked from it, until it swaps in again (CityEditGpu wave 12 N: CSCityFarView.h); 0: none, every far view let go."),
+TAutoConsoleVariable<int32> CVarCSCityFarView(TEXT("CSCity.FarView"), 1,
+	TEXT("1 (the default): a road network's building page the facade residency unloads is drawn as one transient Nanite mesh baked from it, until it swaps in again (CityEditGpu wave 12 N: CSCityFarView.h); 0: none, every far view let go."),
 	ECVF_Default);
 
 TAutoConsoleVariable<int32> CVarCSCityFarViewFallbackTris(TEXT("CSCity.FarViewFallbackTris"), 4096,

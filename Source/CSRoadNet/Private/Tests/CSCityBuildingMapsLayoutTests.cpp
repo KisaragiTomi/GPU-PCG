@@ -1,5 +1,5 @@
 // CityEditGpu wave 8 L8: the field's building maps laying a road network's batch plots out (CSCityLotsLayoutGpu.h), and laying them out again
-// where they are painted (FLotsGpu::Relayout, CSCityLotsGpu.h). Streets along +X, 160 m long, on a network at the world's origin, as the plots'
+// where they are painted (FLotsGpu::Reslot, CSCityLotsGpu.h). Streets along +X, 160 m long, on a network at the world's origin, as the plots'
 // other tests (CSCityLotsGpuTests.cpp).
 #include "Misc/AutomationTest.h"
 

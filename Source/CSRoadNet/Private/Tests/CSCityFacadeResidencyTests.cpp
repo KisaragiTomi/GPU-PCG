@@ -70,7 +70,8 @@ private:
 };
 
 // The residency on for a test: pages PageTiles building tiles a side, the radius and the margin (m), the pool (0: none), and at most how many
-// pages a tick swaps in and unloads (0: no limit).
+// pages a tick swaps in and unloads (0: no limit). The far view off (on by default): these watch the residency alone, unloads at once, no bake
+// (CSCityFarViewTests.cpp has the two together).
 bool CSCityFacadeResidencyTests_Set(FAutomationTestBase& Test, FCSCityFacadeResidencyTests_CVars& CVars, double RadiusM, double MarginM, int32 Pages, int32 SwapIn, int32 Unload,
 	int32 PageTiles = 1)
 {
@@ -82,7 +83,7 @@ bool CSCityFacadeResidencyTests_Set(FAutomationTestBase& Test, FCSCityFacadeResi
 	const FValue Values[] = { { TEXT("CSCity.BuildingPageTiles"), FString::FromInt(PageTiles) }, { TEXT("CSCity.FacadeResidency"), TEXT("1") },
 		{ TEXT("CSCity.FacadeResidentRadius"), FString::SanitizeFloat(RadiusM) }, { TEXT("CSCity.FacadeResidentMargin"), FString::SanitizeFloat(MarginM) },
 		{ TEXT("CSCity.FacadeResidentPages"), FString::FromInt(Pages) }, { TEXT("CSCity.FacadeSwapInPages"), FString::FromInt(SwapIn) },
-		{ TEXT("CSCity.FacadeUnloadPages"), FString::FromInt(Unload) } };
+		{ TEXT("CSCity.FacadeUnloadPages"), FString::FromInt(Unload) }, { TEXT("CSCity.FarView"), TEXT("0") } };
 	bool bAll = true;
 	for (const FValue& One : Values) bAll &= Test.TestTrue(One.Name, CVars.Set(One.Name, One.Value));
 	return bAll;

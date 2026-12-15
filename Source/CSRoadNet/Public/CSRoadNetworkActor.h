@@ -25,7 +25,7 @@
 // base as it is (what C++, Python and the tests call); the details panel's Rebuild button (RebuildAndRelayout) also lays the base out again
 // from the roads there are then, so a road drawn since gets plots of its own (CSCityLotsGpu.h). A stroke of the field's building maps (density,
 // size, facing) is neither: the base is laid out again only where it changed, on the GPU, from the roads it was laid out from, with as many
-// rows as it had (FLotsGpu::Relayout).
+// rows as it had (FLotsGpu::Reslot).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -230,33 +230,39 @@ struct FCSCityLotSettings
 	UPROPERTY(EditAnywhere, Category = "CS2 Road")
 	bool bReslot = true;
 
-	/** Plots over the blocks' interiors too (CityEditGpu wave 9): rows of them back to back along a direction field, within InteriorReach of
-	 *  the roads there are when the plots are laid out (the Rebuild button). Roads and the plots along the roads cut them (a Gap from those);
-	 *  they never face a road. Off until how far they fill and what stands on them is settled. */
+	/** With CSCity.LotsBaseDecoupled 0 only (CityEditGpu wave 9): plots over the blocks' interiors too, rows of them back to back along a
+	 *  direction field, within InteriorReach of the roads there are when the plots are laid out (the Rebuild button). Roads and the plots along
+	 *  the roads cut them (a Gap from those); they never face a road. Decoupled (the default), the base is such rows over Base Area whatever
+	 *  this says: Interior Depth and Field Angle lay it out, Interior Reach and Interior Slant are not read (CSCityLotsGpu.h). So those two and
+	 *  the waves below follow this tick box in the details panel, and Interior Depth and Field Angle do not. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road")
 	bool bInterior = false;
 
-	/** An interior plot's depth: the field's lines are 2 x (InteriorDepth + Gap) apart, a row of plots either side of each. */
-	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "2", Units = "m", EditCondition = "bInterior"))
+	/** An interior plot's depth, the base's too (decoupled): the field's lines are 2 x (InteriorDepth + Gap) apart, a row of plots either side
+	 *  of each; the facing layer's (CSCity.LotsFacingField 1, the default) InteriorDepth + Gap apart, a row on one side. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "2", Units = "m"))
 	float InteriorDepth = 18.0f;
 
-	/** How far from the roads the interior plots are laid out. 0: over the terrain snapshot's playable area (without one, the box round the
-	 *  roads). */
+	/** Coupled, with bInterior: how far from the roads the interior plots are laid out. 0: over the terrain snapshot's playable area (without
+	 *  one, the box round the roads). Decoupled: over Base Area instead. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m", EditCondition = "bInterior"))
 	float InteriorReach = 150.0f;
 
-	/** The direction field the interior plots follow, for now parallel gentle waves: their direction (0 along +X), how far they swing either
-	 *  way (0: straight) and how long a swing is. */
-	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (Units = "Degrees", EditCondition = "bInterior"))
+	/** The direction the interior plots follow, the base's too (decoupled): the field's (0 along +X). With CSCity.LotsFacingField 1, the
+	 *  default, the plots face the way the building maps' facing is painted, and Field Angle + 90 where it is not. */
+	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (Units = "Degrees"))
 	float FieldAngle = 0.0f;
 
+	/** With CSCity.LotsFacingField 0 only: the field's parallel gentle waves, how far they swing either way (0: straight). */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", Units = "m", EditCondition = "bInterior"))
 	float FieldWave = 40.0f;
 
+	/** With CSCity.LotsFacingField 0 only: how long a swing of the field's waves is. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "1", Units = "m", EditCondition = "bInterior"))
 	float FieldWavelength = 800.0f;
 
-	/** The steepest the back of an interior plot a road cut may slant (rise over run). 0: rectangles only, no corner under 90 degrees. */
+	/** Coupled, with bInterior: the steepest the back of an interior plot a road cut may slant (rise over run). 0: rectangles only, no corner
+	 *  under 90 degrees. Decoupled: rectangles only. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road", meta = (ClampMin = "0", ClampMax = "1.5", EditCondition = "bInterior"))
 	float InteriorSlant = 0.0f;
 
