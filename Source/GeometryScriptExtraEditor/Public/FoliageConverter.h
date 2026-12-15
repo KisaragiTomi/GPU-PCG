@@ -65,7 +65,4 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = FoliageExtra)
 	static bool SetCustomDataValue(UInstancedStaticMeshComponent* InstanceStaticMesh, int32 InstanceIndex, int32 CustomDataIndex, float CustomDataValue);
-
-	UFUNCTION(BlueprintCallable, Category = FoliageExtra)
-	static void AddFoliage();
 };

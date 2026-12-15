@@ -77,6 +77,9 @@ FGeometryScriptPolyPath UPolyLine::ResampleByCount(const FGeometryScriptPolyPath
 	float CurrentLength = 0;
 	FGeometryScriptPolyPath ToReturn;
 	ToReturn.Reset();
+	if (!PolyPath.Path.IsValid()) return ToReturn;
+	// NumIterations <= 0 would write PathVertices[0] and PathVertices[NumIterations - 1] out of bounds.
+	if (NumIterations < 1) return ToReturn;
 
 	TArray<FVector> Vertices = *PolyPath.Path;
 	TArray<FVector> PathVertices;
@@ -88,7 +91,8 @@ FGeometryScriptPolyPath UPolyLine::ResampleByCount(const FGeometryScriptPolyPath
 	float ArcLength = UE::Geometry::CurveUtil::ArcLength<float, FVector>(*PolyPath.Path, false);
 	float Interval = ArcLength / (NumIterations - 1);
 	
-	if (Vertices.Num() < 1)
+	// The sampling below reads Vertices[1].
+	if (Vertices.Num() < 2)
 	{
 		return ToReturn;
 	}
@@ -121,6 +125,7 @@ FGeometryScriptPolyPath UPolyLine::ResampleByLength(const FGeometryScriptPolyPat
 	float CurrentLength = 0;
 	FGeometryScriptPolyPath ToReturn;
 	ToReturn.Reset();
+	if (!PolyPath.Path.IsValid()) return ToReturn;
 
 	float ArcLength = UE::Geometry::CurveUtil::ArcLength<float, FVector>(*PolyPath.Path, false);
 	int32 NumIterations = int32(ArcLength / IntervalExp);
@@ -165,6 +170,7 @@ FGeometryScriptPolyPath UPolyLine::ResampleByLength(const FGeometryScriptPolyPat
 
 TArray<FTransform> UPolyLine::ConvertPolyPathToTransforms(FGeometryScriptPolyPath PolyPath, bool GenerateRotator)
 {
+	if (!PolyPath.Path.IsValid()) return {};
 	TArray<FVector> Line = *PolyPath.Path;
 	int32 LineVertexNum = Line.Num();
 	TArray<FTransform> LineTransforms;
@@ -180,6 +186,7 @@ TArray<FTransform> UPolyLine::ConvertPolyPathToTransforms(FGeometryScriptPolyPat
 
 TArray<float> UPolyLine::CurveU(FGeometryScriptPolyPath PolyPath, bool Normalize)
 {
+	if (!PolyPath.Path.IsValid()) return {};
 	float Sum = 0;
 	TArray<FVector> Vertices = (*PolyPath.Path);
 	int32 NPt = Vertices.Num();
@@ -261,8 +268,4 @@ int32 UGeneralMath::Reduce_Int32Custom(const TArray<int32>& Values, EReductionCu
 		}
 	};
 	return Reduce<int32, int32>(Values, Op, InitValue);
-}
-
-void UGeneralMath::Reduction()
-{
 }

@@ -2605,8 +2605,7 @@ bool FCSGpuMeshSectionRenderingTest::RunTest(const FString& Parameters)
 	TArray<UMaterialInterface*> NullMeshMaterialUsed;
 	PlainComponent->GetUsedMaterials(NullMeshMaterialUsed);
 	TestEqual(TEXT("A null MeshMaterial still reports one material"), NullMeshMaterialUsed.Num(), 1);
-	if (NullMeshMaterialUsed.Num() == 1)
-		TestEqual(TEXT("...the engine default surface material"), NullMeshMaterialUsed[0], UCSGpuMeshComponent::GetDefaultSurfaceMaterial());
+	if (NullMeshMaterialUsed.Num() == 1) TestEqual(TEXT("...the engine default surface material"), NullMeshMaterialUsed[0], static_cast<UMaterialInterface*>(UMaterial::GetDefaultMaterial(MD_Surface)));
 
 	// --- the section table changing with no reallocation behind it.
 	FPrimitiveSceneProxy* ProxyBeforeChange = RenderComponent->GetSceneProxy();
@@ -2659,7 +2658,7 @@ bool FCSGpuMeshSectionRenderingTest::RunTest(const FString& Parameters)
 	// A null here is what the render thread would call GetRenderProxy() on mid-frame.
 	TestTrue(*FString::Printf(TEXT("GetUsedMaterials never reports a null material (%d entries)"), UsedAwkward.Num()), bNoNulls);
 	TestTrue(TEXT("A null slot and an out-of-range index both fall back to the default surface material"),
-		UsedAwkward.Contains(UCSGpuMeshComponent::GetDefaultSurfaceMaterial()));
+		UsedAwkward.Contains(UMaterial::GetDefaultMaterial(MD_Surface)));
 	TestTrue(TEXT("The one resolvable section material is still reported"), UsedAwkward.Contains(SectionMaterials[0].Get()));
 	// Rebuilt again: three unresolvable-or-not sections still mean three batches, so an unfilled
 	// material slot costs a default-coloured batch rather than missing geometry.
@@ -2670,7 +2669,7 @@ bool FCSGpuMeshSectionRenderingTest::RunTest(const FString& Parameters)
 	//     changes what the mesh draws without touching a buffer, a count or the section table —
 	//     the change event is the only thing that can carry it.
 	FPrimitiveSceneProxy* ProxyBeforeMaterialEdit = RenderComponent->GetSceneProxy();
-	UMaterialInterface* const DefaultSurface = UCSGpuMeshComponent::GetDefaultSurfaceMaterial();
+	UMaterialInterface* const DefaultSurface = UMaterial::GetDefaultMaterial(MD_Surface);
 
 	// Element assignment on a TArray UPROPERTY cannot be intercepted, so this genuinely does not
 	// notify. Pinned as a test because the field's doc comment promises exactly this: it is the

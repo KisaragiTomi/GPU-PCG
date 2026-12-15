@@ -91,10 +91,8 @@ inline FIntPoint GetLinearDataTextureSize(int64 ElementCount, int32 MaxTextureDi
 // 有限性谓词：原 IsFiniteCSGeneratorVector / IsFiniteCSVertex 两份逐字相同实现的合并版。
 inline bool IsFiniteVector(const FVector& Vector)
 {
-	return !Vector.ContainsNaN()
-		&& FMath::IsFinite(Vector.X)
-		&& FMath::IsFinite(Vector.Y)
-		&& FMath::IsFinite(Vector.Z);
+	// ContainsNaN is true for infinities too.
+	return !Vector.ContainsNaN();
 }
 
 // VertexCount/IndexCount < 0 表示"用数组长度"；有效计数 = 声明计数与数组实际长度的安全交集。
@@ -140,6 +138,16 @@ uint64 ResolveStaticMeshTriangleRequests(
 	TArray<TWeakObjectPtr<UPrimitiveComponent>>* OutNaniteRenderComponents = nullptr,
 	bool bCollectAllRenderComponents = false);
 
+// [game thread] Every static-mesh placement a box-scene extraction reads from World inside QueryBox: registered,
+// non-template components with a mesh and, when RequiredActorTags is not empty, only those whose owner carries one
+// of the tags (NAME_None never matches; a component without an owner is kept). An instanced component gives one
+// placement per instance whose bounds touch QueryBox, any other component one if its world bounds do; WorldBounds
+// is that tested box. A component's placements come one after another. The request builder below and the VRAM
+// pre-check (CSGpuMemoryBudget::EstimateBoxSceneTriangles) both enumerate through here, so the estimate covers
+// exactly the components the extraction reads.
+void ForEachBoxSceneStaticMesh(UWorld* World, const FBox& QueryBox, const TArray<FName>& RequiredActorTags,
+	TFunctionRef<void(UStaticMeshComponent& Component, UStaticMesh& Mesh, const FTransform& LocalToWorld, const FBox& WorldBounds)> OnPlacement);
+
 // [game thread] 枚举 QueryBox 内的 static mesh component，生成提取 request。
 // RequiredActorTags 非空时在枚举阶段就跳过不带任一 tag 的 actor——放到 request 建完再筛，
 // 盒内未带 tag 的大型 instanced 组件会先展开成海量 per-instance request（各自拷贝材质槽表）
@@ -149,6 +157,22 @@ void BuildBoxSceneTriangleRequestsInternal(UWorld* World,
 	int32 LODIndex,
 	TArray<FCSStaticMeshTriangleRequest>& OutRequests,
 	const TArray<FName>& RequiredActorTags = TArray<FName>());
+
+// [game thread] The LOD of Mesh whose render buffers a GPU pass can read directly: RequestedLOD clamped
+// to the LODs the mesh has. Null when that LOD is streamed out, or lacks triangles, vertices, a position
+// SRV or an index buffer. Shared by triangle extraction and render-data point sampling.
+const FStaticMeshLODResources* ResolveResidentRenderLOD(const UStaticMesh& Mesh, int32 RequestedLOD);
+
+// Floats per vertex in the LOD's position stream (at least 3): the stride the extraction shaders use
+// to index the position SRV.
+inline int32 GetPositionStrideFloats(const FStaticMeshLODResources& LOD)
+{
+	return FMath::Max(3, int32(LOD.VertexBuffers.PositionVertexBuffer.GetStride() / sizeof(float)));
+}
+
+// [render thread] Typed SRV over the LOD's index buffer, R16 or R32 to match it. Null when the buffer
+// has no RHI resource.
+FShaderResourceViewRHIRef CreateIndexBufferSRV(FRHICommandListImmediate& RHICmdList, const FStaticMeshLODResources& LOD);
 
 // [game thread] Landscape 高度场 CPU 提取为 triangle soup（世界坐标）。细节见定义处注释。
 void BuildBoxSceneLandscapeTrianglesInternal(UWorld* World,

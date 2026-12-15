@@ -107,12 +107,17 @@ namespace CSGpuMemoryBudget
 	 *
 	 * 必须在 game thread 调用（遍历 UObject）。EstimatedTriangles 按包围盒重叠比例折算：
 	 * 一个只有一角伸进盒里的大 mesh，实际进入 soup 的三角远少于它的总数。
+	 *
+	 * RequiredActorTags filters static meshes the same way as the extraction's own
+	 * FCSBoxSceneCollectOptions::RequiredActorTags (empty keeps everything, landscape is exempt),
+	 * so the estimate covers the actors the extraction will actually read.
 	 */
 	COMPUTESHADERGENERATOR_API FBoxSceneTriangleEstimate EstimateBoxSceneTriangles(
 		UWorld* World,
 		const FBox& QueryBox,
 		int32 LODIndex = 0,
-		bool bIncludeLandscape = false);
+		bool bIncludeLandscape = false,
+		const TArray<FName>& RequiredActorTags = TArray<FName>());
 
 	/** 预检结论。 */
 	enum class EBudgetVerdict : uint8
@@ -175,7 +180,10 @@ namespace CSGpuMemoryBudget
 		const FTriangleSoupCostModel& Cost,
 		const FBudgetCheckSettings& Settings);
 
-	/** EstimateBoxSceneTriangles + CheckSourceTriangleBudget 的组合入口。game thread only。 */
+	/**
+	 * EstimateBoxSceneTriangles + CheckSourceTriangleBudget 的组合入口。game thread only。
+	 * RequiredActorTags restricts the scene estimate as in EstimateBoxSceneTriangles.
+	 */
 	COMPUTESHADERGENERATOR_API FBudgetCheckResult CheckBoxSceneTriangleBudget(
 		const TCHAR* OperationName,
 		UWorld* World,
@@ -183,5 +191,6 @@ namespace CSGpuMemoryBudget
 		int32 LODIndex,
 		bool bIncludeLandscape,
 		const FTriangleSoupCostModel& Cost,
-		const FBudgetCheckSettings& Settings);
+		const FBudgetCheckSettings& Settings,
+		const TArray<FName>& RequiredActorTags = TArray<FName>());
 }

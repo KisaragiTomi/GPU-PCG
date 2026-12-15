@@ -4,6 +4,7 @@
 
 #include "CSGpuMemoryBudget.h"
 #include "CSMeshRenderComponent.h"          // PostInitProperties: a mesh made inside one is read by it (CityEditGpu M4)
+#include "CSPackedVertex.h"                 // CSUnpackSnorm8888: the tangent stream's readback
 #include "ComputeShaderGenerateHelper.h"   // CSGEN_SHADER_PERM_SM5
 #include "Async/Async.h"
 #include "DataDrivenShaderPlatformInfo.h"
@@ -86,20 +87,6 @@ constexpr uint32 CSMesh_IndirectArgsUintsPerSet = 5u;
  *  count, so a request above it is an unclamped count that came out of a GPU buffer, not a
  *  workload — and turning that into a multi-gigabyte allocation helps nobody. */
 constexpr uint32 CSMesh_MaxIndirectArgSets = 65536u;
-
-float CSMesh_UnpackSnorm8(uint32 PackedValue, uint32 ByteIndex)
-{
-	const int8 SignedValue = static_cast<int8>((PackedValue >> (ByteIndex * 8u)) & 0xffu);
-	return FMath::Clamp(float(SignedValue) / 127.0f, -1.0f, 1.0f);
-}
-
-FVector3f CSMesh_UnpackSnorm8888XYZ(uint32 PackedValue)
-{
-	return FVector3f(
-		CSMesh_UnpackSnorm8(PackedValue, 0),
-		CSMesh_UnpackSnorm8(PackedValue, 1),
-		CSMesh_UnpackSnorm8(PackedValue, 2)).GetSafeNormal();
-}
 
 /** Must match [numthreads] of ClearIndexTailCS (CSMeshIndexTail.usf). */
 constexpr int32 CSMesh_IndexTailGroupSize = 64;
@@ -1046,8 +1033,8 @@ void CSMesh_DecodeStream(const FCSGpuStreamDesc& Desc, const void* Raw, uint32 V
 		const uint32* T = static_cast<const uint32*>(Raw);
 		for (uint32 v = 0; v < VertexCount; ++v)
 		{
-			OutMeshData.Tangents[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 0]);
-			OutMeshData.Normals[v] = CSMesh_UnpackSnorm8888XYZ(T[v * 2 + 1]);
+			OutMeshData.Tangents[v] = FVector3f(CSUnpackSnorm8888(T[v * 2 + 0])).GetSafeNormal();
+			OutMeshData.Normals[v] = FVector3f(CSUnpackSnorm8888(T[v * 2 + 1])).GetSafeNormal();
 		}
 		break;
 	}
@@ -1442,10 +1429,11 @@ void UCSMesh::BeginDestroy()
 	if (Resident.IsValid())
 	{
 		FCSMeshResidentRef Doomed = MoveTemp(Resident);
+		// Moved, not copied: a local copy outliving a fast render thread would run the destructor here.
 		ENQUEUE_RENDER_COMMAND(CSMeshReleaseResident)(
-			[Doomed](FRHICommandListImmediate&) mutable
+			[Doomed = MoveTemp(Doomed)](FRHICommandListImmediate&) mutable
 			{
-				if (Doomed.IsValid()) Doomed->ReleaseBuffers();
+				Doomed->ReleaseBuffers();
 				Doomed.Reset();
 			});
 	}
@@ -1505,7 +1493,7 @@ bool UCSMesh::ReleaseDeferred()
 	ENQUEUE_RENDER_COMMAND(CSMeshReleaseDeferred)(
 		[Doomed = MoveTemp(Doomed)](FRHICommandListImmediate&) mutable
 		{
-			if (Doomed.IsValid()) Doomed->ReleaseBuffers();
+			Doomed->ReleaseBuffers();
 			Doomed.Reset();
 		});
 	return true;

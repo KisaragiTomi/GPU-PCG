@@ -1,5 +1,7 @@
 #include "StaticMeshRenderDataPointSampler.h"
 
+#include "MeshGeneratorInternal.h"   // ResolveResidentRenderLOD / CreateIndexBufferSRV, shared with triangle extraction
+
 #include "Engine/StaticMesh.h"
 #include "CSMesh.h"   // CSMeshReadback::ReadGraphSync —— 一次计数 flush 的回读（阻塞刷新的唯一计数入口在它里面）
 #include "GlobalShader.h"
@@ -97,35 +99,8 @@ bool ResolveRequest(const FStaticMeshRenderDataPointSampleRequest& Request, int3
 		return false;
 	}
 
-	FStaticMeshRenderData* RenderData = Request.StaticMesh->GetRenderData();
-	if (!RenderData || RenderData->LODResources.Num() == 0)
-	{
-		return false;
-	}
-
-	const int32 LODIndex = FMath::Clamp(Request.LODIndex, 0, RenderData->LODResources.Num() - 1);
-	const int32 CurrentFirstLOD = RenderData->GetCurrentFirstLODIdx(Request.StaticMesh->GetMinLODIdx());
-	if (LODIndex < CurrentFirstLOD || !RenderData->LODResources.IsValidIndex(LODIndex))
-	{
-		return false;
-	}
-
-	const FStaticMeshLODResources* LODResource = &RenderData->LODResources[LODIndex];
-	if (!LODResource || LODResource->GetNumTriangles() <= 0 || LODResource->GetNumVertices() <= 0 || LODResource->BuffersSize <= 0)
-	{
-		return false;
-	}
-
-	if (!LODResource->VertexBuffers.PositionVertexBuffer.GetSRV())
-	{
-		return false;
-	}
-
-	const FBufferRHIRef& IndexBufferRHI = LODResource->IndexBuffer.GetRHI();
-	if (!IndexBufferRHI.IsValid())
-	{
-		return false;
-	}
+	const FStaticMeshLODResources* LODResource = CSMeshGenInternal::ResolveResidentRenderLOD(*Request.StaticMesh, Request.LODIndex);
+	if (!LODResource) return false;
 
 	OutResolved.LODResource = LODResource;
 	OutResolved.LocalToWorld = FMatrix44f(Request.LocalToWorld.ToMatrixWithScale());
@@ -133,37 +108,15 @@ bool ResolveRequest(const FStaticMeshRenderDataPointSampleRequest& Request, int3
 	OutResolved.SourceRequestIndex = SourceRequestIndex;
 	OutResolved.MaxPoints = Request.MaxPoints;
 	OutResolved.TriangleCount = LODResource->GetNumTriangles();
-	OutResolved.PositionStrideFloat = FMath::Max(3, int32(LODResource->VertexBuffers.PositionVertexBuffer.GetStride() / sizeof(float)));
+	OutResolved.PositionStrideFloat = CSMeshGenInternal::GetPositionStrideFloats(*LODResource);
 	OutResolved.VoxelCellSize = FMath::Max(Request.VoxelCellSize, 1.0f);
 	return true;
 }
 
-FShaderResourceViewRHIRef CreateIndexBufferSRV(FRHICommandListImmediate& RHICmdList, const FStaticMeshLODResources* LODResource)
-{
-	if (!LODResource)
-	{
-		return nullptr;
-	}
-
-	const FBufferRHIRef& IndexBufferRHI = LODResource->IndexBuffer.GetRHI();
-	if (!IndexBufferRHI.IsValid())
-	{
-		return nullptr;
-	}
-
-	return RHICmdList.CreateShaderResourceView(
-		IndexBufferRHI,
-		FRHIViewDesc::CreateBufferSRV()
-			.SetType(FRHIViewDesc::EBufferType::Typed)
-			.SetFormat(LODResource->IndexBuffer.Is32Bit() ? PF_R32_UINT : PF_R16_UINT));
-}
-
 int32 AddReadbackPoints(const FVector4f* Data, int32 Count, TArray<FVector>& OutPoints)
 {
-	if (!Data || Count <= 0)
-	{
-		return 0;
-	}
+	check(Data);
+	if (Count <= 0) return 0;
 
 	const int32 StartCount = OutPoints.Num();
 	for (int32 Index = 0; Index < Count; ++Index)
@@ -256,7 +209,7 @@ bool FStaticMeshRenderDataPointSampler::SamplePointsSync(const TArray<FStaticMes
 			for (const FResolvedStaticMeshPointSampleRequest& Request : ResolvedRequests)
 			{
 				const int32 SampleCount = FMath::Clamp(Request.MaxPoints, 1, Request.TriangleCount);
-				FShaderResourceViewRHIRef IndexBufferSRV = CreateIndexBufferSRV(RHICmdList, Request.LODResource.GetReference());
+				FShaderResourceViewRHIRef IndexBufferSRV = CSMeshGenInternal::CreateIndexBufferSRV(RHICmdList, *Request.LODResource.GetReference());
 				FRHIShaderResourceView* PositionBufferSRV = Request.LODResource->VertexBuffers.PositionVertexBuffer.GetSRV();
 				if (!IndexBufferSRV.IsValid() || !PositionBufferSRV)
 				{

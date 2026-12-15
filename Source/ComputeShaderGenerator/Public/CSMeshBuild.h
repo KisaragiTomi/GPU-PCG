@@ -87,8 +87,7 @@ namespace CSMeshBuild
 	// allocates one under Outer (null Outer parks it on the transient package), the same
 	// "pass null to get one" contract UCSMeshOps::CopyToDynamicMesh uses.
 	//
-	// Empty input empties the mesh instead of returning null, because callers chain on the
-	// result; only a failed allocation gives back null.
+	// Never returns null: empty input empties the mesh instead, because callers chain on the result.
 	COMPUTESHADERGENERATOR_API UCSMesh* BuildGpuMeshFromCSTriangleData(
 		UCSMesh* TargetMesh,
 		UObject* Outer,

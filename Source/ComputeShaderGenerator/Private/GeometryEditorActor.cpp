@@ -2697,8 +2697,7 @@ static bool BuildVineGeometryIntoMeshAsync(UCSMesh* Target, FVineBuildInput Inpu
 		FRDGBufferRef IndexBuf = Context.Indices();
 		FRDGBufferRef IndirectBuf = Context.IndirectArgs();
 		FRDGBufferRef CountersBuf = Context.Counters();
-		if (!PositionBuf || !TangentBuf || !TexCoordBuf || !ColorBuf) return;
-		if (!IndexBuf || !IndirectBuf || !CountersBuf) return;
+		check(Context.HasStandardStreams());
 
 		FVineMeshPassInputs In = VineLeaf_MakePassInputs(Input);
 		In.TriangleSurface = AddVineTriangleSurfacePasses(GraphBuilder, Input.TriangleSurface.Get());
@@ -3879,11 +3878,7 @@ int32 AVineContainer::DrawDebugVineSurfaceVoxelArrows(float Duration, bool bUseC
 	DebugOptions.DirectionColor = SurfaceVoxelDebug.SurfaceVoxelArrowColor;
 	const float EffectiveArrowDuration = Duration > 0.0f ? Duration : SurfaceVoxelDebug.SurfaceVoxelArrowDuration;
 	DebugOptions.Duration = FMath::Max(0.0f, EffectiveArrowDuration);
-	DebugOptions.Thickness = SurfaceVoxelDebug.SurfaceVoxelArrowThickness;
 	DebugOptions.bPersistentLines = SurfaceVoxelDebug.bSurfaceVoxelArrowPersistentLines;
-	DebugOptions.bDrawPoints = SurfaceVoxelDebug.bSurfaceVoxelDrawVoxelCenters;
-	DebugOptions.PointColor = SurfaceVoxelDebug.SurfaceVoxelCenterColor;
-	DebugOptions.PointSize = SurfaceVoxelDebug.SurfaceVoxelCenterPointSize;
 	DebugOptions.MaxDirectionsToDraw = SurfaceVoxelDebug.SurfaceVoxelMaxArrowsToDraw;
 	return DrawDebugLastSurfaceVoxelDirections(DebugOptions);
 }

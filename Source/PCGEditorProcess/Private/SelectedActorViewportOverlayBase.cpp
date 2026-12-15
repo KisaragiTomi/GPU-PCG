@@ -238,13 +238,9 @@ bool FSelectedActorViewportOverlayBase::ActorHasDetailsCategory(const AActor* Ac
 	for (TFieldIterator<FProperty> It(ActorClass, EFieldIteratorFlags::IncludeSuper); It; ++It)
 	{
 		const FProperty* Property = *It;
-		if (Property
-			&& Property->HasAnyPropertyFlags(CPF_Edit)
+		if (Property->HasAnyPropertyFlags(CPF_Edit)
 			&& !FObjectEditorUtils::IsVariableCategoryHiddenFromClass(Property, ActorClass)
-			&& DoesFieldMatchDetailsCategory(Property, CategoryName))
-		{
-			return true;
-		}
+			&& DoesFieldMatchDetailsCategory(Property, CategoryName)) return true;
 	}
 
 	// 与浮窗实际出按钮的同一份名单：只算真能出成按钮的（无参数等），免得浮起一个空窗。
@@ -674,8 +670,9 @@ bool FSelectedActorViewportOverlayBase::IsTrackingActorInWorld(const UWorld* Wor
 
 void FSelectedActorViewportOverlayBase::CacheTargetActorWorldContext(AActor* Actor)
 {
-	TargetLevel = Actor ? Actor->GetLevel() : nullptr;
-	TargetWorld = Actor ? Actor->GetWorld() : nullptr;
+	check(Actor);
+	TargetLevel = Actor->GetLevel();
+	TargetWorld = Actor->GetWorld();
 }
 
 void FSelectedActorViewportOverlayBase::ClearTargetActorWorldContext()

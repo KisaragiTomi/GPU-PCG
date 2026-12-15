@@ -92,6 +92,7 @@ private:
 		float Depth;       // normalized against the deepest chain in the skeleton
 		int32 ChainDepth;  // steps from the root bone
 		int32 StrandId;    // which top-level chain this bone belongs to
+		bool bBranch;      // name starts with "Branch" (any case); set on rebuild so the per-frame wind loop skips string work
 	};
 	TArray<FBoneData> BoneHierarchy;
 

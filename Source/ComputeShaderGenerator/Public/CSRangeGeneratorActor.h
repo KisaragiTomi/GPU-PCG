@@ -80,8 +80,6 @@ public:
 
 	virtual void OnConstruction(const FTransform& Transform) override;
 
-	virtual void Tick(float DeltaTime) override;
-
 	virtual void GenerateInternal();
 
 	UFUNCTION(BlueprintCallable, Category = "ComputeShader")
@@ -116,8 +114,6 @@ public:
 	
 	ACSPlaneRangeGenerator();
 
-	virtual void Tick(float DeltaTime) override;
-	
 	virtual TArray<FTransform> GenerateTransformsInternal() override;
 };
 

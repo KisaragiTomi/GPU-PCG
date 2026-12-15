@@ -8,7 +8,6 @@ IMPLEMENT_GLOBAL_SHADER(FConnectivityPixel, "/Plugin/PCGPlugins/Shaders/Private/
 IMPLEMENT_GLOBAL_SHADER(FBlurTexture, "/Plugin/PCGPlugins/Shaders/Private/BasicFunction.usf", "BlurTexture", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FUpPixelsMask, "/Plugin/PCGPlugins/Shaders/Private/BasicFunction.usf", "UpPixel", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FGeneralFunctionShader, "/Plugin/PCGPlugins/Shaders/Private/BasicFunction.usf", "GeneralFunctionSet", SF_Compute);
-IMPLEMENT_GLOBAL_SHADER(FTreeWindShader, "/Plugin/PCGPlugins/Shaders/Private/BasicFunction.usf", "TreeWind", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FSampleSpline, "/Plugin/PCGPlugins/Shaders/Private/SampleSpline.usf", "SampleSpline", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FSmoothSplineEval, "/Plugin/PCGPlugins/Shaders/Private/SmoothSpline.usf", "SmoothSplineEval", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FGlobalDistanceFieldForCS, "/Plugin/PCGPlugins/Shaders/Private/BasicFunction.usf", "DistanceFieldFunction", SF_Compute);
@@ -106,7 +105,7 @@ void UComputeShaderBasicFunction::DrawLinearColorsToRenderTarget16(UTextureRende
 	if (TexturePixelCount > Colors.Num()) return;
 	TArray<FFloat16Color> Colors16;
 	Colors16.SetNumZeroed(TexturePixelCount);
-	for (int32 i = 0; i < Colors.Num(); ++i)
+	for (int32 i = 0; i < TexturePixelCount; ++i)
 	{
 		Colors16[i] = FFloat16Color(Colors[i]);
 	}
@@ -391,6 +390,7 @@ void UComputeShaderBasicFunction::UpPixelsMask(UTextureRenderTarget2D* InTexture
 
 void UComputeShaderBasicFunction::ExtentMaskFast(UTextureRenderTarget2D* InTextureTarget, UTextureRenderTarget2D* InDebugView, int32 Channel, int32 NumExtend)
 {
+	if (!InTextureTarget || !InDebugView) return;
 
 	FTextureRenderTargetResource* TextureTarget = InTextureTarget->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* DebugView = InDebugView->GameThread_GetRenderTargetResource();
@@ -500,95 +500,6 @@ void UComputeShaderBasicFunction::DrawLinearColorToRenderTarget(UTextureRenderTa
 	UCSMesh::CountedBlockingFlush();
 }
 
-void UComputeShaderBasicFunction::CalTreeWindTexture(UTextureRenderTarget2D* InWindTexture_PivotIndex,
-                                                     UTextureRenderTarget2D* InWindTexture_DirExtent,
-                                                     UTextureRenderTarget2D* InDebugView,
-                                                     TArray<FVector4f> RootCenter4f, TArray<FVector4f> RootNormal4f,
-                                                     int32 TextureSizeX,
-                                                     int32 TextureSizeY)
-{
-	if (InWindTexture_PivotIndex == nullptr || InWindTexture_DirExtent == nullptr) return;
-	InWindTexture_PivotIndex->ResizeTarget(TextureSizeX, TextureSizeY);
-	InWindTexture_DirExtent->ResizeTarget(TextureSizeX, TextureSizeY);
-	InDebugView->ResizeTarget(TextureSizeX, TextureSizeY);
-
-
-	if (RootCenter4f.Num() == 0) return;
-	
-	FTextureRenderTargetResource* R_PivotIndex = InWindTexture_PivotIndex->GameThread_GetRenderTargetResource();
-	FTextureRenderTargetResource* R_DirExtent = InWindTexture_DirExtent->GameThread_GetRenderTargetResource();
-	FTextureRenderTargetResource* R_DebugView = InDebugView->GameThread_GetRenderTargetResource();
-	
-	ENQUEUE_RENDER_COMMAND(SceneDrawCompletion)(
-	[=](FRHICommandListImmediate& RHICmdList)
-	{
-		FRDGBuilder GraphBuilder(RHICmdList);
-		{
-			float SizeX = R_PivotIndex->GetSizeXY().X;
-			float SizeY = R_DirExtent->GetSizeXY().Y;
-			FIntPoint TextureSize = FIntPoint(SizeX, SizeY);
-
-			typename FUpPixelsMask::FPermutationDomain PermutationVector;
-			TShaderMapRef<FTreeWindShader> ComputeShader_TreeWind(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
-			
-			FTreeWindShader::FParameters* PassParameters = GraphBuilder.AllocParameters<FTreeWindShader::FParameters>();
-			FIntVector GroupCount = FComputeShaderUtils::GetGroupCount(FIntVector(SizeX, SizeY, 1), 16);
-			
-
-			FRDGTextureRef TmpRDG_PivotIndex = nullptr;
-			FRDGTextureUAVRef RDGUAV_PivotIndex = nullptr;
-			ConvertToUVATextureFormat(GraphBuilder, TmpRDG_PivotIndex, RDGUAV_PivotIndex, TextureSize, PF_FloatRGBA, TEXT("UAV_PivotIndex"));
-
-			FRDGTextureRef TmpRDG_DirExtent = nullptr;
-			FRDGTextureUAVRef RDGUAV_DirExtent = nullptr;
-			ConvertToUVATextureFormat(GraphBuilder, TmpRDG_DirExtent, RDGUAV_DirExtent, TextureSize, PF_FloatRGBA, TEXT("UAV_DirExtent"));
-
-			FRDGTextureRef TmpRDG_DebugView = nullptr;
-			FRDGTextureUAVRef RDGUAV_DebugView = nullptr;
-			ConvertToUVATextureFormat(GraphBuilder, TmpRDG_DebugView, RDGUAV_DebugView, TextureSize, PF_FloatRGBA, TEXT("UAV_DebugView"));
-			
-
-			FRDGBufferRef TmpRDGB_PivotIndex = nullptr;
-			FRDGBufferUAVRef RDGUAVB_PivotIndex = nullptr;
-			ConvertToUAVRWBuffer(GraphBuilder, TmpRDGB_PivotIndex, RDGUAVB_PivotIndex, RootCenter4f, EPixelFormat::PF_A32B32G32R32F, TEXT("UAV_PivotIndex"));
-
-			FRDGBufferRef TmpRDGB_DirExtent = nullptr;
-			FRDGBufferUAVRef RDGUAVB_DirExtent = nullptr;
-			ConvertToUAVRWBuffer(GraphBuilder, TmpRDGB_DirExtent, RDGUAVB_DirExtent, RootNormal4f, EPixelFormat::PF_A32B32G32R32F, TEXT("UAV_DirExtent"));
-
-			
-			FRDGTextureRef RDG_PivotIndex = RegisterExternalTexture(GraphBuilder, R_PivotIndex->GetRenderTargetTexture(), TEXT("R_PivotIndex"));
-			FRDGTextureRef RDG_DirExtent = RegisterExternalTexture(GraphBuilder, R_DirExtent->GetRenderTargetTexture(), TEXT("R_DirExtent"));
-			FRDGTextureRef RDG_DebugView = RegisterExternalTexture(GraphBuilder, R_DebugView->GetRenderTargetTexture(), TEXT("R_DebugView"));
-
-			
-			PassParameters->T_PivotIndex = RDG_PivotIndex;
-			PassParameters->T_DirExtent = RDG_DirExtent;
-			PassParameters->T_DebugView = RDG_DirExtent;
-			PassParameters->RW_DebugView = RDGUAV_DebugView;
-			PassParameters->RWB_PivotIndex = RDGUAVB_PivotIndex;
-			PassParameters->RWB_DirExtent = RDGUAVB_DirExtent;
-			PassParameters->Sampler	= TStaticSamplerState<SF_Bilinear>::GetRHI();
-
-			GraphBuilder.AddPass(
-				RDG_EVENT_NAME("CalVelocityHeight"),
-				PassParameters,
-				ERDGPassFlags::AsyncCompute,
-				[PassParameters, ComputeShader_TreeWind, GroupCount](FRHIComputeCommandList& RHICmdList)
-				{
-					FComputeShaderUtils::Dispatch(RHICmdList, ComputeShader_TreeWind, *PassParameters, GroupCount);
-				});
-			
-			AddCopyTexturePass(GraphBuilder, TmpRDG_PivotIndex, RDG_PivotIndex, FRHICopyTextureInfo());
-			AddCopyTexturePass(GraphBuilder, TmpRDG_DirExtent, RDG_DirExtent, FRHICopyTextureInfo());
-			AddCopyTexturePass(GraphBuilder, TmpRDG_DebugView, RDG_DebugView, FRHICopyTextureInfo());
-			
-		}
-		GraphBuilder.Execute();
-	});
-	UCSMesh::CountedBlockingFlush();
-}
-
 TArray<FTransform> UComputeShaderBasicFunction::SampleSpline(UTextureRenderTarget2D* InSampleDistRotate,
                                                              UTextureRenderTarget2D* InSampleGradientHeight,
                                                              UTextureRenderTarget2D* InDebugView,
@@ -610,15 +521,15 @@ TArray<FTransform> UComputeShaderBasicFunction::SampleSpline(UTextureRenderTarge
 	TArray<TArray<FTransform>> ResampleTransform;
 	for (USplineComponent* SplineComponent : InSplineComponents)
 	{
-
-		float SplineLength = SplineComponent->GetSplineLength();
-		TArray<FTransform> Frames;
+		// Every input spline gets an entry, sampled or not, so the loop below can index this by the input's index.
+		TArray<FTransform>& Frames = ResampleTransform.AddDefaulted_GetRef();
+		if (!SplineComponent) continue;
 		TArray<double> FrameTimes;
 		FGeometryScriptSplineSamplingOptions SamplingOptions;
 		SamplingOptions.NumSamples = SplineMaxElement;
-		if (!UGeometryScriptLibrary_PolyPathFunctions::SampleSplineToTransforms(SplineComponent, Frames, FrameTimes, SamplingOptions, FTransform::Identity)) continue;
-		ResampleTransform.Add(Frames);
-		
+		// The return value says whether the times are constant-speed, not whether sampling worked. Frames holds at most
+		// NumSamples transforms, so a spline never writes past its SplineMaxElement slots below.
+		UGeometryScriptLibrary_PolyPathFunctions::SampleSplineToTransforms(SplineComponent, Frames, FrameTimes, SamplingOptions, FTransform::Identity);
 	}
 
 	FVector BoundMin = Bounds.Origin - Bounds.BoxExtent;
@@ -633,6 +544,7 @@ TArray<FTransform> UComputeShaderBasicFunction::SampleSpline(UTextureRenderTarge
 	OutTransforms.Reserve(NumSpline * SplineMaxElement);
 	for (int32 i = 0; i < NumSpline; i++)
 	{
+		if (!InSplineComponents[i]) continue;
 		FTransform SplineTransform = InSplineComponents[i]->GetComponentTransform();
 		SplinePointCount[i] = ResampleTransform[i].Num();
 		for (int32 j = 0; j < ResampleTransform[i].Num(); j++)
@@ -640,7 +552,6 @@ TArray<FTransform> UComputeShaderBasicFunction::SampleSpline(UTextureRenderTarge
 			FTransform Transform = ResampleTransform[i][j] * SplineTransform;
 			float Rotate = Transform.GetRotation().Rotator().Yaw;
 			FVector Location = Transform.GetLocation();
-			FVector LocationUVW = (Location - BoundMin) / BoundSize;
 			FLinearColor Color = FLinearColor(Location.X, Location.Y, Location.Z, Rotate);
 			SplinePoints[i * SplineMaxElement + j] = Color;
 			OutTransforms.Add(Transform);
@@ -729,6 +640,11 @@ void UComputeShaderBasicFunction::GenerateMapCliff(TSubclassOf<ACSPlaneRangeGene
 		break;
 	}
 	if (Landscape == nullptr) return;
+	if (!ManagerClass || !GeneratorClass.ContainsByPredicate([](const TSubclassOf<ACSCliffGenerateCapture>& Class) { return Class != nullptr; }))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("GenerateMapCliff: needs a manager class and at least one generator class"));
+		return;
+	}
 	FVector Origin = FVector::ZeroVector;
 	FVector Extent = FVector::ZeroVector;
 	Landscape->GetActorBounds(false, Origin, Extent);
@@ -744,6 +660,7 @@ void UComputeShaderBasicFunction::GenerateMapCliff(TSubclassOf<ACSPlaneRangeGene
 	
 	FActorSpawnParameters SpawnParameters;
 	ACSPlaneRangeGenerator* GeneratorManager = GWorld->SpawnActor<ACSPlaneRangeGenerator>(ManagerClass, SpawnParameters);
+	if (!GeneratorManager) return;
 	GeneratorManager->Tags = {"Generate"};
 
 	GeneratorManager->SetActorLocation(Origin);
@@ -754,10 +671,13 @@ void UComputeShaderBasicFunction::GenerateMapCliff(TSubclassOf<ACSPlaneRangeGene
 	for (int32 i = 0; i < GeneratorClass.Num(); i++)
 	{
 		ACSGenerateCaptureScene* Generator = GWorld->SpawnActor<ACSCliffGenerateCapture>(GeneratorClass[i], SpawnParameters);
+		if (!Generator) continue;
 		Generator->Construction();
 		Generator->Tags = {"Generate"};
 		Generators.Add(Generator);
 	}
+	// The manager is tagged, so the next run destroys it along with everything else this run left.
+	if (Generators.Num() == 0) return;
 
 	
 	GeneratorManager->CaptureSize = Generators[0]->CaptureSize;
@@ -853,11 +773,9 @@ void UComputeShaderBasicFunction::DrawSmoothSplinePoints(
 			FRDGBufferRef OutPos = nullptr;
 			FRDGBufferRef OutTan = nullptr;
 			UComputeShaderBasicFunction::RDG_SmoothSpline(GraphBuilder, ControlPoints, NumSamples, OutPos, OutTan);
-			if (OutPos && OutTan)
-			{
-				AddEnqueueCopyPass(GraphBuilder, &PosReadback, OutPos, NumSamples * sizeof(FVector4f));
-				AddEnqueueCopyPass(GraphBuilder, &TanReadback, OutTan, NumSamples * sizeof(FVector4f));
-			}
+			check(OutPos && OutTan);
+			AddEnqueueCopyPass(GraphBuilder, &PosReadback, OutPos, NumSamples * sizeof(FVector4f));
+			AddEnqueueCopyPass(GraphBuilder, &TanReadback, OutTan, NumSamples * sizeof(FVector4f));
 			GraphBuilder.Execute();
 		}
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
@@ -1090,14 +1008,16 @@ void UComputeShaderBasicFunction::CopyTexture(UTextureRenderTarget2D* InOrig, UT
 
 void UComputeShaderBasicFunction::Test(UTexture2DArray* InArray, UTexture2D* InTexture, UTextureRenderTarget2D* InDebugView)
 {
+	// A debug function. Outside PIE there is no game viewport or player controller.
+	if (!InArray || !InTexture || !InDebugView || !GWorld) return;
+	UGameViewportClient* GameViewport = GWorld->GetGameViewport();
+	APlayerController* FirstPlayer = GWorld->GetFirstPlayerController();
+	if (!GameViewport || !FirstPlayer || !FirstPlayer->PlayerCameraManager) return;
 	UTexture2DArray* TestArray = NewObject<UTexture2DArray>();
 	InArray->SourceTextures.Empty();
 	TestArray->SourceTextures.Add(InTexture);
 	TestArray->UpdateSourceFromSourceTextures();
-	UGameViewportClient* ViewportClient = GWorld->GetGameViewport();
 	// ViewportClient->GetMousePosition();
-	ViewportClient->Viewport ;
-	FSceneViewport* SceneViewport = ViewportClient->GetGameViewport();
 	// FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(nullptr, nullptr, FEngineShowFlags(ESFIM_Game))
 	// 							.SetTime(FGameTime()));
 	// FSceneView* View = ViewportClient->CalcSceneView()
@@ -1127,6 +1047,7 @@ void UComputeShaderBasicFunction::Test(UTexture2DArray* InArray, UTexture2D* InT
 	ENQUEUE_RENDER_COMMAND(SceneDrawCompletion)(
 	[=](FRHICommandListImmediate& RHICmdList)
 	{
+		if (!DebugView || !TestArray->GetResource()) return;
 		FRDGBuilder GraphBuilder(RHICmdList);
 		{
 			TShaderMapRef<FGlobalDistanceFieldForCS> ComputeShader = FGlobalDistanceFieldForCS::CreateTempShaderPermutation(FGlobalDistanceFieldForCS::ESDFShader::GDF_DistanceToNearestSurface);
@@ -1136,7 +1057,6 @@ void UComputeShaderBasicFunction::Test(UTexture2DArray* InArray, UTexture2D* InT
 			
 			FRDGTextureRef TmpTexture_DebugView = CSHelper::ConvertToUVATexture(DebugView, GraphBuilder);
 			FRDGTextureRef DebugViewTexture = RegisterExternalTexture(GraphBuilder, DebugView->GetRenderTargetTexture(), TEXT("DebugView_RT"));
-			FRDGTextureRef TextureArray = RegisterExternalTexture(GraphBuilder, TestArray->GetResource()->GetTextureRHI(), TEXT("Input_TA"));
 
 			PassParameters->RW_DebugView = GraphBuilder.CreateUAV(TmpTexture_DebugView);
 			
@@ -1165,8 +1085,3 @@ void UComputeShaderBasicFunction::Test(UTexture2DArray* InArray, UTexture2D* InT
 
 
 #endif
-
-void UComputeShaderBasicFunction::SyncRenderThread()
-{
-	UCSMesh::CountedBlockingFlush();
-}

@@ -29,7 +29,7 @@ protected:
 	virtual bool IsReadyToPaint() const override;
 
 private:
-	FTransform BuildInstanceTransform(const FCSBrushSample& Sample) const;
+	static FTransform BuildInstanceTransform(const AMeshGeneratorBrushCache* Target, const FCSBrushSample& Sample);
 
 	TWeakObjectPtr<AMeshGeneratorBrushCache> TargetActor;
 };

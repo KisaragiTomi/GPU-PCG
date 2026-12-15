@@ -148,7 +148,7 @@ public:
 	void ReleaseFeed() { Feed = FCSGpuNaniteInstanceFeed(); }
 
 	/** 渲染线程上真正派发过几次写入（每次 = 一个 GPU-Scene 更新里的一个写入 pass）。 */
-	uint32 DebugGetDispatchedWriteCount() const { return Stats.IsValid() ? Stats->DispatchedWrites.load() : 0u; }
+	uint32 DebugGetDispatchedWriteCount() const { return Stats->DispatchedWrites.load(); }
 
 	/** How many times TickComponent ran (game thread). An idle stand-in's count stands still. */
 	uint32 DebugGetTickCount() const { return DebugTickCount; }
@@ -294,5 +294,5 @@ private:
 	uint32 DebugTickCount = 0;
 
 	/** 由写入委托（渲染线程）与诊断（游戏线程）共享，所以是引用计数的而不是成员。 */
-	TSharedPtr<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe> Stats;
+	TSharedRef<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe> Stats = MakeShared<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe>();
 };

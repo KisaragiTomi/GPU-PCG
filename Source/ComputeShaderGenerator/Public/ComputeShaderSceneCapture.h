@@ -12,23 +12,6 @@
 #include "ComputeShaderSceneCapture.generated.h"
 
 
-USTRUCT(BlueprintType)
-struct COMPUTESHADERGENERATOR_API FCSMeshData
-{
-	GENERATED_USTRUCT_BODY()
-public:
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CSMeshData")
-	UStaticMesh* CSStaticMesh = nullptr;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CSMeshData")
-	UTexture* CSMeshHeight = nullptr;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CSMeshData")
-	FVector CSMeshPivot = FVector::ZeroVector;
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CSMeshData")
-	float CSMeshMaxHeight = 0;
-
-};
-
-
 //
 // //This struct act as a container for all the parameters that the client needs to pass to the Compute Shader Manager.
 UCLASS()

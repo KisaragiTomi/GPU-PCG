@@ -124,22 +124,8 @@ namespace CSHelper
 		return Refs;
 	}
 
-	static FRDGTextureRef ConvertToUVATexture(FTextureRenderTargetResource* RenderTarget, FRDGBuilder& GraphBuilder, FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0), const TCHAR* Name = TEXT("TempTexture") )
-	{
-		FRDGTextureDesc Desc_View(FRDGTextureDesc::Create2D(RenderTarget->GetSizeXY(), PF_FloatRGBA, FClearValueBinding::White, TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV));
-		FRDGTextureRef TmpTexture = GraphBuilder.CreateTexture(Desc_View, Name);
-		AddClearRenderTargetPass(GraphBuilder, TmpTexture, ClearColor);
-		return TmpTexture;
-	}
-
-	static FRDGTextureRef ConvertToUVATextureFormat(FRDGBuilder& GraphBuilder, FTextureRenderTargetResource* RenderTarget,  EPixelFormat Format = PF_FloatRGBA, const TCHAR* Name = TEXT("TempTexture"), FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0) )
-	{
-		FRDGTextureDesc Desc_View(FRDGTextureDesc::Create2D(RenderTarget->GetSizeXY(), Format, FClearValueBinding::White, TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV));
-		FRDGTextureRef TmpTexture = GraphBuilder.CreateTexture(Desc_View, Name);
-		AddClearRenderTargetPass(GraphBuilder, TmpTexture, ClearColor);
-		return TmpTexture;
-	}
-
+	// Every ConvertToUVATexture* variant below builds its texture through this one; they differ only in where the size
+	// comes from and whether a UAV is created too. Defined first so that their calls can see it.
 	static FRDGTextureRef ConvertToUVATextureFormat(FRDGBuilder& GraphBuilder, FIntPoint Size,  EPixelFormat Format = PF_FloatRGBA, const TCHAR* Name = TEXT("TempTexture"), FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0) )
 	{
 		FRDGTextureDesc Desc_View(FRDGTextureDesc::Create2D(Size, Format, FClearValueBinding::White, TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV));
@@ -148,14 +134,20 @@ namespace CSHelper
 		return TmpTexture;
 	}
 
+	static FRDGTextureRef ConvertToUVATexture(FTextureRenderTargetResource* RenderTarget, FRDGBuilder& GraphBuilder, FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0), const TCHAR* Name = TEXT("TempTexture") )
+	{
+		return ConvertToUVATextureFormat(GraphBuilder, RenderTarget->GetSizeXY(), PF_FloatRGBA, Name, ClearColor);
+	}
+
+	static FRDGTextureRef ConvertToUVATextureFormat(FRDGBuilder& GraphBuilder, FTextureRenderTargetResource* RenderTarget,  EPixelFormat Format = PF_FloatRGBA, const TCHAR* Name = TEXT("TempTexture"), FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0) )
+	{
+		return ConvertToUVATextureFormat(GraphBuilder, RenderTarget->GetSizeXY(), Format, Name, ClearColor);
+	}
+
 	static void ConvertToUVATextureFormat(FRDGBuilder& GraphBuilder, FRDGTextureRef& OutTmpRDG, FRDGTextureUAVRef& OutRDGUAV, FIntPoint Size,  EPixelFormat Format = PF_FloatRGBA, const TCHAR* Name = TEXT("TempTexture"), FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0) )
 	{
-		FRDGTextureDesc Desc_View(FRDGTextureDesc::Create2D(Size, Format, FClearValueBinding::White, TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV));
-		OutTmpRDG = GraphBuilder.CreateTexture(Desc_View, Name);
-		AddClearRenderTargetPass(GraphBuilder, OutTmpRDG, ClearColor);
-
+		OutTmpRDG = ConvertToUVATextureFormat(GraphBuilder, Size, Format, Name, ClearColor);
 		OutRDGUAV = GraphBuilder.CreateUAV(OutTmpRDG);
-
 	}
 
 	static void CreateUVATextureArrayFormat(FRDGBuilder& GraphBuilder, int32 ArraySize, FRDGTextureRef& OutTmpRDG, FRDGTextureUAVRef& OutRDGUAV, FIntPoint Size,  EPixelFormat Format = PF_FloatRGBA, const TCHAR* Name = TEXT("TempTexture"), FLinearColor ClearColor = FLinearColor(0 ,0 ,0, 0) )
@@ -187,22 +179,6 @@ namespace CSHelper
 	// --- typed buffer "四连招"（Create→UAV→SRV→ClearUAV）收敛为一次调用 ---
 	// 清零值的重载按 0u / 0.0f 自动分派；无 SRV 需求用双 out-param 重载。
 
-	inline void CreateClearedTypedBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& OutBuffer, FRDGBufferUAVRef& OutUAV, FRDGBufferSRVRef& OutSRV, uint32 BytesPerElement, uint32 NumElements, EPixelFormat Format, const TCHAR* Name, uint32 ClearValue)
-	{
-		OutBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(BytesPerElement, NumElements), Name);
-		OutUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutBuffer, Format));
-		OutSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OutBuffer, Format));
-		AddClearUAVPass(GraphBuilder, OutUAV, ClearValue);
-	}
-
-	inline void CreateClearedTypedBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& OutBuffer, FRDGBufferUAVRef& OutUAV, FRDGBufferSRVRef& OutSRV, uint32 BytesPerElement, uint32 NumElements, EPixelFormat Format, const TCHAR* Name, float ClearValue)
-	{
-		OutBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(BytesPerElement, NumElements), Name);
-		OutUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutBuffer, Format));
-		OutSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OutBuffer, Format));
-		AddClearUAVPass(GraphBuilder, OutUAV, ClearValue);
-	}
-
 	inline void CreateClearedTypedBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& OutBuffer, FRDGBufferUAVRef& OutUAV, uint32 BytesPerElement, uint32 NumElements, EPixelFormat Format, const TCHAR* Name, uint32 ClearValue)
 	{
 		OutBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(BytesPerElement, NumElements), Name);
@@ -214,7 +190,23 @@ namespace CSHelper
 	{
 		OutBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(BytesPerElement, NumElements), Name);
 		OutUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(OutBuffer, Format));
-		AddClearUAVPass(GraphBuilder, OutUAV, ClearValue);
+		// A buffer UAV's AddClearUAVPass takes only a uint32: a float clear value must go through
+		// AddClearUAVFloatPass, or anything but 0.0f lands as the bits of an integer (1.0f as 1).
+		AddClearUAVFloatPass(GraphBuilder, OutUAV, ClearValue);
+	}
+
+	// The overloads with an SRV forward on the clear-value type, so uint32 stays on AddClearUAVPass and float on
+	// AddClearUAVFloatPass, then add an SRV with the same format.
+	inline void CreateClearedTypedBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& OutBuffer, FRDGBufferUAVRef& OutUAV, FRDGBufferSRVRef& OutSRV, uint32 BytesPerElement, uint32 NumElements, EPixelFormat Format, const TCHAR* Name, uint32 ClearValue)
+	{
+		CreateClearedTypedBuffer(GraphBuilder, OutBuffer, OutUAV, BytesPerElement, NumElements, Format, Name, ClearValue);
+		OutSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OutBuffer, Format));
+	}
+
+	inline void CreateClearedTypedBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& OutBuffer, FRDGBufferUAVRef& OutUAV, FRDGBufferSRVRef& OutSRV, uint32 BytesPerElement, uint32 NumElements, EPixelFormat Format, const TCHAR* Name, float ClearValue)
+	{
+		CreateClearedTypedBuffer(GraphBuilder, OutBuffer, OutUAV, BytesPerElement, NumElements, Format, Name, ClearValue);
+		OutSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(OutBuffer, Format));
 	}
 
 	inline void CreateRWBuffer(FRDGBuilder& GraphBuilder, FRDGBufferRef& RDGBuffer, FRDGBufferUAVRef& RDGUAVBuffer, uint32 NumElements, uint32 BytesPerElement, EPixelFormat Format = PF_A16B16G16R16, const TCHAR* Name = TEXT("UAV_Buffer"))

@@ -860,13 +860,12 @@ bool CSRoadNetworkActor_LandSubgraph(FCSRoadNetworkActor_Subgraph& Out, FString&
 // passes run again); with Decals, the heights their connectors and crosswalks lie at (into Fit); then
 // the material sections, sorted into NumSlots arg sets and published with the edit, a section for each
 // of NumSections material slots (as UCSMeshOps::PublishMaterialSections would once it had landed), so that
-// a tile written in place keeps its proxy (FCSMeshEditContext::SetSections; CityEditGpu A9). False when
-// the target has no vertex streams.
-bool CSRoadNetworkActor_RecordRoadMesh(FCSMeshEditContext& Context, const CSRoad::FGpuGeometryInput* Geometry, const CSRoad::FPooledGeometry& Shared, const CSRoad::FGpuRoadMeshInput& Mesh,
+// a tile written in place keeps its proxy (FCSMeshEditContext::SetSections; CityEditGpu A9).
+void CSRoadNetworkActor_RecordRoadMesh(FCSMeshEditContext& Context, const CSRoad::FGpuGeometryInput* Geometry, const CSRoad::FPooledGeometry& Shared, const CSRoad::FGpuRoadMeshInput& Mesh,
 	const CSRoad::FGpuDecalInput* Decals, const TSharedPtr<CSRoad::FDecalFitReadback>& Fit, const FMatrix44f& LocalToWorld, const FMatrix44f& WorldToLocal, const FBox& WorldBounds,
 	int32 NumSlots, int32 NumSections)
 {
-	if (!Context.Positions() || !Context.Tangents() || !Context.TexCoords() || !Context.Colors() || !Context.Indices() || !Context.MaterialIds()) return false;
+	check(Context.HasStandardStreams());
 	FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 	const CSRoad::FGpuGeometryOutput GeometryOut = Shared.IsValid() ? Shared.Register(GraphBuilder) : CSRoad::AddGeometryPasses(GraphBuilder, *Geometry);
 	CSRoad::FGpuRoadMeshTarget Target;
@@ -898,14 +897,7 @@ bool CSRoadNetworkActor_RecordRoadMesh(FCSMeshEditContext& Context, const CSRoad
 		for (int32 Slot = 0; Slot < NumSections; Slot++) Sections.AddDefaulted_GetRef().MaterialIndex = Slot;
 		Context.SetSections(Sections);
 	}
-	return true;
 }
-
-// What an edit that does not wait recorded, for its end on the game thread.
-struct FCSRoadNetworkActor_Recorded
-{
-	bool bRecorded = false;
-};
 }
 
 // What GatherSplines read of each road spline, and what it read it from: the spline's revision and
@@ -3231,15 +3223,10 @@ bool ACSRoadNetworkActor::WriteMeshes(const CSRoad::FGpuGeometryInput& Geometry,
 	const int32 NumSections = Materials.Num();
 	if (Targets.SharedMesh && (!Decals || SharedDecals) && SharedGeometry.IsValid())
 	{
-		const TSharedRef<FCSRoadNetworkActor_Recorded> Recorded = MakeShared<FCSRoadNetworkActor_Recorded>();
 		const CSMeshWrite::EResult Write = RoadComponent->WriteAsync(Materials, MeshInput.NumVertices, MeshInput.NumIndices, NumSlots,
-			[Shared = SharedGeometry, Mesh = Targets.SharedMesh, SharedDecals, Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections, Recorded](FCSMeshEditContext& Context)
+			[Shared = SharedGeometry, Mesh = Targets.SharedMesh, SharedDecals, Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections](FCSMeshEditContext& Context)
 			{
-				Recorded->bRecorded = CSRoadNetworkActor_RecordRoadMesh(Context, nullptr, Shared, *Mesh, SharedDecals.Get(), Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections);
-			},
-			[Recorded, Name = GetName()](UCSMesh* Landed)
-			{
-				if (Landed && !Recorded->bRecorded) UE_LOG(LogCSRoadNet, Warning, TEXT("%s: a road tile mesh has no vertex streams"), *Name);
+				CSRoadNetworkActor_RecordRoadMesh(Context, nullptr, Shared, *Mesh, SharedDecals.Get(), Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections);
 			});
 		Targets.RoadMs = Lap();
 		Targets.bQueued = Write == CSMeshWrite::EResult::Queued;
@@ -3275,14 +3262,13 @@ bool ACSRoadNetworkActor::WriteMeshes(const CSRoad::FGpuGeometryInput& Geometry,
 	RoadComponent->SetGpuMesh(RoadObject);
 	if (Shown && Shown != RoadObject && Shown->GetOuter() == RoadComponent) Shown->ReleaseDeferred();
 	Targets.AllocationMs = Lap();
-	bool bRecorded = false;
-	RoadObject->EditMeshSync([&](FCSMeshEditContext& Context)
+	const bool bEdited = RoadObject->EditMeshSync([&](FCSMeshEditContext& Context)
 	{
-		bRecorded = CSRoadNetworkActor_RecordRoadMesh(Context, &Geometry, SharedGeometry, MeshInput, Decals, Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections);
+		CSRoadNetworkActor_RecordRoadMesh(Context, &Geometry, SharedGeometry, MeshInput, Decals, Fit, LocalToWorld, WorldToLocal, WorldBounds, NumSlots, NumSections);
 	});
-	if (!bRecorded)
+	if (!bEdited)
 	{
-		OutError = TEXT("The road mesh has no vertex streams");
+		OutError = TEXT("The road mesh refused the edit");
 		return false;
 	}
 	Targets.RoadMs = Lap();

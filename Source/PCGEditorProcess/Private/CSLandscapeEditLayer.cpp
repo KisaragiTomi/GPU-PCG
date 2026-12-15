@@ -23,7 +23,6 @@ TArray<UE::Landscape::EditLayers::FEditLayerRendererState> UCSLandscapeEditLayer
 	for (TActorIterator<ACSLandscapeEditLayerBase> It(World); It; ++It)
 	{
 		ACSLandscapeEditLayerBase* Actor = *It;
-		if (!IsValid(Actor)) continue;
 		if (Actor->OwnedEditLayerGuid != MyGuid) continue;
 		TScriptInterface<ILandscapeEditLayerRenderer> Renderer(Actor);
 		if (Renderer) States.Emplace(InMergeContext, Renderer);

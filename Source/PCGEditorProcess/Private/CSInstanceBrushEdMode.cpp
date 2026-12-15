@@ -41,7 +41,7 @@ void FCSInstanceBrushEdMode::CommitSamples(const TArray<FCSBrushSample>& Samples
 
 	TArray<FTransform> Transforms;
 	Transforms.Reserve(Samples.Num());
-	for (const FCSBrushSample& Sample : Samples) Transforms.Add(BuildInstanceTransform(Sample));
+	for (const FCSBrushSample& Sample : Samples) Transforms.Add(BuildInstanceTransform(Target, Sample));
 
 	const int32 AddedCount = Target->CommitPaintInstances(Transforms, Target->InstanceBrushMesh);
 	UE_LOG(LogTemp, Log, TEXT("[CSInstanceBrush] Added %d instances to %s."), AddedCount, *GetNameSafe(Target));
@@ -85,10 +85,9 @@ bool FCSInstanceBrushEdMode::IsReadyToPaint() const
 	return Target && Target->InstanceBrushMesh;
 }
 
-FTransform FCSInstanceBrushEdMode::BuildInstanceTransform(const FCSBrushSample& Sample) const
+FTransform FCSInstanceBrushEdMode::BuildInstanceTransform(const AMeshGeneratorBrushCache* Target, const FCSBrushSample& Sample)
 {
-	const AMeshGeneratorBrushCache* Target = TargetActor.Get();
-	if (!Target) return FTransform::Identity;
+	check(Target);
 
 	const float RandomYawDegrees = FMath::FRandRange(0.0f, FMath::Max(0.0f, Target->InstanceBrushRandomYawDegrees));
 	const FQuat Rotation = Target->bInstanceBrushAlignToNormal

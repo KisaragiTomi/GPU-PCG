@@ -304,7 +304,8 @@ void FPCGEditorProcessModule::StartInstanceBrush(AComputeShaderMeshGenerator* Ta
 
 void FPCGEditorProcessModule::StartPointBrush(ACSPointBrushActor* TargetActor)
 {
-	if (!TargetActor || !GEditor) return;
+	check(TargetActor);
+	if (!GEditor) return;
 
 	FEditorModeTools& ModeTools = GLevelEditorModeTools();
 	ModeTools.ActivateMode(FCSPointBrushEdMode::EM_CSPointBrush);
@@ -316,7 +317,8 @@ void FPCGEditorProcessModule::StartPointBrush(ACSPointBrushActor* TargetActor)
 
 void FPCGEditorProcessModule::StartWindowBrush(ACSHouseActor* TargetActor)
 {
-	if (!TargetActor || !GEditor) return;
+	check(TargetActor);
+	if (!GEditor) return;
 
 	FEditorModeTools& ModeTools = GLevelEditorModeTools();
 	ModeTools.ActivateMode(FCSWindowBrushEdMode::EM_CSWindowBrush);
@@ -328,7 +330,8 @@ void FPCGEditorProcessModule::StartWindowBrush(ACSHouseActor* TargetActor)
 
 void FPCGEditorProcessModule::StartGroundPaint(ACSGroundActor* TargetActor)
 {
-	if (!TargetActor || !GEditor) return;
+	check(TargetActor);
+	if (!GEditor) return;
 
 	FEditorModeTools& ModeTools = GLevelEditorModeTools();
 	ModeTools.ActivateMode(FCSGroundPaintEdMode::EM_CSGroundPaint);
@@ -340,7 +343,8 @@ void FPCGEditorProcessModule::StartGroundPaint(ACSGroundActor* TargetActor)
 
 void FPCGEditorProcessModule::StartCityFieldPaint(ACSCityFieldActor* TargetActor)
 {
-	if (!TargetActor || !GEditor) return;
+	check(TargetActor);
+	if (!GEditor) return;
 
 	FEditorModeTools& ModeTools = GLevelEditorModeTools();
 	ModeTools.ActivateMode(FCSCityFieldPaintEdMode::EM_CSCityFieldPaint);
@@ -349,17 +353,10 @@ void FPCGEditorProcessModule::StartCityFieldPaint(ACSCityFieldActor* TargetActor
 
 void FPCGEditorProcessModule::GenerateGPUSkeletalTree(AGPUSkeletalTree* TargetActor)
 {
-	if (!TargetActor)
-	{
-		return;
-	}
+	check(TargetActor);
 
 	TArray<FPCGTreeBoneData> BoneHierarchy;
 	BuildGPUSkeletalTreeBoneHierarchy(TargetActor->TreeParams, BoneHierarchy);
-	if (BoneHierarchy.IsEmpty())
-	{
-		return;
-	}
 
 	USkeleton* GeneratedSkeleton = NewObject<USkeleton>(TargetActor, NAME_None, RF_Transient);
 	FReferenceSkeleton RefSkel;

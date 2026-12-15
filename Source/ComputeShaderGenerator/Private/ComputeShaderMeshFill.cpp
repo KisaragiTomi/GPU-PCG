@@ -66,17 +66,11 @@ void ACSFillTarget::OnConstruction(const FTransform& Transform)
 
 	Box->SetRelativeScale3D(FVector(CaptureSceneDepth->OrthoWidth / 100, CaptureSceneDepth->OrthoWidth / 100, MaxHeight / 100));
 	Box->SetRelativeLocation(FVector(0, 0, -Scale3DZ * 50));
-	Box->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
-	
+
 	CaptureSceneDepth->SetRelativeRotation(FRotator(-90, -90, 0));
 	CaptureSceneDepth->SetRelativeLocation(FVector(0, 0, 0));
 	CaptureObjectDepth->SetRelativeRotation(FRotator(-90, -90, 0));
 	CaptureObjectDepth->SetRelativeLocation(FVector(0, 0, 0));
-	CaptureSceneDepth->OrthoWidth = CaptureSize;
-	CaptureObjNormal->OrthoWidth = CaptureSize;
-	CaptureObjBaseColor->OrthoWidth = CaptureSize;
-	CaptureSceneNormal->OrthoWidth = CaptureSize;
-	CaptureObjectDepth->OrthoWidth = CaptureSize;
 	CaptureLight->OrthoWidth = CaptureSize;
 	CapturePostMask->OrthoWidth = CaptureSize;
 }
@@ -142,11 +136,7 @@ void ACSFillTarget::CaptureMeshsInBox()
 
 void ACSFillTarget::FillTargetCal(TArray<FCSMeshFillData> GenerateDatas)
 {
-	CheckTexture();
-	if (!IsParameterValidMult()) return;
-	
-	
-	int32 ResultSize = GenerateTextureSize(GenerateDatas.Num());
+	// Generate, the only caller, has already created the render targets and validated the parameters.
 	RT_Result->ResizeTarget(1024, 3);
 	
 	FTextureRenderTargetResource* R_ObjectNormal = RT_ObjectNormal->GameThread_GetRenderTargetResource();
@@ -175,16 +165,13 @@ void ACSFillTarget::FillTargetCal(TArray<FCSMeshFillData> GenerateDatas)
 			TShaderMapRef<FMeshFillMult> ComputeShader_InitFillTarget = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_InitFillTarget);
 			TShaderMapRef<FMeshFillMult> ComputeShader_FMM = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_FillMeshMult, false, true, true);
 			TShaderMapRef<FMeshFillMult> ComputeShader_FindPixelRW = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_FindBestPixelRW_256);
-			TShaderMapRef<FMeshFillMult> ComputeShader_Update = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_UpdateCurrentHeight);
-			TShaderMapRef<FMeshFillMult> ComputeShader_ExtentGenerateMask = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_ExtentGenerateMask);
 			TShaderMapRef<FMeshFillMult> ComputeShader_UpdateCurrentHeightMult = FMeshFillMult::CreateMeshFillPermutation(FMeshFillMult::EMeshFillFunction::MF_UpdateCurrentHeightMult, true);
 			
 			FIntVector MeshCheckGroupCount = FComputeShaderUtils::GetGroupCount(FIntVector(SizeX, SizeY, 1), 16);
 			FIntVector GeneralGroupCount = FComputeShaderUtils::GetGroupCount(FIntVector(SizeX, SizeY, 1), 32);
 			FIntPoint TextureSizeXY = R_SceneDepth->GetSizeXY();
 			FIntPoint FilterResultSizeXY = FIntPoint(MeshCheckGroupCount.X, MeshCheckGroupCount.Y);
-			
-			FIntVector ReductionGroupSize = FIntVector(SizeX * SizeY / SHAREGROUP_FINDEXT_SIZE, 1, 1);
+
 			FMeshFillMult::FParameters* PassParameters = GraphBuilder.AllocParameters<FMeshFillMult::FParameters>();
 			
 			FRDGTextureRef TmpTexture_DebugView = ConvertToUVATextureFormat(GraphBuilder, R_DebugView, PF_FloatRGBA, TEXT("DebugView_Texture")); 
@@ -280,9 +267,6 @@ void ACSFillTarget::FillTargetCal(TArray<FCSMeshFillData> GenerateDatas)
 			FRDGBufferUAVRef Tmp_FilterResult_NumberCount_UAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Tmp_CountBuffer, EPixelFormat::PF_R32_UINT));
 			AddClearUAVPass(GraphBuilder,Tmp_FilterResult_NumberCount_UAV, 0.0);
 
-			FRotator ActorRotator = GetActorTransform().Rotator();
-			FTransform ActorTransformOrig = GetActorTransform();
-			FTransform TransformFromXZ = UGeometryScriptLibrary_TransformFunctions::MakeTransformFromAxes(FVector(0, 0, 0), GetActorUpVector(), GetActorForwardVector()).Inverse();
 			FTransform ActorTransform = FTransform(GetActorTransform().Rotator(), FVector::Zero(), FVector::OneVector).Inverse();
 			FMatrix44f ActorMatrix = (FMatrix44f)ActorTransform.ToMatrixWithScale();
 			FVector3f CameraDir = (FVector3f)GetActorUpVector();
@@ -460,15 +444,7 @@ void ACSFillTarget::Generate(int32 NumIteration, float InSpawnSize)
 		FillTargetCal(GenerateDatas);
 		UCSMesh::CountedBlockingFlush();
 	}
-	
-	TArray<FLinearColor> LinearSamples;
-	
-	FTextureRenderTargetResource* R_Result = RT_Result->GameThread_GetRenderTargetResource();
-	FIntRect SampleRect(0, 0, RT_Result->SizeX - 1, RT_Result->SizeY - 1);
-	FReadSurfaceDataFlags ReadSurfaceDataFlags = FReadSurfaceDataFlags(RCM_MinMax);
-	R_Result->ReadLinearColorPixels(LinearSamples, ReadSurfaceDataFlags, SampleRect);
-	
-	float ResultSize = RT_Result->SizeX;
+
 	TArray<FLinearColor> Colors;
 	UKismetRenderingLibrary::ReadRenderTargetRaw(this, RT_Result, Colors, false);
 	int32 MaxGenerate = FMath::RoundToInt(Colors[Colors.Num() - 1].R);
@@ -516,7 +492,6 @@ void ACSFillTarget::Generate(int32 NumIteration, float InSpawnSize)
 		FVector ResultNormal = FVector(NormalColor.R, NormalColor.G, NormalColor.B);
 
 		
-		UStaticMesh* GenerateStaticMesh = MeshDataAssets[SelectIndex]->CSStaticMesh;
 		float MeshSize = MeshDataAssets[SelectIndex]->CSMeshSize;
 		float Rotate = FMath::RadiansToDegrees(ResultRotate);
 
@@ -524,10 +499,7 @@ void ACSFillTarget::Generate(int32 NumIteration, float InSpawnSize)
 		FRotator SceneNormalRotator = FQuat::FindBetweenNormals(FVector(0, 0, 1), WorldSpaceResultNormal).Rotator();
 		
 
-		FVector ActorLocation = GetActorLocation();
-		FRotator ActorRotation = GetActorRotation();
 		FTransform ActorTransform = GetActorTransform();
-		FVector ActorOffset = FVector(1, 1, 0) * (CaptureSize / 2 * FVector::OneVector - GetActorLocation());
 		FVector SpawnLocation = FVector((LocationX - 0.5) * CaptureSize , (LocationY - 0.5) * CaptureSize, LocationZ - MaxHeight);
 		FRotator SpawnRotation = FRotator(0, Rotate, 0);
 		SpawnRotation = FRotator(FQuat(SceneNormalRotator) * FQuat(SpawnRotation));
@@ -581,10 +553,8 @@ void ACSFillTarget::CurvaturePostTest()
 			
 			float SizeX = R_DebugView->GetSizeXY().X;
 			float SizeY = R_DebugView->GetSizeXY().Y;
-			FIntPoint TextureSizeXY = R_DebugView->GetSizeXY();
 			FIntVector GeneralGroupCount = FComputeShaderUtils::GetGroupCount(FIntVector(SizeX, SizeY, 1), 32);
-			
-			FIntVector ReductionGroupSize = FIntVector(SizeX * SizeY / SHAREGROUP_FINDEXT_SIZE, 1, 1);
+
 			FMeshFillMult::FParameters* PassParameters = GraphBuilder.AllocParameters<FMeshFillMult::FParameters>();
 			
 			FRDGTextureRef TmpRDG_DebugView = nullptr;

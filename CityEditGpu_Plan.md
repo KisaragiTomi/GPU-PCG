@@ -293,8 +293,6 @@ B4 的进度：CPU 按 tile 版 11-19 写好、11-20 接上线；GPU 版 11-20 �
 | 路面 tile 的 GPU 网格受 `GpuMeshBudget` 限制（地面不受限，统计在 `GroundGpuMeshMiB`） | `CSRoadNetworkActor.h` |
 | 写入被新写入顶掉（最新的赢） | `CSMeshWrite.h`、`CSCityFacade.cpp` 的 `Look` |
 
-顺带的遗留：`ComputeShaderLandscape*.cpp` 里有几处 flush 没走计数通道（`UCSMesh::CountedBlockingFlush()`），没排。
-
 09-09 的原设计（三种配额、合并策略、优先级、`UCSMesh` 多帧编辑会话、只登记的总量表）和接入方清单已删，原文用 `git show 772468c:CityEditGpu_Plan.md` 取回。
 
 ### 4.2 分块网格（原 `TiledMeshDirty_Plan.md` 的城市部分）

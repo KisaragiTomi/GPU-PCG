@@ -479,6 +479,14 @@ struct COMPUTESHADERGENERATOR_API FCSMeshEditContext
 	FRDGBufferRef Counters() const { return Find(ECSGpuStreamRole::MeshCounters); }
 	FRDGBufferRef MaterialIds() const { return FindBySemantic(ECSGpuMeshSemantic::MaterialId); }
 
+	/** Every standard stream above is registered. Always so in UCSMesh's own edits (EditMeshSync, EditMeshAsync,
+	 *  AllocateAndEditAsync): they run only on an allocated mesh, whose streams always include the standard set
+	 *  (BuildStandardStreamDescs), and register all of them; an edit given a narrower InStreamMask need not have them. */
+	bool HasStandardStreams() const
+	{
+		return Positions() && Tangents() && TexCoords() && Colors() && Indices() && MaterialIds() && Counters() && IndirectArgs();
+	}
+
 	// -------------------------------------------------------------------------
 	// Game-thread-read state an operator publishes: the section table, the conservative world
 	// bounds and the known counts. The resident set's copies are read from the game thread with
@@ -670,6 +678,10 @@ namespace CSMeshReadback
 	 *
 	 * A call of ReadGraphSync (one flush). OffsetBytes (a multiple of 4): where the uints start, as a GPU instance source's count in
 	 * its rows (FCSGpuInstanceSourceGPU::CounterOffset); they are copied out of the buffer first.
+	 *
+	 * True means OutValues holds exactly NumUints values, so a caller needs no length check of its own. False leaves OutValues
+	 * empty, and is what an invalid Buffer gets (no flush, so a caller need not test the buffer first), as do NumUints == 0, an
+	 * OffsetBytes that is not a multiple of 4, a call off the game thread and a readback that did not complete.
 	 */
 	COMPUTESHADERGENERATOR_API bool ReadUintBufferSync(
 		const TRefCountPtr<FRDGPooledBuffer>& Buffer, uint32 NumUints,

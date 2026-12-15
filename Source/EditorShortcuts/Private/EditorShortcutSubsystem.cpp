@@ -59,7 +59,7 @@ void UEditorShortcutSubsystem::Deinitialize()
 bool UEditorShortcutSubsystem::ExecuteBindingByIndex(int32 BindingIndex)
 {
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	if (!Settings || !Settings->Bindings.IsValidIndex(BindingIndex)) return false;
+	if (!Settings->Bindings.IsValidIndex(BindingIndex)) return false;
 
 	return ExecuteBinding(Settings->Bindings[BindingIndex]).bHandled;
 }
@@ -67,7 +67,6 @@ bool UEditorShortcutSubsystem::ExecuteBindingByIndex(int32 BindingIndex)
 bool UEditorShortcutSubsystem::ExecuteBindingByLabel(const FString& Label)
 {
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	if (!Settings) return false;
 
 	for (const FEditorShortcutBinding& Binding : Settings->Bindings)
 	{
@@ -94,7 +93,6 @@ TArray<FString> UEditorShortcutSubsystem::ValidateAllBindings()
 	TArray<FString> Problems;
 
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	if (!Settings) return Problems;
 
 	for (int32 Index = 0; Index < Settings->Bindings.Num(); ++Index)
 	{
@@ -162,7 +160,7 @@ FEditorShortcutResult UEditorShortcutSubsystem::ExecuteBinding(const FEditorShor
 		if (Binding.bRequiresSelection && SelectedActors.IsEmpty())
 		{
 			Result.Message = FString::Printf(TEXT("%s: no actor selected"), *Label);
-			if (Settings && Settings->bVerboseLogging) UE_LOG(LogEditorShortcuts, Log, TEXT("%s"), *Result.Message);
+			if (Settings->bVerboseLogging) UE_LOG(LogEditorShortcuts, Log, TEXT("%s"), *Result.Message);
 			return Result;
 		}
 
@@ -189,7 +187,7 @@ FEditorShortcutResult UEditorShortcutSubsystem::ExecuteBinding(const FEditorShor
 
 	if (!Result.Message.IsEmpty())
 	{
-		if (Settings && Settings->bVerboseLogging) UE_LOG(LogEditorShortcuts, Log, TEXT("%s"), *Result.Message);
+		if (Settings->bVerboseLogging) UE_LOG(LogEditorShortcuts, Log, TEXT("%s"), *Result.Message);
 		if (Binding.bShowNotification) ShowToast(Result.Message, false);
 	}
 
@@ -204,7 +202,8 @@ FEditorShortcutResult UEditorShortcutSubsystem::CallOnSelectedActors(const FEdit
 
 	for (AActor* Actor : SelectedActors)
 	{
-		if (!Actor) continue;
+		// An earlier call in this loop may have destroyed it.
+		if (!IsValid(Actor)) continue;
 
 		UFunction* Function = EditorShortcutInvoke::FindCallableFunction(Actor, Binding.FunctionName, LastFindError);
 		if (!Function)
@@ -293,15 +292,12 @@ UObject* UEditorShortcutSubsystem::ResolveTarget(const FEditorShortcutBinding& B
 		return TargetClass->GetDefaultObject();
 	}
 
-	UObject* Instance = GetOrCreateInstance(TargetClass);
-	if (!Instance) OutError = FString::Printf(TEXT("could not instantiate %s"), *TargetClass->GetName());
-
-	return Instance;
+	return GetOrCreateInstance(TargetClass);
 }
 
 UObject* UEditorShortcutSubsystem::GetOrCreateInstance(UClass* Class)
 {
-	if (!Class) return nullptr;
+	check(Class);
 
 	// Recompiling a Blueprint replaces its generated class, leaving the old key pointing at a dead one.
 	for (auto It = InstanceCache.CreateIterator(); It; ++It)

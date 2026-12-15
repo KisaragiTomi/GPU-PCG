@@ -87,10 +87,6 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "ComputeShader")
 	static void DrawLinearColorToRenderTarget(UTextureRenderTarget2D* InTextureTarget, TArray<FLinearColor> InColors);
-	
-	UFUNCTION(BlueprintCallable, Category = "ComputeShader")
-	static void CalTreeWindTexture(UTextureRenderTarget2D* InWindTexture_PivotIndex, UTextureRenderTarget2D* InWindTexture_DirExtent, UTextureRenderTarget2D
-	                               * InDebugView, TArray<FVector4f> RootCenter4f, TArray<FVector4f> RootNormal4f, int32 TextureSizeX, int32 TextureSizeY);
 
 	//SampleDistRotate: xy = dir, z = dist, w = rotate
 	//SampleGradientHeight: xy = gradient, z = height
@@ -172,9 +168,5 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "ComputeShader")
 	static void Test(UTexture2DArray* InArray, UTexture2D* InTexture, UTextureRenderTarget2D* InDebugView);
 #endif
-
-	UFUNCTION(BlueprintCallable, Category = "ComputeShader")
-	static void SyncRenderThread();
-	
 };
 

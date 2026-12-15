@@ -188,9 +188,9 @@ void FCSBrushEdModeBase::UpdateBrushComponent(FEditorViewportClient* ViewportCli
 
 	AActor* Target = GetBrushTargetActor();
 	UWorld* World = Target ? Target->GetWorld() : nullptr;
-	if (!SphereBrushComponent || !World || !ViewportClient || !bBrushTraceValid)
+	if (!World || !ViewportClient || !bBrushTraceValid)
 	{
-		if (SphereBrushComponent && SphereBrushComponent->IsRegistered()) SphereBrushComponent->SetVisibility(false);
+		if (SphereBrushComponent->IsRegistered()) SphereBrushComponent->SetVisibility(false);
 		return;
 	}
 
@@ -231,10 +231,11 @@ bool FCSBrushEdModeBase::UpdateBrushTraceFromMouse(FEditorViewportClient* Viewpo
 
 bool FCSBrushEdModeBase::TraceBrushRay(FEditorViewportClient* ViewportClient, const FVector& RayOrigin, const FVector& RayDirection)
 {
+	check(ViewportClient);
 	bBrushTraceValid = false;
 	AActor* Target = GetBrushTargetActor();
 	UWorld* World = Target ? Target->GetWorld() : nullptr;
-	if (!World || !ViewportClient || ViewportClient->IsMovingCamera() || !ViewportClient->IsVisible()) return false;
+	if (!World || ViewportClient->IsMovingCamera() || !ViewportClient->IsVisible()) return false;
 
 	const FVector TraceStart = RayOrigin;
 	const FVector TraceEnd = RayOrigin + RayDirection * HALF_WORLD_MAX;

@@ -380,7 +380,8 @@ MeshBooleanRepair::FOutputs MeshBooleanRepair::AddRepairPasses(
 {
 	FOutputs Out;
 	const uint32 FragmentCount = Inputs.FragmentCount;
-	if (!Inputs.FragmentSoup || !Inputs.FragmentSource || !Inputs.SourceVertices || FragmentCount == 0u) return Out;
+	check(Inputs.FragmentSoup && Inputs.FragmentSource && Inputs.SourceVertices);
+	if (FragmentCount == 0u) return Out;
 	RDG_EVENT_SCOPE(GraphBuilder, "MB.Repair");
 
 	const uint32 CornerCount = FragmentCount * 3u;

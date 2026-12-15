@@ -28,7 +28,8 @@ namespace
 {
 constexpr int32 FarBakeRowFloat4s = CS_GPU_INSTANCED_ROW_FLOAT4S;
 
-// PackSnorm8888's inverse (CSGpuInstancedMeshComponent.cpp): x in the low byte.
+// PackSnorm8888's inverse (Shaders/Private/CSPackedVertex.ush; the CPU twin in ComputeShaderGenerator's
+// CSPackedVertex.h is private to that module): x in the low byte.
 FVector4f FarBake_Unpack(uint32 Packed)
 {
 	auto Component = [](uint32 Byte) { return FMath::Clamp(float(int8(Byte & 0xffu)) / 127.0f, -1.0f, 1.0f); };

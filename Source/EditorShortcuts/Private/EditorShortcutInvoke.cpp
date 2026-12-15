@@ -99,11 +99,7 @@ void DestroyFrame(UFunction* Function, uint8* Frame)
 
 bool IsBindable(const UFunction* Function, FString& OutError)
 {
-	if (!Function)
-	{
-		OutError = TEXT("no function");
-		return false;
-	}
+	check(Function);
 
 	TArray<FString> Unfillable;
 	for (TFieldIterator<FProperty> It(Function); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
@@ -126,11 +122,7 @@ bool IsBindable(const UFunction* Function, FString& OutError)
 
 UFunction* FindCallableFunction(UObject* Target, FName FunctionName, FString& OutError)
 {
-	if (!Target)
-	{
-		OutError = TEXT("no target object");
-		return nullptr;
-	}
+	check(Target);
 
 	if (FunctionName.IsNone())
 	{
@@ -149,11 +141,8 @@ UFunction* FindCallableFunction(UObject* Target, FName FunctionName, FString& Ou
 
 bool CallFunction(UObject* Target, UFunction* Function, const TArray<AActor*>& SelectedActors, AActor* SingleActor, FString& OutError)
 {
-	if (!Target || !Function)
-	{
-		OutError = TEXT("no target object or function");
-		return false;
-	}
+	check(Target);
+	check(Function);
 
 	if (!IsBindable(Function, OutError)) return false;
 
@@ -182,7 +171,7 @@ bool CallFunction(UObject* Target, UFunction* Function, const TArray<AActor*>& S
 			Accepted.Reserve(SelectedActors.Num());
 			for (AActor* Actor : SelectedActors)
 			{
-				if (Actor && Actor->IsA(Inner->PropertyClass)) Accepted.Add(Actor);
+				if (Actor->IsA(Inner->PropertyClass)) Accepted.Add(Actor);
 			}
 
 			FScriptArrayHelper ArrayHelper(ArrayProperty, ArrayProperty->ContainerPtrToValuePtr<void>(Frame));

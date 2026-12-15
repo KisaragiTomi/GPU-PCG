@@ -1,8 +1,8 @@
 #include "CSGpuMeshComponent.h"
 #include "CSStaticMeshAssetSink.h"
 
-// GetDefaultSurfaceMaterial 的 MD_Surface（EMaterialDomain）。unity 构建里靠邻居 TU 兜住，
-// -SingleFile 才炸 —— 与坑表里"unity 构建掩盖缺失 include"记的是同一件事，与本轮改动无关。
+// MD_Surface (EMaterialDomain) for the empty-slot fallback in BuildStaticMesh. Unity builds get it from a neighbouring TU,
+// so leaving it out only breaks a -SingleFile build.
 #include "MaterialDomain.h"
 
 UCSGpuMeshComponent::UCSGpuMeshComponent()
@@ -49,17 +49,12 @@ void UCSGpuMeshComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutMater
 
 namespace
 {
-bool IsFiniteVec(const FVector& V)
-{
-	return !V.ContainsNaN() && FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
-}
-
 #if WITH_EDITOR
 // Default save location when the caller passes an empty path: an "AutoResult" folder sitting next to
 // the component's current level asset — e.g. level /Game/Maps/L_Foo -> /Game/Maps/AutoResult/SM_<owner>.
 // Returns an empty string when the owning level can't be resolved to a content path (e.g. an
 // unsaved /Temp map), in which case the caller must supply an explicit path.
-FString BuildDefaultResultAssetPath(const AActor* Owner, const FString& NameSuffix = FString())
+FString BuildDefaultResultAssetPath(const AActor* Owner)
 {
 	const ULevel* Level = Owner ? Owner->GetLevel() : nullptr;
 	const UPackage* LevelPackage = Level ? Level->GetPackage() : nullptr;
@@ -71,7 +66,7 @@ FString BuildDefaultResultAssetPath(const AActor* Owner, const FString& NameSuff
 
 	FString BaseName = Owner->GetName();
 	if (BaseName.IsEmpty()) BaseName = TEXT("GpuMesh");
-	return FString::Printf(TEXT("%s/AutoResult/SM_%s%s"), *LevelFolder, *BaseName, *NameSuffix);
+	return FString::Printf(TEXT("%s/AutoResult/SM_%s"), *LevelFolder, *BaseName);
 }
 #endif
 }
@@ -136,7 +131,8 @@ bool UCSGpuMeshComponent::BuildGpuMeshDescription(
 			const FVector Position = bConvertToActorLocalSpace
 				? ActorTransform.InverseTransformPosition(SourcePosition)
 				: SourcePosition;
-			const bool bPositionValid = IsFiniteVec(Position);
+			// ContainsNaN covers every non-finite component, infinities included (here and for the normal and tangent below).
+			const bool bPositionValid = !Position.ContainsNaN();
 			ValidFlags[VertexIndex] = bPositionValid;
 			LocalPositions[VertexIndex] = bPositionValid ? FVector3f(Position) : FVector3f::ZeroVector;
 		});
@@ -212,7 +208,7 @@ bool UCSGpuMeshComponent::BuildGpuMeshDescription(
 			const int32 TangentIndex = AttributeIndex(MeshData.Tangents.Num(), SourceIndex, CornerIndex);
 			const int32 UVIndex = AttributeIndex(MeshData.TexCoords().Num(), SourceIndex, CornerIndex);
 			FVector Normal = TransformedNormals[NormalIndex];
-			if (!IsFiniteVec(Normal) || Normal.IsNearlyZero()) Normal = FaceNormal;
+			if (Normal.ContainsNaN() || Normal.IsNearlyZero()) Normal = FaceNormal;
 			// 不做逐角点半球校正（曾经是 dot(Normal, FaceNormal) < 0 就把该角点法线取反）。
 			// FaceNormal 由 float32 角点位置相减再叉积得到，布尔切出的窄条/尖角碎片上这一步会
 			// 因灾难性抵消而方向失真；于是同一个三角的三个角点各自去和一条不可靠的参考轴比较，
@@ -225,7 +221,7 @@ bool UCSGpuMeshComponent::BuildGpuMeshDescription(
 			// 零长度/非有限法线仍由上一行兜底，那条才是真正的安全网。
 			FVector Tangent = TransformedTangents[TangentIndex];
 			Tangent = (Tangent - Normal * FVector::DotProduct(Tangent, Normal)).GetSafeNormal();
-			if (!IsFiniteVec(Tangent) || Tangent.IsNearlyZero())
+			if (Tangent.ContainsNaN() || Tangent.IsNearlyZero())
 			{
 				const FVector Helper = FMath::Abs(Normal.Z) < 0.99 ? FVector::UpVector : FVector::ForwardVector;
 				Tangent = FVector::CrossProduct(Helper, Normal).GetSafeNormal();
@@ -290,7 +286,6 @@ UStaticMesh* UCSGpuMeshComponent::BuildTransientStaticMesh(
 	if (!BuildGpuMeshDescription(MeshData, ActorTransform, bConvertToActorLocalSpace, MeshDescription)) return nullptr;
 
 	UStaticMesh* StaticMesh = NewObject<UStaticMesh>(Outer, NAME_None, RF_Transient);
-	if (!StaticMesh) return nullptr;
 	// Transient results are rebuilt from scratch every run, so the editable MeshDescription
 	// copy is dead weight; skipping the commit avoids ~1.5 GiB of resident bulk data per mesh.
 	if (!CSStaticMeshAsset::PopulateFromDescription(
@@ -368,11 +363,6 @@ UStaticMesh* UCSGpuMeshComponent::SaveGpuMeshDataToStaticMesh(
 #endif // WITH_EDITOR
 
 
-UMaterialInterface* UCSGpuMeshComponent::GetDefaultSurfaceMaterial()
-{
-	return UMaterial::GetDefaultMaterial(MD_Surface);
-}
-
 UStaticMesh* UCSGpuMeshComponent::BuildStaticMesh(
 	UObject* Outer,
 	const AActor* OwnerActor,
@@ -404,7 +394,7 @@ UStaticMesh* UCSGpuMeshComponent::BuildStaticMesh(
 	// 槽位数量和顺序不变，用户仍可逐槽替换。
 	if (Options.bFillEmptySlotsWithDefaultMaterial)
 	{
-		UMaterialInterface* DefaultMaterial = GetDefaultSurfaceMaterial();
+		UMaterialInterface* DefaultMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
 		for (UMaterialInterface*& Material : ResolvedMaterials)
 		{
 			if (!Material) Material = DefaultMaterial;

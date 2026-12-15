@@ -128,20 +128,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
 	float Duration = 5.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
-	float Thickness = 2.0f;
-
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
 	bool bPersistentLines = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
-	bool bDrawPoints = true;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
-	FLinearColor PointColor = FLinearColor::Yellow;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
-	float PointSize = 8.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0"))
 	int32 MaxDirectionsToDraw = 0;
@@ -165,20 +153,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
 	float Duration = 5.0f;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
-	float Thickness = 2.0f;
-
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
 	bool bPersistentLines = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
-	bool bDrawPoints = true;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw")
-	FLinearColor PointColor = FLinearColor::Yellow;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0.0"))
-	float PointSize = 8.0f;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "CS Debug|Draw", meta = (ClampMin = "0"))
 	int32 MaxDirectionsToDraw = 0;

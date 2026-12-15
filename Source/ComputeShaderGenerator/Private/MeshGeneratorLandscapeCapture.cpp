@@ -1,10 +1,10 @@
 // -----------------------------------------------------------------------------
 // AComputeShaderMeshGenerator - Landscape 捕获 TU
 //
-// 从 ComputeShaderMeshGenerator.cpp 拆出的 landscape 高度图/深度/法线/三角捕获实现：
+// 从 ComputeShaderMeshGenerator.cpp 拆出的 landscape 高度图/深度/法线捕获实现：
 // ConvertLandscapeHeightmapToDepthRDG / CaptureLandscapeHeightmap(+ToDepth/GPU) /
-// ConvertLandscapeHeightmapToNormalHeightRDG / RenderLandscapeToNormalHeightRT /
-// CaptureLandscapeTrianglesGPU，以及仅本 TU 使用的 3 个 FLandscape* shader。
+// ConvertLandscapeHeightmapToNormalHeightRDG / RenderLandscapeToNormalHeightRT，
+// 以及仅本 TU 使用的 2 个 FLandscape* shader。
 // 通用的 mesh->heightmap 光栅化（IndexedMeshToHeightmapRDG）
 // 仍在 ComputeShaderMeshGenerator.cpp（被 ShallowWater / LandscapeRoad 复用）。
 // -----------------------------------------------------------------------------
@@ -72,42 +72,17 @@ class FLandscapeG16ToNormalHeightCS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FLandscapeG16ToNormalHeightCS, "/Plugin/PCGPlugins/Shaders/Private/StaticMeshPointSampler.usf", "LandscapeG16ToNormalHeightCS", SF_Compute);
 
-class FLandscapeHeightmapToTrianglesCS : public FGlobalShader
-{
-	DECLARE_GLOBAL_SHADER(FLandscapeHeightmapToTrianglesCS);
-	SHADER_USE_PARAMETER_STRUCT(FLandscapeHeightmapToTrianglesCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D<float4>, T_LandscapeRGBA)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<FVector4f>, RW_TriangleVerts)
-		SHADER_PARAMETER(float, LHM_LandscapeScaleZ)
-		SHADER_PARAMETER(float, LHM_LandscapeOriginZ)
-		SHADER_PARAMETER(FIntPoint, LHM_TextureSize)
-		SHADER_PARAMETER(FVector2f, LHM_WorldOriginXY)
-		SHADER_PARAMETER(FVector2f, LHM_TexelWorldSize)
-	END_SHADER_PARAMETER_STRUCT()
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
-	}
-};
-
-IMPLEMENT_GLOBAL_SHADER(FLandscapeHeightmapToTrianglesCS, "/Plugin/PCGPlugins/Shaders/Private/StaticMeshPointSampler.usf", "LandscapeHeightmapToTrianglesCS", SF_Compute);
-
 namespace
 {
-// 收集世界中所有有效 ALandscape（各捕获入口共用；原为 3 份手写循环）。
+// 收集世界中所有有效 ALandscape（各捕获入口共用）。
 TArray<ALandscape*> CSMeshGenLC_GatherLandscapes(UWorld* World)
 {
 	TArray<ALandscape*> Landscapes;
-	for (TActorIterator<ALandscape> It(World); It; ++It)
-		if (IsValid(*It)) Landscapes.Add(*It);
+	for (TActorIterator<ALandscape> It(World); It; ++It) Landscapes.Add(*It);
 	return Landscapes;
 }
 
-// ALandscape::RenderHeightmap 的临时 RGBA8 目标（G16 高度打包在 RG 通道，ClearColor 半高；
-// 原为 4 份逐字相同的手写设置块）。
+// ALandscape::RenderHeightmap 的临时 RGBA8 目标（G16 高度打包在 RG 通道，ClearColor 半高）。
 UTextureRenderTarget2D* CSMeshGenLC_CreateTempHeightmapRT(int32 SizeX, int32 SizeY)
 {
 	UTextureRenderTarget2D* TempRT = NewObject<UTextureRenderTarget2D>(GetTransientPackage());
@@ -117,6 +92,51 @@ UTextureRenderTarget2D* CSMeshGenLC_CreateTempHeightmapRT(int32 SizeX, int32 Siz
 	TempRT->InitAutoFormat(SizeX, SizeY);
 	TempRT->UpdateResourceImmediate(true);
 	return TempRT;
+}
+
+// Shared body of the landscape captures. Per landscape, in order: RenderHeightmap over WorldCenter +/- Extents into a
+// temporary RGBA8 target (skipped on failure), then a render command that registers that target as LandscapeRGBA_RT in
+// its own graph, calls Convert with the landscape's Z scale and Z origin, and executes the graph. Returns false without
+// flushing when no landscape rendered; otherwise one blocking flush lets every conversion finish reading its temporary
+// target before the targets are marked as garbage.
+bool CSMeshGenLC_RenderLandscapeHeightmaps(TConstArrayView<ALandscape*> Landscapes, const FVector& WorldCenter, const FBox2D& Extents, const FIntPoint& TexSize,
+	const TFunction<void(FRDGBuilder& GraphBuilder, FRDGTextureRef HeightmapRGBA, float LandscapeScaleZ, float LandscapeOriginZ)>& Convert)
+{
+	const FTransform AreaTransform(FQuat::Identity, WorldCenter, FVector::OneVector);
+	TArray<UTextureRenderTarget2D*> TempRTs;
+
+	for (ALandscape* Landscape : Landscapes)
+	{
+		UTextureRenderTarget2D* TempRT = CSMeshGenLC_CreateTempHeightmapRT(TexSize.X, TexSize.Y);
+
+		if (!Landscape->RenderHeightmap(AreaTransform, Extents, TempRT))
+		{
+			TempRT->MarkAsGarbage();
+			continue;
+		}
+
+		const float LandscapeScaleZ = Landscape->GetActorScale3D().Z;
+		const float LandscapeOriginZ = Landscape->GetActorLocation().Z;
+
+		FTextureRenderTargetResource* R_RGBA = TempRT->GameThread_GetRenderTargetResource();
+
+		ENQUEUE_RENDER_COMMAND(LandscapeRGBAConvert)(
+		[R_RGBA, LandscapeScaleZ, LandscapeOriginZ, Convert](FRHICommandListImmediate& RHICmdList)
+		{
+			FRDGBuilder GraphBuilder(RHICmdList);
+			FRDGTextureRef RDG_RGBA = RegisterExternalTexture(GraphBuilder, R_RGBA->GetRenderTargetTexture(), TEXT("LandscapeRGBA_RT"));
+			Convert(GraphBuilder, RDG_RGBA, LandscapeScaleZ, LandscapeOriginZ);
+			GraphBuilder.Execute();
+		});
+
+		TempRTs.Add(TempRT);
+	}
+
+	if (TempRTs.IsEmpty()) return false;
+
+	UCSMesh::CountedBlockingFlush();
+	for (UTextureRenderTarget2D* TempRT : TempRTs) TempRT->MarkAsGarbage();
+	return true;
 }
 } // namespace
 
@@ -241,54 +261,16 @@ bool AComputeShaderMeshGenerator::CaptureLandscapeHeightmapToDepth(
 		GraphBuilder.Execute();
 	});
 
-	FTransform AreaTransform(FQuat::Identity, WorldCenter, FVector::OneVector);
 	FBox2D Extents(FVector2D(-CaptureExtent, -CaptureExtent), FVector2D(CaptureExtent, CaptureExtent));
 
-	TArray<UTextureRenderTarget2D*> TempRTs;
-	bool bAnySuccess = false;
-
-	for (ALandscape* Landscape : Landscapes)
-	{
-		UTextureRenderTarget2D* TempRT = CSMeshGenLC_CreateTempHeightmapRT(TexSize, TexSize);
-
-		if (!Landscape->RenderHeightmap(AreaTransform, Extents, TempRT))
+	return CSMeshGenLC_RenderLandscapeHeightmaps(Landscapes, WorldCenter, Extents, FIntPoint(TexSize, TexSize),
+		[R_Depth, CameraHeight](FRDGBuilder& GraphBuilder, FRDGTextureRef RDG_RGBA, float LandscapeScaleZ, float LandscapeOriginZ)
 		{
-			TempRT->MarkAsGarbage();
-			continue;
-		}
-
-		const float LandscapeScaleZ = Landscape->GetActorScale3D().Z;
-		const float LandscapeOriginZ = Landscape->GetActorLocation().Z;
-
-		FTextureRenderTargetResource* R_RGBA = TempRT->GameThread_GetRenderTargetResource();
-
-		ENQUEUE_RENDER_COMMAND(LandscapeRGBAToDepth)(
-		[this, R_RGBA, R_Depth, CameraHeight, LandscapeScaleZ, LandscapeOriginZ, TexSize](FRHICommandListImmediate& RHICmdList)
-		{
-			FRDGBuilder GraphBuilder(RHICmdList);
-
-			FRDGTextureRef RDG_RGBA = RegisterExternalTexture(GraphBuilder, R_RGBA->GetRenderTargetTexture(), TEXT("LandscapeRGBA_RT"));
 			FRDGTextureRef RDG_Depth = RegisterExternalTexture(GraphBuilder, R_Depth->GetRenderTargetTexture(), TEXT("DepthOutput_RT"));
-
 			ConvertLandscapeHeightmapToDepthRDG(
 				GraphBuilder, RDG_RGBA, RDG_Depth,
 				CameraHeight, LandscapeScaleZ, LandscapeOriginZ);
-
-			GraphBuilder.Execute();
 		});
-
-		TempRTs.Add(TempRT);
-		bAnySuccess = true;
-	}
-
-	UCSMesh::CountedBlockingFlush();
-
-	for (UTextureRenderTarget2D* TempRT : TempRTs)
-	{
-		TempRT->MarkAsGarbage();
-	}
-
-	return bAnySuccess;
 }
 
 void AComputeShaderMeshGenerator::ConvertLandscapeHeightmapToNormalHeightRDG(
@@ -358,58 +340,19 @@ bool AComputeShaderMeshGenerator::CaptureLandscapeHeightmapGPU(
 		});
 	}
 
-	FTransform AreaTransform(FQuat::Identity, WorldCenter, FVector::OneVector);
 	FBox2D Extents(FVector2D(-CaptureExtent, -CaptureExtent), FVector2D(CaptureExtent, CaptureExtent));
 	const FVector2f CapturedTexelWorldSize(
 		(CaptureExtent * 2.0f) / TexSize,
 		(CaptureExtent * 2.0f) / TexSize);
 
-	TArray<UTextureRenderTarget2D*> TempRTs;
-	bool bAnySuccess = false;
-
-	for (ALandscape* Landscape : Landscapes)
-	{
-		UTextureRenderTarget2D* TempRT = CSMeshGenLC_CreateTempHeightmapRT(TexSize, TexSize);
-
-		if (!Landscape->RenderHeightmap(AreaTransform, Extents, TempRT))
+	return CSMeshGenLC_RenderLandscapeHeightmaps(Landscapes, WorldCenter, Extents, FIntPoint(TexSize, TexSize),
+		[R_Out, CapturedTexelWorldSize, bMultipleLandscapes](FRDGBuilder& GraphBuilder, FRDGTextureRef RDG_RGBA, float LandscapeScaleZ, float LandscapeOriginZ)
 		{
-			TempRT->MarkAsGarbage();
-			continue;
-		}
-
-		const float LandscapeScaleZ = Landscape->GetActorScale3D().Z;
-		const float LandscapeOriginZ = Landscape->GetActorLocation().Z;
-		const bool bMerge = bMultipleLandscapes;
-
-		FTextureRenderTargetResource* R_RGBA = TempRT->GameThread_GetRenderTargetResource();
-
-		ENQUEUE_RENDER_COMMAND(LandscapeRGBAToNormalHeight)(
-		[R_RGBA, R_Out, LandscapeScaleZ, LandscapeOriginZ, CapturedTexelWorldSize, bMerge](FRHICommandListImmediate& RHICmdList)
-		{
-			FRDGBuilder GraphBuilder(RHICmdList);
-
-			FRDGTextureRef RDG_RGBA = RegisterExternalTexture(GraphBuilder, R_RGBA->GetRenderTargetTexture(), TEXT("LandscapeRGBA_RT"));
 			FRDGTextureRef RDG_Out = RegisterExternalTexture(GraphBuilder, R_Out->GetRenderTargetTexture(), TEXT("NormalHeightOutput_RT"));
-
 			ConvertLandscapeHeightmapToNormalHeightRDG(
 				GraphBuilder, RDG_RGBA, RDG_Out,
-				LandscapeScaleZ, LandscapeOriginZ, CapturedTexelWorldSize, bMerge);
-
-			GraphBuilder.Execute();
+				LandscapeScaleZ, LandscapeOriginZ, CapturedTexelWorldSize, /*bMergeByMaxZ*/ bMultipleLandscapes);
 		});
-
-		TempRTs.Add(TempRT);
-		bAnySuccess = true;
-	}
-
-	UCSMesh::CountedBlockingFlush();
-
-	for (UTextureRenderTarget2D* TempRT : TempRTs)
-	{
-		TempRT->MarkAsGarbage();
-	}
-
-	return bAnySuccess;
 }
 
 bool AComputeShaderMeshGenerator::RenderLandscapeToNormalHeightRT(
@@ -428,168 +371,19 @@ bool AComputeShaderMeshGenerator::RenderLandscapeToNormalHeightRT(
 	const float ExtY = FMath::Abs(WorldExtentXY.Y);
 	if (ExtX < 1.0f || ExtY < 1.0f) return false;
 
-	UTextureRenderTarget2D* TempRT = CSMeshGenLC_CreateTempHeightmapRT(TexSizeX, TexSizeY);
-
-	FTransform AreaTransform(FQuat::Identity, WorldCenter, FVector::OneVector);
 	FBox2D Extents(FVector2D(-ExtX, -ExtY), FVector2D(ExtX, ExtY));
-
-	if (!Landscape->RenderHeightmap(AreaTransform, Extents, TempRT))
-	{
-		TempRT->MarkAsGarbage();
-		return false;
-	}
-
-	const float LandscapeScaleZ = Landscape->GetActorScale3D().Z;
-	const float LandscapeOriginZ = Landscape->GetActorLocation().Z;
 	const FVector2f TexelWorldSize(
 		(ExtX * 2.0f) / TexSizeX,
 		(ExtY * 2.0f) / TexSizeY);
 
-	FTextureRenderTargetResource* R_RGBA = TempRT->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* R_Out = OutNormalHeightRT->GameThread_GetRenderTargetResource();
 
-	ENQUEUE_RENDER_COMMAND(LandscapeRGBAToNormalHeight_Static)(
-	[R_RGBA, R_Out, LandscapeScaleZ, LandscapeOriginZ, TexelWorldSize](FRHICommandListImmediate& RHICmdList)
-	{
-		FRDGBuilder GraphBuilder(RHICmdList);
-
-		FRDGTextureRef RDG_RGBA = RegisterExternalTexture(GraphBuilder, R_RGBA->GetRenderTargetTexture(), TEXT("LandscapeRGBA_RT"));
-		FRDGTextureRef RDG_Out = RegisterExternalTexture(GraphBuilder, R_Out->GetRenderTargetTexture(), TEXT("NormalHeight_RT"));
-
-		// 与成员版共用同一实现（此前这里逐字重写过一遍 dispatch；成员版现已是 static）。
-		ConvertLandscapeHeightmapToNormalHeightRDG(
-			GraphBuilder, RDG_RGBA, RDG_Out,
-			LandscapeScaleZ, LandscapeOriginZ, TexelWorldSize, /*bMergeByMaxZ*/ false);
-
-		GraphBuilder.Execute();
-	});
-
-	UCSMesh::CountedBlockingFlush();
-
-	TempRT->MarkAsGarbage();
-	return true;
-}
-
-FCSTriangleMeshData AComputeShaderMeshGenerator::CaptureLandscapeTrianglesGPU(int32 TextureSize)
-{
-	FCSTriangleMeshData Result;
-
-	const FBox Box = GetGeneratorBoundsWorldBox();
-	if (!Box.IsValid) return Result;
-
-	UWorld* World = GetWorld();
-	if (!World) return Result;
-
-	const FVector Center = Box.GetCenter();
-	const FVector Extent = Box.GetExtent();
-	const float CaptureExtent = FMath::Max(Extent.X, Extent.Y);
-	TextureSize = FMath::Clamp(TextureSize, 4, 2048);
-
-	TArray<ALandscape*> Landscapes = CSMeshGenLC_GatherLandscapes(World);
-	if (Landscapes.IsEmpty()) return Result;
-
-	ALandscape* Landscape = Landscapes[0];
-
-	UTextureRenderTarget2D* TempRT = CSMeshGenLC_CreateTempHeightmapRT(TextureSize, TextureSize);
-
-	FTransform AreaTransform(FQuat::Identity, Center, FVector::OneVector);
-	FBox2D AreaExtents(FVector2D(-CaptureExtent, -CaptureExtent), FVector2D(CaptureExtent, CaptureExtent));
-
-	if (!Landscape->RenderHeightmap(AreaTransform, AreaExtents, TempRT))
-	{
-		TempRT->MarkAsGarbage();
-		return Result;
-	}
-
-	const float LandscapeScaleZ = Landscape->GetActorScale3D().Z;
-	const float LandscapeOriginZ = Landscape->GetActorLocation().Z;
-	const FVector2f TexelWorldSize(
-		(CaptureExtent * 2.0f) / TextureSize,
-		(CaptureExtent * 2.0f) / TextureSize);
-	const FVector2f WorldOriginXY(
-		float(Center.X - CaptureExtent),
-		float(Center.Y - CaptureExtent));
-
-	const int32 GridCells = TextureSize - 1;
-	const int32 TotalVerts = GridCells * GridCells * 6;
-	const uint32 ReadbackBytes = uint32(int64(TotalVerts) * sizeof(FVector4f));
-
-	FTextureRenderTargetResource* R_RGBA = TempRT->GameThread_GetRenderTargetResource();
-
-	FRHIGPUBufferReadback* VertReadback = new FRHIGPUBufferReadback(TEXT("LandscapeTriangles_VertReadback"));
-	bool bRenderWorkQueued = false;
-
-	ENQUEUE_RENDER_COMMAND(LandscapeToTriangles)(
-	[R_RGBA, LandscapeScaleZ, LandscapeOriginZ, TexelWorldSize, WorldOriginXY,
-	 TextureSize, GridCells, TotalVerts, ReadbackBytes, VertReadback,
-	 &bRenderWorkQueued](FRHICommandListImmediate& RHICmdList)
-	{
-		FRDGBuilder GraphBuilder(RHICmdList);
-
-		FRDGTextureRef RDG_RGBA = RegisterExternalTexture(
-			GraphBuilder, R_RGBA->GetRenderTargetTexture(), TEXT("LandscapeRGBA_Tri"));
-
-		FRDGBufferRef TriBuffer = GraphBuilder.CreateBuffer(
-			FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), TotalVerts),
-			TEXT("LandscapeTriVerts"));
-
-		TShaderMapRef<FLandscapeHeightmapToTrianglesCS> CS(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-		auto* Params = GraphBuilder.AllocParameters<FLandscapeHeightmapToTrianglesCS::FParameters>();
-		Params->T_LandscapeRGBA = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(RDG_RGBA));
-		Params->RW_TriangleVerts = GraphBuilder.CreateUAV(TriBuffer);
-		Params->LHM_LandscapeScaleZ = LandscapeScaleZ;
-		Params->LHM_LandscapeOriginZ = LandscapeOriginZ;
-		Params->LHM_TextureSize = FIntPoint(TextureSize, TextureSize);
-		Params->LHM_WorldOriginXY = WorldOriginXY;
-		Params->LHM_TexelWorldSize = TexelWorldSize;
-
-		FIntVector GroupCount(
-			FMath::DivideAndRoundUp(GridCells, 8),
-			FMath::DivideAndRoundUp(GridCells, 8),
-			1);
-		FComputeShaderUtils::AddPass(
-			GraphBuilder, RDG_EVENT_NAME("LandscapeHeightmapToTriangles"),
-			ERDGPassFlags::Compute, CS, Params, GroupCount);
-
-		AddEnqueueCopyPass(GraphBuilder, VertReadback, TriBuffer, ReadbackBytes);
-
-		GraphBuilder.Execute();
-		bRenderWorkQueued = true;
-	});
-
-	UCSMesh::CountedBlockingFlush();
-
-	if (bRenderWorkQueued)
-	{
-		ENQUEUE_RENDER_COMMAND(LandscapeTrianglesReadback)(
-		[VertReadback, ReadbackBytes, TotalVerts, &Result](FRHICommandListImmediate& RHICmdList)
+	return CSMeshGenLC_RenderLandscapeHeightmaps(TConstArrayView<ALandscape*>(&Landscape, 1), WorldCenter, Extents, FIntPoint(TexSizeX, TexSizeY),
+		[R_Out, TexelWorldSize](FRDGBuilder& GraphBuilder, FRDGTextureRef RDG_RGBA, float LandscapeScaleZ, float LandscapeOriginZ)
 		{
-			if (!VertReadback->IsReady())
-				RHICmdList.SubmitAndBlockUntilGPUIdle();
-
-			if (VertReadback->IsReady() && VertReadback->GetGPUSizeBytes() >= ReadbackBytes)
-			{
-				if (const FVector4f* SrcData = static_cast<const FVector4f*>(VertReadback->Lock(ReadbackBytes)))
-				{
-					Result.Vertices.SetNumUninitialized(TotalVerts);
-					for (int32 i = 0; i < TotalVerts; ++i)
-						Result.Vertices[i] = FVector(SrcData[i].X, SrcData[i].Y, SrcData[i].Z);
-					Result.VertexCount = TotalVerts;
-					VertReadback->Unlock();
-				}
-			}
-			delete VertReadback;
+			FRDGTextureRef RDG_Out = RegisterExternalTexture(GraphBuilder, R_Out->GetRenderTargetTexture(), TEXT("NormalHeight_RT"));
+			ConvertLandscapeHeightmapToNormalHeightRDG(
+				GraphBuilder, RDG_RGBA, RDG_Out,
+				LandscapeScaleZ, LandscapeOriginZ, TexelWorldSize, /*bMergeByMaxZ*/ false);
 		});
-		UCSMesh::CountedBlockingFlush();
-	}
-	else
-	{
-		delete VertReadback;
-	}
-
-	TempRT->MarkAsGarbage();
-
-	UE_LOG(LogTemp, Log, TEXT("[CaptureLandscapeTrianglesGPU] %d verts (%d tris), TexSize=%d, Center=(%.0f,%.0f) Extent=%.0f"),
-		Result.VertexCount, Result.VertexCount / 3, TextureSize, Center.X, Center.Y, CaptureExtent);
-	return Result;
 }

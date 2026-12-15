@@ -18,6 +18,28 @@
 #define NUM_THREADS_PER_GROUP_DIMENSION_X 32
 #define NUM_THREADS_PER_GROUP_DIMENSION_Y 32
 #define NUM_THREADS_PER_GROUP_DIMENSION_Z 1
+
+namespace CSHelper
+{
+	// Sets the THREADGROUPSIZE_X/Y/Z defines the shaders pass to [numthreads].
+	inline void SetThreadGroupSizeDefines(FShaderCompilerEnvironment& OutEnvironment, int32 SizeX, int32 SizeY, int32 SizeZ)
+	{
+		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), SizeX);
+		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), SizeY);
+		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), SizeZ);
+	}
+
+	// Looks up one permutation of a global shader whose permutation domain is the single dimension DimensionType.
+	template<typename ShaderType, typename DimensionType>
+	inline TShaderMapRef<ShaderType> CreateSingleDimensionPermutation(typename DimensionType::Type Permutation)
+	{
+		typename ShaderType::FPermutationDomain PermutationVector;
+		PermutationVector.template Set<DimensionType>(Permutation);
+		TShaderMapRef<ShaderType> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
+		return ComputeShader;
+	}
+}
+
 /// <summary>
 ///// This class carries our parameter declarations and acts as the bridge between cpp and HLSL.
 /// </summary>
@@ -41,10 +63,7 @@ public:
 
 	static TShaderMapRef<FConnectivityPixel> CreateConnectivityPermutation(EConnectivityStep Permutation)
 	{
-		typename FConnectivityPixel::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FConnectivityPixel::FConnectivityPixelStep>(Permutation);
-		TShaderMapRef<FConnectivityPixel> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
-		return ComputeShader;
+		return CSHelper::CreateSingleDimensionPermutation<FConnectivityPixel, FConnectivityPixelStep>(Permutation);
 	}
 	//Declare this class as a global shader
 	DECLARE_GLOBAL_SHADER(FConnectivityPixel);
@@ -68,11 +87,7 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 public:
 	//Called by the engine to determine which permutations to compile for this shader
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		FPermutationDomain PermutationVector(Parameters.PermutationId);
-		return true;
-	}
+	CSGEN_SHADER_PERM_ALWAYS()
 	//Modifies the compilations environment of the shader
 	static inline void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -81,9 +96,7 @@ public:
 		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
 		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
 	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, NUM_THREADS_PER_GROUP_DIMENSION_Y, NUM_THREADS_PER_GROUP_DIMENSION_Z);
 		static const TCHAR* ShaderSourceModeDefineName[] =
 		{
 			TEXT("CONNECTIVITYSTEP_CP_Init"),
@@ -135,11 +148,7 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 public:
 	//Called by the engine to determine which permutations to compile for this shader
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		FPermutationDomain PermutationVector(Parameters.PermutationId);
-		return true;
-	}
+	CSGEN_SHADER_PERM_ALWAYS()
 	//Modifies the compilations environment of the shader
 	static inline void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
@@ -148,9 +157,7 @@ public:
 		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
 		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
 	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, NUM_THREADS_PER_GROUP_DIMENSION_Y, NUM_THREADS_PER_GROUP_DIMENSION_Z);
 		static const TCHAR* ShaderSourceModeDefineName[] =
 		{
 			TEXT("BLURTEXTURE_BT_BLUR3X3"),
@@ -217,9 +224,7 @@ public:
 		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
 		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
 	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, NUM_THREADS_PER_GROUP_DIMENSION_Y, NUM_THREADS_PER_GROUP_DIMENSION_Z);
 		
 	}
 };
@@ -244,10 +249,7 @@ public:
 
 	static TShaderMapRef<FGeneralFunctionShader> CreateShaderPermutation(EGeneralShader Permutation)
 	{
-		typename FGeneralFunctionShader::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FGeneralFunctionShader::FGeneralFunctionSet>(Permutation);
-		TShaderMapRef<FGeneralFunctionShader> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
-		return ComputeShader;
+		return CSHelper::CreateSingleDimensionPermutation<FGeneralFunctionShader, FGeneralFunctionSet>(Permutation);
 	}
 	
 	//Declare this class as a global shader
@@ -283,9 +285,7 @@ public:
 		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
 		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
 	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, NUM_THREADS_PER_GROUP_DIMENSION_Y, NUM_THREADS_PER_GROUP_DIMENSION_Z);
 		
 		static const TCHAR* ShaderSourceModeDefineName[] =
 		{
@@ -308,53 +308,6 @@ public:
 // IMPLEMENT_GLOBAL_SHADER moved to ComputeShaderBasicFunction.cpp
 
 
-class COMPUTESHADERGENERATOR_API FTreeWindShader : public FGlobalShader
-{
-public:
-	
-	//Declare this class as a global shader
-	DECLARE_GLOBAL_SHADER(FTreeWindShader);
-	//Tells the engine that this shader uses a structure for its parameters
-	SHADER_USE_PARAMETER_STRUCT(FTreeWindShader, FGlobalShader);
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, T_PivotIndex)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, T_DirExtent)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, T_DebugView)
-	
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RW_PivotIndex)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RW_DirExtent)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RW_DebugView)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RWB_PivotIndex)
-		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, RWB_DirExtent)
-		SHADER_PARAMETER(float, InputData0)
-		SHADER_PARAMETER(int32, InputIntData0)
-		SHADER_PARAMETER(int32, InputIntData1)
-		SHADER_PARAMETER(FVector3f, InputVectorData0)
-		SHADER_PARAMETER(FVector3f, InputVectorData1)
-
-		SHADER_PARAMETER_SAMPLER(SamplerState, Sampler)
-	END_SHADER_PARAMETER_STRUCT()
-public:
-	//Called by the engine to determine which permutations to compile for this shader
-	CSGEN_SHADER_PERM_ALWAYS()
-	//Modifies the compilations environment of the shader
-	static inline void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-
-		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
-		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
-	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
-
-	}
-};
-
-// IMPLEMENT_GLOBAL_SHADER moved to ComputeShaderBasicFunction.cpp
-
-
 class COMPUTESHADERGENERATOR_API FSampleSpline : public FGlobalShader
 {
 public:
@@ -368,10 +321,7 @@ public:
 
 	static TShaderMapRef<FSampleSpline> CreateTempShaderPermutation(ESampleStep Permutation)
 	{
-		typename FSampleSpline::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FSampleSpline::FSampleSplineStep>(Permutation);
-		TShaderMapRef<FSampleSpline> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
-		return ComputeShader;
+		return CSHelper::CreateSingleDimensionPermutation<FSampleSpline, FSampleSplineStep>(Permutation);
 	}
 	
 	//Declare this class as a global shader
@@ -402,9 +352,7 @@ public:
 		//We're using it here to add some preprocessor defines. That way we don't have to change both C++ and HLSL code 
 		// when we change the value for NUM_THREADS_PER_GROUP_DIMENSION
 	
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), NUM_THREADS_PER_GROUP_DIMENSION_Z);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, NUM_THREADS_PER_GROUP_DIMENSION_Y, NUM_THREADS_PER_GROUP_DIMENSION_Z);
 		
 		static const TCHAR* ShaderSourceModeDefineName[] =
 		{
@@ -440,9 +388,7 @@ public:
 	static inline void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), 64);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), 1);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), 1);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, 64, 1, 1);
 	}
 };
 
@@ -463,10 +409,7 @@ public:
 
 	static TShaderMapRef<FGlobalDistanceFieldForCS> CreateTempShaderPermutation(ESDFShader Permutation)
 	{
-		typename FGlobalDistanceFieldForCS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FGlobalDistanceFieldForCS::FSDFSet>(Permutation);
-		TShaderMapRef<FGlobalDistanceFieldForCS> ComputeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel), PermutationVector);
-		return ComputeShader;
+		return CSHelper::CreateSingleDimensionPermutation<FGlobalDistanceFieldForCS, FSDFSet>(Permutation);
 	}
 	
 	DECLARE_GLOBAL_SHADER(FGlobalDistanceFieldForCS);
@@ -491,9 +434,7 @@ public:
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), 1);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), 1);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, NUM_THREADS_PER_GROUP_DIMENSION_X, 1, 1);
 		OutEnvironment.SetDefine(TEXT("USE_DISTANCEFIELD"), 1);
 		
 		static const TCHAR* ShaderSourceModeDefineName[] =
@@ -508,11 +449,7 @@ public:
 		OutEnvironment.SetDefine(ShaderSourceModeDefineName[SourceModeIndex], 1u);
 
 		ESDFShader FunctionSelect = PermutationVector.Get<FSDFSet>();
-		if (FunctionSelect == ESDFShader::GDF_DistanceToNearestSurface)
-		{
-			OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), NUM_THREADS_PER_GROUP_DIMENSION_X);
-			OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
-		}
+		if (FunctionSelect == ESDFShader::GDF_DistanceToNearestSurface) OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), NUM_THREADS_PER_GROUP_DIMENSION_Y);
 	}
 };
 
@@ -547,9 +484,7 @@ public:
 	static inline void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_X"), 8);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Y"), 8);
-		OutEnvironment.SetDefine(TEXT("THREADGROUPSIZE_Z"), 1);
+		CSHelper::SetThreadGroupSizeDefines(OutEnvironment, 8, 8, 1);
 		OutEnvironment.SetDefine(TEXT("VOXEL_GDF_FILL_OCCUPANCY"), 1);
 		OutEnvironment.SetDefine(TEXT("USE_DISTANCEFIELD"), 1);
 	}

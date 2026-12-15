@@ -170,6 +170,15 @@ void ACSLandscapeEditLayerBase::BakeResultToLandscape(
 	const int32 XNum = SourceRT->SizeX;
 	TArray<FLinearColor> ResultColors;
 	UKismetRenderingLibrary::ReadRenderTargetRaw(this, SourceRT, ResultColors, false);
+	// A failed readback is empty, and a valid region larger than the target reaches past it: the loop below
+	// reads up to row ValidSize.Y - 1, column ValidSize.X - 1.
+	const FIntVector2 ValidSize = LandscapeData.TextureValidSize;
+	if (ValidSize.X <= 0 || ValidSize.Y <= 0 || int64(ResultColors.Num()) < int64(ValidSize.Y - 1) * XNum + ValidSize.X)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("%s::BakeResultToLandscape: read %d pixels from %s (%d wide), not enough for the %dx%d valid region"),
+			*GetClass()->GetName(), ResultColors.Num(), *SourceRT->GetName(), XNum, ValidSize.X, ValidSize.Y);
+		return;
+	}
 
 	const int32 PixelCount = LandscapeData.TextureValidSize.X * LandscapeData.TextureValidSize.Y;
 	TArray<uint16> HeightData;
@@ -199,7 +208,7 @@ void ACSLandscapeEditLayerBase::BakeResultToLandscape(
 	}
 
 	const FLandscapeLayer* Layer = Landscape->GetLayerConst(0);
-	const FGuid LayerGuid = Layer ? Layer->EditLayer->GetGuid() : FGuid();
+	const FGuid LayerGuid = Layer && Layer->EditLayer ? Layer->EditLayer->GetGuid() : FGuid();
 
 	if (bClearLayerFirst)
 	{

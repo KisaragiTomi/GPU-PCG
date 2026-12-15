@@ -98,7 +98,7 @@ public:
 	
 
 	static UDynamicMesh* CollectMeshsMultThread(UDynamicMesh* TargetMesh, TArray<UStaticMesh*> BoundTransformMapKeyArray, TArray<TArray<FTransform>>
-	                                            BoundTransformMapValueArray, FBox Bounds, float MeshExtrude, float VoxelSize = 10);
+	                                            BoundTransformMapValueArray, FBox Bounds, float MeshExtrude);
 	
 
 	static UDynamicMesh* CollectMeshs(UDynamicMesh* TargetMesh, TArray<UStaticMesh*> BoundTransformMapKeyArray, TArray<TArray<FTransform>>

@@ -914,10 +914,10 @@ private:
 	 * instances and forget to upload them — the two used to be separated by a proxy rebuild, and
 	 * with a retained mesh nothing else would ever notice the omission.
 	 *
-	 * bRebuildGpuMesh=false does the CPU half only. (Batching no longer goes through it: a deferred edit
-	 * just marks the packing dirty — see NotifyInstancesChanged — and nothing is sorted until somebody needs it.)
+	 * RebuildInstancePacking alone is the CPU half. A deferred edit does not come here: it just marks the packing
+	 * dirty (see NotifyInstancesChanged), and nothing is sorted until somebody needs it.
 	 */
-	void RebuildInstanceData(bool bRebuildGpuMesh = true);
+	void RebuildInstanceData();
 
 	/** The CPU half: Morton sort, packed rows, cluster spheres, LocalBounds. */
 	void RebuildInstancePacking();

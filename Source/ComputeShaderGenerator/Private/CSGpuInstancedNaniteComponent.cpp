@@ -143,7 +143,10 @@ namespace
 		UE_LOG(LogCSGpuInstancedNanite, Verbose, TEXT("[NaniteWrite] dispatch: PersistentPrimitiveId=%u InstanceSceneDataOffset=%u Slots=%u Source=%s"),
 			Params.PersistentPrimitiveId, Params.InstanceSceneDataOffset, In.NumSlots,
 			In.Feed.Packed.IsValid() ? TEXT("packed") : (In.Feed.Points.IsValid() ? TEXT("points") : TEXT("cpu")));
-		if (Params.PersistentPrimitiveId == uint32(INDEX_NONE) || In.NumSlots == 0) return;
+		// IssueGpuSceneWrite, the one caller, issues no write without slots or a valid feed, so one of the
+		// three sources below always provides the rows and the count.
+		check(In.NumSlots > 0 && In.Feed.IsValid());
+		if (Params.PersistentPrimitiveId == uint32(INDEX_NONE)) return;
 
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
 		const FCSGpuNaniteInstanceFeed& Feed = In.Feed;
@@ -195,7 +198,6 @@ namespace
 			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Count, PF_R32_UINT)), LiveCount);
 			MaxSourceInstances = LiveCount;
 		}
-		if (!Rows || !Count) return;
 
 		const bool bHasCustomData = CustomData != nullptr;
 		if (!bHasCustomData)
@@ -239,7 +241,8 @@ namespace
 			CSGpuInstancedHandOffProducerBuffer(GraphBuilder, ProducerCustomData);
 		}
 
-		if (In.Stats.IsValid()) In.Stats->DispatchedWrites.fetch_add(1);
+		check(In.Stats.IsValid());
+		In.Stats->DispatchedWrites.fetch_add(1);
 		CSV_CUSTOM_STAT(CSGpuInstanced, NaniteWrites, 1, ECsvCustomStatOp::Accumulate);
 		CSV_CUSTOM_STAT(CSGpuInstanced, NaniteWriteSlots, int32(In.NumSlots), ECsvCustomStatOp::Accumulate);
 	}
@@ -251,7 +254,6 @@ namespace
 
 UCSGpuInstancedNaniteComponent::UCSGpuInstancedNaniteComponent(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
-	, Stats(MakeShared<FCSGpuNaniteWriteStats, ESPMode::ThreadSafe>())
 {
 	// Ticks only while it has something to do (C6, "When the stand-in runs" in the header): a GPU source rewritten every frame, a
 	// distance band following the view, a sync the owner asked for. Off when idle; UpdateTickState turns it on. When it runs it runs in

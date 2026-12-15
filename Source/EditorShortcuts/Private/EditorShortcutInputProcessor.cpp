@@ -69,7 +69,7 @@ bool FEditorShortcutInputProcessor::HandleKeyDownEvent(FSlateApplication& SlateA
 	if (InKeyEvent.IsRepeat()) return false;
 
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	if (!Settings || !Settings->bEnabled || Settings->Bindings.IsEmpty()) return false;
+	if (!Settings->bEnabled || Settings->Bindings.IsEmpty()) return false;
 
 	// During play the keys belong to the game.
 	if (!GEditor || GEditor->PlayWorld) return false;

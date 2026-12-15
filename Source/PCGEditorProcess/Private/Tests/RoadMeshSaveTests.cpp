@@ -5,13 +5,14 @@
 #include "RoadMeshComponent.h"
 #include "RoadTypes.h"
 
-#include "CSGpuMeshComponent.h"
 #include "CSMesh.h"
 #include "CSMeshOps.h"
 
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
 #include "Components/SceneComponent.h"
+#include "MaterialDomain.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "MeshDescription.h"
 #include "RenderingThread.h"
@@ -57,7 +58,7 @@ bool FRoadMeshSaveGPUAutomationTest::RunTest(const FString& Parameters)
 	Road->SetupAttachment(Root);
 	Road->RegisterComponent();
 
-	UMaterialInterface* RoadMaterial = UCSGpuMeshComponent::GetDefaultSurfaceMaterial();
+	UMaterialInterface* RoadMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
 	Road->MeshMaterial = RoadMaterial;
 
 	// Synthetic straight road: one spline, 5 resampled points along +X (300cm wide, 400cm long),

@@ -41,9 +41,6 @@ public:
 	// 2026-08 并入本类）。只吃 FCSGpuMeshCPUData 的部分是静态成员，不需要组件实例。
 	// -------------------------------------------------------------------------
 
-	/** 返回引擎默认表面材质，供空槽兜底。 */
-	static UMaterialInterface* GetDefaultSurfaceMaterial();
-
 	/**
 	 * 由 GPU 回读快照产出 UStaticMesh。Materials 为空槽时按 Options 兜底默认材质。
 	 * bTransient 时在 Outer 下建临时网格（不提交 MeshDescription，省下每网格约 1.5 GiB 常驻）；

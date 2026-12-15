@@ -16,7 +16,6 @@ namespace
 void AuditBindings()
 {
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	if (!Settings) return;
 
 	for (int32 Index = 0; Index < Settings->Bindings.Num(); ++Index)
 	{

@@ -1320,16 +1320,13 @@ int32 ACSGroundActor::DebugReadRockShellDrawIndexCountGpuSync() const
 	if (!Resident.IsValid() || !Resident->IsAllocated()) return 0;
 
 	const FCSMeshResident::FStream* Args = Resident->FindStream(ECSGpuStreamRole::IndirectArgs);
-	if (!Args || !Args->Pooled.IsValid()) return -1;
+	if (!Args) return -1;
 
 	// DrawIndexedIndirect 的第 0 组参数，[0] = IndexCountPerInstance —— 绘制真正消费的就是它。
 	// 读完必须放回 ERHIAccess::IndirectArgs（`FinalAccessForRole` 那张表），否则下一次绘制会
 	// 在 CopySrc 状态上撞见这个 buffer。
 	TArray<uint32> Values;
-	if (!CSMeshReadback::ReadUintBufferSync(Args->Pooled, 1u, ECSGpuStreamRole::IndirectArgs, Values) || Values.IsEmpty())
-	{
-		return -1;
-	}
+	if (!CSMeshReadback::ReadUintBufferSync(Args->Pooled, 1u, ECSGpuStreamRole::IndirectArgs, Values)) return -1;
 	return int32(FMath::Min<uint32>(Values[0], uint32(MAX_int32)));
 }
 

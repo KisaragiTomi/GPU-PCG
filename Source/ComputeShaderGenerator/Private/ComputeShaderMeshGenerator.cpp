@@ -93,8 +93,7 @@ struct FCSMeshGenReadbackSpec
 
 bool CSMeshGen_DrainReadbacks(FRHICommandListImmediate& RHICmdList, TArrayView<const FCSMeshGenReadbackSpec> Specs, const TCHAR* DebugLabel)
 {
-	for (const FCSMeshGenReadbackSpec& Spec : Specs)
-		if (!Spec.Readback) return false;
+	for (const FCSMeshGenReadbackSpec& Spec : Specs) check(Spec.Readback);
 
 	auto AllReady = [&Specs]()
 	{
@@ -150,7 +149,8 @@ void CSMeshGen_ReleaseRT(UTextureRenderTarget2D* RT)
 }
 void UploadLinearColorsToRenderTarget(UTextureRenderTarget2D* RenderTarget, TArray<FLinearColor> Colors)
 {
-	if (!RenderTarget || RenderTarget->SizeX <= 0 || RenderTarget->SizeY <= 0) return;
+	check(RenderTarget);
+	if (RenderTarget->SizeX <= 0 || RenderTarget->SizeY <= 0) return;
 
 	const int32 PixelCount = RenderTarget->SizeX * RenderTarget->SizeY;
 	if (Colors.Num() < PixelCount) Colors.SetNumZeroed(PixelCount);
@@ -220,7 +220,7 @@ void ConvertVDBVolumeToTriangles(openvdb::FloatGrid::ConstPtr SDFVolume, TArray<
 {
 	OutVertices.Reset();
 	OutIndices.Reset();
-	if (!SDFVolume) return;
+	check(SDFVolume);
 
 	std::vector<openvdb::Vec3s> Points;
 	std::vector<openvdb::Vec3I> Triangles;
@@ -681,10 +681,7 @@ FVector MakeLandscapeNormalFaceUp(const FVector& Normal)
 
 bool TriangleIntersectsBox(const FVector& P0, const FVector& P1, const FVector& P2, const FBox& QueryBox)
 {
-	if (!QueryBox.IsValid)
-	{
-		return true;
-	}
+	check(QueryBox.IsValid);
 
 	FBox TriangleBox(ForceInit);
 	TriangleBox += P0;
@@ -765,12 +762,6 @@ bool ResolveTriangleRequest(const FCSStaticMeshTriangleRequest& Request,
 		return false;
 	}
 
-	FStaticMeshRenderData* RenderData = Request.StaticMesh->GetRenderData();
-	if (!RenderData || RenderData->LODResources.Num() == 0)
-	{
-		return false;
-	}
-
 	if (bNaniteOnlyFallbackMesh
 		&& Request.StaticMesh->HasValidNaniteData()
 		&& !Request.StaticMesh->HasNaniteFallbackMesh(GMaxRHIShaderPlatform))
@@ -780,23 +771,8 @@ bool ResolveTriangleRequest(const FCSStaticMeshTriangleRequest& Request,
 		return false;
 	}
 
-	const int32 LODIndex = FMath::Clamp(Request.LODIndex, 0, RenderData->LODResources.Num() - 1);
-	const int32 CurrentFirstLOD = RenderData->GetCurrentFirstLODIdx(Request.StaticMesh->GetMinLODIdx());
-	if (LODIndex < CurrentFirstLOD || !RenderData->LODResources.IsValidIndex(LODIndex))
-	{
-		return false;
-	}
-
-	const FStaticMeshLODResources* LODResource = &RenderData->LODResources[LODIndex];
-	if (!LODResource || LODResource->GetNumTriangles() <= 0 || LODResource->GetNumVertices() <= 0 || LODResource->BuffersSize <= 0)
-	{
-		return false;
-	}
-
-	if (!LODResource->VertexBuffers.PositionVertexBuffer.GetSRV() || !LODResource->IndexBuffer.GetRHI().IsValid())
-	{
-		return false;
-	}
+	const FStaticMeshLODResources* LODResource = ResolveResidentRenderLOD(*Request.StaticMesh, Request.LODIndex);
+	if (!LODResource) return false;
 
 	OutResolved.LODResource = LODResource;
 	OutResolved.LocalToWorld = FMatrix44f(Request.LocalToWorld.ToMatrixWithScale());
@@ -804,22 +780,8 @@ bool ResolveTriangleRequest(const FCSStaticMeshTriangleRequest& Request,
 		? FBox3f(FVector3f(Request.WorldBounds.Min), FVector3f(Request.WorldBounds.Max))
 		: FBox3f(EForceInit::ForceInit);
 	OutResolved.TriangleCount = LODResource->GetNumTriangles();
-	OutResolved.PositionStrideFloat = FMath::Max(3, int32(LODResource->VertexBuffers.PositionVertexBuffer.GetStride() / sizeof(float)));
+	OutResolved.PositionStrideFloat = GetPositionStrideFloats(*LODResource);
 	return true;
-}
-
-FShaderResourceViewRHIRef CreateTriangleIndexBufferSRV(FRHICommandListImmediate& RHICmdList, const FStaticMeshLODResources* LODResource)
-{
-	if (!LODResource || !LODResource->IndexBuffer.GetRHI().IsValid())
-	{
-		return nullptr;
-	}
-
-	return RHICmdList.CreateShaderResourceView(
-		LODResource->IndexBuffer.GetRHI(),
-		FRHIViewDesc::CreateBufferSRV()
-			.SetType(FRHIViewDesc::EBufferType::Typed)
-			.SetFormat(LODResource->IndexBuffer.Is32Bit() ? PF_R32_UINT : PF_R16_UINT));
 }
 
 uint32 GetSurfaceVoxelHashSlotCount(int32 VoxelCapacity, int32 RequestedHashSlotCount)
@@ -935,10 +897,8 @@ void BuildTriToMaterialForResolvedRequest(
 	Resolved.TriToMaterial.Init(CS_NO_MATERIAL_ID, TriangleCount);
 
 	const FStaticMeshLODResources* LODResource = Resolved.LODResource.GetReference();
-	if (!LODResource || TriangleCount == 0 || Request.MaterialSlots.Num() == 0)
-	{
-		return;
-	}
+	check(LODResource);
+	if (TriangleCount == 0 || Request.MaterialSlots.Num() == 0) return;
 
 	for (const FStaticMeshSection& Section : LODResource->Sections)
 	{
@@ -1012,10 +972,7 @@ bool ExtractNaniteSourceTrianglesForRequest(
 	FCSNaniteSourceTriangleData& OutTriangles)
 {
 	UStaticMesh* StaticMesh = Request.StaticMesh;
-	if (!StaticMesh)
-	{
-		return false;
-	}
+	check(StaticMesh);
 
 	const FMeshDescription* MeshDescription = StaticMesh->GetMeshDescription(0);
 	if (!MeshDescription)
@@ -1383,6 +1340,34 @@ bool FCSSceneTriangleSourceOrientationAutomationTest::RunTest(const FString& Par
 
 } // 匿名空间暂停：以下定义属于 CSMeshGenInternal，需要外部链接（跨 TU 使用，声明见 MeshGeneratorInternal.h）
 
+const FStaticMeshLODResources* CSMeshGenInternal::ResolveResidentRenderLOD(const UStaticMesh& Mesh, int32 RequestedLOD)
+{
+	const FStaticMeshRenderData* RenderData = Mesh.GetRenderData();
+	if (!RenderData || RenderData->LODResources.Num() == 0) return nullptr;
+
+	const int32 LODIndex = FMath::Clamp(RequestedLOD, 0, RenderData->LODResources.Num() - 1);
+	if (LODIndex < RenderData->GetCurrentFirstLODIdx(Mesh.GetMinLODIdx())) return nullptr;
+
+	// BuffersSize is assigned only when render data is serialized (derived-data build or load), so this
+	// also turns away meshes made with a fast build, whose buffers are otherwise complete.
+	const FStaticMeshLODResources& LOD = RenderData->LODResources[LODIndex];
+	if (LOD.GetNumTriangles() <= 0 || LOD.GetNumVertices() <= 0 || LOD.BuffersSize <= 0) return nullptr;
+	if (!LOD.VertexBuffers.PositionVertexBuffer.GetSRV() || !LOD.IndexBuffer.GetRHI().IsValid()) return nullptr;
+	return &LOD;
+}
+
+FShaderResourceViewRHIRef CSMeshGenInternal::CreateIndexBufferSRV(FRHICommandListImmediate& RHICmdList, const FStaticMeshLODResources& LOD)
+{
+	const FBufferRHIRef& IndexBufferRHI = LOD.IndexBuffer.GetRHI();
+	if (!IndexBufferRHI.IsValid()) return nullptr;
+
+	return RHICmdList.CreateShaderResourceView(
+		IndexBufferRHI,
+		FRHIViewDesc::CreateBufferSRV()
+			.SetType(FRHIViewDesc::EBufferType::Typed)
+			.SetFormat(LOD.IndexBuffer.Is32Bit() ? PF_R32_UINT : PF_R16_UINT));
+}
+
 uint64 CSMeshGenInternal::ResolveStaticMeshTriangleRequests(
 	const TArray<FCSStaticMeshTriangleRequest>& Requests,
 	const AActor* ExcludedActor,
@@ -1619,17 +1604,10 @@ void CSMeshGenInternal::BuildBoxSceneLandscapeTrianglesInternal(UWorld* World,
 #endif
 }
 
-void CSMeshGenInternal::BuildBoxSceneTriangleRequestsInternal(UWorld* World,
-	const FBox& QueryBox,
-	int32 LODIndex,
-	TArray<FCSStaticMeshTriangleRequest>& OutRequests,
-	const TArray<FName>& RequiredActorTags)
+void CSMeshGenInternal::ForEachBoxSceneStaticMesh(UWorld* World, const FBox& QueryBox, const TArray<FName>& RequiredActorTags,
+	TFunctionRef<void(UStaticMeshComponent& Component, UStaticMesh& Mesh, const FTransform& LocalToWorld, const FBox& WorldBounds)> OnPlacement)
 {
-	OutRequests.Reset();
-	if (!World || !QueryBox.IsValid)
-	{
-		return;
-	}
+	if (!World || !QueryBox.IsValid) return;
 
 	for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
 	{
@@ -1637,45 +1615,15 @@ void CSMeshGenInternal::BuildBoxSceneTriangleRequestsInternal(UWorld* World,
 		if (!IsValid(StaticMeshComponent)
 			|| StaticMeshComponent->IsTemplate()
 			|| !StaticMeshComponent->IsRegistered()
-			|| StaticMeshComponent->GetWorld() != World)
-		{
-			continue;
-		}
+			|| StaticMeshComponent->GetWorld() != World) continue;
 
-		AActor* SourceActor = StaticMeshComponent->GetOwner();
 		UStaticMesh* StaticMesh = StaticMeshComponent->GetStaticMesh();
-		if (!StaticMesh)
-		{
-			continue;
-		}
+		if (!StaticMesh) continue;
 
-		// 无属主的组件不参与 tag 过滤（与旧 RemoveAll 语义一致：SourceActor 为空时保留）。
-		if (!RequiredActorTags.IsEmpty() && SourceActor)
-		{
-			bool bHasRequiredTag = false;
-			for (const FName& Tag : RequiredActorTags)
-			{
-				if (!Tag.IsNone() && SourceActor->ActorHasTag(Tag))
-				{
-					bHasRequiredTag = true;
-					break;
-				}
-			}
-			if (!bHasRequiredTag) continue;
-		}
-
-		// "Ref" 标签把网格标成参照体：进 winding 场但不切分、不输出。
-		// actor 与 component 两级都认，方便按整个 actor 或单个组件标注。
-		static const FName ReferenceTag(TEXT("Ref"));
-		const bool bReferenceMesh =
-			(SourceActor && SourceActor->ActorHasTag(ReferenceTag))
-			|| StaticMeshComponent->ComponentHasTag(ReferenceTag);
-
-		// override-aware 材质槽：section.MaterialIndex 索引进本数组。game thread 才能安全读组件材质。
-		TArray<TObjectPtr<UMaterialInterface>> ComponentMaterialSlots;
-		const int32 NumComponentMaterials = StaticMeshComponent->GetNumMaterials();
-		ComponentMaterialSlots.Reserve(NumComponentMaterials);
-		for (int32 MatIdx = 0; MatIdx < NumComponentMaterials; ++MatIdx) ComponentMaterialSlots.Add(StaticMeshComponent->GetMaterial(MatIdx));
+		// 无属主的组件不参与 tag 过滤（SourceActor 为空时保留）。
+		const AActor* SourceActor = StaticMeshComponent->GetOwner();
+		if (SourceActor && !RequiredActorTags.IsEmpty()
+			&& !RequiredActorTags.ContainsByPredicate([SourceActor](const FName& Tag) { return !Tag.IsNone() && SourceActor->ActorHasTag(Tag); })) continue;
 
 		if (UInstancedStaticMeshComponent* InstancedComponent = Cast<UInstancedStaticMeshComponent>(StaticMeshComponent))
 		{
@@ -1684,53 +1632,58 @@ void CSMeshGenInternal::BuildBoxSceneTriangleRequestsInternal(UWorld* World,
 			{
 				FTransform InstanceTransform = FTransform::Identity;
 				InstancedComponent->GetInstanceTransform(InstanceIndex, InstanceTransform, true);
-
 				const FBox InstanceWorldBounds = LocalMeshBounds.TransformBy(InstanceTransform);
-				if (!InstanceWorldBounds.Intersect(QueryBox))
-				{
-					continue;
-				}
-
-				FCSStaticMeshTriangleRequest& Request = OutRequests.AddDefaulted_GetRef();
-				Request.StaticMesh = StaticMesh;
-				Request.LODIndex = LODIndex;
-				Request.LocalToWorld = InstanceTransform;
-				Request.WorldBounds = QueryBox;
-				Request.SourceActor = SourceActor;
-				Request.SourceComponent = StaticMeshComponent;
-				Request.bIsReference = bReferenceMesh;
-				Request.MaterialSlots = ComponentMaterialSlots;
+				if (InstanceWorldBounds.Intersect(QueryBox)) OnPlacement(*StaticMeshComponent, *StaticMesh, InstanceTransform, InstanceWorldBounds);
 			}
 			continue;
 		}
 
 		const FBox ComponentWorldBounds = StaticMeshComponent->Bounds.GetBox();
-		if (!ComponentWorldBounds.Intersect(QueryBox))
-		{
-			continue;
-		}
-
-		FCSStaticMeshTriangleRequest& Request = OutRequests.AddDefaulted_GetRef();
-		Request.StaticMesh = StaticMesh;
-		Request.LODIndex = LODIndex;
-		Request.LocalToWorld = StaticMeshComponent->GetComponentTransform();
-		Request.WorldBounds = QueryBox;
-		Request.SourceActor = SourceActor;
-		Request.SourceComponent = StaticMeshComponent;
-		Request.bIsReference = bReferenceMesh;
-		Request.MaterialSlots = MoveTemp(ComponentMaterialSlots);
+		if (ComponentWorldBounds.Intersect(QueryBox)) OnPlacement(*StaticMeshComponent, *StaticMesh, StaticMeshComponent->GetComponentTransform(), ComponentWorldBounds);
 	}
 }
 
-// -----------------------------------------------------------------------------
-// Core System - Scene Requests
-// -----------------------------------------------------------------------------
-
-void AComputeShaderMeshGenerator::BuildBoxSceneTriangleRequests(UWorld* World,
+void CSMeshGenInternal::BuildBoxSceneTriangleRequestsInternal(UWorld* World,
 	const FBox& QueryBox,
-	TArray<FCSStaticMeshTriangleRequest>& OutRequests)
+	int32 LODIndex,
+	TArray<FCSStaticMeshTriangleRequest>& OutRequests,
+	const TArray<FName>& RequiredActorTags)
 {
-	BuildBoxSceneTriangleRequestsInternal(World, QueryBox, VoxelGridSettings.LODIndex, OutRequests);
+	OutRequests.Reset();
+
+	// What all requests of one component share, read at its first placement (its placements come in a row).
+	const UStaticMeshComponent* CurrentComponent = nullptr;
+	bool bReferenceMesh = false;
+	TArray<TObjectPtr<UMaterialInterface>> ComponentMaterialSlots;
+	ForEachBoxSceneStaticMesh(World, QueryBox, RequiredActorTags,
+		[&](UStaticMeshComponent& Component, UStaticMesh& Mesh, const FTransform& LocalToWorld, const FBox&)
+		{
+			AActor* SourceActor = Component.GetOwner();
+			if (&Component != CurrentComponent)
+			{
+				CurrentComponent = &Component;
+
+				// "Ref" 标签把网格标成参照体：进 winding 场但不切分、不输出。
+				// actor 与 component 两级都认，方便按整个 actor 或单个组件标注。
+				static const FName ReferenceTag(TEXT("Ref"));
+				bReferenceMesh = (SourceActor && SourceActor->ActorHasTag(ReferenceTag)) || Component.ComponentHasTag(ReferenceTag);
+
+				// override-aware 材质槽：section.MaterialIndex 索引进本数组。game thread 才能安全读组件材质。
+				const int32 NumComponentMaterials = Component.GetNumMaterials();
+				ComponentMaterialSlots.Reset(NumComponentMaterials);
+				for (int32 MatIdx = 0; MatIdx < NumComponentMaterials; ++MatIdx) ComponentMaterialSlots.Add(Component.GetMaterial(MatIdx));
+			}
+
+			FCSStaticMeshTriangleRequest& Request = OutRequests.AddDefaulted_GetRef();
+			Request.StaticMesh = &Mesh;
+			Request.LODIndex = LODIndex;
+			Request.LocalToWorld = LocalToWorld;
+			Request.WorldBounds = QueryBox;
+			Request.SourceActor = SourceActor;
+			Request.SourceComponent = &Component;
+			Request.bIsReference = bReferenceMesh;
+			Request.MaterialSlots = ComponentMaterialSlots;
+		});
 }
 
 // -----------------------------------------------------------------------------
@@ -1792,17 +1745,33 @@ FCSStaticMeshTriangleRDGOutput CSMeshGenInternal::AddResolvedStaticMeshTriangles
 	Output.TriangleUVsSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Output.TriangleUVs, PF_G32R32F));
 	AddClearUAVPass(GraphBuilder, Output.TriangleUVsUAV, 0.0f);
 
-	auto CreateFloat4AttributeBuffer = [&GraphBuilder, VertexCapacity](const TCHAR* Name, FRDGBufferRef& Buffer, FRDGBufferUAVRef& UAV, FRDGBufferSRVRef& SRV)
+	auto CreateFloat4AttributeBuffer = [&GraphBuilder, VertexCapacity](const TCHAR* Name, FRDGBufferRef& Buffer, FRDGBufferUAVRef& UAV, FRDGBufferSRVRef& SRV, float ClearValue)
 	{
 		Buffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VertexCapacity), Name);
 		UAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Buffer, PF_A32B32G32R32F));
 		SRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(Buffer, PF_A32B32G32R32F));
-		AddClearUAVPass(GraphBuilder, UAV, 0.0f);
+		// A buffer UAV's AddClearUAVPass takes only a uint32, which would write 1.0f as the bits of
+		// the integer 1. Corners no pass writes (landscape soups, render-resolved meshes) keep this
+		// value, so colours have to come out as a real 1.0f: white.
+		AddClearUAVFloatPass(GraphBuilder, UAV, ClearValue);
 	};
-	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.Colors"), Output.TriangleColors, Output.TriangleColorsUAV, Output.TriangleColorsSRV);
-	AddClearUAVPass(GraphBuilder, Output.TriangleColorsUAV, 1.0f);
-	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.Tangents"), Output.TriangleTangents, Output.TriangleTangentsUAV, Output.TriangleTangentsSRV);
-	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.BiTangents"), Output.TriangleBiTangents, Output.TriangleBiTangentsUAV, Output.TriangleBiTangentsSRV);
+	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.Colors"), Output.TriangleColors, Output.TriangleColorsUAV, Output.TriangleColorsSRV, 1.0f);
+	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.Tangents"), Output.TriangleTangents, Output.TriangleTangentsUAV, Output.TriangleTangentsSRV, 0.0f);
+	CreateFloat4AttributeBuffer(TEXT("CS.StaticMeshTriangles.BiTangents"), Output.TriangleBiTangents, Output.TriangleBiTangentsUAV, Output.TriangleBiTangentsSRV, 0.0f);
+
+	// One upload serves both the initial-soup filter pass and the per-request extract passes.
+	TArray<FVector4f> ReferencePointData;
+	ReferencePointData.Reserve(ReferencePoints.Num());
+	for (const FVector& ReferencePoint : ReferencePoints) ReferencePointData.Add(FVector4f(FVector3f(ReferencePoint), 1.0f));
+	if (ReferencePointData.IsEmpty()) ReferencePointData.Add(FVector4f(0, 0, 0, 0));
+
+	FRDGBufferRef ReferencePointBuffer = GraphBuilder.CreateBuffer(
+		FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), ReferencePointData.Num()),
+		TEXT("CS.StaticMeshTriangles.ReferencePoints"));
+	FVector4f* ReferencePointUploadData = GraphBuilder.AllocPODArray<FVector4f>(ReferencePointData.Num());
+	FMemory::Memcpy(ReferencePointUploadData, ReferencePointData.GetData(), ReferencePointData.Num() * sizeof(FVector4f));
+	GraphBuilder.QueueBufferUpload(ReferencePointBuffer, ReferencePointUploadData, ReferencePointData.Num() * sizeof(FVector4f));
+	FRDGBufferSRVRef ReferencePointSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(ReferencePointBuffer, PF_A32B32G32R32F));
 
 	if (InitialTriangleData && InitialTriangleCount > 0)
 	{
@@ -1836,30 +1805,12 @@ FCSStaticMeshTriangleRDGOutput CSMeshGenInternal::AddResolvedStaticMeshTriangles
 				*InitialCounterUploadData = UploadTriangleCount;
 				GraphBuilder.QueueBufferUpload(InitialCounterBuffer, InitialCounterUploadData, sizeof(uint32));
 
-				TArray<FVector4f> InitialReferencePointData;
-				InitialReferencePointData.Reserve(ReferencePoints.Num());
-				for (const FVector& ReferencePoint : ReferencePoints)
-				{
-					InitialReferencePointData.Add(FVector4f(FVector3f(ReferencePoint), 1.0f));
-				}
-				if (InitialReferencePointData.IsEmpty())
-				{
-					InitialReferencePointData.Add(FVector4f(0, 0, 0, 0));
-				}
-
-				FRDGBufferRef InitialReferencePointBuffer = GraphBuilder.CreateBuffer(
-					FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), InitialReferencePointData.Num()),
-					TEXT("CS.StaticMeshTriangles.InitialReferencePoints"));
-				FVector4f* InitialReferencePointUploadData = GraphBuilder.AllocPODArray<FVector4f>(InitialReferencePointData.Num());
-				FMemory::Memcpy(InitialReferencePointUploadData, InitialReferencePointData.GetData(), InitialReferencePointData.Num() * sizeof(FVector4f));
-				GraphBuilder.QueueBufferUpload(InitialReferencePointBuffer, InitialReferencePointUploadData, InitialReferencePointData.Num() * sizeof(FVector4f));
-
 				TShaderMapRef<FFilterTriangleSoupByReferenceCS> FilterInitialShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 				FFilterTriangleSoupByReferenceCS::FParameters* FilterInitialParameters = GraphBuilder.AllocParameters<FFilterTriangleSoupByReferenceCS::FParameters>();
 				FilterInitialParameters->TriangleVertices = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InitialVertexBuffer, PF_A32B32G32R32F));
 				FilterInitialParameters->TriangleNormals = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InitialNormalBuffer, PF_A32B32G32R32F));
 				FilterInitialParameters->SurfaceTriangleCounter = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InitialCounterBuffer, PF_R32_UINT));
-				FilterInitialParameters->ReferencePoints = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(InitialReferencePointBuffer, PF_A32B32G32R32F));
+				FilterInitialParameters->ReferencePoints = ReferencePointSRV;
 				FilterInitialParameters->RW_OutTriangleVertices = Output.TriangleVerticesUAV;
 				FilterInitialParameters->RW_OutTriangleNormals = Output.TriangleNormalsUAV;
 				FilterInitialParameters->RW_TriangleCounter = Output.TriangleCounterUAV;
@@ -1899,31 +1850,11 @@ FCSStaticMeshTriangleRDGOutput CSMeshGenInternal::AddResolvedStaticMeshTriangles
 		}
 	}
 
-
-	TArray<FVector4f> ReferencePointData;
-	ReferencePointData.Reserve(ReferencePoints.Num());
-	for (const FVector& ReferencePoint : ReferencePoints)
-	{
-		ReferencePointData.Add(FVector4f(FVector3f(ReferencePoint), 1.0f));
-	}
-	if (ReferencePointData.IsEmpty())
-	{
-		ReferencePointData.Add(FVector4f(0, 0, 0, 0));
-	}
-
-	FRDGBufferRef ReferencePointBuffer = GraphBuilder.CreateBuffer(
-		FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), ReferencePointData.Num()),
-		TEXT("CS.StaticMeshTriangles.ReferencePoints"));
-	FVector4f* ReferencePointUploadData = GraphBuilder.AllocPODArray<FVector4f>(ReferencePointData.Num());
-	FMemory::Memcpy(ReferencePointUploadData, ReferencePointData.GetData(), ReferencePointData.Num() * sizeof(FVector4f));
-	GraphBuilder.QueueBufferUpload(ReferencePointBuffer, ReferencePointUploadData, ReferencePointData.Num() * sizeof(FVector4f));
-	FRDGBufferSRVRef ReferencePointSRV = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(ReferencePointBuffer, PF_A32B32G32R32F));
-
 	TShaderMapRef<FExtractStaticMeshTrianglesCS> TriangleShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	Output.ReferencedIndexBufferSRVs.Reserve(ResolvedRequests.Num());
 	for (const FResolvedStaticMeshTriangleRequest& Request : ResolvedRequests)
 	{
-		FShaderResourceViewRHIRef IndexBufferSRV = CreateTriangleIndexBufferSRV(RHICmdList, Request.LODResource.GetReference());
+		FShaderResourceViewRHIRef IndexBufferSRV = CreateIndexBufferSRV(RHICmdList, *Request.LODResource.GetReference());
 		FRHIShaderResourceView* PositionBufferSRV = Request.LODResource->VertexBuffers.PositionVertexBuffer.GetSRV();
 		if (!IndexBufferSRV.IsValid() || !PositionBufferSRV)
 		{
@@ -1937,16 +1868,15 @@ FCSStaticMeshTriangleRDGOutput CSMeshGenInternal::AddResolvedStaticMeshTriangles
 		if (!TexCoordSRV || RequestNumTexCoords == 0u) TexCoordSRV = GCSDummyTexCoordVertexBuffer.ShaderResourceViewRHI.GetReference();
 
 		// 上传本 request 的 per-triangle 材质 id（Buffer<uint>，长度 == 源三角数）。
-		// TriToMaterial 未填（其它调用方）时，退化为全 CS_NO_MATERIAL_ID，行为等价于无材质追踪。
+		// Every request comes from ResolveStaticMeshTriangleRequests, which only keeps meshes with triangles
+		// and gives each one a TriToMaterial entry per triangle.
 		const int32 RequestTriangleCount = FMath::Max(1, Request.TriangleCount);
 		FRDGBufferRef TriToMaterialBuffer = GraphBuilder.CreateBuffer(
 			FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), RequestTriangleCount),
 			TEXT("CS.StaticMeshTriangles.TriToMaterial"));
 		uint32* TriToMaterialUploadData = GraphBuilder.AllocPODArray<uint32>(RequestTriangleCount);
-		if (Request.TriToMaterial.Num() == Request.TriangleCount && Request.TriangleCount > 0)
-			FMemory::Memcpy(TriToMaterialUploadData, Request.TriToMaterial.GetData(), Request.TriangleCount * sizeof(uint32));
-		else
-			for (int32 FillIndex = 0; FillIndex < RequestTriangleCount; ++FillIndex) TriToMaterialUploadData[FillIndex] = CS_NO_MATERIAL_ID;
+		check(Request.TriangleCount > 0 && Request.TriToMaterial.Num() == Request.TriangleCount);
+		FMemory::Memcpy(TriToMaterialUploadData, Request.TriToMaterial.GetData(), Request.TriangleCount * sizeof(uint32));
 		GraphBuilder.QueueBufferUpload(TriToMaterialBuffer, TriToMaterialUploadData, RequestTriangleCount * sizeof(uint32));
 
 		FExtractStaticMeshTrianglesCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FExtractStaticMeshTrianglesCS::FParameters>();
@@ -2126,7 +2056,8 @@ FCSStaticMeshTriangleRDGOutput AComputeShaderMeshGenerator::AddPreparedBoxSceneT
 	const TCHAR* DebugName)
 {
 	FCSStaticMeshTriangleRDGOutput Output;
-	if (!Prepared.IsValid() || !Prepared.HasAnyTriangles()) return Output;
+	// HasAnyTriangles is false when Impl is null.
+	if (!Prepared.HasAnyTriangles()) return Output;
 
 	const auto& D = *Prepared.Impl;
 	const FCSTriangleMeshData* InitialTriangleData =
@@ -2158,70 +2089,30 @@ FCSTriangleMeshData AComputeShaderMeshGenerator::GetBoxSceneTrianglesFromGPUFilt
 		return ResultTriangleData;
 	}
 
-	const TArray<FVector> ReferencePointsForRender = ReferencePoints;
-	const float SafeFilterDistance = (ReferencePointsForRender.IsEmpty()) ? 0.0f : FMath::Max(0.0f, ReferenceFilterDistance);
-	const int32 SafeMaxTriangles = FMath::Max(1, MaxTriangles);
-
-	TArray<FCSStaticMeshTriangleRequest> Requests;
-	BuildBoxSceneTriangleRequests(World, QueryBox, Requests);
-
-	FCSTriangleMeshData LandscapeTriangleData;
-	BuildBoxSceneLandscapeTrianglesInternal(
-		World,
-		QueryBox,
-		ReferencePointsForRender,
-		SafeFilterDistance,
-		SafeMaxTriangles,
-		LandscapeTriangleData);
-
-	const bool bHasLandscapeTriangles = GetTriangleMeshDataTriangleCount(LandscapeTriangleData) > 0;
-	if (Requests.IsEmpty() && !bHasLandscapeTriangles)
-	{
-		return ResultTriangleData;
-	}
-
-	TArray<FResolvedStaticMeshTriangleRequest> ResolvedRequests;
 	// 与全局收集约定一致：Nanite 用 render fallback（不做 MeshDescription 全精度 CPU 提取）。
 	// 全精度是 Mesh Boolean 勾选项专属；这个 legacy 回读/诊断入口跟随默认，不追加 Nanite 源三角。
-	const uint64 TotalStaticMeshTriangleCount = ResolveStaticMeshTriangleRequests(
-		Requests,
-		this,
-		ExcludedActorTags,
-		true,
-		ResolvedRequests);
-	if (ResolvedRequests.IsEmpty() && !bHasLandscapeTriangles)
-	{
-		return ResultTriangleData;
-	}
+	FCSBoxSceneCollectOptions CollectOptions = MakeBoxSceneCollectOptions(QueryBox);
+	CollectOptions.ReferencePoints = ReferencePoints;
+	CollectOptions.ReferenceFilterDistance = ReferenceFilterDistance;
+	const FCSBoxScenePreparedData Prepared = CSBoxSceneCollection::CollectBoxSceneTriangles(World, CollectOptions);
+	if (!Prepared.HasAnyTriangles()) return ResultTriangleData;
+	const float SafeFilterDistance = Prepared.Impl->ReferenceFilterDistance;
 
 	FRHIGPUBufferReadback* VertexReadback = new FRHIGPUBufferReadback(TEXT("BoxSceneTrianglesFiltered_VertexReadback"));
 	FRHIGPUBufferReadback* NormalReadback = new FRHIGPUBufferReadback(TEXT("BoxSceneTrianglesFiltered_NormalReadback"));
 	FRHIGPUBufferReadback* CounterReadback = new FRHIGPUBufferReadback(TEXT("BoxSceneTrianglesFiltered_CounterReadback"));
 	const uint32 CounterReadbackBytes = sizeof(uint32);
-	bool bRenderWorkQueued = false;
 	bool bHasGPUOutput = false;
 	int32 VertexCapacity = 0;
 	uint32 ActualVertexReadbackBytes = 0;
 
 	ENQUEUE_RENDER_COMMAND(GetBoxSceneTrianglesFromGPUFilteredGPU)(
-		[ResolvedRequests = MoveTemp(ResolvedRequests), TotalStaticMeshTriangleCount, LandscapeTriangleData = MoveTemp(LandscapeTriangleData),
-		 VertexReadback, NormalReadback, CounterReadback, CounterReadbackBytes,
-		 ReferencePointsForRender, SafeFilterDistance, SafeMaxTriangles,
-		 &bRenderWorkQueued, &bHasGPUOutput, &VertexCapacity, &ActualVertexReadbackBytes](FRHICommandListImmediate& RHICmdList)
+		[Prepared, VertexReadback, NormalReadback, CounterReadback, CounterReadbackBytes,
+		 &bHasGPUOutput, &VertexCapacity, &ActualVertexReadbackBytes](FRHICommandListImmediate& RHICmdList)
 		{
 			FRDGBuilder GraphBuilder(RHICmdList);
-			const FCSTriangleMeshData* InitialTriangleData = GetTriangleMeshDataTriangleCount(LandscapeTriangleData) > 0 ? &LandscapeTriangleData : nullptr;
-			FCSStaticMeshTriangleRDGOutput TriangleOutput = AddResolvedStaticMeshTrianglesToRDGInternal(
-				GraphBuilder,
-				RHICmdList,
-				ResolvedRequests,
-				TotalStaticMeshTriangleCount,
-				ReferencePointsForRender,
-				SafeFilterDistance,
-				SafeMaxTriangles,
-				InitialTriangleData,
-				TEXT("CS.BoxSceneTrianglesFiltered"),
-				nullptr);
+			FCSStaticMeshTriangleRDGOutput TriangleOutput = AddPreparedBoxSceneTrianglesToRDG(
+				GraphBuilder, RHICmdList, Prepared, TEXT("CS.BoxSceneTrianglesFiltered"));
 
 			if (TriangleOutput.TriangleVertices && TriangleOutput.TriangleNormals && TriangleOutput.TriangleCounter)
 			{
@@ -2234,12 +2125,11 @@ FCSTriangleMeshData AComputeShaderMeshGenerator::GetBoxSceneTrianglesFromGPUFilt
 			}
 
 			GraphBuilder.Execute();
-			bRenderWorkQueued = true;
 		});
 
 	UCSMesh::CountedBlockingFlush();
 
-	if (!bRenderWorkQueued || !bHasGPUOutput || VertexCapacity <= 0)
+	if (!bHasGPUOutput || VertexCapacity <= 0)
 	{
 		delete VertexReadback;
 		delete NormalReadback;
@@ -2361,8 +2251,8 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 	const float SafeVoxelSize = FMath::Max(P.VoxelSize, UE_KINDA_SMALL_NUMBER);
 	const float SafeSurfaceThickness = SafeVoxelSize * 0.5f;
 
-	// 全部是图内 transient buffer。旧路径必须用 AllocatePooledBuffer 是因为结果要跨图活到
-	// 下一张图；这里下游就在同一张图里，交给 RDG 自己管生命周期即可。
+	// 全部是图内 transient buffer；要让结果活过这张图的调用者自己 extract
+	// （BuildBoxSceneFilteredSurfaceVoxels 就是这样）。
 	auto MakeBuf = [&GraphBuilder](uint32 BytesPerElement, uint32 NumElements, const TCHAR* Name)
 	{
 		return GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(BytesPerElement, NumElements), Name);
@@ -2381,7 +2271,7 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 	FRDGBufferRef BlurredNormals = MakeBuf(sizeof(FVector4f), VoxCap, TEXT("CS.SV.BlurredNormals"));
 	FRDGBufferRef BlurredTargets = MakeBuf(sizeof(FVector4f), VoxCap, TEXT("CS.SV.BlurredTargets"));
 
-	// ---- 清零（原 InitGraph）----
+	// ---- 清零 ----
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Positions, PF_A32B32G32R32F)), 0.0f);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Normals, PF_A32B32G32R32F)), 0.0f);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT)), 0u);
@@ -2396,10 +2286,10 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(BlurredNormals, PF_A32B32G32R32F)), 0.0f);
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(BlurredTargets, PF_A32B32G32R32F)), 0.0f);
 
-	// ---- 分批体素化（原 BatchGraph×N）----
-	// 分批保留：每批的三角形临时 buffer 只被本批的体素化 pass 引用，RDG 的 transient
-	// allocator 会在批次间复用同一块显存，所以峰值仍是「一批」而不是「全部」。批次之间
-	// 通过写同一组 UAV 形成依赖，RDG 自动串行化，语义与原来的逐图 Execute 一致。
+	// ---- 分批体素化 ----
+	// 每批的三角形临时 buffer 只被本批的体素化 pass 引用，RDG 的 transient allocator 会在
+	// 批次间复用同一块显存，所以峰值是「一批」而不是「全部」。批次之间通过写同一组 UAV
+	// 形成依赖，RDG 自动串行化。
 	const int32 BatchTriangleCap = FMath::Min(FMath::Max(1, P.MaxTriangles), 500000);
 	const FCSTriangleMeshData* InitialTriangleData = P.bHasLandscapeTriangles ? &P.LandscapeTriangleData : nullptr;
 
@@ -2435,15 +2325,13 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 			GraphBuilder, GraphBuilder.RHICmdList, Batch, BatchTriCount, P.ReferencePoints, P.FilterDistance,
 			BatchTriangleCap, BatchInitData, TEXT("CS.FilteredSV.Batch.Tri"), nullptr);
 		if (!TriOut.TriangleVertices || !TriOut.TriangleNormals || !TriOut.TriangleCounter || TriOut.MaxTriangles <= 0) continue;
-
-		FRDGBufferSRVRef TriVertsSRV = TriOut.TriangleVerticesSRV ? TriOut.TriangleVerticesSRV : GraphBuilder.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleVertices, PF_A32B32G32R32F));
-		FRDGBufferSRVRef TriNormsSRV = TriOut.TriangleNormalsSRV ? TriOut.TriangleNormalsSRV : GraphBuilder.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleNormals, PF_A32B32G32R32F));
-		FRDGBufferSRVRef TriCounterSRV = TriOut.TriangleCounterSRV ? TriOut.TriangleCounterSRV : GraphBuilder.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleCounter, PF_R32_UINT));
+		// AddResolvedStaticMeshTrianglesToRDGInternal creates each SRV together with its buffer.
+		check(TriOut.TriangleVerticesSRV && TriOut.TriangleNormalsSRV && TriOut.TriangleCounterSRV);
 
 		FTriangleSurfaceVoxelsCS::FParameters* VP = GraphBuilder.AllocParameters<FTriangleSurfaceVoxelsCS::FParameters>();
-		VP->TriangleVertices = TriVertsSRV;
-		VP->TriangleNormals = TriNormsSRV;
-		VP->SurfaceTriangleCounter = TriCounterSRV;
+		VP->TriangleVertices = TriOut.TriangleVerticesSRV;
+		VP->TriangleNormals = TriOut.TriangleNormalsSRV;
+		VP->SurfaceTriangleCounter = TriOut.TriangleCounterSRV;
 		VP->RW_OutVoxelPositions = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Positions, PF_A32B32G32R32F));
 		VP->RW_OutVoxelNormals = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Normals, PF_A32B32G32R32F));
 		VP->RW_SurfaceVoxelCounter = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Counter, PF_R32_UINT));
@@ -2470,7 +2358,7 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 			});
 	}
 
-	// ---- finalize + blur（原 FinalGraph）----
+	// ---- finalize + blur ----
 	FRDGBufferUAVRef PositionsUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Positions, PF_A32B32G32R32F));
 	FRDGBufferUAVRef NormalsUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(Normals, PF_A32B32G32R32F));
 	FRDGBufferUAVRef TargetPositionsUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(TargetPositions, PF_A32B32G32R32F));
@@ -2529,7 +2417,7 @@ bool AddCSSurfaceVoxelPasses(FRDGBuilder& GraphBuilder, const FCSSurfaceVoxelPas
 		}
 	}
 
-	// blur 跑了奇数轮时，最终数据停在 blur buffer 里 —— 与旧路径同样的判定。
+	// blur 跑了奇数轮时，最终数据停在 blur buffer 里。
 	const bool bFinalDataInBlurBuffers = BlurIters > 0u && (BlurIters & 1u) != 0u;
 	Out.Positions = Positions;
 	Out.Normals = bFinalDataInBlurBuffers ? BlurredNormals : Normals;
@@ -2564,17 +2452,21 @@ bool AComputeShaderMeshGenerator::PrepareSurfaceVoxelPassInputs(float VoxelSize,
 	P.MaxVoxels = FMath::Max(1, MaxVoxels);
 	P.BlurIterations = FMath::Max(0, SurfaceVoxelBlurIterations);
 	P.BlurRadius = FMath::Max(1, SurfaceVoxelBlurRadius);
-	P.ReferencePoints = ReferencePoints;
-	P.FilterDistance = P.ReferencePoints.IsEmpty() ? 0.0f : FMath::Max(0.0f, ReferenceFilterDistance);
 
-	TArray<FCSStaticMeshTriangleRequest> Requests;
-	BuildBoxSceneTriangleRequests(World, QueryBox, Requests);
-	BuildBoxSceneLandscapeTrianglesInternal(World, QueryBox, P.ReferencePoints, P.FilterDistance, P.MaxTriangles, P.LandscapeTriangleData);
+	FCSBoxSceneCollectOptions CollectOptions = MakeBoxSceneCollectOptions(QueryBox);
+	CollectOptions.ReferencePoints = ReferencePoints;
+	CollectOptions.ReferenceFilterDistance = ReferenceFilterDistance;
+	FCSBoxScenePreparedData Prepared = CSBoxSceneCollection::CollectBoxSceneTriangles(World, CollectOptions);
+	if (!Prepared.IsValid()) return false;
+
+	// Nothing else holds this snapshot yet, so its arrays move straight into the inputs.
+	FCSBoxScenePreparedDataImpl& Collected = *Prepared.Impl;
+	P.ResolvedRequests = MoveTemp(Collected.ResolvedRequests);
+	P.TotalStaticMeshTriangleCount = Collected.TotalStaticMeshTriangleCount;
+	P.LandscapeTriangleData = MoveTemp(Collected.LandscapeTriangleData);
 	P.bHasLandscapeTriangles = GetTriangleMeshDataTriangleCount(P.LandscapeTriangleData) > 0;
-	if (Requests.IsEmpty() && !P.bHasLandscapeTriangles) return false;
-
-	P.TotalStaticMeshTriangleCount = CSMeshGenInternal::ResolveStaticMeshTriangleRequests(
-		Requests, this, ExcludedActorTags, true, P.ResolvedRequests);
+	P.ReferencePoints = MoveTemp(Collected.ReferencePoints);
+	P.FilterDistance = Collected.ReferenceFilterDistance;
 	return OutInputs.IsValid();
 }
 
@@ -2596,8 +2488,6 @@ void AComputeShaderMeshGenerator::BuildBoxSceneFilteredSurfaceVoxels(float Voxel
 	OutNormals.Reset();
 
 	const float SafeVoxelSize = FMath::Max(VoxelSize, UE_KINDA_SMALL_NUMBER);
-	const TArray<FVector> ReferencePointsForRender = ReferencePoints;
-	const float SafeFilterDistance = (ReferencePointsForRender.IsEmpty()) ? 0.0f : FMath::Max(0.0f, ReferenceFilterDistance);
 	LastSurfaceVoxelData = FCSSurfaceVoxelData();
 	LastSurfaceVoxelData.VoxelSize = SafeVoxelSize;
 	LastSurfaceVoxelTextureData.bValid = false;
@@ -2605,51 +2495,13 @@ void AComputeShaderMeshGenerator::BuildBoxSceneFilteredSurfaceVoxels(float Voxel
 	LastSurfaceVoxelTextureData.VoxelSize = SafeVoxelSize;
 	LastSurfaceVoxelGPUBuffers.Reset();
 
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return;
-	}
-
-	const FBox QueryBox = GetGeneratorBoundsWorldBox();
-	if (!QueryBox.IsValid)
-	{
-		return;
-	}
-
-	const int32 SafeMaxTriangles = FMath::Max(1, MaxTriangles);
-	const int32 SafeMaxVoxels = FMath::Max(1, MaxVoxels);
-	const int32 SafeSurfaceVoxelBlurIterations = FMath::Max(0, SurfaceVoxelBlurIterations);
-	const int32 SafeSurfaceVoxelBlurRadius = FMath::Max(1, SurfaceVoxelBlurRadius);
-	TArray<FCSStaticMeshTriangleRequest> Requests;
-	BuildBoxSceneTriangleRequests(World, QueryBox, Requests);
-
-	FCSTriangleMeshData LandscapeTriangleData;
-	BuildBoxSceneLandscapeTrianglesInternal(
-		World,
-		QueryBox,
-		ReferencePointsForRender,
-		SafeFilterDistance,
-		SafeMaxTriangles,
-		LandscapeTriangleData);
-
-	const bool bHasLandscapeTriangles = GetTriangleMeshDataTriangleCount(LandscapeTriangleData) > 0;
-	if (Requests.IsEmpty() && !bHasLandscapeTriangles)
-	{
-		return;
-	}
-
-	TArray<FResolvedStaticMeshTriangleRequest> ResolvedRequests;
-	const uint64 TotalStaticMeshTriangleCount = ResolveStaticMeshTriangleRequests(
-		Requests,
-		this,
-		ExcludedActorTags,
-		true,
-		ResolvedRequests);
-	if (ResolvedRequests.IsEmpty() && !bHasLandscapeTriangles)
-	{
-		return;
-	}
+	// The passes the vine build records into its own graph (AddCSSurfaceVoxelPasses). Here they get a
+	// graph of their own, whose results stay in LastSurfaceVoxelGPUBuffers as pooled buffers and, when
+	// asked, are copied back in the same graph.
+	FCSSurfaceVoxelPassInputs Inputs;
+	if (!PrepareSurfaceVoxelPassInputs(SafeVoxelSize, ReferenceFilterDistance, Inputs)) return;
+	const FBox QueryBox = Inputs.GetWorldBounds();
+	const int32 SafeMaxVoxels = int32(Inputs.GetVoxelCapacity());
 
 	const uint64 MaxVoxelReadbackBytes64 = uint64(SafeMaxVoxels) * sizeof(FVector4f);
 	if (bReadbackToCPU && MaxVoxelReadbackBytes64 > uint64(TNumericLimits<uint32>::Max()))
@@ -2658,349 +2510,54 @@ void AComputeShaderMeshGenerator::BuildBoxSceneFilteredSurfaceVoxels(float Voxel
 		return;
 	}
 
-	const uint32 CounterReadbackBytes = sizeof(uint32) * 2;
-
-	FRHIGPUBufferReadback* PositionReadback = bReadbackToCPU ? new FRHIGPUBufferReadback(TEXT("FilteredSurfaceVoxels_PositionReadback")) : nullptr;
-	FRHIGPUBufferReadback* NormalReadback = bReadbackToCPU ? new FRHIGPUBufferReadback(TEXT("FilteredSurfaceVoxels_NormalReadback")) : nullptr;
-	FRHIGPUBufferReadback* TargetPositionReadback = bReadbackToCPU ? new FRHIGPUBufferReadback(TEXT("FilteredSurfaceVoxels_TargetPositionReadback")) : nullptr;
-	FRHIGPUBufferReadback* CellReadback = bReadbackToCPU ? new FRHIGPUBufferReadback(TEXT("FilteredSurfaceVoxels_CellReadback")) : nullptr;
-	FRHIGPUBufferReadback* CounterReadback = bReadbackToCPU ? new FRHIGPUBufferReadback(TEXT("FilteredSurfaceVoxels_CounterReadback")) : nullptr;
-	bool bRenderWorkQueued = false;
-	bool bHasGPUOutput = false;
-	int32 VoxelCapacity = 0;
-	uint32 ActualVoxelReadbackBytes = 0;
-	uint32 ActualVoxelCellReadbackBytes = 0;
-
-	// Trip B: retain the GPU voxel buffers so a consumer can register them directly
-	// instead of reading them back + re-uploading. The game thread blocks on
-	// FlushRenderingCommands below, so storing into this member from the render lambda
-	// is race-free (the flush is a barrier). Counts/params are filled after the flush.
-	FCSSurfaceVoxelGPUBuffers* OutGPUVoxels = &LastSurfaceVoxelGPUBuffers;
-
-	ENQUEUE_RENDER_COMMAND(GetBoxSceneFilteredSurfaceVoxelsGPU)(
-		[ResolvedRequests = MoveTemp(ResolvedRequests), TotalStaticMeshTriangleCount, LandscapeTriangleData = MoveTemp(LandscapeTriangleData),
-		 PositionReadback, NormalReadback, TargetPositionReadback, CellReadback, CounterReadback, CounterReadbackBytes,
-		 SafeMaxTriangles, SafeMaxVoxels, VoxelOrigin = QueryBox.Min, VoxelWorldBounds = QueryBox, SafeVoxelSize, bReadbackToCPU,
-		 ReferencePointsForRender, SafeFilterDistance, SafeSurfaceVoxelBlurIterations, SafeSurfaceVoxelBlurRadius, OutGPUVoxels,
-		 &bRenderWorkQueued, &bHasGPUOutput, &VoxelCapacity, &ActualVoxelReadbackBytes, &ActualVoxelCellReadbackBytes](FRHICommandListImmediate& RHICmdList)
-		{
-			const uint32 VoxCap = uint32(FMath::Max(1, SafeMaxVoxels));
-			const uint32 HashSlotCount = GetSurfaceVoxelHashSlotCount(SafeMaxVoxels, 0);
-			const float SafeSurfaceThickness = SafeVoxelSize * 0.5f;
-
-			TRefCountPtr<FRDGPooledBuffer> VoxelPositionsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VoxCap), TEXT("CS.SV.Positions"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelNormalsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VoxCap), TEXT("CS.SV.Normals"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelCounterBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 2), TEXT("CS.SV.Counter"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelHashSlotsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), HashSlotCount), TEXT("CS.SV.HashSlots"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelHashIndicesBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), HashSlotCount), TEXT("CS.SV.HashIndices"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelNormalSumsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(int32), VoxCap * 4u), TEXT("CS.SV.NormalSums"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelNormalCountsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), VoxCap), TEXT("CS.SV.NormalCounts"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelTargetPositionsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VoxCap), TEXT("CS.SV.TargetPositions"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelTargetOffsetSumsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(int32), VoxCap * 4u), TEXT("CS.SV.TargetOffsetSums"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelTargetWeightSumsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), VoxCap), TEXT("CS.SV.TargetWeightSums"));
-			TRefCountPtr<FRDGPooledBuffer> VoxelCellsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(int32) * 4, VoxCap), TEXT("CS.SV.Cells"));
-			TRefCountPtr<FRDGPooledBuffer> BlurredNormalsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VoxCap), TEXT("CS.SV.BlurredNormals"));
-			TRefCountPtr<FRDGPooledBuffer> BlurredTargetsBuf = AllocatePooledBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), VoxCap), TEXT("CS.SV.BlurredTargets"));
-
-			{
-				FRDGBuilder InitGraph(RHICmdList);
-				FRDGBufferRef RDG_Positions = InitGraph.RegisterExternalBuffer(VoxelPositionsBuf);
-				FRDGBufferRef RDG_Normals = InitGraph.RegisterExternalBuffer(VoxelNormalsBuf);
-				FRDGBufferRef RDG_Counter = InitGraph.RegisterExternalBuffer(VoxelCounterBuf);
-				FRDGBufferRef RDG_HashSlots = InitGraph.RegisterExternalBuffer(VoxelHashSlotsBuf);
-				FRDGBufferRef RDG_HashIndices = InitGraph.RegisterExternalBuffer(VoxelHashIndicesBuf);
-				FRDGBufferRef RDG_NormalSums = InitGraph.RegisterExternalBuffer(VoxelNormalSumsBuf);
-				FRDGBufferRef RDG_NormalCounts = InitGraph.RegisterExternalBuffer(VoxelNormalCountsBuf);
-				FRDGBufferRef RDG_TargetPositions = InitGraph.RegisterExternalBuffer(VoxelTargetPositionsBuf);
-				FRDGBufferRef RDG_TargetOffsetSums = InitGraph.RegisterExternalBuffer(VoxelTargetOffsetSumsBuf);
-				FRDGBufferRef RDG_TargetWeightSums = InitGraph.RegisterExternalBuffer(VoxelTargetWeightSumsBuf);
-				FRDGBufferRef RDG_Cells = InitGraph.RegisterExternalBuffer(VoxelCellsBuf);
-				FRDGBufferRef RDG_BlurredNormals = InitGraph.RegisterExternalBuffer(BlurredNormalsBuf);
-				FRDGBufferRef RDG_BlurredTargets = InitGraph.RegisterExternalBuffer(BlurredTargetsBuf);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_Positions, PF_A32B32G32R32F)), 0.0f);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_Normals, PF_A32B32G32R32F)), 0.0f);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_Counter, PF_R32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_HashSlots, PF_R32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_HashIndices, PF_R32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_NormalSums, PF_R32_SINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_NormalCounts, PF_R32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_TargetPositions, PF_A32B32G32R32F)), 0.0f);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_TargetOffsetSums, PF_R32_SINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_TargetWeightSums, PF_R32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_Cells, PF_R32G32B32A32_UINT)), 0u);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_BlurredNormals, PF_A32B32G32R32F)), 0.0f);
-				AddClearUAVPass(InitGraph, InitGraph.CreateUAV(FRDGBufferUAVDesc(RDG_BlurredTargets, PF_A32B32G32R32F)), 0.0f);
-				InitGraph.Execute();
-			}
-
-			const int32 BatchTriangleCap = FMath::Min(SafeMaxTriangles, 500000);
-			const FCSTriangleMeshData* InitialTriangleData = GetTriangleMeshDataTriangleCount(LandscapeTriangleData) > 0 ? &LandscapeTriangleData : nullptr;
-
-			TArray<TArray<FResolvedStaticMeshTriangleRequest>> Batches;
-			{
-				TArray<FResolvedStaticMeshTriangleRequest> CurrentBatch;
-				int64 CurrentBatchTriCount = 0;
-				for (int32 i = 0; i < ResolvedRequests.Num(); ++i)
-				{
-					if (CurrentBatchTriCount + ResolvedRequests[i].TriangleCount > int64(BatchTriangleCap) && CurrentBatch.Num() > 0)
-					{
-						Batches.Add(MoveTemp(CurrentBatch));
-						CurrentBatch.Reset();
-						CurrentBatchTriCount = 0;
-					}
-					CurrentBatch.Add(ResolvedRequests[i]);
-					CurrentBatchTriCount += ResolvedRequests[i].TriangleCount;
-				}
-				if (CurrentBatch.Num() > 0)
-				{
-					Batches.Add(MoveTemp(CurrentBatch));
-				}
-			}
-
-			TShaderMapRef<FTriangleSurfaceVoxelsCS> VoxelShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-
-			for (int32 BatchIdx = 0; BatchIdx < Batches.Num(); ++BatchIdx)
-			{
-				const TArray<FResolvedStaticMeshTriangleRequest>& Batch = Batches[BatchIdx];
-				uint64 BatchTriCount = 0;
-				for (const auto& Req : Batch) BatchTriCount += Req.TriangleCount;
-
-				FRDGBuilder BatchGraph(RHICmdList);
-
-				const FCSTriangleMeshData* BatchInitData = (BatchIdx == 0) ? InitialTriangleData : nullptr;
-				FCSStaticMeshTriangleRDGOutput TriOut = AddResolvedStaticMeshTrianglesToRDGInternal(
-					BatchGraph, RHICmdList, Batch, BatchTriCount, ReferencePointsForRender, SafeFilterDistance,
-					BatchTriangleCap, BatchInitData, TEXT("CS.FilteredSV.Batch.Tri"));
-
-				if (TriOut.TriangleVertices && TriOut.TriangleNormals && TriOut.TriangleCounter && TriOut.MaxTriangles > 0)
-				{
-					FRDGBufferRef ExtPositions = BatchGraph.RegisterExternalBuffer(VoxelPositionsBuf);
-					FRDGBufferRef ExtNormals = BatchGraph.RegisterExternalBuffer(VoxelNormalsBuf);
-					FRDGBufferRef ExtCounter = BatchGraph.RegisterExternalBuffer(VoxelCounterBuf);
-					FRDGBufferRef ExtHashSlots = BatchGraph.RegisterExternalBuffer(VoxelHashSlotsBuf);
-					FRDGBufferRef ExtHashIndices = BatchGraph.RegisterExternalBuffer(VoxelHashIndicesBuf);
-					FRDGBufferRef ExtNormalSums = BatchGraph.RegisterExternalBuffer(VoxelNormalSumsBuf);
-					FRDGBufferRef ExtNormalCounts = BatchGraph.RegisterExternalBuffer(VoxelNormalCountsBuf);
-					FRDGBufferRef ExtTargetPositions = BatchGraph.RegisterExternalBuffer(VoxelTargetPositionsBuf);
-					FRDGBufferRef ExtTargetOffsetSums = BatchGraph.RegisterExternalBuffer(VoxelTargetOffsetSumsBuf);
-					FRDGBufferRef ExtTargetWeightSums = BatchGraph.RegisterExternalBuffer(VoxelTargetWeightSumsBuf);
-					FRDGBufferRef ExtCells = BatchGraph.RegisterExternalBuffer(VoxelCellsBuf);
-
-					FRDGBufferSRVRef TriVertsSRV = TriOut.TriangleVerticesSRV ? TriOut.TriangleVerticesSRV : BatchGraph.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleVertices, PF_A32B32G32R32F));
-					FRDGBufferSRVRef TriNormsSRV = TriOut.TriangleNormalsSRV ? TriOut.TriangleNormalsSRV : BatchGraph.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleNormals, PF_A32B32G32R32F));
-					FRDGBufferSRVRef TriCounterSRV = TriOut.TriangleCounterSRV ? TriOut.TriangleCounterSRV : BatchGraph.CreateSRV(FRDGBufferSRVDesc(TriOut.TriangleCounter, PF_R32_UINT));
-
-					FTriangleSurfaceVoxelsCS::FParameters* VP = BatchGraph.AllocParameters<FTriangleSurfaceVoxelsCS::FParameters>();
-					VP->TriangleVertices = TriVertsSRV;
-					VP->TriangleNormals = TriNormsSRV;
-					VP->SurfaceTriangleCounter = TriCounterSRV;
-					VP->RW_OutVoxelPositions = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtPositions, PF_A32B32G32R32F));
-					VP->RW_OutVoxelNormals = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtNormals, PF_A32B32G32R32F));
-					VP->RW_SurfaceVoxelCounter = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtCounter, PF_R32_UINT));
-					VP->RW_SurfaceVoxelHashSlots = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtHashSlots, PF_R32_UINT));
-					VP->RW_SurfaceVoxelHashIndices = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtHashIndices, PF_R32_UINT));
-					VP->RW_SurfaceVoxelNormalSums = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtNormalSums, PF_R32_SINT));
-					VP->RW_SurfaceVoxelNormalCounts = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtNormalCounts, PF_R32_UINT));
-					VP->RW_OutVoxelTargetPositions = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtTargetPositions, PF_A32B32G32R32F));
-					VP->RW_SurfaceVoxelTargetOffsetSums = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtTargetOffsetSums, PF_R32_SINT));
-					VP->RW_SurfaceVoxelTargetWeightSums = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtTargetWeightSums, PF_R32_UINT));
-					VP->RW_OutVoxelCells = BatchGraph.CreateUAV(FRDGBufferUAVDesc(ExtCells, PF_R32G32B32A32_UINT));
-					VP->SurfaceVoxelOrigin = FVector3f(VoxelOrigin);
-					VP->SurfaceVoxelSize = SafeVoxelSize;
-					VP->SurfaceThickness = SafeSurfaceThickness;
-					VP->SurfaceTriangleCount = TriOut.MaxTriangles;
-					VP->SurfaceVoxelCapacity = VoxCap;
-					VP->SurfaceVoxelHashSlotCount = HashSlotCount;
-
-					BatchGraph.AddPass(
-						RDG_EVENT_NAME("CS.FilteredSV.Batch%d.Voxelize", BatchIdx),
-						VP, ERDGPassFlags::Compute,
-						[VP, VoxelShader, TriCap = TriOut.MaxTriangles](FRHIComputeCommandList& Cmd)
-						{
-							FComputeShaderUtils::Dispatch(Cmd, VoxelShader, *VP, FComputeShaderUtils::GetGroupCount(FIntVector(int32(TriCap), 1, 1), 64));
-						});
-				}
-				BatchGraph.Execute();
-			}
-
-			{
-				FRDGBuilder FinalGraph(RHICmdList);
-
-				FRDGBufferRef FPositions = FinalGraph.RegisterExternalBuffer(VoxelPositionsBuf);
-				FRDGBufferRef FNormals = FinalGraph.RegisterExternalBuffer(VoxelNormalsBuf);
-				FRDGBufferRef FCounter = FinalGraph.RegisterExternalBuffer(VoxelCounterBuf);
-				FRDGBufferRef FNormalSums = FinalGraph.RegisterExternalBuffer(VoxelNormalSumsBuf);
-				FRDGBufferRef FNormalCounts = FinalGraph.RegisterExternalBuffer(VoxelNormalCountsBuf);
-				FRDGBufferRef FTargetPositions = FinalGraph.RegisterExternalBuffer(VoxelTargetPositionsBuf);
-				FRDGBufferRef FTargetOffsetSums = FinalGraph.RegisterExternalBuffer(VoxelTargetOffsetSumsBuf);
-				FRDGBufferRef FTargetWeightSums = FinalGraph.RegisterExternalBuffer(VoxelTargetWeightSumsBuf);
-				FRDGBufferRef FCells = FinalGraph.RegisterExternalBuffer(VoxelCellsBuf);
-				FRDGBufferRef FBlurNormals = FinalGraph.RegisterExternalBuffer(BlurredNormalsBuf);
-				FRDGBufferRef FBlurTargets = FinalGraph.RegisterExternalBuffer(BlurredTargetsBuf);
-
-				FRDGBufferUAVRef PositionsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FPositions, PF_A32B32G32R32F));
-				FRDGBufferUAVRef NormalsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FNormals, PF_A32B32G32R32F));
-				FRDGBufferUAVRef TargetPositionsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FTargetPositions, PF_A32B32G32R32F));
-				FRDGBufferSRVRef NormalSumsSRV = FinalGraph.CreateSRV(FRDGBufferSRVDesc(FNormalSums, PF_R32_SINT));
-				FRDGBufferSRVRef NormalCountsSRV = FinalGraph.CreateSRV(FRDGBufferSRVDesc(FNormalCounts, PF_R32_UINT));
-				FRDGBufferUAVRef TargetOffsetSumsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FTargetOffsetSums, PF_R32_SINT));
-				FRDGBufferUAVRef TargetWeightSumsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FTargetWeightSums, PF_R32_UINT));
-
-				TShaderMapRef<FFinalizeSurfaceVoxelNormalsCS> FinalizeShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-				FFinalizeSurfaceVoxelNormalsCS::FParameters* FP = FinalGraph.AllocParameters<FFinalizeSurfaceVoxelNormalsCS::FParameters>();
-				FP->SurfaceVoxelNormalSums = NormalSumsSRV;
-				FP->SurfaceVoxelNormalCounts = NormalCountsSRV;
-				FP->RW_SurfaceVoxelTargetOffsetSums = TargetOffsetSumsUAV;
-				FP->RW_SurfaceVoxelTargetWeightSums = TargetWeightSumsUAV;
-				FP->RW_OutVoxelPositions = PositionsUAV;
-				FP->RW_OutVoxelNormals = NormalsUAV;
-				FP->RW_OutVoxelTargetPositions = TargetPositionsUAV;
-				FP->SurfaceVoxelCapacity = VoxCap;
-				FP->SurfaceVoxelSize = SafeVoxelSize;
-				FinalGraph.AddPass(
-					RDG_EVENT_NAME("CS.FilteredSV.FinalizeNormals"), FP, ERDGPassFlags::Compute,
-					[FP, FinalizeShader, VoxCap](FRHIComputeCommandList& Cmd)
-					{
-						FComputeShaderUtils::Dispatch(Cmd, FinalizeShader, *FP, FComputeShaderUtils::GetGroupCount(FIntVector(int32(VoxCap), 1, 1), 64));
-					});
-
-				const uint32 BlurIters = uint32(FMath::Max(0, SafeSurfaceVoxelBlurIterations));
-				FRDGBufferUAVRef BlurNormalsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FBlurNormals, PF_A32B32G32R32F));
-				FRDGBufferUAVRef BlurTargetsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FBlurTargets, PF_A32B32G32R32F));
-				FRDGBufferUAVRef CounterUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FCounter, PF_R32_UINT));
-				FRDGBufferUAVRef CellsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FCells, PF_R32G32B32A32_UINT));
-				FRDGBufferRef FHashSlots = FinalGraph.RegisterExternalBuffer(VoxelHashSlotsBuf);
-				FRDGBufferRef FHashIndices = FinalGraph.RegisterExternalBuffer(VoxelHashIndicesBuf);
-				FRDGBufferUAVRef HashSlotsUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FHashSlots, PF_R32_UINT));
-				FRDGBufferUAVRef HashIndicesUAV = FinalGraph.CreateUAV(FRDGBufferUAVDesc(FHashIndices, PF_R32_UINT));
-
-				if (BlurIters > 0u)
-				{
-					const uint32 BlurRadius = uint32(FMath::Max(1, SafeSurfaceVoxelBlurRadius));
-					int32 CurrentNormalsIdx = 0;
-					int32 CurrentTargetsIdx = 0;
-					TShaderMapRef<FBlurSurfaceVoxelsCS> BlurShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
-					for (uint32 Iter = 0u; Iter < BlurIters; ++Iter)
-					{
-						const bool bReadFromOriginal = (CurrentNormalsIdx == 0);
-						FRDGBufferUAVRef SrcN = bReadFromOriginal ? NormalsUAV : BlurNormalsUAV;
-						FRDGBufferUAVRef SrcT = bReadFromOriginal ? TargetPositionsUAV : BlurTargetsUAV;
-						FRDGBufferUAVRef DstN = bReadFromOriginal ? BlurNormalsUAV : NormalsUAV;
-						FRDGBufferUAVRef DstT = bReadFromOriginal ? BlurTargetsUAV : TargetPositionsUAV;
-						FBlurSurfaceVoxelsCS::FParameters* BP = FinalGraph.AllocParameters<FBlurSurfaceVoxelsCS::FParameters>();
-						BP->RW_SurfaceVoxelCounter = CounterUAV;
-					BP->RW_OutVoxelNormals = SrcN;
-					BP->RW_BlurredVoxelNormals = DstN;
-					BP->RW_OutVoxelTargetPositions = SrcT;
-					BP->RW_BlurredVoxelTargetPositions = DstT;
-					BP->RW_OutVoxelCells = CellsUAV;
-					BP->RW_SurfaceVoxelHashSlots = HashSlotsUAV;
-					BP->RW_SurfaceVoxelHashIndices = HashIndicesUAV;
-					BP->SurfaceVoxelCapacity = VoxCap;
-					BP->SurfaceVoxelHashSlotCount = HashSlotCount;
-					BP->SurfaceVoxelBlurRadius = BlurRadius;
-						FinalGraph.AddPass(
-							RDG_EVENT_NAME("CS.FilteredSV.Blur%d", Iter), BP, ERDGPassFlags::Compute,
-							[BP, BlurShader, VoxCap](FRHIComputeCommandList& Cmd)
-							{
-								FComputeShaderUtils::Dispatch(Cmd, BlurShader, *BP, FComputeShaderUtils::GetGroupCount(FIntVector(int32(VoxCap), 1, 1), 64));
-							});
-						CurrentNormalsIdx = 1 - CurrentNormalsIdx;
-						CurrentTargetsIdx = 1 - CurrentTargetsIdx;
-					}
-					if (CurrentNormalsIdx != 0) { NormalsUAV = BlurNormalsUAV; }
-					if (CurrentTargetsIdx != 0) { TargetPositionsUAV = BlurTargetsUAV; }
-				}
-
-				VoxelCapacity = int32(VoxCap);
-				ActualVoxelReadbackBytes = uint32(uint64(VoxCap) * sizeof(FVector4f));
-				ActualVoxelCellReadbackBytes = uint32(uint64(VoxCap) * sizeof(FIntVector4));
-				const bool bFinalDataInBlurBuffers = BlurIters > 0u && (BlurIters & 1u) != 0u;
-				FRDGBufferRef FinalNormals = bFinalDataInBlurBuffers ? FBlurNormals : FNormals;
-				FRDGBufferRef FinalTargets = bFinalDataInBlurBuffers ? FBlurTargets : FTargetPositions;
-				if (bReadbackToCPU)
-				{
-					AddEnqueueCopyPass(FinalGraph, PositionReadback, FPositions, ActualVoxelReadbackBytes);
-					AddEnqueueCopyPass(FinalGraph, NormalReadback, FinalNormals, ActualVoxelReadbackBytes);
-					AddEnqueueCopyPass(FinalGraph, TargetPositionReadback, FinalTargets, ActualVoxelReadbackBytes);
-					AddEnqueueCopyPass(FinalGraph, CellReadback, FCells, ActualVoxelCellReadbackBytes);
-					AddEnqueueCopyPass(FinalGraph, CounterReadback, FCounter, CounterReadbackBytes);
-				}
-				bHasGPUOutput = true;
-
-				// Trip B: keep the same buffers the readback sources (base pooled buffers,
-				// which hold the final blur-resolved data), so a consumer can register them.
-				if (OutGPUVoxels)
-				{
-					OutGPUVoxels->Positions = VoxelPositionsBuf;
-					OutGPUVoxels->Normals = bFinalDataInBlurBuffers ? BlurredNormalsBuf : VoxelNormalsBuf;
-					OutGPUVoxels->TargetPositions = bFinalDataInBlurBuffers ? BlurredTargetsBuf : VoxelTargetPositionsBuf;
-					OutGPUVoxels->Cells = VoxelCellsBuf;
-					OutGPUVoxels->Counter = VoxelCounterBuf;
-					OutGPUVoxels->HashSlots = VoxelHashSlotsBuf;
-					OutGPUVoxels->HashIndices = VoxelHashIndicesBuf;
-					OutGPUVoxels->VoxelCapacity = int32(VoxCap);
-					OutGPUVoxels->HashSlotCount = HashSlotCount;
-					OutGPUVoxels->VoxelSize = SafeVoxelSize;
-					OutGPUVoxels->VoxelOrigin = FVector(VoxelOrigin);
-					OutGPUVoxels->WorldBounds = VoxelWorldBounds;
-				}
-
-				FinalGraph.Execute();
-			}
-
-			bRenderWorkQueued = true;
-		});
-
-	UCSMesh::CountedBlockingFlush();
-
-	if (!bRenderWorkQueued || !bHasGPUOutput)
-	{
-		delete PositionReadback;
-		delete NormalReadback;
-		delete TargetPositionReadback;
-		delete CellReadback;
-		delete CounterReadback;
-		return;
-	}
-
-	if (!bReadbackToCPU) return;
-
 	TArray<FVector4f> PositionData;
 	TArray<FVector4f> NormalData;
 	TArray<FVector4f> TargetPositionData;
 	TArray<FIntVector4> CellData;
-	PositionData.SetNumZeroed(VoxelCapacity);
-	NormalData.SetNumZeroed(VoxelCapacity);
-	TargetPositionData.SetNumZeroed(VoxelCapacity);
-	CellData.SetNumZeroed(VoxelCapacity);
-	uint32 VoxelCount = 0;
-	uint32 DroppedVoxelCount = 0;
-	bool bReadbackSucceeded = false;
-
-	ENQUEUE_RENDER_COMMAND(GetBoxSceneFilteredSurfaceVoxelsReadback)(
-		[PositionReadback, NormalReadback, TargetPositionReadback, CellReadback, CounterReadback, ActualVoxelReadbackBytes, ActualVoxelCellReadbackBytes, CounterReadbackBytes,
-		 &PositionData, &NormalData, &TargetPositionData, &CellData, &VoxelCount, &DroppedVoxelCount, &bReadbackSucceeded](FRHICommandListImmediate& RHICmdList)
-		{
-			uint32 LocalCounters[2] = { 0, 0 };
-			const FCSMeshGenReadbackSpec Specs[] = {
-				{ PositionReadback, PositionData.GetData(), ActualVoxelReadbackBytes },
-				{ NormalReadback, NormalData.GetData(), ActualVoxelReadbackBytes },
-				{ TargetPositionReadback, TargetPositionData.GetData(), ActualVoxelReadbackBytes },
-				{ CellReadback, CellData.GetData(), ActualVoxelCellReadbackBytes },
-				{ CounterReadback, LocalCounters, CounterReadbackBytes },
-			};
-			bReadbackSucceeded = CSMeshGen_DrainReadbacks(RHICmdList, Specs, TEXT("GetBoxSceneFilteredSurfaceVoxels"));
-			VoxelCount = LocalCounters[0];
-			DroppedVoxelCount = LocalCounters[1];
-		});
-
-	UCSMesh::CountedBlockingFlush();
-
-	if (!bReadbackSucceeded)
+	uint32 Counters[2] = { 0u, 0u };
+	if (bReadbackToCPU)
 	{
-		return;
+		PositionData.SetNumZeroed(SafeMaxVoxels);
+		NormalData.SetNumZeroed(SafeMaxVoxels);
+		TargetPositionData.SetNumZeroed(SafeMaxVoxels);
+		CellData.SetNumZeroed(SafeMaxVoxels);
 	}
+
+	// Record runs on the render thread while the game thread waits inside ReadGraphSync, so it may fill
+	// LastSurfaceVoxelGPUBuffers. QueueBufferExtraction keeps a buffer out of the transient heap, so these
+	// outlive the graph for whoever registers them next.
+	FCSSurfaceVoxelGPUBuffers& Retained = LastSurfaceVoxelGPUBuffers;
+	const bool bReadbackSucceeded = CSMeshReadback::ReadGraphSync(TEXT("CS.FilteredSurfaceVoxels"),
+		[&](FRDGBuilder& GraphBuilder, TArray<CSMeshReadback::FGraphRead>& OutReads)
+		{
+			FCSSurfaceVoxelPassOutputs Voxels;
+			if (!AddCSSurfaceVoxelPasses(GraphBuilder, Inputs, Voxels)) return;
+
+			GraphBuilder.QueueBufferExtraction(Voxels.Positions, &Retained.Positions);
+			GraphBuilder.QueueBufferExtraction(Voxels.Normals, &Retained.Normals);
+			GraphBuilder.QueueBufferExtraction(Voxels.TargetPositions, &Retained.TargetPositions);
+			GraphBuilder.QueueBufferExtraction(Voxels.Cells, &Retained.Cells);
+			GraphBuilder.QueueBufferExtraction(Voxels.Counter, &Retained.Counter);
+			GraphBuilder.QueueBufferExtraction(Voxels.HashSlots, &Retained.HashSlots);
+			GraphBuilder.QueueBufferExtraction(Voxels.HashIndices, &Retained.HashIndices);
+			Retained.VoxelCapacity = int32(Voxels.VoxelCapacity);
+			Retained.HashSlotCount = Voxels.HashSlotCount;
+			Retained.VoxelSize = Voxels.VoxelSize;
+			Retained.VoxelOrigin = Voxels.VoxelOrigin;
+			Retained.WorldBounds = Voxels.WorldBounds;
+			if (!bReadbackToCPU) return;
+
+			const uint32 VoxelBytes = uint32(uint64(Voxels.VoxelCapacity) * sizeof(FVector4f));
+			OutReads.Add({ Voxels.Positions, VoxelBytes, PositionData.GetData() });
+			OutReads.Add({ Voxels.Normals, VoxelBytes, NormalData.GetData() });
+			OutReads.Add({ Voxels.TargetPositions, VoxelBytes, TargetPositionData.GetData() });
+			OutReads.Add({ Voxels.Cells, uint32(uint64(Voxels.VoxelCapacity) * sizeof(FIntVector4)), CellData.GetData() });
+			OutReads.Add({ Voxels.Counter, uint32(sizeof(Counters)), Counters });
+		});
+	if (!bReadbackToCPU || !bReadbackSucceeded) return;
+
+	const uint32 VoxelCount = Counters[0];
+	const uint32 DroppedVoxelCount = Counters[1];
 
 	if (DroppedVoxelCount > 0)
 	{
@@ -3102,10 +2659,8 @@ void AComputeShaderMeshGenerator::BuildBoxSceneFilteredSurfaceVoxels(float Voxel
 	LastSurfaceVoxelData = FilteredVoxelData;
 	StoreSurfaceVoxelTextureData(LastSurfaceVoxelData, QueryBox.Min);
 
-	// Trip B: finalize the retained GPU voxel buffers with the same counts/params as the
-	// CPU cache (the buffers themselves were stored on the render thread above). VoxelCount
-	// comes from the tiny counter readback; the big per-voxel arrays no longer need reading
-	// back once a consumer registers these buffers directly.
+	// The retained GPU buffers (filled on the render thread above) carry the same count and
+	// parameters as the CPU cache.
 	LastSurfaceVoxelGPUBuffers.VoxelCount = LastSurfaceVoxelData.VoxelCount > 0
 		? LastSurfaceVoxelData.VoxelCount : LastSurfaceVoxelData.Positions.Num();
 	LastSurfaceVoxelGPUBuffers.VoxelSize = LastSurfaceVoxelData.VoxelSize;
@@ -3145,9 +2700,8 @@ void AComputeShaderMeshGenerator::ClearGeneratedDataTextureCache()
 // 两个 DrawDebug*VoxelDirections 入口的共同体：两个 Options USTRUCT（Last/Box）字段同名同义，
 // 仅入口守卫不同（缓存有效性 vs 现场准备），故用 duck-typed 模板吃掉公共部分。
 //
-// Options.bDrawPoints / PointColor 不再有对应物：以前"点 + 方向线"是两次绘制，现在一个箭头
-// 同时表达位置和方向（见 CSPointArrowMesh.usf 的文件头）。字段留在 USTRUCT 里不动，免得打断
-// 已有蓝图连线，但它们不再影响画面。
+// 一个箭头同时表达位置和方向（见 CSPointArrowMesh.usf 的文件头），所以 Options 里没有单独画点
+// 或线宽的字段。
 int32 AComputeShaderMeshGenerator::ShowDebugPointArrows(
 	const FCSGpuDebugPooledSource& Source, float ArrowLength, FLinearColor ArrowColor,
 	int32 MaxArrows, float Lifetime)
@@ -3260,11 +2814,6 @@ UTextureRenderTarget2D* AComputeShaderMeshGenerator::GetOrCreateGeneratedDataRen
 		this,
 		MakeUniqueObjectName(this, UTextureRenderTarget2D::StaticClass(), BaseName),
 		RF_Transient);
-	if (!RenderTarget)
-	{
-		return nullptr;
-	}
-
 	RenderTarget->RenderTargetFormat = RTF_RGBA32f;
 	RenderTarget->ClearColor = FLinearColor::Black;
 	RenderTarget->bCanCreateUAV = true;
@@ -3303,11 +2852,6 @@ void AComputeShaderMeshGenerator::StoreTriangleTextureData(const FCSTriangleMesh
 		TEXT("CSMeshGenerator_LastTriangleMetaRT"),
 		8,
 		1);
-	if (!VertexRT || !NormalRT || !MetaRT)
-	{
-		ClearTriangleTextureData();
-		return;
-	}
 
 	const int32 TexturePixelCount = VertexTextureSize.X * VertexTextureSize.Y;
 	TArray<FLinearColor> VertexPixels;
@@ -3367,9 +2911,12 @@ void AComputeShaderMeshGenerator::StoreSurfaceVoxelTextureData(const FCSSurfaceV
 		: SurfaceVoxelData.Positions.Num();
 	if (EffectiveVoxelCount <= 0)
 	{
+		// BuildBoxSceneFilteredSurfaceVoxels passes LastSurfaceVoxelData itself, which the clear
+		// resets, so the size to keep is read first.
+		const float KeptVoxelSize = SurfaceVoxelData.VoxelSize;
 		ClearSurfaceVoxelTextureData();
-		LastSurfaceVoxelData.VoxelSize = SurfaceVoxelData.VoxelSize;
-		LastSurfaceVoxelTextureData.VoxelSize = SurfaceVoxelData.VoxelSize;
+		LastSurfaceVoxelData.VoxelSize = KeptVoxelSize;
+		LastSurfaceVoxelTextureData.VoxelSize = KeptVoxelSize;
 		return;
 	}
 
@@ -3400,11 +2947,6 @@ void AComputeShaderMeshGenerator::StoreSurfaceVoxelTextureData(const FCSSurfaceV
 		TEXT("CSMeshGenerator_LastSurfaceVoxelMetaRT"),
 		8,
 		1);
-	if (!PositionRT || !NormalRT || !TargetRT || !CellRT || !MetaRT)
-	{
-		ClearSurfaceVoxelTextureData();
-		return;
-	}
 
 	const int32 TexturePixelCount = VoxelTextureSize.X * VoxelTextureSize.Y;
 	TArray<FLinearColor> PositionPixels;
@@ -3522,12 +3064,11 @@ UCSMesh* AComputeShaderMeshGenerator::SurfaceVoxelsToOpenGpuMesh(UCSMesh* Target
 	for (int32 VoxelIndex = 0; VoxelIndex < EffectiveVoxelCount; ++VoxelIndex)
 	{
 		const FVector& Position = SurfaceVoxels.Positions[VoxelIndex];
-		if (!IsFiniteVector(Position)) continue;
-
 		FVector Normal = SurfaceVoxels.Normals.IsValidIndex(VoxelIndex)
 			? SurfaceVoxels.Normals[VoxelIndex]
 			: FVector::UpVector;
-		if (Normal.ContainsNaN()) continue;
+		// BuildBoxSceneFilteredSurfaceVoxels drops non-finite positions and replaces bad normals with up.
+		check(IsFiniteVector(Position) && !Normal.ContainsNaN());
 		Normal = Normal.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
 
 		const FVector HelperAxis = FMath::Abs(Normal.Z) < 0.99 ? FVector::UpVector : FVector::RightVector;
@@ -3585,7 +3126,6 @@ UCSMesh* AComputeShaderMeshGenerator::VDBParticlesToGpuMesh(UCSMesh* TargetMesh,
 	bool bRecomputeNormals)
 {
 	if (!TargetMesh) TargetMesh = UCSMeshOps::AllocateGpuMesh(Outer, 3, 3);
-	if (!TargetMesh) return nullptr;
 
 	const float SafeVoxelSize = FMath::Max(VoxelSize, UE_KINDA_SMALL_NUMBER);
 	const float Rmin = 1.5f;
@@ -3664,11 +3204,6 @@ void AComputeShaderMeshGenerator::DrawDebugBoxSceneSurfaceTrianglesGPU(float Lif
 	ScheduleDirectMeshClear(LifetimeSeconds);
 }
 
-void AComputeShaderMeshGenerator::SpawnDebugSurfaceTrianglesDynamicMeshActor(float LifetimeSeconds)
-{
-	DrawDebugBoxSceneSurfaceTrianglesGPU(LifetimeSeconds);
-}
-
 void AComputeShaderMeshGenerator::ClearMeshGeneratorGPUDebug()
 {
 	ClearDebugDisplay();
@@ -3685,7 +3220,6 @@ bool AComputeShaderMeshGenerator::SubmitBoxSceneTrianglesToRenderPipeline(UMater
 	if (!QueryBox.IsValid) return false;
 
 	if (!DirectGpuMesh) DirectGpuMesh = UCSMeshOps::AllocateGpuMesh(this, 3, 3);
-	if (!DirectGpuMesh) return false;
 
 	// 提交是"替换"而不是"追加"：计数与材质表都要先归零。留着计数会让新几何堆在旧几何后面，
 	// 留着材质表则会让 id 偏移越推越远、section 数每次提交都翻一倍。Reset 保留已有分配，
@@ -3763,8 +3297,7 @@ int64 AComputeShaderMeshGenerator::EnsureGeneratorTimeCode()
 
 FString AComputeShaderMeshGenerator::GetResultAssetBaseName() const
 {
-	const FString ActorName = GetName();
-	return ActorName.IsEmpty() ? TEXT("GpuMesh") : ActorName;
+	return GetName();
 }
 
 FString AComputeShaderMeshGenerator::GetResultAssetUniqueTag()
@@ -3806,7 +3339,8 @@ const FName CSGeneratedResultActorTag(TEXT("CSGeneratedResultActor"));
 
 bool IsCSGeneratedResultActor(const AActor* Actor)
 {
-	return Actor && Actor->Tags.Contains(CSGeneratedResultActorTag);
+	check(Actor);
+	return Actor->Tags.Contains(CSGeneratedResultActorTag);
 }
 }
 
@@ -3908,56 +3442,12 @@ UStaticMesh* AComputeShaderMeshGenerator::SaveDirectGPUMeshToStaticMesh(
 // Core System - Lifecycle
 // -----------------------------------------------------------------------------
 
-CSGpuTriangleUtilities::FTriangleLBVH AComputeShaderMeshGenerator::AddTriangleLBVHToRDG(
-	FRDGBuilder& GraphBuilder,
-	FRDGBufferSRVRef TriangleSoupSRV,
-	int32 TriangleCount,
-	int32 SortElementCount,
-	const FVector3f& AabbMin,
-	const FVector3f& InvExtent)
-{
-	return CSGpuTriangleUtilities::AddTriangleLBVHBuildPasses(
-		GraphBuilder, TriangleSoupSRV, TriangleCount, SortElementCount, AabbMin, InvExtent);
-}
-
-FRDGBufferRef AComputeShaderMeshGenerator::AddFastWindingToRDG(
-	FRDGBuilder& GraphBuilder,
-	FRDGBufferSRVRef TriangleSoupSRV,
-	const CSGpuTriangleUtilities::FTriangleLBVH& LBVH,
-	int32 TriangleCount)
-{
-	return CSGpuTriangleUtilities::AddFastWindingMultipolePasses(
-		GraphBuilder, TriangleSoupSRV, LBVH, TriangleCount);
-}
-
-FRDGBufferRef AComputeShaderMeshGenerator::AddVertexWeldToRDG(
-	FRDGBuilder& GraphBuilder,
-	FRDGBufferRef OutputTriangleSoup,
-	FRDGBufferRef OutputTriangleCounter,
-	int32 OutputTriangleCapacity,
-	int32 SourceTriangleCapacity,
-	const FVector3f& GridOrigin,
-	float WeldDistance,
-	FRDGBufferSRVRef TriangleFilter,
-	uint32 TriangleFilterMask)
-{
-	return CSGpuTriangleUtilities::AddVertexWeldPasses(
-		GraphBuilder,
-		OutputTriangleSoup,
-		OutputTriangleCounter,
-		OutputTriangleCapacity,
-		SourceTriangleCapacity,
-		GridOrigin,
-		WeldDistance,
-		TriangleFilter,
-		TriangleFilterMask);
-}
-
 bool AComputeShaderMeshGenerator::ConfirmGpuMemoryBudgetForBoxScene(
 	const TCHAR* OperationName,
 	const FBox& QueryBox,
 	const CSGpuMemoryBudget::FTriangleSoupCostModel& Cost,
-	bool bIncludeLandscape) const
+	bool bIncludeLandscape,
+	const TArray<FName>& RequiredActorTags) const
 {
 	if (!bCheckGpuMemoryBudget) return true;
 
@@ -3967,9 +3457,9 @@ bool AComputeShaderMeshGenerator::ConfirmGpuMemoryBudgetForBoxScene(
 	Settings.bProceedWhenUnattended = bProceedWhenGpuMemoryBudgetUnattended;
 
 	// The scene estimate walks the same components the extraction would, so it must run with the
-	// LOD the requests will actually use.
+	// LOD and actor tags the requests will actually use.
 	const CSGpuMemoryBudget::FBudgetCheckResult Result = CSGpuMemoryBudget::CheckBoxSceneTriangleBudget(
-		OperationName, GetWorld(), QueryBox, VoxelGridSettings.LODIndex, bIncludeLandscape, Cost, Settings);
+		OperationName, GetWorld(), QueryBox, VoxelGridSettings.LODIndex, bIncludeLandscape, Cost, Settings, RequiredActorTags);
 	return Result.ShouldProceed();
 }
 
@@ -4182,16 +3672,18 @@ void CSMeshGenInternal::RasterizeResolvedMeshesToHeightmapRDG(
 	const FBox& WorldBounds,
 	float CameraHeight)
 {
-	if (ResolvedRequests.IsEmpty() || !OutputHeightmap) return;
+	check(OutputHeightmap);
+	if (ResolvedRequests.IsEmpty()) return;
 
 	FIndexedMeshHeightmapTarget Target = MakeIndexedMeshHeightmapTarget(GraphBuilder, OutputHeightmap, WorldBounds, CameraHeight);
 
 	bool bAnyPass = false;
 	for (const FResolvedStaticMeshTriangleRequest& Request : ResolvedRequests)
 	{
-		if (!Request.LODResource || Request.TriangleCount <= 0) continue;
+		check(Request.LODResource);
+		if (Request.TriangleCount <= 0) continue;
 
-		FShaderResourceViewRHIRef IndexBufferSRV = CreateTriangleIndexBufferSRV(RHICmdList, Request.LODResource.GetReference());
+		FShaderResourceViewRHIRef IndexBufferSRV = CreateIndexBufferSRV(RHICmdList, *Request.LODResource.GetReference());
 		FRHIShaderResourceView* PositionBufferSRV = Request.LODResource->VertexBuffers.PositionVertexBuffer.GetSRV();
 		if (!IndexBufferSRV.IsValid() || !PositionBufferSRV) continue;
 

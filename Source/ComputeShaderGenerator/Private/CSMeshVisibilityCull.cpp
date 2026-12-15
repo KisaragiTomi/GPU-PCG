@@ -226,7 +226,7 @@ UCSMesh* UCSMeshVisibilityOps::CullHiddenTriangles(
 	{
 		FRDGBufferRef Positions = Context.Positions();
 		FRDGBufferRef Indices = Context.Indices();
-		if (!Positions || !Indices) return;
+		check(Context.HasStandardStreams());
 
 		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 		FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
@@ -301,8 +301,7 @@ UCSMesh* UCSMeshVisibilityOps::CullHiddenTriangles(
 	});
 
 	TArray<uint32> KeepFlags;
-	if (!PooledKeep.IsValid() || !CSMeshReadback::ReadUintBufferSync(PooledKeep, NumTriangles, ECSGpuStreamRole::AuxVertex, KeepFlags)
-		|| KeepFlags.Num() < int32(NumTriangles))
+	if (!CSMeshReadback::ReadUintBufferSync(PooledKeep, NumTriangles, ECSGpuStreamRole::AuxVertex, KeepFlags))
 	{
 		UE_LOG(LogCSMeshVisibility, Warning, TEXT("[CSMeshVisibility] Visibility readback failed; mesh left untouched."));
 		return Target;
@@ -333,7 +332,7 @@ UCSMesh* UCSMeshVisibilityOps::CullHiddenTriangles(
 		{
 			FRDGBufferRef Indices = Context.Indices();
 			FRDGBufferRef MaterialIds = Context.MaterialIds();
-			if (!Indices || !MaterialIds) return;
+			check(Context.HasStandardStreams());
 
 			FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 			FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
@@ -374,6 +373,6 @@ UCSMesh* UCSMeshVisibilityOps::CullHiddenTriangles(
 		TEXT("[CSMeshVisibility] %u view(s) (%d direction(s), %u px, eye %.0f cm, radius %.0f cm): %u -> %d triangles (%d visible, %d kept as neighbours) in %.2f s."),
 		NumViews, FMath::Clamp(Options.NumDirections, 1, 4096), Resolution, EyeDistance, Radius, NumTriangles, OutResult.TrianglesAfter,
 		NumVisible, Kept.Num() - NumVisible, FPlatformTime::Seconds() - StartSeconds);
-	if (!bCompacted) UE_LOG(LogCSMeshVisibility, Warning, TEXT("[CSMeshVisibility] Mesh has no index / material stream to compact; left untouched."));
+	if (!bCompacted) UE_LOG(LogCSMeshVisibility, Warning, TEXT("[CSMeshVisibility] Target refused the compacting edit; left untouched."));
 	return Target;
 }

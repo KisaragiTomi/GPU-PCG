@@ -75,12 +75,6 @@ UK2Node_FunctionEntry* RebuildFunctionGraph(UBlueprint* Blueprint, FName Functio
 	if (UEdGraph* Existing = FindObject<UEdGraph>(Blueprint, *FunctionName.ToString())) FBlueprintEditorUtils::RemoveGraph(Blueprint, Existing);
 
 	UEdGraph* Graph = FBlueprintEditorUtils::CreateNewGraph(Blueprint, FunctionName, UEdGraph::StaticClass(), UEdGraphSchema_K2::StaticClass());
-	if (!Graph)
-	{
-		OutError = FString::Printf(TEXT("could not create a graph for %s"), *FunctionName.ToString());
-		return nullptr;
-	}
-
 	FBlueprintEditorUtils::AddFunctionGraph<UClass>(Blueprint, Graph, /*bIsUserCreated=*/true, nullptr);
 
 	TArray<UK2Node_FunctionEntry*> EntryNodes;

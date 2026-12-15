@@ -15,20 +15,19 @@ using namespace UE::Geometry;
 
 void UGeometryVisualization::VisualizingVertexNormal(UDynamicMesh* TargetMesh, FTransform Transform, float Length)
 {
+	if (!TargetMesh) return;
 	
 	TArray<FVector> VertexNormals;
 	TArray<FVector> VertexPositions;
-	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh) 
+	TargetMesh->ProcessMesh([&](const FDynamicMesh3& ReadMesh)
 	{
-		int32 VertexCount = EditMesh.VertexCount();
-		for (int32 i = 0; i < VertexCount; i++)
+		for (int32 VertexID : ReadMesh.VertexIndicesItr())
 		{
-			FVector3f Normal = EditMesh.GetVertexNormal(i);
+			const FVector3f Normal = ReadMesh.GetVertexNormal(VertexID);
 			VertexNormals.Add(FVector(Normal.X, Normal.Y, Normal.Z));
-			FVector Position = EditMesh.GetVertex(i);
-			VertexPositions.Add(Position);
+			VertexPositions.Add(ReadMesh.GetVertex(VertexID));
 		}
-	}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
+	});
 	for (int32 i = 0; i < VertexNormals.Num(); i++)
 	{
 		FVector Start = Transform.TransformPosition(VertexPositions[i]);

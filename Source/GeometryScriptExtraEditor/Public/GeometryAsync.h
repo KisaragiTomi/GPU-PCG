@@ -13,16 +13,16 @@ namespace ProcessAsync
 	template<typename T>
 	TArray<T> ProcessAsync(int32 NumInput, int32 ThreadPointNum, TFunction<T(int32)> Func)
 	{
+		TArray<T> Results;
+		// A batch size of 0 would divide by zero on the next line.
+		if (ThreadPointNum <= 0) return Results;
 		int32 NumThreads = FMath::Min(NumInput / ThreadPointNum, FPlatformMisc::NumberOfCoresIncludingHyperthreads() - 1LL);
+		// Must run before the division below: NumThreads is 0 when NumInput < ThreadPointNum (or on a single-core machine).
+		if (NumThreads == 0) return Results;
 		TArray<TFuture<TArray<T>>> Threads;
 		Threads.Reserve(NumThreads);
 		const int32 Batch = NumInput / NumThreads;
-		TArray<T> Results;
 		Results.Reserve(NumThreads);
-		if (NumThreads == 0)
-		{
-			return Results;
-		}
 		for (int32 t = 0; t < NumThreads; ++t)
 		{
 			const int64 StartIdx = Batch * t;

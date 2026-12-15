@@ -107,21 +107,6 @@ void FCSGpuMeshSceneProxy::DestroyRenderThreadResources()
 	FPrimitiveSceneProxy::DestroyRenderThreadResources();
 }
 
-void FCSGpuMeshSceneProxy::GetDynamicMeshElements(const TArray<const FSceneView*>& Views,
-	const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
-{
-	if (!DrawDesc.bValid || !VertexFactory) return;
-
-	FCSGpuDrawArgs ShadowArgs;
-	const bool bHaveShadowArgs = GetShadowDrawArgs(0, ShadowArgs);
-
-	FMaterialRenderProxy* MaterialProxy = Material->GetRenderProxy();
-	SubmitGpuBufferDraw(*this, Views, VisibilityMap, Collector, *VertexFactory, *MaterialProxy,
-		*DrawDesc.IndexBuffer, PT_TriangleList, 0u, DrawDesc.MaxVertexIndex,
-		bBatchCastShadow, DrawDesc.IndirectArgsBuffer, 0u,
-		bHaveShadowArgs ? &ShadowArgs : nullptr);
-}
-
 bool FCSGpuMeshSceneProxy::GetShadowDrawArgs(int32 ArgSetIndex, FCSGpuDrawArgs& OutArgs) const
 {
 	// The counts kept up through an edit (CityEditGpu M1): its index tail is degenerate, so the old ones are safe to draw.
@@ -416,12 +401,6 @@ void FCSGpuMeshSceneProxy::ReleaseGpuGeometry()
 		S.Pooled.SafeRelease();
 	}
 	Streams.Reset();
-}
-
-void FCSGpuMeshSceneProxy::GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const
-{
-	OutMaterials.Reset(1);
-	OutMaterials.Add(Material->GetRenderProxy());
 }
 
 bool FCSGpuMeshSceneProxy::GatherDrawArgs(TArray<FCSGpuDrawArgs, TInlineAllocator<8>>& OutArgs, uint32& OutSerial) const

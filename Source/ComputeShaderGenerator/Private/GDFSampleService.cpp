@@ -160,7 +160,7 @@ void FGDFViewExtension::PostRenderBasePassDeferred_RenderThread(
 	TArray<FGDFJobRequest> DeferredJobs;
 	while (Owner.JobQueue.Dequeue(JobReq))
 	{
-		if (!JobReq.Build) continue;
+		check(JobReq.Build);
 		if (JobReq.IsCancelled && JobReq.IsCancelled()) continue;
 		if (JobReq.Scene && (InView.bIsSceneCapture || !InView.Family || JobReq.Scene != InView.Family->Scene))
 		{
@@ -219,10 +219,22 @@ void FGDFViewExtension::PostRenderBasePassDeferred_RenderThread(
 	for (FGDFJobRequest& Deferred : DeferredJobs) Owner.JobQueue.Enqueue(MoveTemp(Deferred));
 }
 
+// GDF parameters for the GDF-sampling passes below, with the three samplers that
+// SetupGlobalDistanceFieldParameters_Minimal leaves unset.
+static FGlobalDistanceFieldParameters2 SetupGDFParametersWithSamplers(const FGlobalDistanceFieldParameterData& GDFData)
+{
+	FGlobalDistanceFieldParameters2 Parameters = SetupGlobalDistanceFieldParameters_Minimal(GDFData);
+	Parameters.GlobalDistanceFieldCoverageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
+	Parameters.GlobalDistanceFieldPageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
+	Parameters.GlobalDistanceFieldMipTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+	return Parameters;
+}
+
 void FGDFViewExtension::ProcessPointSample(FRDGBuilder& GraphBuilder, const FSceneView& View, FGDFPointSampleRequest&& Req)
 {
 	const int32 NumPositions = Req.WorldPositions.Num();
-	if (NumPositions <= 0) return;
+	// EnqueuePointSample, the only producer of PointQueue, drops empty requests.
+	check(NumPositions > 0);
 
 	const FGlobalDistanceFieldParameterData* GDFData =
 		GetRendererModule().GetGlobalDistanceFieldParameterData(View);
@@ -247,10 +259,7 @@ void FGDFViewExtension::ProcessPointSample(FRDGBuilder& GraphBuilder, const FSce
 	P->InputIntData0 = NumPositions;
 	P->Sampler = TStaticSamplerState<SF_Bilinear>::GetRHI();
 	P->View = View.ViewUniformBuffer;
-	P->GlobalDistanceFieldParameters = SetupGlobalDistanceFieldParameters_Minimal(*GDFData);
-	P->GlobalDistanceFieldParameters.GlobalDistanceFieldCoverageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
-	P->GlobalDistanceFieldParameters.GlobalDistanceFieldPageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
-	P->GlobalDistanceFieldParameters.GlobalDistanceFieldMipTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+	P->GlobalDistanceFieldParameters = SetupGDFParametersWithSamplers(*GDFData);
 
 	TShaderMapRef<FGlobalDistanceFieldForCS> ComputeShader =
 		FGlobalDistanceFieldForCS::CreateTempShaderPermutation(FGlobalDistanceFieldForCS::ESDFShader::GDF_SampleAtPositions);
@@ -371,10 +380,7 @@ void FGDFViewExtension::ProcessCavitySpan(FRDGBuilder& GraphBuilder, const FScen
 		P->RW_Occupancy = OccupancyUAV;
 		P->Sampler = TStaticSamplerState<SF_Bilinear>::GetRHI();
 		P->View = View.ViewUniformBuffer;
-		P->GlobalDistanceFieldParameters = SetupGlobalDistanceFieldParameters_Minimal(*GDFData);
-		P->GlobalDistanceFieldParameters.GlobalDistanceFieldCoverageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
-		P->GlobalDistanceFieldParameters.GlobalDistanceFieldPageAtlasTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Wrap, AM_Wrap, AM_Wrap>::GetRHI();
-		P->GlobalDistanceFieldParameters.GlobalDistanceFieldMipTextureSampler = TStaticSamplerState<SF_Trilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		P->GlobalDistanceFieldParameters = SetupGDFParametersWithSamplers(*GDFData);
 		TShaderMapRef<FVoxelCavityGDFFill> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 		const FIntVector Groups = FComputeShaderUtils::GetGroupCount(GridSize, FIntVector(8, 8, 1));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("GDFCavity.GDFFill"), Shader, P, Groups);

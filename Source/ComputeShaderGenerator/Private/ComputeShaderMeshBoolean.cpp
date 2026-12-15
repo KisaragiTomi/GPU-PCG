@@ -3,6 +3,7 @@
 #include "CSBoundsVisual.h"
 #include "CSBoxSceneCollection.h"
 #include "CSGpuMeshComponent.h"
+#include "CSGpuTriangleUtilities.h"
 #include "CSMesh.h"
 #include "CSMeshOps.h"
 #include "ComputeShaderGenerateHelper.h"
@@ -466,8 +467,7 @@ struct FMeshBooleanStageBRDGContext
 };
 
 // Forward declaration: Boolean-specific arrangement remains local. Shared LBVH, winding,
-// and weld orchestration is inherited from AComputeShaderMeshGenerator and implemented by
-// CSGpuTriangleUtilities, so this file owns only Boolean policy.
+// and weld passes come from CSGpuTriangleUtilities, so this file owns only Boolean policy.
 static void AddArrangementToRDG(FRDGBuilder& GraphBuilder,
 	FRDGBufferSRVRef SoupSRV, FRDGBufferSRVRef ReferenceFlagsSRV,
 	FRDGBufferSRVRef CutP0SRV, FRDGBufferSRVRef CutP1SRV, FRDGBufferSRVRef CutCounterSRV,
@@ -718,7 +718,7 @@ static void MeshBoolean_AddPipelineToRDG(
 
 	// ---- tri-tri broad-phase：固定构建并遍历 LBVH；需要分类时同时建多极矩场 ----
 	int32 SortM = 1; while (SortM < int32(TriangleCapacity)) SortM <<= 1;
-	const CSGpuTriangleUtilities::FTriangleLBVH TriangleLBVH = AComputeShaderMeshGenerator::AddTriangleLBVHToRDG(
+	const CSGpuTriangleUtilities::FTriangleLBVH TriangleLBVH = CSGpuTriangleUtilities::AddTriangleLBVHBuildPasses(
 		GraphBuilder, Soup.TriangleVerticesSRV, int32(TriangleCapacity), SortM,
 		Config.LBVHAabbMin, Config.LBVHInvExtent);
 	FRDGBufferSRVRef TriBVHNodesSRV = GraphBuilder.CreateSRV(
@@ -726,9 +726,9 @@ static void MeshBoolean_AddPipelineToRDG(
 	FMeshBooleanStageBRDGContext StageBContext;
 	if (Config.bRunStageB)
 	{
-		// The base facility produces only the winding field. Boolean retains the
+		// CSGpuTriangleUtilities produces only the winding field. Boolean retains the
 		// iso threshold and sample offset below because those define classification.
-		FRDGBufferRef WindingMultipoles = AComputeShaderMeshGenerator::AddFastWindingToRDG(
+		FRDGBufferRef WindingMultipoles = CSGpuTriangleUtilities::AddFastWindingMultipolePasses(
 			GraphBuilder, Soup.TriangleVerticesSRV, TriangleLBVH, int32(TriangleCapacity));
 		if (Config.bKeepWindingField)
 		{
@@ -806,7 +806,7 @@ static void MeshBoolean_AddPipelineToRDG(
 			FRDGBufferSRVRef WeldFilterSRV = Config.bRunStageB
 				? GraphBuilder.CreateSRV(FRDGBufferSRVDesc(ArrOutSrc, PF_R32_UINT))
 				: nullptr;
-			FRDGBufferRef WeldRepresentatives = AComputeShaderMeshGenerator::AddVertexWeldToRDG(
+			FRDGBufferRef WeldRepresentatives = CSGpuTriangleUtilities::AddVertexWeldPasses(
 				GraphBuilder, ArrOutSoup, ArrOutCnt, OutCapLocal, int32(TriangleCapacity),
 				Config.SnapOrigin, Config.WeldDistance,
 				WeldFilterSRV, Config.bRunStageB ? MeshBooleanSourceKeep : 0u);
@@ -899,19 +899,16 @@ static void MeshBoolean_AddPipelineToRDG(
 // -----------------------------------------------------------------------------
 AComputeShaderMeshBoolean::AComputeShaderMeshBoolean()
 {
+	static ConstructorHelpers::FObjectFinderOptional<UStaticMesh> CubeMesh(TEXT("/Engine/BasicShapes/Cube.Cube"));
+	static ConstructorHelpers::FObjectFinderOptional<UMaterialInterface> BoundMaterial(TEXT("/PCGPlugins/MeshBoolean/M_Bound.M_Bound"));
 	BoundsCube = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("BoundsCube"));
-	if (BoundsCube)
-	{
-		static ConstructorHelpers::FObjectFinderOptional<UStaticMesh> CubeMesh(TEXT("/Engine/BasicShapes/Cube.Cube"));
-		static ConstructorHelpers::FObjectFinderOptional<UMaterialInterface> BoundMaterial(TEXT("/PCGPlugins/MeshBoolean/M_Bound.M_Bound"));
-		BoundsCube->SetupAttachment(SceneRoot);
-		if (CubeMesh.Get()) BoundsCube->SetStaticMesh(CubeMesh.Get());
-		if (BoundMaterial.Get()) BoundsCube->SetMaterial(0, BoundMaterial.Get());
-		BoundsCube->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		BoundsCube->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
-		BoundsCube->SetGenerateOverlapEvents(false);
-		BoundsCube->SetHiddenInGame(true);
-	}
+	BoundsCube->SetupAttachment(SceneRoot);
+	if (CubeMesh.Get()) BoundsCube->SetStaticMesh(CubeMesh.Get());
+	if (BoundMaterial.Get()) BoundsCube->SetMaterial(0, BoundMaterial.Get());
+	BoundsCube->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	BoundsCube->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
+	BoundsCube->SetGenerateOverlapEvents(false);
+	BoundsCube->SetHiddenInGame(true);
 
 #if WITH_EDITORONLY_DATA
 	BoundsCornerBillboard = CreateEditorOnlyDefaultSubobject<UBillboardComponent>(TEXT("BoundsCornerBillboard"));
@@ -1166,7 +1163,7 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 		// 源法线/切线始终回读：输出沿用源属性，不再重算法线。
 		Cost.bSourceNormals = true;
 		Cost.bSourceTangents = true;
-		if (!ConfirmGpuMemoryBudgetForBoxScene(TEXT("Mesh Boolean"), QueryBox, Cost, bIncludeLandscape)) return false;
+		if (!ConfirmGpuMemoryBudgetForBoxScene(TEXT("Mesh Boolean"), QueryBox, Cost, bIncludeLandscape, RequiredActorTags)) return false;
 	}
 
 	// ---- game thread：解析场景三角形（bIncludeLandscape 控制是否纳入地形）----
@@ -1191,22 +1188,18 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 	}
 	if (!Prepared.IsValid() || !Prepared.HasAnyTriangles()) return false;
 
-	// 输出沿用源法线/切线，故两者恒需回读。
-	constexpr bool bNeedSourceNormals = true;
-	constexpr bool bNeedSourceTangents = true;
-
 	// ---- readback 对象 ----
 	// Stage 3：按输出策略创建 GPU 回读对象；未使用的属性不分配回读资源。
 	FRHIGPUBufferReadback* VertexReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_VertexReadback"));
-	FRHIGPUBufferReadback* NormalReadback = bNeedSourceNormals ? new FRHIGPUBufferReadback(TEXT("MeshBoolean_NormalReadback")) : nullptr;
+	FRHIGPUBufferReadback* NormalReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_NormalReadback"));
 	FRHIGPUBufferReadback* FinalStatusReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_FinalStatusReadback"));
 	// Phase 2 材质追踪：与 soup 顶点平行的 per-triangle 材质 id（同一 atomic slot 写入）。
 	FRHIGPUBufferReadback* MaterialReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_MaterialReadback"));
 	// UV 追踪：与 soup 顶点平行的 per-vertex UV0（同一 atomic slot 写入，3 per triangle）。
 	FRHIGPUBufferReadback* UVReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_UVReadback"));
 	FRHIGPUBufferReadback* ColorReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_ColorReadback"));
-	FRHIGPUBufferReadback* TangentReadback = bNeedSourceTangents ? new FRHIGPUBufferReadback(TEXT("MeshBoolean_TangentReadback")) : nullptr;
-	FRHIGPUBufferReadback* BiTangentReadback = bNeedSourceTangents ? new FRHIGPUBufferReadback(TEXT("MeshBoolean_BiTangentReadback")) : nullptr;
+	FRHIGPUBufferReadback* TangentReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_TangentReadback"));
+	FRHIGPUBufferReadback* BiTangentReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_BiTangentReadback"));
 	// GPU arrangement 子三角 soup 回读。
 	FRHIGPUBufferReadback* OutSoupReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_OutSoupReadback"));
 	FRHIGPUBufferReadback* OutSourceReadback = new FRHIGPUBufferReadback(TEXT("MeshBoolean_OutSourceReadback"));
@@ -1246,7 +1239,6 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 		[Prepared, PipelineConfig, PipelineDebugName,
 		 VertexReadback, NormalReadback, FinalStatusReadback, MaterialReadback, UVReadback, ColorReadback, TangentReadback, BiTangentReadback,
 		 OutSoupReadback, OutSourceReadback, WeldRepresentativeReadback,
-		 bNeedSourceNormals, bNeedSourceTangents,
 		 FinalStatusBytes, &FinalStatusData, &Pipeline,
 		 &bRenderWorkQueued, &bHasGPUOutput, &bArrangementCapacityUnsupported, &OutSubTriCap, &OutSoupBytes, &OutSrcBytes,
 		 &GPUArrOutCount, &GPUArrOutOverflow, &SoupTriangleCount, &WeldRepresentativeBytes,
@@ -1295,7 +1287,7 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 				const uint32 SourceVertexCount = SoupTriangleCount * 3u;
 				VertexCapacity = int32(SourceVertexCount);
 				VertexBytes = SourceVertexCount * sizeof(FVector4f);
-				NormalBytes = bNeedSourceNormals ? VertexBytes : 0u;
+				NormalBytes = VertexBytes;
 				MaterialCapacity = int32(SoupTriangleCount);
 				MaterialBytes = SoupTriangleCount * sizeof(uint32);
 				UVCapacity = int32(SourceVertexCount) * SoupUVChannels;
@@ -1307,14 +1299,15 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 				if (bHasGPUOutput && MaterialBytes > 0u && Pipeline.SourceMaterialIds) MaterialReadback->EnqueueCopy(RHICmdList, Pipeline.SourceMaterialIds->GetRHI(), MaterialBytes);
 				if (bHasGPUOutput && UVBytes > 0u && Pipeline.SourceUVs) UVReadback->EnqueueCopy(RHICmdList, Pipeline.SourceUVs->GetRHI(), UVBytes);
 				if (bHasGPUOutput && CornerAttributeBytes > 0u && Pipeline.SourceColors) ColorReadback->EnqueueCopy(RHICmdList, Pipeline.SourceColors->GetRHI(), CornerAttributeBytes);
-				if (bHasGPUOutput && bNeedSourceTangents && CornerAttributeBytes > 0u && Pipeline.SourceTangents) TangentReadback->EnqueueCopy(RHICmdList, Pipeline.SourceTangents->GetRHI(), CornerAttributeBytes);
-				if (bHasGPUOutput && bNeedSourceTangents && CornerAttributeBytes > 0u && Pipeline.SourceBiTangents) BiTangentReadback->EnqueueCopy(RHICmdList, Pipeline.SourceBiTangents->GetRHI(), CornerAttributeBytes);
+				if (bHasGPUOutput && CornerAttributeBytes > 0u && Pipeline.SourceTangents) TangentReadback->EnqueueCopy(RHICmdList, Pipeline.SourceTangents->GetRHI(), CornerAttributeBytes);
+				if (bHasGPUOutput && CornerAttributeBytes > 0u && Pipeline.SourceBiTangents) BiTangentReadback->EnqueueCopy(RHICmdList, Pipeline.SourceBiTangents->GetRHI(), CornerAttributeBytes);
 
 				const uint32 PrefixCount = GPUArrOutOverflow == 0u
 					? FMath::Min(GPUArrOutCount, uint32(FMath::Max(0, OutSubTriCap)))
 					: 0u;
 				OutSoupBytes = PrefixCount * 3u * sizeof(FVector3f);
 				OutSrcBytes = PrefixCount * sizeof(uint32);
+				// Same WeldDistance test that allocated WeldRepresentativeReadback, so non-zero bytes imply a readback.
 				WeldRepresentativeBytes = PipelineConfig.WeldDistance > UE_SMALL_NUMBER
 					? PrefixCount * 3u * sizeof(uint32)
 					: 0u;
@@ -1324,8 +1317,7 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 					OutSourceReadback->EnqueueCopy(RHICmdList, Pipeline.FragmentSource->GetRHI(), OutSrcBytes);
 				}
 				else if (bHasGPUOutput && OutSoupBytes > 0u) bHasGPUOutput = false;
-				if (bHasGPUOutput && WeldRepresentativeBytes > 0u
-					&& WeldRepresentativeReadback && Pipeline.WeldRepresentatives)
+				if (bHasGPUOutput && WeldRepresentativeBytes > 0u && Pipeline.WeldRepresentatives)
 				{
 					WeldRepresentativeReadback->EnqueueCopy(
 						RHICmdList, Pipeline.WeldRepresentatives->GetRHI(), WeldRepresentativeBytes);
@@ -1356,7 +1348,7 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 	TArray<FVector4f> VertexData;
 	TArray<FVector4f> NormalData;
 	VertexData.SetNumZeroed(VertexCapacity);
-	if (bNeedSourceNormals) NormalData.SetNumZeroed(VertexCapacity);
+	NormalData.SetNumZeroed(VertexCapacity);
 	// GPU arrangement 子三角 soup。
 	TArray<FVector3f> GOutSoup;
 	TArray<uint32> GOutSrc;
@@ -1382,11 +1374,8 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 	UVData.SetNumZeroed(FMath::Max(1, UVCapacity));
 	TArray<FVector4f> ColorData, TangentData, BiTangentData;
 	ColorData.SetNumZeroed(FMath::Max(1, UVCapacity));
-	if (bNeedSourceTangents)
-	{
-		TangentData.SetNumZeroed(FMath::Max(1, UVCapacity));
-		BiTangentData.SetNumZeroed(FMath::Max(1, UVCapacity));
-	}
+	TangentData.SetNumZeroed(FMath::Max(1, UVCapacity));
+	BiTangentData.SetNumZeroed(FMath::Max(1, UVCapacity));
 	bool bReadbackOk = false;
 
 	ENQUEUE_RENDER_COMMAND(MeshBooleanSplitReadback)(
@@ -1394,7 +1383,6 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 		 OutSoupReadback, OutSourceReadback, WeldRepresentativeReadback,
 		 VertexBytes, NormalBytes, MaterialBytes, UVBytes, CornerAttributeBytes, OutSoupBytes, OutSrcBytes,
 		 WeldRepresentativeBytes,
-		 bNeedSourceTangents,
 		 OutSubTriCap, GPUArrOutCount, GPUArrOutOverflow,
 		 &VertexData, &NormalData, &MaterialIds, &UVData, &ColorData, &TangentData, &BiTangentData,
 		 &GOutSoup, &GOutSrc, &GOutWeldRepresentatives, &GOutCnt, &bReadbackOk]
@@ -1407,12 +1395,11 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 				|| (MaterialBytes > 0u && !MaterialReadback->IsReady())
 				|| (UVBytes > 0u && !UVReadback->IsReady())
 				|| (CornerAttributeBytes > 0u && !ColorReadback->IsReady())
-				|| (bNeedSourceTangents && CornerAttributeBytes > 0u
+				|| (CornerAttributeBytes > 0u
 					&& (!TangentReadback->IsReady() || !BiTangentReadback->IsReady()))
 				|| (OutSoupBytes > 0u && !OutSoupReadback->IsReady())
 				|| (OutSrcBytes > 0u && !OutSourceReadback->IsReady())
-				|| (WeldRepresentativeBytes > 0u
-					&& (!WeldRepresentativeReadback || !WeldRepresentativeReadback->IsReady()));
+				|| (WeldRepresentativeBytes > 0u && !WeldRepresentativeReadback->IsReady());
 			if (bBusy) RHICmdList.SubmitAndBlockUntilGPUIdle();
 
 			bool bOk = true;
@@ -1478,9 +1465,6 @@ bool AComputeShaderMeshBoolean::RunBooleanToSnapshot(
 			{
 				if (const FVector4f* Ptr = static_cast<const FVector4f*>(ColorReadback->Lock(CornerAttributeBytes)))
 				{ FMemory::Memcpy(ColorData.GetData(), Ptr, CornerAttributeBytes); ColorReadback->Unlock(); }
-			}
-			if (bNeedSourceTangents && CornerAttributeBytes > 0)
-			{
 				if (const FVector4f* Ptr = static_cast<const FVector4f*>(TangentReadback->Lock(CornerAttributeBytes)))
 				{ FMemory::Memcpy(TangentData.GetData(), Ptr, CornerAttributeBytes); TangentReadback->Unlock(); }
 				if (const FVector4f* Ptr = static_cast<const FVector4f*>(BiTangentReadback->Lock(CornerAttributeBytes)))
@@ -2123,7 +2107,7 @@ bool AComputeShaderMeshBoolean::RunBooleanToGpuMesh(
 		Cost.bWeldOutput = bRepair;
 		Cost.bSourceNormals = true;
 		Cost.bSourceTangents = true;
-		if (!ConfirmGpuMemoryBudgetForBoxScene(TEXT("Mesh Boolean (GPU mesh)"), QueryBox, Cost, Options.bReadLandscape)) return false;
+		if (!ConfirmGpuMemoryBudgetForBoxScene(TEXT("Mesh Boolean (GPU mesh)"), QueryBox, Cost, Options.bReadLandscape, RequiredActorTags)) return false;
 	}
 
 	FCSBoxScenePreparedData Prepared;
@@ -2408,11 +2392,7 @@ bool AComputeShaderMeshBoolean::RebuildGpuMeshFromCapture(const FCSMeshBooleanCa
 		 MaterialRegistryNum, NoMaterialSlot, bRunStageB, QueryBox](FCSMeshEditContext& Context)
 	{
 		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
-		if (!Context.Positions() || !Context.Tangents() || !Context.TexCoords() || !Context.Colors()
-			|| !Context.Indices() || !Context.MaterialIds() || !Context.Counters() || !Context.IndirectArgs()) return;
-		if (!Capture.FragmentSoup || !Capture.FragmentSource || !Capture.SourceVertices
-			|| !Capture.SourceNormals || !Capture.SourceUVs || !Capture.SourceColors
-			|| !Capture.SourceTangents || !Capture.SourceBiTangents || !Capture.SourceMaterialIds) return;
+		check(Context.HasStandardStreams());
 
 		// 上一张图产出的常驻 buffer 在这张图里重新注册。常驻流本身由 EditMeshSync 注册并在
 		// 结束时恢复访问状态；这些是本次编辑自带的输入，归本函数管。

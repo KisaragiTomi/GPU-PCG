@@ -87,7 +87,8 @@ namespace
 
 bool BuildPointArrowGeometryIntoMesh(UCSMesh* Target, const FCSPointArrowBuildParams& Params)
 {
-	if (!Target || !Params.Source.IsValid()) return false;
+	check(Target);
+	if (!Params.Source.IsValid()) return false;
 	// 代理时代由 UCSDisplayComponent::CreateSceneProxy 做的兜底。两个 kernel 在 SM5 以下都不编译，
 	// 照建只会留下一个已分配的空网格 —— 那比一次明确的失败更难查。
 	if (GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5) return false;
@@ -140,8 +141,7 @@ bool BuildPointArrowGeometryIntoMesh(UCSMesh* Target, const FCSPointArrowBuildPa
 		FRDGBufferRef Indices = Context.Indices();
 		FRDGBufferRef IndirectArgs = Context.IndirectArgs();
 		FRDGBufferRef MeshCounters = Context.Counters();
-		if (!Positions || !Tangents || !TexCoords || !Colors) return;
-		if (!Indices || !IndirectArgs || !MeshCounters) return;
+		check(Context.HasStandardStreams());
 
 		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 

@@ -55,7 +55,7 @@ class ISceneRenderer;
 
 void UCSAssetProcess::CaptureMeshHeight(AStaticMeshActor* InMeshActor, UTextureRenderTarget2D*& OutRenderTarget2D, TArray<AActor*>& OutActors, int32 InTextureSize)
 {
-	if (InMeshActor == nullptr) return;
+	if (InMeshActor == nullptr || GWorld == nullptr) return;
 	UStaticMesh* ContainerMesh = InMeshActor->GetStaticMeshComponent()->GetStaticMesh();
 	if (ContainerMesh == nullptr) return;
 
@@ -67,6 +67,15 @@ void UCSAssetProcess::CaptureMeshHeight(AStaticMeshActor* InMeshActor, UTextureR
 	FActorSpawnParameters SpawnParameters;
 	AStaticMeshActor *SpawnMeshTargetMesh = GWorld->SpawnActor<AStaticMeshActor>(SpawnParameters);
 	AStaticMeshActor *SpawnMeshPlane = GWorld->SpawnActor<AStaticMeshActor>(SpawnParameters);
+	ASceneCapture2D * CaptureTarget = GWorld->SpawnActor<ASceneCapture2D>(SpawnParameters);
+	if (!SpawnMeshTargetMesh || !SpawnMeshPlane || !CaptureTarget)
+	{
+		// SpawnActor can refuse (for example while the world is being torn down); leave nothing half-built.
+		if (SpawnMeshTargetMesh) SpawnMeshTargetMesh->Destroy();
+		if (SpawnMeshPlane) SpawnMeshPlane->Destroy();
+		if (CaptureTarget) CaptureTarget->Destroy();
+		return;
+	}
 	SpawnMeshTargetMesh->GetStaticMeshComponent()->SetStaticMesh(ContainerMesh);
 	SpawnMeshPlane->GetStaticMeshComponent()->SetStaticMesh(PlaneMesh);
 	SpawnMeshPlane->SetActorScale3D(FVector(9999, 9999, 1));
@@ -76,14 +85,13 @@ void UCSAssetProcess::CaptureMeshHeight(AStaticMeshActor* InMeshActor, UTextureR
 	
 	
 	UTextureRenderTarget2D* NewRenderTarget2D = NewObject<UTextureRenderTarget2D>();
-	check(NewRenderTarget2D);
 	NewRenderTarget2D->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
 	NewRenderTarget2D->ClearColor = FLinearColor::Black;
 	NewRenderTarget2D->bAutoGenerateMips = false;
 	NewRenderTarget2D->bCanCreateUAV = true;
 	NewRenderTarget2D->InitAutoFormat(InTextureSize, InTextureSize);
-	
-	ASceneCapture2D * CaptureTarget = GWorld->SpawnActor<ASceneCapture2D>(SpawnParameters);
+	OutRenderTarget2D = NewRenderTarget2D;
+
 	FTransform CaptureTransform(FRotator(0, -90, -90), FVector(Bounds.Origin.X, Bounds.Origin.Y, MaxHeight), FVector::OneVector);
 	
 	
@@ -121,6 +129,7 @@ void UCSAssetProcess::CalculateMeshHeight(AStaticMeshActor* InMeshActor,  UTextu
 	if (!AssetRegistry.GetAssetsByPath(FName(AssetPath), OutAssetData)) return;
 	
 	FTextureRenderTargetResource* NewTextureTarget = NewRenderTarget2D->GameThread_GetRenderTargetResource();
+	if (!NewTextureTarget) return;
 	ENQUEUE_RENDER_COMMAND(SceneDrawCompletion)(
 	[NewTextureTarget, MaxHeight](FRHICommandListImmediate& RHICmdList)
 	{
@@ -156,29 +165,7 @@ void UCSAssetProcess::CalculateMeshHeight(AStaticMeshActor* InMeshActor,  UTextu
 	});
 	
 	FlushRenderingCommands();
-	
-	
-	TArray<FAssetData> AssetDatas;
-	TArray<UTexture2D*> AssetTextures;
-	for (int32 i = 0; i < OutAssetData.Num(); i++)
-	{
-		UCSMeshAsset* MeshAsset = Cast<UCSMeshAsset>(OutAssetData[i].GetAsset());
-		if (MeshAsset != nullptr)
-		{
-			AssetDatas.Add(MeshAsset);
-			continue;
-		}
 
-		UTexture2D* Texture = Cast<UTexture2D>(OutAssetData[i].GetAsset());
-		if (Texture != nullptr)
-		{
-			AssetTextures.Add(Texture);
-		}
-	}
-
-	
-
-	
 	FString ContainerMeshPathName = GetPathNameSafe(ContainerMesh);
 	FString ContainerMeshFileName;
 	FString ContainerMeshPath;
@@ -250,6 +237,12 @@ void UCSAssetProcess::CalculateMeshHeight(AStaticMeshActor* InMeshActor,  UTextu
 			CurrentMeshAssetObject = NewMeshAsset;
 		}
 	}
+	// CreateAsset returns null when it is refused (a name clash with another class, a read-only path).
+	if (!CurrentTextureObject || !CurrentMeshAssetObject)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("CalculateMeshHeight: could not find or create the height texture or mesh data asset under %s"), *AssetPath);
+		return;
+	}
 	
 	CurrentTextureObject->CompressionNoAlpha = true;
 	CurrentTextureObject->MipGenSettings = TMGS_NoMipmaps;
@@ -270,9 +263,6 @@ void UCSAssetProcess::CalculateMeshHeight(AStaticMeshActor* InMeshActor,  UTextu
 
 	UEditorAssetLibrary::SaveLoadedAsset(CurrentTextureObject, false);
 	UEditorAssetLibrary::SaveLoadedAsset(CurrentMeshAssetObject, false);
-
-	
-	NewRenderTarget2D = nullptr;
 }
 
 UTexture2D* UCSAssetProcess::SaveTextureData(UTextureRenderTarget2D* RenderTarget, FString AssetName)
@@ -327,6 +317,8 @@ UTexture2D* UCSAssetProcess::ConveretAndSaveRTAsset(FString AssetName, FString A
 	UTexture2D* OutTexture = FindOrCreateAsset<UTexture2D>(AssetName, AssetFolderPath,[&]()
 	{
 		UTexture2D* NewTexture = nullptr;
+		// Nothing to make the asset from; an existing asset was already returned above.
+		if (!RenderTarget) return NewTexture;
 		EPixelFormat Format = RenderTarget->GetFormat();
 		switch (Format)
 		{
@@ -437,6 +429,7 @@ UMaterialInstance* UCSAssetProcess::FindOrCreateMaterialInstanceAsset(FString As
 
 void UCSAssetProcess::CreateDebugTexture(AActor* TargetActor, UTextureRenderTarget2D* InDebugView, FString DebugName)
 {
+	if (!TargetActor || !InDebugView) return;
 	ULevel* CurrentLevel =TargetActor ->GetLevel();
 	FString LevelPathName = GetPathNameSafe(CurrentLevel);
 	FString FileName;

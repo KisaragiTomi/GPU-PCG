@@ -35,7 +35,8 @@ namespace
  */
 void SpawnTagIndicator(AActor* TargetActor, FName Tag, bool bAdded, float Seconds)
 {
-	UWorld* World = TargetActor ? TargetActor->GetWorld() : nullptr;
+	check(TargetActor);
+	UWorld* World = TargetActor->GetWorld();
 	if (!World) return;
 
 	FVector Origin;
@@ -132,8 +133,8 @@ int32 ApplyTag(const TArray<AActor*>& Actors, FName Tag, bool bAddWhereMissing, 
 	if (Tag.IsNone()) return 0;
 
 	const UEditorShortcutSettings* Settings = GetDefault<UEditorShortcutSettings>();
-	const bool bIndicator = !Settings || Settings->bShowTagIndicator;
-	const float IndicatorSeconds = Settings ? Settings->TagIndicatorSeconds : 2.0f;
+	const bool bIndicator = Settings->bShowTagIndicator;
+	const float IndicatorSeconds = Settings->TagIndicatorSeconds;
 
 	int32 Changed = 0;
 	for (AActor* Actor : Actors)

@@ -83,11 +83,11 @@ TArray<UStaticMeshComponent*> ACSNaniteCutHLODActor::GatherSourceComponents(int3
 	for (AActor* Actor : TActorRange<AActor>(World))
 	{
 		// 挂在本 actor 下面的（烘出来的 HLOD 网格）不能再被当成源 —— 它的中心就在盒子里。
-		if (!Actor || Actor == this || Actor->GetAttachParentActor() == this || Actor->Tags.Contains(CSNaniteCutHLOD_BakedTag)) continue;
+		if (Actor == this || Actor->GetAttachParentActor() == this || Actor->Tags.Contains(CSNaniteCutHLOD_BakedTag)) continue;
 		TInlineComponentArray<UStaticMeshComponent*> Components(Actor);
 		for (UStaticMeshComponent* Component : Components)
 		{
-			if (!Component || !Component->IsRegistered() || !Component->IsVisible() || !Component->GetStaticMesh()) continue;
+			if (!Component->IsRegistered() || !Component->IsVisible() || !Component->GetStaticMesh()) continue;
 			if (!Box.IsInsideOrOn(Component->Bounds.Origin)) continue;
 			// 填了 PickTag 就只收带它的；没填等于不限制。没被挑中的不算"被排除"，不计入 OutNumExcluded。
 			if (!UCSNaniteCutOps::IsPickedByTag(Component, PickTag)) continue;
@@ -108,10 +108,15 @@ void ACSNaniteCutHLODActor::PrepareSources(TArray<UStaticMeshComponent*>& OutCom
 	int32 NumExcludedByGather = 0;
 	OutComponents = GatherSourceComponents(NumExcludedByGather);
 	LastWorldCutError = UCSNaniteCutOps::CutErrorForScreenError(SwitchDistance, PixelError, ReferenceScreenWidth, ReferenceHorizontalFOV);
-	int32 NumExcluded = 0;
-	UCSNaniteCutOps::MakeSourcesFromComponents(OutComponents, LastWorldCutError, ExcludeTag, OutSources, NumExcluded, OutNumFoliage,
+	// GatherSourceComponents already dropped and counted every component carrying ExcludeTag, so the
+	// extraction step gets NAME_None rather than testing the same tag on the survivors again.
+	int32 UnusedNumExcluded = 0;
+	UCSNaniteCutOps::MakeSourcesFromComponents(OutComponents, LastWorldCutError, NAME_None, OutSources, UnusedNumExcluded, OutNumFoliage,
 		OutNumTexCoordSets, &OutSourceComponentIndices);
-	LastNumExcluded = NumExcludedByGather + NumExcluded;
+	// BuildHLOD and BakeHLOD index OutComponents through this table without further checks: one entry per
+	// source, each naming a gathered (non-null, actor-owned) component whose static mesh is set.
+	check(OutSourceComponentIndices.Num() == OutSources.Num());
+	LastNumExcluded = NumExcludedByGather;
 	LastNumSources = OutSources.Num();
 }
 
@@ -166,8 +171,7 @@ void ACSNaniteCutHLODActor::BuildHLOD()
 		else if (SourceResult.Status == ECSNaniteCutStatus::Incomplete) ++NumIncomplete;
 		else ++NumSkippedOther;
 
-		AActor* SourceOwner = SourceComponentIndices.IsValidIndex(SourceIndex) ? Components[SourceComponentIndices[SourceIndex]]->GetOwner() : nullptr;
-		if (!SourceOwner) continue;
+		AActor* SourceOwner = Components[SourceComponentIndices[SourceIndex]]->GetOwner();
 		const bool bInHLOD = SourceResult.Triangles > 0
 			&& (SourceResult.Status == ECSNaniteCutStatus::Complete || SourceResult.Status == ECSNaniteCutStatus::Incomplete);
 		if (bInHLOD) SourceActors.AddUnique(SourceOwner);
@@ -247,10 +251,9 @@ void ACSNaniteCutHLODActor::BakeHLOD()
 		const FCSNaniteCutSource& Source = Sources[SourceIndex];
 		FCSNaniteCutBakeSource& BakeSource = BakeSources[SourceIndex];
 		BakeSource.LocalToWorld = Source.Transform;
-		BakeSource.LocalBounds = Source.Mesh ? Source.Mesh->GetBounds() : FBoxSphereBounds(ForceInitToZero);
+		BakeSource.LocalBounds = Source.Mesh->GetBounds();
 		BakeSource.WorldBounds = BakeSource.LocalBounds.TransformBy(Source.Transform);
-		const UStaticMeshComponent* Component = SourceComponentIndices.IsValidIndex(SourceIndex) ? Components[SourceComponentIndices[SourceIndex]] : nullptr;
-		if (!Component) continue;
+		const UStaticMeshComponent* Component = Components[SourceComponentIndices[SourceIndex]];
 		BakeSource.ActorPosition = Component->GetActorPositionForRenderer();
 		BakeSource.CustomPrimitiveData = &Component->GetCustomPrimitiveData();
 		// ISM 的每个实例按上面的实例包围盒；普通组件用它自己的（含 BoundsScale）。
@@ -286,9 +289,8 @@ void ACSNaniteCutHLODActor::BakeHLOD()
 	SourceActors.Reset();
 	for (int32 SourceIndex = 0; SourceIndex < Sources.Num(); ++SourceIndex)
 	{
-		const UStaticMeshComponent* Component = SourceComponentIndices.IsValidIndex(SourceIndex) ? Components[SourceComponentIndices[SourceIndex]] : nullptr;
-		const bool bInHLOD = CutResult.Sources.IsValidIndex(SourceIndex) && CutResult.Sources[SourceIndex].Triangles > 0;
-		if (Component && bInHLOD) SourceActors.AddUnique(Component->GetOwner());
+		const UStaticMeshComponent* Component = Components[SourceComponentIndices[SourceIndex]];
+		if (CutResult.Sources[SourceIndex].Triangles > 0) SourceActors.AddUnique(Component->GetOwner());
 	}
 	bShowBaked = true;
 	ShowHLOD();

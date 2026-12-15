@@ -122,7 +122,7 @@ int32 GridSteps(double Length, float Spacing)
 
 double GridValue(double Min, double Max, int32 Index, int32 Steps)
 {
-	return Steps <= 0 ? (Min + Max) * 0.5 : FMath::Lerp(Min, Max, double(Index) / double(Steps));
+	return FMath::Lerp(Min, Max, double(Index) / double(Steps));
 }
 
 bool AddUniqueActorPoint(const FVector& Point, const FBox& Bounds, float VoxelSize, TSet<FIntVector>& UniqueKeys, TArray<FVector>& OutPoints)
@@ -150,10 +150,7 @@ bool AddUniqueActorPoint(const FVector& Point, const FBox& Bounds, float VoxelSi
 bool TraceComponentPoint(UPrimitiveComponent* Component, const FVector& Start, const FVector& End, const FBox& SampleBox,
                          const FBox& Bounds, float VoxelSize, TSet<FIntVector>& UniqueKeys, TArray<FVector>& OutPoints)
 {
-	if (!Component)
-	{
-		return false;
-	}
+	check(Component);
 
 	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(VDBMeshFromActorPoints), true);
 	QueryParams.bReturnFaceIndex = false;
@@ -175,10 +172,7 @@ bool TraceComponentPoint(UPrimitiveComponent* Component, const FVector& Start, c
 int32 AddComponentTracePoints(UPrimitiveComponent* Component, const FBox& SampleBox, const FBox& Bounds, float Spacing,
                               int32 MaxPoints, float VoxelSize, TSet<FIntVector>& UniqueKeys, TArray<FVector>& OutPoints)
 {
-	if (!Component || !SampleBox.IsValid)
-	{
-		return 0;
-	}
+	if (!SampleBox.IsValid) return 0;
 
 	const int32 StartPointCount = OutPoints.Num();
 	const FVector Min = SampleBox.Min;
@@ -412,6 +406,7 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromActors(TArray<AActor*> In_Actors, TA
 	TArray<UStaticMeshComponent*> AppendMeshComponents;
 	for (AActor* Actor : In_Actors)
 	{
+		if (!Actor) continue;
 		TArray<UStaticMeshComponent*> StaticMeshComponents;
 		Actor->GetComponents(UStaticMeshComponent::StaticClass(), StaticMeshComponents);
 		AppendMeshComponents.Append(StaticMeshComponents);
@@ -428,6 +423,7 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromActors(TArray<AActor*> In_Actors, TA
 			UInstancedStaticMeshComponent* Instances = Cast<UInstancedStaticMeshComponent>(AppendMeshComponent);
 			int32 InstanceCount = Instances->GetInstanceCount();
 			UStaticMesh* InstanceMesh = Instances->GetStaticMesh();
+			if (!InstanceMesh) continue;
 			
 			for (int32 i = 0; i < InstanceCount; i++)
 			{
@@ -463,6 +459,7 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromActors(TArray<AActor*> In_Actors, TA
 			continue;
 		}
 		UStaticMesh* StaticMesh = AppendMeshComponent->GetStaticMesh();
+		if (!StaticMesh) continue;
 		FTransform Transform = AppendMeshComponent->GetComponentToWorld();
 		FBox StaticMeshBound = StaticMesh->GetBoundingBox();
 		StaticMeshBound = StaticMeshBound.TransformBy(Transform);
@@ -500,7 +497,7 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromActors(TArray<AActor*> In_Actors, TA
 		if (MultThread)
 		{
 			SCOPE_CYCLE_COUNTER(STAT_SCConvertMeshMultThread)
-			CollectMeshsMultThread(DynamicMeshCollection, BoundTransformMapKeyArray, BoundTransformMapValueArray, Bounds, LandscapeMeshExtrude, VoxelSize);
+			CollectMeshsMultThread(DynamicMeshCollection, BoundTransformMapKeyArray, BoundTransformMapValueArray, Bounds, LandscapeMeshExtrude);
 		}
 		else
 		{
@@ -584,19 +581,11 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromActorPoints(TArray<AActor*> In_Actor
 		Actor->GetComponents(UStaticMeshComponent::StaticClass(), StaticMeshComponents);
 		for (UStaticMeshComponent* StaticMeshComponent : StaticMeshComponents)
 		{
-			if (!StaticMeshComponent || !StaticMeshComponent->GetStaticMesh())
-			{
-				continue;
-			}
+			if (!StaticMeshComponent->GetStaticMesh()) continue;
 
 			if (UInstancedStaticMeshComponent* InstancedComponent = Cast<UInstancedStaticMeshComponent>(StaticMeshComponent))
 			{
 				const UStaticMesh* InstanceMesh = InstancedComponent->GetStaticMesh();
-				if (!InstanceMesh)
-				{
-					continue;
-				}
-
 				const FBox MeshBounds = InstanceMesh->GetBoundingBox();
 				for (int32 InstanceIndex = 0; InstanceIndex < InstancedComponent->GetInstanceCount(); ++InstanceIndex)
 				{
@@ -804,7 +793,7 @@ UDynamicMesh* UGeometryGenerate::ExtrudeUnclosedBoundary(UDynamicMesh* FixMesh, 
 
 
 
-UDynamicMesh* UGeometryGenerate::CollectMeshsMultThread(UDynamicMesh* TargetMesh, TArray<UStaticMesh*> BoundTransformMapKeyArray, TArray<TArray<FTransform>> BoundTransformMapValueArray, FBox Bounds, float MeshExtrude, float VoxelSize)
+UDynamicMesh* UGeometryGenerate::CollectMeshsMultThread(UDynamicMesh* TargetMesh, TArray<UStaticMesh*> BoundTransformMapKeyArray, TArray<TArray<FTransform>> BoundTransformMapValueArray, FBox Bounds, float MeshExtrude)
 {
 	TArray<UDynamicMesh*> DynamicMeshes;
 	DynamicMeshes.SetNum(BoundTransformMapKeyArray.Num());
@@ -844,173 +833,59 @@ UDynamicMesh* UGeometryGenerate::CollectMeshsMultThread(UDynamicMesh* TargetMesh
 		DynamicMeshes[DynamicMeshTuple.Key] = DynamicMeshTuple.Value;
 	}
 	
-	bool UsePointVDB = false;
-	if (UsePointVDB)
+	TArray<UDynamicMesh*> Meshs = ProcessAsync::ProcessAsync<UDynamicMesh*>(
+	DynamicMeshTransforms.Num(), 1, [&](const int32 i)
 	{
-		UDynamicMesh* CombineMeshs = NewObject<UDynamicMesh>();
-		TArray<UDynamicMesh*> Meshs = ProcessAsync::ProcessAsync<UDynamicMesh*>(
-		DynamicMeshTransforms.Num(), 1, [&](const int32 i)
-		{
-			TArray<FVector> SamplePointsPerMesh;
-			FTransform Transform = DynamicMeshTransforms[i].Value;
-			UDynamicMesh* DynamicMesh = DynamicMeshes[DynamicMeshTransforms[i].Key];
-			UDynamicMesh* PerMesh = NewObject<UDynamicMesh>();
-			PerMesh->Reset();
-			FDynamicMesh3 MeshCopy;
-			DynamicMesh->ProcessMesh([&](const FDynamicMesh3& EditMesh)
-			{
-				MeshCopy = EditMesh;
-			});
-			PerMesh->SetMesh(MoveTemp(MeshCopy));
-			PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
-			{
-				MeshTransforms::ApplyTransform(EditMesh, (FTransformSRT3d)Transform, true);
-			}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
-
-			PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
-			{
-				int32 TriCount = EditMesh.TriangleCount();
-				for (int32 i = 0; i < TriCount; i++)
-				{
-					FIndex3i VertexIndexs = EditMesh.GetTriangle(i);
-					bool IsOutSideTriangle = true;
-					TArray<FVector> VertexPositions;
-					VertexPositions.Reserve(3);
-					for (int32 j = 0; j < 3; j++)
-					{
-						FVector Vertex = EditMesh.GetVertex(VertexIndexs[j]);
-						VertexPositions.Add(Vertex);
-					}
-					FBox TriBox(VertexPositions);
-					if (!Bounds.Intersect(TriBox))
-					{
-						EditMesh.RemoveTriangle(i);
-					}
-				}
-			}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
-			
-
-			return PerMesh;
-		});
-		for (UDynamicMesh* Mesh : Meshs)
-		{
-			if (!Mesh || Mesh->GetTriangleCount() == 0)
-				continue;
-			
-			UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(CombineMeshs, Mesh, FTransform::Identity);
-		}
-		FGeometryScriptDynamicMeshBVH BVH;
-		UGeometryScriptLibrary_MeshSpatial::BuildBVHForMesh(CombineMeshs, BVH, nullptr);
-		
-		TArray<FTransform> Samples;
-		TArray<double> SampleRadii;
-		FGeometryScriptIndexList TriangleIDs;
-		FGeometryScriptMeshPointSamplingOptions Options;
-		Options.SamplingRadius = VoxelSize * .4;
-		FGeometryScriptNonUniformPointSamplingOptions NonUniformOptions;
-		UGeometryScriptLibrary_MeshSamplingFunctions::ComputeNonUniformPointSampling(CombineMeshs, Options, NonUniformOptions, Samples, SampleRadii, TriangleIDs);
-		
-		TArray<FVector> SamplePoints;
-		SamplePoints.Reserve(Samples.Num());
-		for (int32 i = 0; i < Samples.Num(); i++)
-		{
-			FVector Location = Samples[i].GetLocation() - Samples[i].GetRotation().GetUpVector() * VoxelSize / 0.7;
-			SamplePoints.Add(Location);
-		}
-
-
+		FTransform Transform = DynamicMeshTransforms[i].Value;
+		UDynamicMesh* DynamicMesh = DynamicMeshes[DynamicMeshTransforms[i].Key];
+		UDynamicMesh* PerMesh = NewObject<UDynamicMesh>();
+		PerMesh->Reset();
 		FDynamicMesh3 MeshCopy;
-		CombineMeshs->ProcessMesh([&](const FDynamicMesh3& EditMesh)
+		DynamicMesh->ProcessMesh([&](const FDynamicMesh3& EditMesh)
 		{
 			MeshCopy = EditMesh;
 		});
-		TargetMesh->SetMesh(MoveTemp(MeshCopy));
-
-		TargetMesh = UVDBExtra::ParticlesToVDBMeshUniform(TargetMesh, SamplePoints, 2, VoxelSize);
-		// TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
-		// {
-		// 	for (int i = 0; i < EditMesh.VertexCount(); i++)
-		// 	{
-		// 		if (!EditMesh.IsVertex(i))
-		// 			continue;
-		// 					
-		// 		FVector Vertex = EditMesh.GetVertex(i);
-		// 		FVector NearLocation = FVector::ZeroVector;
-		// 		FVector VertexNormal = FVector::ZeroVector;
-		// 		FGeometryScriptSpatialQueryOptions NearPointOptions;
-		// 		FGeometryScriptTrianglePoint NearestPoint;
-		// 		EGeometryScriptSearchOutcomePins Outcome;
-		// 		UGeometryScriptLibrary_MeshSpatial::FindNearestPointOnMesh(
-		// 			CombineMeshs, BVH, Vertex, NearPointOptions, NearestPoint, Outcome, nullptr);
-		// 		NearLocation = NearestPoint.Position;
-		// 		VertexNormal = EditMesh.GetTriNormal(NearestPoint.TriangleID);
-		// 		FVector Dir = Vertex - NearLocation;
-		// 		Dir.Normalize();
-		// 		if (FVector::DotProduct(VertexNormal, Dir) > 0)
-		// 			EditMesh.SetVertex(i, NearLocation);
-		// 	}
-		// }, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
-		
-		return TargetMesh;
-	}
-	else
-	{
-		TArray<UDynamicMesh*> Meshs = ProcessAsync::ProcessAsync<UDynamicMesh*>(
-		DynamicMeshTransforms.Num(), 1, [&](const int32 i)
+		PerMesh->SetMesh(MoveTemp(MeshCopy));
+		PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 		{
-			FTransform Transform = DynamicMeshTransforms[i].Value;
-			UDynamicMesh* DynamicMesh = DynamicMeshes[DynamicMeshTransforms[i].Key];
-			UDynamicMesh* PerMesh = NewObject<UDynamicMesh>();
-			PerMesh->Reset();
-			FDynamicMesh3 MeshCopy;
-			DynamicMesh->ProcessMesh([&](const FDynamicMesh3& EditMesh)
-			{
-				MeshCopy = EditMesh;
-			});
-			PerMesh->SetMesh(MoveTemp(MeshCopy));
-			PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
-			{
-				MeshTransforms::ApplyTransform(EditMesh, (FTransformSRT3d)Transform, true);
-			}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
+			MeshTransforms::ApplyTransform(EditMesh, (FTransformSRT3d)Transform, true);
+		}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
 
-			PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
+		PerMesh->EditMesh([&](FDynamicMesh3& EditMesh)
+		{
+			int32 TriCount = EditMesh.TriangleCount();
+			for (int32 i = 0; i < TriCount; i++)
 			{
-				int32 TriCount = EditMesh.TriangleCount();
-				for (int32 i = 0; i < TriCount; i++)
+				FIndex3i VertexIndexs = EditMesh.GetTriangle(i);
+				TArray<FVector> VertexPositions;
+				VertexPositions.Reserve(3);
+				for (int32 j = 0; j < 3; j++)
 				{
-					FIndex3i VertexIndexs = EditMesh.GetTriangle(i);
-					bool IsOutSideTriangle = true;
-					TArray<FVector> VertexPositions;
-					VertexPositions.Reserve(3);
-					for (int32 j = 0; j < 3; j++)
-					{
-						FVector Vertex = EditMesh.GetVertex(VertexIndexs[j]);
-						VertexPositions.Add(Vertex);
-					}
-					FBox TriBox(VertexPositions);
-					if (!Bounds.Intersect(TriBox))
-					{
-						EditMesh.RemoveTriangle(i);
-					}
+					FVector Vertex = EditMesh.GetVertex(VertexIndexs[j]);
+					VertexPositions.Add(Vertex);
 				}
-			}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
-				
-			//BlurNormals 
-			UGeometryGeneral::BlurVertexNormals(PerMesh);
-				
-			//CreateBoundaryMesh
-			UGeometryGenerate::ExtrudeUnclosedBoundary(PerMesh, MeshExtrude);
-			return PerMesh;
-		});
-		for (UDynamicMesh* Mesh : Meshs)
-		{
-			if (!Mesh || Mesh->GetTriangleCount() == 0)
-				continue;
+				FBox TriBox(VertexPositions);
+				if (!Bounds.Intersect(TriBox))
+				{
+					EditMesh.RemoveTriangle(i);
+				}
+			}
+		}, EDynamicMeshChangeType::GeneralEdit, EDynamicMeshAttributeChangeFlags::Unknown, false);
+			
+		//BlurNormals 
+		UGeometryGeneral::BlurVertexNormals(PerMesh);
+			
+		//CreateBoundaryMesh
+		UGeometryGenerate::ExtrudeUnclosedBoundary(PerMesh, MeshExtrude);
+		return PerMesh;
+	});
+	for (UDynamicMesh* Mesh : Meshs)
+	{
+		if (Mesh->GetTriangleCount() == 0) continue;
 
-			UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, Mesh, FTransform::Identity);
-		}
-		return TargetMesh;
+		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, Mesh, FTransform::Identity);
 	}
+	return TargetMesh;
 }
 
 
@@ -1183,19 +1058,9 @@ UDynamicMesh* UGeometryGenerate::FixUnclosedBoundary(UDynamicMesh* FixMesh, floa
 
 UDynamicMesh* UGeometryGenerate::VoxelMergeMeshs(UDynamicMesh* TargetMesh, float VoxelSize)
 {
-	FProgressCancel *Progress = nullptr;
-	struct FVoxelBoolInterrupter : IVoxelBasedCSG::FInterrupter
-	{
-		FVoxelBoolInterrupter(FProgressCancel* ProgressCancel) : Progress(ProgressCancel) {}
-		FProgressCancel* Progress;
-		virtual ~FVoxelBoolInterrupter() {}
-		virtual bool wasInterrupted(int percent = -1) override final
-		{
-			bool Cancelled = Progress && Progress->Cancelled();
-			return Cancelled;
-		}
-
-	} Interrupter(Progress);
+	if (!TargetMesh) return nullptr;
+	// The base interrupter never reports a cancel; nothing can cancel this merge.
+	IVoxelBasedCSG::FInterrupter Interrupter;
 
 
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
@@ -1294,10 +1159,7 @@ UDynamicMesh* UGeometryGenerate::VDBMeshFromSurfaceVoxels(TArray<AActor*> In_Act
 		Actor->GetComponents(Components);
 		for (UStaticMeshComponent* Comp : Components)
 		{
-			if (!Comp || !Comp->GetStaticMesh())
-			{
-				continue;
-			}
+			if (!Comp->GetStaticMesh()) continue;
 
 			UStaticMesh* SM = Comp->GetStaticMesh();
 			if (UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Comp))

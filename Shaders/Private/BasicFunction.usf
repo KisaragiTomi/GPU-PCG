@@ -401,24 +401,3 @@ void DistanceFieldFunction(
 	SampleGDFAtPositions(DispatchThreadId);
 #endif
 }
-
-RWTexture2D<float4> RW_PivotIndex;
-RWTexture2D<float4> RW_DirExtent;
-RWBuffer<float4> RWB_PivotIndex;
-RWBuffer<float4> RWB_DirExtent;
-
-[numthreads(THREADGROUPSIZE_X, THREADGROUPSIZE_Y, THREADGROUPSIZE_Z)]
-void TreeWind(
-						uint3 GroupId : SV_GroupID,
-						uint3 DispatchThreadId : SV_DispatchThreadID,
-						uint3 GroupThreadId : SV_GroupThreadID,
-						uint GroupIndex : SV_GroupIndex)
-{
-	int2 CellSize;
-	RW_PivotIndex.GetDimensions(CellSize.x, CellSize.y);
-	
-	int Index = CellSize.x * (CellSize.y - DispatchThreadId.y - 1) + DispatchThreadId.x;
-
-	RW_PivotIndex[DispatchThreadId.xy] = RWB_PivotIndex[Index];
-	RW_DirExtent[DispatchThreadId.xy] = RWB_DirExtent[Index];
-}

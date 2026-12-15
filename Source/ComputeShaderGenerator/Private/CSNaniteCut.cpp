@@ -602,7 +602,7 @@ UCSMesh* UCSNaniteCutOps::AppendNaniteCuts(
 		// 先读头部与统计（几十个 uint），知道选中了多少再只读用到的那段记录 —— 容量是按全部 cluster 估的，
 		// 真正选中的通常只占一小部分。
 		TArray<uint32> Values;
-		if (!PooledOutput.IsValid() || !CSMeshReadback::ReadUintBufferSync(PooledOutput, HeaderAndStatsUints, ECSGpuStreamRole::AuxVertex, Values))
+		if (!CSMeshReadback::ReadUintBufferSync(PooledOutput, HeaderAndStatsUints, ECSGpuStreamRole::AuxVertex, Values))
 		{
 			UE_LOG(LogCSNaniteCut, Warning, TEXT("[CSNaniteCut] Count pass readback failed."));
 			CSNaniteCut_SetAllStatus(OutResult, Prepared, Ready, ECSNaniteCutStatus::Failed);
@@ -816,8 +816,7 @@ UCSMesh* UCSNaniteCutOps::AppendNaniteCuts(
 	}
 	const uint32 NumTexCoordSets = uint32(FMath::Max(UCSMeshOps::GetTexCoordSets(Target), 1));
 
-	bool bWrote = false;
-	Target->EditMeshSync([&](FCSMeshEditContext& Context)
+	const bool bWrote = Target->EditMeshSync([&](FCSMeshEditContext& Context)
 	{
 		FRDGBufferRef Positions = Context.Positions();
 		FRDGBufferRef Tangents = Context.Tangents();
@@ -825,7 +824,7 @@ UCSMesh* UCSNaniteCutOps::AppendNaniteCuts(
 		FRDGBufferRef Colors = Context.Colors();
 		FRDGBufferRef Indices = Context.Indices();
 		FRDGBufferRef MaterialIds = Context.MaterialIds();
-		if (!Positions || !Tangents || !TexCoords || !Colors || !Indices || !MaterialIds) return;
+		check(Context.HasStandardStreams());
 
 		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 		FRDGBufferRef PlanBuffer = CreateStructuredBuffer(GraphBuilder, TEXT("CSNaniteCut.Plan"), Plan);
@@ -859,12 +858,11 @@ UCSMesh* UCSNaniteCutOps::AppendNaniteCuts(
 		// 计数与间接参数一起写；它顺带丢掉 section 表（改了三角数的算子都得丢）。
 		UCSMeshOps::AddSetCountersPass(Context, NewVertexCount, NewIndexCount);
 		Context.SetWorldBounds(Options.bAppend ? (Context.GetWorldBounds() + WrittenBounds) : WrittenBounds);
-		bWrote = true;
 	});
 
 	if (!bWrote)
 	{
-		UE_LOG(LogCSNaniteCut, Warning, TEXT("[CSNaniteCut] Target has no standard stream set to write into."));
+		UE_LOG(LogCSNaniteCut, Warning, TEXT("[CSNaniteCut] Target refused the edit."));
 		CSNaniteCut_SetAllStatus(OutResult, Prepared, Ready, ECSNaniteCutStatus::Failed);
 		Finish();
 		return Target;

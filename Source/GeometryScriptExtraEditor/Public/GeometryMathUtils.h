@@ -71,9 +71,6 @@ class GEOMETRYSCRIPTEXTRAEDITOR_API UGeneralMath : public UBlueprintFunctionLibr
 {
 	GENERATED_BODY()
 public:
-	UFUNCTION(BlueprintCallable, Category = Noise)
-	static void Reduction();
-
 	template<typename T, typename R>
 	static R Reduce(TArrayView<const T> Input, TFunctionRef<R(R, T)> Lambda, R Init)
 	{

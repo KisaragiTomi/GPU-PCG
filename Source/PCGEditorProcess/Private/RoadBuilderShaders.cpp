@@ -30,7 +30,7 @@ void AddRoadDepthToResultPass(
 	float HeightOffset,
 	int32 DiffuseIterations)
 {
-	if (!DepthTexture || !ResultTexture) return;
+	check(DepthTexture && ResultTexture);
 
 	// Must match RoadBuilder.usf.
 	constexpr int32 kDiffTile = 16;   // ROAD_DIFF_TILE
@@ -136,7 +136,7 @@ void BuildRoadGeometryRDG(
 {
 	const uint32 NumSplines = Input.Splines.Num();
 	if (NumSplines == 0) return;
-	if (!Out.Positions || !Out.Tangents || !Out.TexCoords || !Out.Colors || !Out.Indices || !Out.IndirectArgs) return;
+	check(Out.Positions && Out.Tangents && Out.TexCoords && Out.Colors && Out.Indices && Out.IndirectArgs);
 
 	// ---- upload spline samples (the only CPU -> GPU data transfer)
 	TArray<FVector4f> PointData;
@@ -341,7 +341,8 @@ void BuildRoadGeometryRDG(
 
 bool BuildRoadGeometryIntoMesh(UCSMesh* Target, const FRoadBuildInput& Input, const FTransform& InputToWorld)
 {
-	if (!Target || Input.Splines.Num() == 0) return false;
+	check(Target);
+	if (Input.Splines.Num() == 0) return false;
 	// The bail-out the scene proxy used to make. None of the road kernels compile below SM5, and
 	// building anyway would leave the caller with an allocated, empty mesh instead of a refusal.
 	if (GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5) return false;
@@ -364,11 +365,9 @@ bool BuildRoadGeometryIntoMesh(UCSMesh* Target, const FRoadBuildInput& Input, co
 
 	const FBox InputBounds = RoadBuilder_InputBounds(Input);
 
-	// Set from inside the edit, so it reports whether the passes were actually added rather than
-	// whether the edit ran. EditMeshSync's flush is what makes writing to a caller-stack local here
-	// safe (same fence that keeps the lambda itself alive).
-	bool bBuilt = false;
-	Target->EditMeshSync([&Input, &InputBounds, &bBuilt](FCSMeshEditContext& Context)
+	// False when the mesh refused the edit; an edit that runs adds every pass. EditMeshSync's flush is
+	// what keeps Input and InputBounds, captured by reference, alive across the hand-off.
+	const bool bBuilt = Target->EditMeshSync([&Input, &InputBounds](FCSMeshEditContext& Context)
 	{
 		FRoadGeometryBuffers Out;
 		Out.Positions = Context.Positions();
@@ -378,8 +377,7 @@ bool BuildRoadGeometryIntoMesh(UCSMesh* Target, const FRoadBuildInput& Input, co
 		Out.Indices = Context.Indices();
 		Out.IndirectArgs = Context.IndirectArgs();
 		Out.MeshCounters = Context.Counters();
-		if (!Out.Positions || !Out.Tangents || !Out.TexCoords || !Out.Colors) return;
-		if (!Out.Indices || !Out.IndirectArgs || !Out.MeshCounters) return;
+		check(Context.HasStandardStreams());
 
 		// No SetStreamAccessFinal and no GraphBuilder.Execute() here: both belong to
 		// EditMeshSync, which restores every resident stream's access state for the whole edit.
@@ -391,7 +389,7 @@ bool BuildRoadGeometryIntoMesh(UCSMesh* Target, const FRoadBuildInput& Input, co
 		// tenant wrote, a one-material road would come out of the saver scattered across dozens of
 		// slots that have no materials behind them. Zero is the road's only slot.
 		FRDGBufferRef MaterialIds = Context.MaterialIds();
-		if (MaterialIds) AddClearUAVPass(Context.GraphBuilder, Context.GraphBuilder.CreateUAV(FRDGBufferUAVDesc(MaterialIds, PF_R32_UINT)), 0u);
+		AddClearUAVPass(Context.GraphBuilder, Context.GraphBuilder.CreateUAV(FRDGBufferUAVDesc(MaterialIds, PF_R32_UINT)), 0u);
 
 		// FinalizeCS writes arg set 0 alone, exactly like the shared counter kernels: a table left
 		// over from an earlier life of this mesh would keep indexing arg sets that describe a
@@ -401,7 +399,6 @@ bool BuildRoadGeometryIntoMesh(UCSMesh* Target, const FRoadBuildInput& Input, co
 		// -- the game thread must not claim to know it.
 		Context.InvalidateKnownCounts();
 		Context.SetWorldBounds(InputBounds);
-		bBuilt = true;
 	});
 	if (!bBuilt) return false;
 

@@ -44,6 +44,7 @@ using namespace UE::Geometry;
 
 UDynamicMesh* UGeometryGeneral::BlurVertexNormals(UDynamicMesh* TargetMesh, int32 Iteration, bool RecomputeNormals)
 {
+	if (!TargetMesh) return nullptr;
 	FGeometryScriptCalculateNormalsOptions CalculateOptions;
 	if (RecomputeNormals)
 	{
@@ -67,16 +68,7 @@ UDynamicMesh* UGeometryGeneral::BlurVertexNormals(UDynamicMesh* TargetMesh, int3
 			NormalsToSmooth.Add(true);
 			NormalsToSmooth.Add(true);
 			NormalsToSmooth.Add(true);
-		
-			FGeometryScriptMeshSelection Selection;
-			if (!Selection.IsEmpty())
-			{
-				Selection.ProcessByVertexID(EditMesh, [&](int32 VertexID)
-				{
-					BlurOp.Selection.Add(VertexID);
-				});
-			}
-			
+
 			BlurOp.SmoothOverlay(Normals, NormalsToSmooth);
 		}
 		
@@ -89,6 +81,7 @@ UDynamicMesh* UGeometryGeneral::BlurVertexNormals(UDynamicMesh* TargetMesh, int3
 
 UDynamicMesh* UGeometryGeneral::CreateVertexNormalFromOverlay(UDynamicMesh* TargetMesh)
 {
+	if (!TargetMesh) return nullptr;
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh) 
 	{
 		if (EditMesh.VertexCount() > 0)
@@ -121,6 +114,7 @@ UDynamicMesh* UGeometryGeneral::CreateVertexNormalFromOverlay(UDynamicMesh* Targ
 
 UDynamicMesh* UGeometryGeneral::CreateVertexNormals(UDynamicMesh* TargetMesh)
 {
+	if (!TargetMesh) return nullptr;
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh) 
 	{
 		if (EditMesh.VertexCount() > 0)
@@ -143,6 +137,7 @@ UDynamicMesh* UGeometryGeneral::CreateVertexNormals(UDynamicMesh* TargetMesh)
 
 UDynamicMesh* UGeometryGeneral::FillLine(UDynamicMesh* TargetMesh, TArray<FVector> VertexLoop)
 {
+	if (!TargetMesh) return nullptr;
 	bool Success = true;
 	UDynamicMesh* BoundaryMeshCombineOut = NewObject<UDynamicMesh>();
 	BoundaryMeshCombineOut->Reset();
@@ -195,6 +190,7 @@ UDynamicMesh* UGeometryGeneral::FillLine(UDynamicMesh* TargetMesh, TArray<FVecto
 
 UDynamicMesh* UGeometryGeneral::PrimNormal(UDynamicMesh* TargetMesh, FVector TestPos, FVector& OutVector)
 {
+	if (!TargetMesh) return nullptr;
 	FGeometryScriptDynamicMeshBVH BVH;
 	UGeometryScriptLibrary_MeshSpatial::BuildBVHForMesh(TargetMesh, BVH, nullptr);
 
@@ -206,6 +202,12 @@ UDynamicMesh* UGeometryGeneral::PrimNormal(UDynamicMesh* TargetMesh, FVector Tes
 		EGeometryScriptSearchOutcomePins Outcome;
 		UGeometryScriptLibrary_MeshSpatial::FindNearestPointOnMesh(
 		TargetMesh, BVH, TestPos, Options, NearestPoint, Outcome, nullptr);
+		// An empty mesh has no nearest point, and TriangleID stays -1.
+		if (Outcome != EGeometryScriptSearchOutcomePins::Found || !EditMesh.IsTriangle(NearestPoint.TriangleID))
+		{
+			OutVector = FVector::ZeroVector;
+			return;
+		}
 		//VertexLocation = NearestPoint.Position;
 
 		OutVector = GetNearestLocationNormal(EditMesh, NearestPoint);
@@ -227,11 +229,9 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
                                        float FindParentThreshold, bool OutDebugColor
 )
 {
+	if (!TargetMesh) return;
 
 	// float CombineDistThreshold = 30;
-	TArray<int> UVIndexTest;
-	TArray<FVector2D> UVTestIndex;
-	TArray<FVector2D> UVFloat;
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 	{
 		FMeshBoundaryLoops BLoops(&EditMesh, true);
@@ -244,6 +244,7 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 		
 		VI_ATTR(Class, EditMesh, -1);
 		VI_ATTR(PreClass, EditMesh, 0);
+		// Nothing sets VI_DiscardPoint; it stays only because it is attached to the output mesh.
 		VI_ATTR(DiscardPoint, EditMesh, 0);
 		VI_ATTR(HolePoint, EditMesh, 0);
 		TI_ATTR(Class, EditMesh, -1);
@@ -259,15 +260,12 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 			FVector RootCenter = FVector(0, 0, 0);
 			FVector Center = FVector::ZeroVector;
 			FVector RootNormal = FVector::UpVector;
-			FVector RootUp = FVector::ForwardVector;
 			FLinearColor DebugColor = FLinearColor::Black;
 			FString Hierarchy = "";
 			FString ParentHierarchy = "";
-			int AddToClass = -1;
 			int UVIndex = 0;
 			int StepCount = 0;
 
-			float MaxDistToParent = TNumericLimits<int>::Max();;
 			float OriginExtent = 0;
 
 			bool Checked = false;
@@ -280,7 +278,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 
 
 		
-		int MaxStepCount = 0;
 		FGeometryScriptDynamicMeshBVH BVH;
 		UGeometryScriptLibrary_MeshSpatial::BuildBVHForMesh(TargetMesh, BVH, nullptr);
 		EditMesh.Attributes()->EnablePrimaryColors();
@@ -394,16 +391,10 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 		for (int i = 0; i < BLoops.GetLoopCount(); i++)
 		{
 			TArray<int> LoopVertices = BLoops.Loops[i].Vertices;
-			int DiscardPoint = 0;
 			int LoopClassNum = -1;
-			int PreClassNum = -1;
-
-			// AVI_PreClass->GetValue(BLoops.Loops[i].Vertices[0], &PreClassNum);
 			AVI_Class->GetValue(BLoops.Loops[i].Vertices[0], &LoopClassNum);
-			AVI_DiscardPoint->GetValue(BLoops.Loops[i].Vertices[0], &DiscardPoint);
-			
+
 			if (ComponentDatas.Find(LoopClassNum) == nullptr) continue;
-			if (DiscardPoint) continue;
 
 			for (int VID : LoopVertices)
 			{
@@ -416,7 +407,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 
 		//EndCollectHoles
 		//=================================================================================
-		TArray<FVector> AllLoopVertices;
 		for (TPair<int, FWindTreeComponentData>& ComponentData: ComponentDatas)
 		{
 			
@@ -457,16 +447,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 			}
 			FVector Normal = FVector::ZeroVector;
 			FVector Center = FVector::ZeroVector;
-			
-			// TArray<int> LoopVertices = BLoops.Loops[i].Vertices;
-			TArray<FVector> LoopVertexPos;
-			int DiscardPoint = -1;
-			
-			// AVI_PreClass->GetValue(LoopVertices.Vertices[0], &PreClassNum);
-			// AVI_Class->GetValue(BLoops.Loops[i].Vertices[0], &LoopClassNum);
-			AVI_DiscardPoint->GetValue(ValidHole[0], &DiscardPoint);
-			
-			if (DiscardPoint) continue;
 			bool LoopChecked = Data.Checked;
 			
 			for (int j = 0; j < ValidHole.Num(); j++)
@@ -488,7 +468,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 			// Find ParentClass
 			//=================================================================================
 			int ParentClass = TNumericLimits<int>::Max();
-			bool TarChecked = false;
 			for (int j = 0; j < ValidHole.Num(); j++)
 			{
 				FVector3d VertexPos = ValidLoops[j];
@@ -510,14 +489,9 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 				
 				int ParentClassNum = -1;
 				ATI_Class->GetValue(HitTID, &ParentClassNum);
-				
-				bool Check = ComponentDatas[ParentClassNum].Checked;
 				ParentClass = fmin(ParentClass, ParentClassNum);
-				TarChecked = TarChecked || Check;
-				
 			}
-			AllLoopVertices.Append(ValidLoops);
-			
+
 			// End Parent Class
 			//=================================================================================
 			
@@ -557,7 +531,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 					FString TartHierarchy = ComponentDatas[ParentClass].Hierarchy;
 					Hierarchy += TartHierarchy + "/" + FString::FromInt(Class);
 					ComponentData.Value.StepCount = ComponentDatas[ParentClass].StepCount + 1;
-					MaxStepCount = FMath::Max(ComponentData.Value.StepCount, MaxStepCount);
 				}
 				else
 				{
@@ -617,12 +590,11 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 					MinDist = Dist;
 					int ParentClassNum = -1;
 					AttribClass->GetValue(HitTID, &ParentClassNum);
-					float ParentClassDist = 0;
 					FWindTreeCombineLeafData ComponentReduceData;
-					
+
 					if (TempComponentMap.Find(ParentClassNum) != nullptr) ComponentReduceData = *TempComponentMap.Find(ParentClassNum);
 
-					bool LeafCheck = ComponentReduceData.CollectedData(EditMesh, TID, Dist);
+					ComponentReduceData.CollectedData(EditMesh, TID, Dist);
 					
 					TempComponentMap.Add(ParentClassNum, ComponentReduceData);
 					Find = true;
@@ -726,6 +698,17 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 		
 		
 		objectToProcessCount = HierarchyCompMap.Num();
+		// No non-leaf component (empty mesh, or every component is a leaf): nothing to pack,
+		// and the divisor search below would start with objectToProcessCount % 0.
+		if (objectToProcessCount == 0)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("WindDataForTree: TargetMesh has no non-leaf components; no wind data written."));
+			tXx = 0;
+			tXy = 0;
+			PivotIndexData.Reset();
+			DirExtentData.Reset();
+			return;
+		}
 		
 		decrementerTotal = 256;
 		modResult = 1;
@@ -789,24 +772,15 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 		if (UVOverlay2 == nullptr) return;
 
 
-		TMap<FString, FWindTreeComponentData> HierarchyPurMap;
-		
-		int MapIndex = 0;
 		PivotIndexData.SetNumZeroed(HierarchyCompMap.Num());
 		DirExtentData.SetNumZeroed(HierarchyCompMap.Num());
 
-		
+
 		float TextureMax = fmax(tXx, tXy);
 
-		UVIndexTest.Reserve(HierarchyCompMap.Num());
-		UVTestIndex.Reserve(HierarchyCompMap.Num());
-		UVFloat.Reserve(HierarchyCompMap.Num());
 		for (TPair<FString, FWindTreeComponentData>& Component : HierarchyCompMap)
 		{
-
-			FString HierarchyN = Component.Key;
 			FWindTreeComponentData Data = Component.Value;
-			UVIndexTest.Add(Data.UVIndex);
 			int UVIndex = Data.UVIndex;
 			float PosX = rint(fmodf(UVIndex, TextureMax));
 			float PosY = floor(UVIndex / TextureMax);
@@ -821,8 +795,6 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 					UVOverlay2->SetElement(TVIDs[v], UV2);
 				}
 			}
-			UVTestIndex.Add(FVector2D(UV2.X * 103, UV2.Y * 9));
-			UVFloat.Add(FVector2D(UV2.X, UV2.Y));
 
 			int ParentIndex = HierarchyCompMap[Data.ParentHierarchy].UVIndex;
 			
@@ -864,6 +836,7 @@ void UGeometryGeneral::WindDataForTree(UDynamicMesh* TargetMesh,
 
 UDynamicMesh* UGeometryGeneral::WeldDynamicMesh(UDynamicMesh* TargetMesh, float Tolerance)
 {
+	if (!TargetMesh) return nullptr;
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 	{
 		WeldVertices(EditMesh, Tolerance);
@@ -884,7 +857,7 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 
 	constexpr float DegToRad = static_cast<float>(UE_PI / 180.f);
 
-	SplitAttributeWelder.UVDistSqrdThreshold = 0.01f * 0.01f;;
+	SplitAttributeWelder.UVDistSqrdThreshold = 0.01f * 0.01f;
 	SplitAttributeWelder.NormalVecDotThreshold = FMath::Abs(1.f - FMath::Cos( DegToRad * 0.1f));
 	SplitAttributeWelder.TangentVecDotThreshold = FMath::Abs(1.f - FMath::Cos( DegToRad * 0.1f));
 	SplitAttributeWelder.ColorDistSqrdThreshold = 0.01f * 0.01f;
@@ -897,9 +870,8 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 		EdgesToMerge.Append(LoopEdges);
 	}
 
-	float MergeSearchTolerance =  2 * Tolerance;
 	double ToleranceSqr = Tolerance * Tolerance;
-	double UseMergeSearchTol = (MergeSearchTolerance > 0) ? MergeSearchTolerance : 2 * Tolerance;
+	double UseMergeSearchTol = 2 * Tolerance;
 	
 	//
 	// construct hash table for edge midpoints
@@ -921,8 +893,6 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 	if (InitialNumBoundaryEdges > 10000)  hashN = 256;
 	if (InitialNumBoundaryEdges > 100000)  hashN = 512;
 	FAxisAlignedBox3d Bounds = EditMesh.GetBounds(true);
-	double CellSize = FMath::Max(FMathd::ZeroTolerance, Bounds.MaxDim() / (double)hashN);
-	
 	double DensityBasedCellSize = FMath::Max(FMathd::ZeroTolerance, Bounds.MaxDim() / (double)hashN);
 	double FinalCellSize = FMath::Max(DensityBasedCellSize, UseMergeSearchTol * 2.0);
 	
@@ -1029,7 +999,6 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 		 // select best viable match (currently just "first"...)
 		 // @todo could we make better decisions here? prefer planarity?
 		 bool bMerged = false;
-		 int FailedCount = 0;
 		 for (int i = 0; i < Matches.Num() && bMerged == false; ++i) 
 		 {
 		 	int other_eid = Matches[i];
@@ -1038,11 +1007,7 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 		 		continue;
 		 	}
 		
-		 	// When there is no geometry selection, EdgesToMerge is never initialized
-		 	bool bWeldingAcrossEntireMesh = (EdgesToMerge.Num() > 0);
-		
-		 	// Edges only considered for merging if we're welding the entire mesh or, when using a geometry selection,
-		 	// if EITHER edge in the Match are a part of the selection
+		 	// EdgesToMerge holds the edges of every boundary loop found above; a pair merges if either edge is in one.
 		 	if (EdgesToMerge.Contains(eid) || EdgesToMerge.Contains(other_eid))
 		 	{
 		 		FDynamicMesh3::FMergeEdgesInfo MergeInfo;
@@ -1055,8 +1020,6 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 		
 		 			EquivalenceSets[other_eid]->Remove(eid);
 		 			//DuplicatesQueue.UpdatePriority(...);  // should we do this?
-		
-		 			FailedCount++;
 		 		}
 		 		else
 		 		{
@@ -1070,46 +1033,27 @@ void UGeometryGeneral::WeldVertices(FDynamicMesh3& EditMesh, float Tolerance)
 
 		 			SplitAttributeWelder.WeldSplitElements(EditMesh, MergeInfo.KeptVerts[0]);
 		 			SplitAttributeWelder.WeldSplitElements(EditMesh, MergeInfo.KeptVerts[1]);
-
-		 			FIndex2i EVID = EditMesh.GetEdgeV(eid);
-		 			FIndex2i EVIDother = EditMesh.GetEdgeV(other_eid);
-		 			FVector Pos00 = EditMesh.GetVertex(EVID[0]);
-		 			FVector Pos01 = EditMesh.GetVertex(EVID[1]);
-		 			FVector Pos10 = EditMesh.GetVertex(EVIDother[0]);
-		 			FVector Pos11 = EditMesh.GetVertex(EVIDother[1]);
-		 			
-		 			
 		 		}
 		 	}
 		 }
 	
-		 // Removing branch with two identical cases to fix static analysis warning.
-		 // However, these two branches are *not* the same...we're just not sure 
-		 // what the right thing to do is in the else case
-		if (bMerged) 
-		{
-			 delete EquivalenceSets[eid];
-			 EquivalenceSets[eid] = nullptr;
-			 RemainingEdges.Remove(eid);
-		}
-		else
-		{
-			// should we do something else here? doesn't make sense to put
-			// back into Q, as it should be at the top, right?
-			delete EquivalenceSets[eid];
-			EquivalenceSets[eid] = nullptr;
-			RemainingEdges.Remove(eid);
-		}
-	
+		// Merged or not, this edge is done: putting an unmerged edge back would only pop it again.
+		delete EquivalenceSets[eid];
+		EquivalenceSets[eid] = nullptr;
+		RemainingEdges.Remove(eid);
 	}
-	
 
-
-
+	// A merge can remove or close other edges as a side effect; their sets are never popped live above.
+	for (EdgesList* List : EquivalenceSets) delete List;
 }
 
 UDynamicMesh* UGeometryGeneral::ColorAttribTransf(UDynamicMesh* SourceMesh, UDynamicMesh* TargetMesh, bool& Success, FLinearColor ChannelMask)
 {
+	if (!SourceMesh || !TargetMesh)
+	{
+		Success = false;
+		return TargetMesh;
+	}
 	Success = true;
 	ChannelMask.R = rintf(ChannelMask.R);
 	ChannelMask.G = rintf(ChannelMask.G);
@@ -1122,7 +1066,8 @@ UDynamicMesh* UGeometryGeneral::ColorAttribTransf(UDynamicMesh* SourceMesh, UDyn
 	{
 		FDynamicMeshColorOverlay* TargetColorOverlay = EditMesh.Attributes()->PrimaryColors();
 		FDynamicMeshColorOverlay* SourceColorOverlay = SourceMeshCopy->Attributes()->PrimaryColors();
-		if (TargetColorOverlay->ElementCount() != SourceColorOverlay->ElementCount())
+		// A UDynamicMesh has no color layer unless one was enabled, so either overlay can be null.
+		if (!TargetColorOverlay || !SourceColorOverlay || TargetColorOverlay->ElementCount() != SourceColorOverlay->ElementCount())
 		{
 			Success = false;
 			return ;
@@ -1148,6 +1093,11 @@ UDynamicMesh* UGeometryGeneral::ColorAttribTransf(UDynamicMesh* SourceMesh, UDyn
 UDynamicMesh* UGeometryGeneral::UVAttribTransf(UDynamicMesh* SourceMesh, UDynamicMesh* TargetMesh, bool& Success,
                                                int UVNum, FLinearColor ChannelMask)
 {
+	if (!SourceMesh || !TargetMesh)
+	{
+		Success = false;
+		return TargetMesh;
+	}
 	Success = true;
 	ChannelMask.R = rintf(ChannelMask.R);
 	ChannelMask.G = rintf(ChannelMask.G);
@@ -1156,14 +1106,15 @@ UDynamicMesh* UGeometryGeneral::UVAttribTransf(UDynamicMesh* SourceMesh, UDynami
 	SourceMesh->ProcessMesh([&](const FDynamicMesh3& EditMesh) { SourceMeshCopy->Copy(EditMesh); });
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 	{
-		if ( SourceMeshCopy->Attributes()->NumUVLayers() < UVNum )
+		// Layer UVNum exists only when 0 <= UVNum < NumUVLayers(); otherwise GetUVLayer(UVNum) is null.
+		if ( UVNum < 0 || SourceMeshCopy->Attributes()->NumUVLayers() <= UVNum )
 		{
 			Success = false;
 			return ;
 		}
 		FDynamicMeshUVOverlay* SourceUVOverlay = SourceMeshCopy->Attributes()->GetUVLayer(UVNum);
 		FDynamicMeshUVOverlay* TargetUVOverlay = nullptr;
-		if (EditMesh.Attributes()->NumUVLayers() < UVNum)
+		if (EditMesh.Attributes()->NumUVLayers() <= UVNum)
 		{
 			EditMesh.Attributes()->SetNumUVLayers(UVNum + 1);
 			TargetUVOverlay = EditMesh.Attributes()->GetUVLayer(UVNum);
@@ -1181,6 +1132,12 @@ UDynamicMesh* UGeometryGeneral::UVAttribTransf(UDynamicMesh* SourceMesh, UDynami
 			TargetUVOverlay = EditMesh.Attributes()->GetUVLayer(UVNum);
 			for(int EID : SourceUVOverlay->ElementIndicesItr())
 			{
+				// Source element IDs index the target layer; one the target does not have would read and write past it.
+				if (!TargetUVOverlay->IsElement(EID))
+				{
+					Success = false;
+					continue;
+				}
 				FVector2f SourceUV2f = FVector2f::Zero();
 				SourceUVOverlay->GetElement(EID, SourceUV2f);
 				FVector2f TargetUV2f = FVector2f::Zero();
@@ -1207,7 +1164,13 @@ UDynamicMesh* UGeometryGeneral::UVAttribTransf(UDynamicMesh* SourceMesh, UDynami
 
 UDynamicMesh* UGeometryGeneral::FillUVData(UDynamicMesh* TargetMesh, int32 UVLayerNum)
 {
-	FName TestAttribute = "TestAttribute";
+	if (!TargetMesh) return nullptr;
+	// SetNumUVLayers asserts on a negative count (and the fill below needs layer 2 anyway).
+	if (UVLayerNum < 0)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("FillUVData: UVLayerNum %d is negative; skipped."), UVLayerNum);
+		return TargetMesh;
+	}
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 	{
 		if (EditMesh.HasAttributes() == false)
@@ -1218,26 +1181,20 @@ UDynamicMesh* UGeometryGeneral::FillUVData(UDynamicMesh* TargetMesh, int32 UVLay
 		{
 			EditMesh.Attributes()->SetNumUVLayers(UVLayerNum);
 		}
-		bool a = EditMesh.HasAttributes();
-		int32 b =  EditMesh.Attributes()->NumUVLayers();
 		FDynamicMeshUVOverlay* UVLayer = EditMesh.Attributes()->GetUVLayer(2);
 		FDynamicMeshColorOverlay* ColorOverlay = EditMesh.Attributes()->PrimaryColors();
+		// Layer 2 exists only when UVLayerNum >= 3, and a UDynamicMesh has no color layer unless one was enabled.
+		if (!UVLayer || !ColorOverlay)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("FillUVData: TargetMesh needs UV layer 2 (UVLayerNum >= 3) and a vertex color layer; skipped."));
+			return;
+		}
 		UVLayer->InitializeTriangles(EditMesh.MaxTriangleID());
 		// UVLayer.
 		FDynamicMeshUVOverlay* UVLayer0 = EditMesh.Attributes()->GetUVLayer(0);
-		UVLayer->ElementIndicesItr();
-
-		for (int ElementID : UVLayer0->ElementIndicesItr())
-		{
-			FVector2f Test = UVLayer0->GetElement(ElementID);
-		}
 		FDynamicMeshUVEditor UVEditor(&EditMesh, UVLayer);
 		UVEditor.CopyUVLayer(UVLayer0);
-		for (int ElementID : UVLayer->ElementIndicesItr())
-		{
-			UVLayer->SetElement(ElementID, FVector2f(0, 0));
-			FVector2f Test = UVLayer->GetElement(ElementID);
-		}
+		for (int ElementID : UVLayer->ElementIndicesItr()) UVLayer->SetElement(ElementID, FVector2f(0, 0));
 
 		for (int32 TriangleID : EditMesh.TriangleIndicesItr())
 		{
@@ -1251,31 +1208,7 @@ UDynamicMesh* UGeometryGeneral::FillUVData(UDynamicMesh* TargetMesh, int32 UVLay
 				float VertexNum = UVLayer->ElementCount();
 				for (int32 i = 0; i < 3; i++)
 				{
-					FGeometryScriptIndexList VertexIDList;
-					bool Errors = 0;
-					UGeometryScriptLibrary_MeshGeodesicFunctions::GetShortestVertexPath(TargetMesh,TriangleVertex[i],int32(EditMesh.VertexCount() / 2),VertexIDList,Errors,nullptr);
-
-					if (VertexIDList.List.IsValid())
-					{
-						TArray<FVector> PathPositions;
-						PathPositions.Reset(VertexIDList.List->Num());
-
-					
-						for (int32 Idx : *VertexIDList.List)
-						{
-							PathPositions.Add((FVector)EditMesh.GetVertex(TriangleVertex[i]));
-						}
-						float PathLength = 0;
-						for (int32 k = 0; k < PathPositions.Num() - 1; k++)
-						{
-							PathLength += FVector::Distance(PathPositions[k], PathPositions[k + 1]);
-						}
-					}
-
-
-
 					FVector3d VertexPos = EditMesh.GetVertex(TriangleVertex[i]);
-					FVector3d PreVertex = VertexPos;
 					VertexPos *= .02;
 					FVector2f UVData = FVector2f( FMath::Abs(VertexPos.X) / VertexNum, FMath::Abs(VertexPos.Y) / VertexNum);
 					UVLayer->SetElement(TriangleUV[i], UVData);
@@ -1287,7 +1220,6 @@ UDynamicMesh* UGeometryGeneral::FillUVData(UDynamicMesh* TargetMesh, int32 UVLay
 				{
 					
 					FVector3d VertexPos = EditMesh.GetVertex(TriangleVertex[i]);
-					FVector3d PreVertex = VertexPos;
 					ColorOverlay->SetElement(TriangleUV[i], FVector4f(VertexPos.X, VertexPos.Y, VertexPos.Z, 0));
 					
 				}
@@ -1300,6 +1232,7 @@ UDynamicMesh* UGeometryGeneral::FillUVData(UDynamicMesh* TargetMesh, int32 UVLay
 
 UDynamicMesh* UGeometryGeneral::AddCustomAttribute(UDynamicMesh* TargetMesh, FName AttributeName)
 {
+	if (!TargetMesh) return nullptr;
 
 	TargetMesh->EditMesh([&](FDynamicMesh3& EditMesh)
 	{
@@ -1604,10 +1537,7 @@ UStaticMesh* UGeometryGeneral::SaveDynamicMeshToStaticMeshWithMaterials(
 	if (bMarkPackageDirty)
 	{
 		NewStaticMesh->MarkPackageDirty();
-		if (UPackage* StaticMeshPackage = NewStaticMesh->GetOutermost())
-		{
-			StaticMeshPackage->SetDirtyFlag(true);
-		}
+		NewStaticMesh->GetOutermost()->SetDirtyFlag(true);
 	}
 	FAssetRegistryModule::AssetCreated(NewStaticMesh);
 	if (bSaveAsset)

@@ -58,13 +58,15 @@ void UGPUSkeletalTreeComponent::RebuildBoneHierarchy()
 
 	for (int32 BoneIndex = 0; BoneIndex < NumBones; ++BoneIndex)
 	{
+		const FName BoneName = RefSkel.GetBoneName(BoneIndex);
 		BoneHierarchy.Add({
-			RefSkel.GetBoneName(BoneIndex),
+			BoneName,
 			RefSkel.GetParentIndex(BoneIndex),
 			RefSkel.GetRefBonePose()[BoneIndex],
 			float(DepthSteps[BoneIndex]) / float(MaxSteps),
 			DepthSteps[BoneIndex],
-			FMath::Max(StrandIds[BoneIndex], 0)
+			FMath::Max(StrandIds[BoneIndex], 0),
+			BoneName.ToString().StartsWith(TEXT("Branch"))
 		});
 	}
 }
@@ -155,8 +157,7 @@ void UGPUSkeletalTreeComponent::ApplyWindAnimation(float Time)
 		if (P != INDEX_NONE)
 		{
 			const float Depth = BoneHierarchy[i].Depth;
-			const bool bBranch = BoneHierarchy[i].Name.ToString().StartsWith(TEXT("Branch"));
-			const float Mult = bBranch ? W.BranchMultiplier : 1.0f;
+			const float Mult = BoneHierarchy[i].bBranch ? W.BranchMultiplier : 1.0f;
 
 			// Phase per strand, advancing along the chain: bones within one strand stay nearly in
 			// step so the sway travels to the tip, while separate strands stay offset from each

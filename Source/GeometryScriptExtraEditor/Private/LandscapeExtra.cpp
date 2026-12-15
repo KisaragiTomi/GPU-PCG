@@ -76,7 +76,7 @@ static FLandscapeHeightReadContext ReadLandscapeHeightInBox(FVector Center, FVec
 	const FVector Min = Center - Extent;
 	const FVector Max = Center + Extent;
 
-	if (UWorld* World = GEngine->GetWorldFromContextObject(GWorld, EGetWorldErrorMode::LogAndReturnNull))
+	if (UWorld* World = GWorld)
 	{
 		for (TActorIterator<ALandscape> It(World, ALandscape::StaticClass()); It; ++It)
 		{
@@ -87,7 +87,9 @@ static FLandscapeHeightReadContext ReadLandscapeHeightInBox(FVector Center, FVec
 	if (!Ctx.Landscape) return Ctx;
 
 	Ctx.LandscapeTransform = Ctx.Landscape->GetTransform();
-	const ULandscapeInfo* LandscapeInfo = Ctx.Landscape->GetLandscapeInfo();
+	// Null until the landscape is registered with its world.
+	ULandscapeInfo* LandscapeInfo = Ctx.Landscape->GetLandscapeInfo();
+	if (!LandscapeInfo) return Ctx;
 	const FVector MaxLocalPoint = Ctx.LandscapeTransform.InverseTransformPosition(Max);
 	const FVector MinLocalPoint = Ctx.LandscapeTransform.InverseTransformPosition(Min);
 
@@ -101,7 +103,7 @@ static FLandscapeHeightReadContext ReadLandscapeHeightInBox(FVector Center, FVec
 	if (Ctx.NumVertices <= 0) return Ctx;
 
 	Ctx.HeightValues.AddZeroed(Ctx.NumVertices);
-	FLandscapeEditDataInterface LandscapeEdit(Ctx.Landscape->GetLandscapeInfo());
+	FLandscapeEditDataInterface LandscapeEdit(LandscapeInfo);
 	LandscapeEdit.SetShouldDirtyPackage(false);
 	LandscapeEdit.GetHeightDataFast(Ctx.KeyMin.X, Ctx.KeyMin.Y, Ctx.KeyMax.X - 1, Ctx.KeyMax.Y - 1,
 		(uint16*)Ctx.HeightValues.GetData(), 0);
@@ -114,6 +116,7 @@ static FLandscapeHeightReadContext ReadLandscapeHeightInBox(FVector Center, FVec
 
 UDynamicMesh* ULandscapeExtra::CreateProjectPlane(UDynamicMesh* Mesh, FVector Center, FVector Extent, int32 ExtentPlus)
 {
+	if (!Mesh) return nullptr;
 	FLandscapeHeightReadContext Ctx = ReadLandscapeHeightInBox(Center, Extent, ExtentPlus);
 	if (!Ctx.bValid) return nullptr;
 
@@ -169,7 +172,7 @@ bool ULandscapeExtra::ProjectPoint(FVector SourceLocation, FVector& OutLocation,
 	OutLocation = FVector::ZeroVector;
 	OutNormal = FVector::ZeroVector;
 	ALandscape* Landscape = nullptr;
-	if (UWorld* World = GEngine->GetWorldFromContextObject(GWorld, EGetWorldErrorMode::LogAndReturnNull))
+	if (UWorld* World = GWorld)
 	{
 		for (TActorIterator<ALandscape> It(World, ALandscape::StaticClass()); It; ++It)
 		{
@@ -182,6 +185,7 @@ bool ULandscapeExtra::ProjectPoint(FVector SourceLocation, FVector& OutLocation,
 		return false;
 	}
 	const ULandscapeInfo* LandscapeInfo = Landscape->GetLandscapeInfo();
+	if (!LandscapeInfo) return false;
 	int32 ComponentSizeQuads = LandscapeInfo->ComponentSizeQuads;
 	const FVector LocalPoint = Landscape->GetTransform().InverseTransformPosition(SourceLocation);
 	const FIntPoint ComponentMapKey(FMath::FloorToInt(LocalPoint.X / ComponentSizeQuads), FMath::FloorToInt(LocalPoint.Y / ComponentSizeQuads));
@@ -218,10 +222,7 @@ bool ULandscapeExtra::ProjectPoint(FVector SourceLocation, FVector& OutLocation,
 	const FVector LerpPositionY0 = FMath::Lerp(PositionX0Y0, PositionX1Y0, Indices.XFraction);
 	const FVector LerpPositionY1 = FMath::Lerp(PositionX0Y1, PositionX1Y1, Indices.XFraction);
 	const FVector Position = FMath::Lerp(LerpPositionY0, LerpPositionY1, Indices.YFraction);
-	
-	const int32 Seed = 11;
-	const float Density = 1;
-	
+
 	const FVector& NormalX0Y0 = WorldTangentZ[0];
 	const FVector& NormalX1Y0 = WorldTangentZ[1];
 	const FVector& NormalX0Y1 = WorldTangentZ[2];
@@ -230,12 +231,7 @@ bool ULandscapeExtra::ProjectPoint(FVector SourceLocation, FVector& OutLocation,
 	const FVector LerpNormalY0 = FMath::Lerp(NormalX0Y0.GetSafeNormal(), NormalX1Y0.GetSafeNormal(), Indices.XFraction).GetSafeNormal();
 	const FVector LerpNormalY1 = FMath::Lerp(NormalX0Y1.GetSafeNormal(), NormalX1Y1.GetSafeNormal(), Indices.XFraction).GetSafeNormal();
 	const FVector Normal = FMath::Lerp(LerpNormalY0, LerpNormalY1, Indices.YFraction);
-	
-	FVector TangentX;
-	FVector TangentY;
-	TangentX = FVector(Normal.Z, 0.f, -Normal.X);
-	TangentY = Normal ^ TangentX;
-	
+
 	OutLocation = Position;
 	OutNormal = Normal.GetSafeNormal();
 	return true;

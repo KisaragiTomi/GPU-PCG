@@ -1,11 +1,11 @@
 ﻿#include "CSGpuMemoryBudget.h"
 
-#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "DynamicRHI.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "HAL/PlatformMemory.h"
+#include "MeshGeneratorInternal.h"
 #include "Misc/App.h"
 #include "Misc/MessageDialog.h"
 #include "RHI.h"
@@ -229,62 +229,31 @@ FBoxSceneTriangleEstimate EstimateBoxSceneTriangles(
 	UWorld* World,
 	const FBox& QueryBox,
 	int32 LODIndex,
-	bool bIncludeLandscape)
+	bool bIncludeLandscape,
+	const TArray<FName>& RequiredActorTags)
 {
 	FBoxSceneTriangleEstimate Estimate;
 	if (!World || !QueryBox.IsValid || !IsInGameThread()) return Estimate;
 
-	// static mesh：枚举方式与 BuildBoxSceneTriangleRequestsInternal 一致，但三角数取自
+	// static mesh：与 BuildBoxSceneTriangleRequestsInternal 共用 ForEachBoxSceneStaticMesh 枚举
+	// （组件过滤、actor tag 过滤、ISM 逐实例求交同一口径），但三角数取自
 	// 渲染数据的计数（O(1)），不加载 MeshDescription。两者的 LOD0 三角数通常一致；
 	// 若 build settings 做了减面，这里会略偏保守。
-	for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
-	{
-		UStaticMeshComponent* StaticMeshComponent = *It;
-		if (!IsValid(StaticMeshComponent)
-			|| StaticMeshComponent->IsTemplate()
-			|| !StaticMeshComponent->IsRegistered()
-			|| StaticMeshComponent->GetWorld() != World)
+	CSMeshGenInternal::ForEachBoxSceneStaticMesh(World, QueryBox, RequiredActorTags,
+		[&Estimate, &QueryBox, LODIndex](UStaticMeshComponent&, UStaticMesh& Mesh, const FTransform&, const FBox& WorldBounds)
 		{
-			continue;
-		}
+			const FStaticMeshRenderData* RenderData = Mesh.GetRenderData();
+			if (!RenderData || RenderData->LODResources.Num() == 0) return;
 
-		UStaticMesh* StaticMesh = StaticMeshComponent->GetStaticMesh();
-		if (!StaticMesh) continue;
+			const int32 ClampedLOD = FMath::Clamp(LODIndex, 0, RenderData->LODResources.Num() - 1);
+			const int64 MeshTriangles = int64(RenderData->LODResources[ClampedLOD].GetNumTriangles());
+			if (MeshTriangles <= 0) return;
 
-		const FStaticMeshRenderData* RenderData = StaticMesh->GetRenderData();
-		if (!RenderData || RenderData->LODResources.Num() == 0) continue;
-
-		const int32 ClampedLOD = FMath::Clamp(LODIndex, 0, RenderData->LODResources.Num() - 1);
-		const int64 MeshTriangles = int64(RenderData->LODResources[ClampedLOD].GetNumTriangles());
-		if (MeshTriangles <= 0) continue;
-
-		if (UInstancedStaticMeshComponent* InstancedComponent = Cast<UInstancedStaticMeshComponent>(StaticMeshComponent))
-		{
-			const FBox LocalMeshBounds = StaticMesh->GetBoundingBox();
-			for (int32 InstanceIndex = 0; InstanceIndex < InstancedComponent->GetInstanceCount(); ++InstanceIndex)
-			{
-				FTransform InstanceTransform = FTransform::Identity;
-				InstancedComponent->GetInstanceTransform(InstanceIndex, InstanceTransform, true);
-
-				const FBox InstanceWorldBounds = LocalMeshBounds.TransformBy(InstanceTransform);
-				if (!InstanceWorldBounds.Intersect(QueryBox)) continue;
-
-				++Estimate.StaticMeshInstances;
-				Estimate.UpperBoundTriangles += MeshTriangles;
-				Estimate.EstimatedTriangles += int64(double(MeshTriangles)
-					* ComputeBoundsOverlapRatio(InstanceWorldBounds, QueryBox));
-			}
-			continue;
-		}
-
-		const FBox ComponentWorldBounds = StaticMeshComponent->Bounds.GetBox();
-		if (!ComponentWorldBounds.Intersect(QueryBox)) continue;
-
-		++Estimate.StaticMeshInstances;
-		Estimate.UpperBoundTriangles += MeshTriangles;
-		Estimate.EstimatedTriangles += int64(double(MeshTriangles)
-			* ComputeBoundsOverlapRatio(ComponentWorldBounds, QueryBox));
-	}
+			++Estimate.StaticMeshInstances;
+			Estimate.UpperBoundTriangles += MeshTriangles;
+			Estimate.EstimatedTriangles += int64(double(MeshTriangles)
+				* ComputeBoundsOverlapRatio(WorldBounds, QueryBox));
+		});
 
 #if WITH_EDITOR
 	// landscape 提取本身就是 editor-only（FLandscapeComponentDataInterface），非编辑器下
@@ -426,10 +395,11 @@ FBudgetCheckResult CheckBoxSceneTriangleBudget(
 	int32 LODIndex,
 	bool bIncludeLandscape,
 	const FTriangleSoupCostModel& Cost,
-	const FBudgetCheckSettings& Settings)
+	const FBudgetCheckSettings& Settings,
+	const TArray<FName>& RequiredActorTags)
 {
 	const FBoxSceneTriangleEstimate Estimate =
-		EstimateBoxSceneTriangles(World, QueryBox, LODIndex, bIncludeLandscape);
+		EstimateBoxSceneTriangles(World, QueryBox, LODIndex, bIncludeLandscape, RequiredActorTags);
 
 	UE_LOG(LogTemp, Log,
 		TEXT("[GpuMemoryBudget:%s] 场景预估：%lld 三角（上界 %lld，%d 个实例，地形 %lld）"),

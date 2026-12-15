@@ -21,17 +21,6 @@ DECLARE_CYCLE_STAT(TEXT("CS Tatal"), STAT_CSCliffGenerate_Tatal, STATGROUP_CSCli
 
 using namespace CSHelper;
 
-ACSCliffGenerateCapture::ACSCliffGenerateCapture()
-: Super()
-{
-
-}
-
-void ACSCliffGenerateCapture::OnConstruction(const FTransform& Transform)
-{
-	Super::OnConstruction(Transform);
-
-}
 void ACSCliffGenerateCapture::Generate(int32 NumIteration, float InSpawnSize)
 {
 	Super::Generate(NumIteration, InSpawnSize);
@@ -81,22 +70,7 @@ void ACSCliffGenerateCapture::Generate(int32 NumIteration, float InSpawnSize)
 		GenerateCliffVerticalCal(GenerateDatas);
 		UCSMesh::CountedBlockingFlush();
 	}
-	
-	TArray<FLinearColor> LinearSamples;
-	
-	FTextureRenderTargetResource* R_Result = RT_Result->GameThread_GetRenderTargetResource();
-	FIntRect SampleRect(0, 0, RT_Result->SizeX - 1, RT_Result->SizeY - 1);
-	FReadSurfaceDataFlags ReadSurfaceDataFlags = FReadSurfaceDataFlags(RCM_MinMax);
-	R_Result->ReadLinearColorPixels(LinearSamples, ReadSurfaceDataFlags, SampleRect);
-	
-	// switch (EPixelFormat ReadRenderTargetHelper(Samples, LinearSamples, WorldContextObject, TextureRenderTarget, X, Y, 1, 1))
-	// {
-	// case PF_B8G8R8A8:
-	// 	check(Samples.Num() == 1 && LinearSamples.Num() == 0);
-	// 	return Samples[0];
-	// case PF_FloatRGBA:
-	// 	check(Samples.Num() == 0 && LinearSamples.Num() == 1);
-	// 	return LinearSamples[0].ToFColor(true);
+
 	TArray<FLinearColor> Colors;
 	UKismetRenderingLibrary::ReadRenderTargetRaw(this, RT_Result, Colors, false);
 	int32 MaxGenerate = FMath::RoundToInt(Colors[Colors.Num() - 1].R);
@@ -170,8 +144,9 @@ void ACSCliffGenerateCapture::GenerateCliffVertical(int32 NumIteration, float In
 
 void ACSCliffGenerateCapture::GenerateTargetHeightCal()
 {
-
-	if (!IsParameterValidMult()) return;
+	// Blueprint-callable on its own: create the targets this reads (some are only made here) before checking them.
+	CheckTexture();
+	if (!IsParameterValidMult() || !RT_ObjectNormal || !RT_TargetHeight || !RT_ObjectDepth) return;
 
 
 
@@ -320,7 +295,8 @@ void ACSCliffGenerateCapture::CheckTexture()
 
 void ACSCliffGenerateCapture::GenerateCliffVerticalCal(TArray<FCSMeshFillData> GenerateDatas)
 {
-	if (!IsParameterValidMult() || GenerateDatas.Num() == 0) return;
+	// Generate, the only caller, has already validated the parameters.
+	if (GenerateDatas.Num() == 0) return;
 	
 	//InConnectivityClassify->ResizeTarget(TextureSize, TextureSize);
 	RT_TargetHeight->ResizeTarget(TextureSize, TextureSize);

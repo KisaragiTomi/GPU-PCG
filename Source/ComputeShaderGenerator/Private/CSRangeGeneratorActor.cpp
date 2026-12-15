@@ -32,7 +32,6 @@ ACSRangeGenerator::ACSRangeGenerator()
 	Instances->SetCollisionResponseToAllChannels(ECollisionResponse::ECR_Overlap);
 	Instances->SetCollisionObjectType(ECollisionChannel::ECC_WorldDynamic);
 	Instances->SetHiddenInGame(true);
-	Instances->SetupAttachment(GetRootComponent(), TEXT("Instances"));
 	Instances->SetupAttachment(SceneComponent, TEXT("Instances"));
 
 	PrimaryActorTick.bCanEverTick = true;
@@ -45,11 +44,6 @@ void ACSRangeGenerator::OnConstruction(const FTransform& Transform)
 
 	Box->SetCollisionEnabled(ECollisionEnabled::Type::NoCollision);
 	Box->SetCollisionObjectType(ECC_Vehicle);
-}
-
-void ACSRangeGenerator::Tick(float DeltaTime)
-{
-	Super::Tick(DeltaTime);
 }
 
 void ACSRangeGenerator::GenerateInternal()
@@ -79,15 +73,8 @@ ACSBoxRangeGenerator::ACSBoxRangeGenerator()
 
 TArray<FTransform> ACSBoxRangeGenerator::GenerateTransformsInternal()
 {
-	FVector Center;
-	FVector BoxExtent;
-	GetActorBounds(false, Center, BoxExtent);
-	const float ExtentMult = 1.0f;
-	FVector Size = BoxExtent * ExtentMult;
-
 	TArray<FVector> Dirs;
 	TSet<FVector> DirSet;
-	FVector DirTest = FVector::ZeroVector;
 	float DirDivide = 2;
 	
 	for (int32 i = 0; i < DirDivide * 2 + 1; i++)
@@ -104,28 +91,15 @@ TArray<FTransform> ACSBoxRangeGenerator::GenerateTransformsInternal()
 				FVector RandomVector = FMath::VRandCone(FVector(0, 0, 1), 360, 360);
 				FVector Dir = (FVector(i / DirDivide - 1, n / DirDivide - 1, 0) + RandomVector * RandomAngleRangeMult).GetSafeNormal();
 				DirSet.Add(Dir);
-				DirTest += Dir;
 			}
 		}
 	}
 	Dirs = DirSet.Array();
-	DirTest = DirTest.GetSafeNormal();
 
 	StoreCaptureTransforms.Empty();
 
-	if (StoreCaptureTransforms.Num() != 0)
-	{
-		return StoreCaptureTransforms;
-	}
-
-
-
-	
-
-	
 	TArray<TEnumAsByte<EObjectTypeQuery>> ObjectTypes{ UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldDynamic), UEngineTypes::ConvertToObjectType(ECollisionChannel::ECC_WorldStatic)};
 	TArray<AActor*> ActorsToIgnore;
-	TArray<AActor*> OverlapOutActors;
 	UKismetSystemLibrary::ComponentOverlapActors(Box, Box->GetComponentTransform(), ObjectTypes, nullptr, ActorsToIgnore, ActorsInBox);
 	if (ActorsInBox.Num() == 0) return StoreCaptureTransforms;
 
@@ -204,15 +178,8 @@ ACSPlaneRangeGenerator::ACSPlaneRangeGenerator()
 {
 }
 
-void ACSPlaneRangeGenerator::Tick(float DeltaTime)
-{
-	Super::Tick(DeltaTime);
-
-}
-
 TArray<FTransform> ACSPlaneRangeGenerator::GenerateTransformsInternal()
 {
-	FVector Center = Box->Bounds.Origin;
 	FVector BoxExtent = Box->Bounds.BoxExtent;
 	const float ExtentMult = 1.0f;
 	FVector Size = BoxExtent * ExtentMult * 2;

@@ -4,6 +4,7 @@
 #include "RoadTypes.h"
 #include "RoadBuilderShaders.h"
 #include "ComputeShaderMeshGenerator.h"
+#include "CSMesh.h"
 #include "Components/SplineComponent.h"
 #include "Containers/Ticker.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -18,7 +19,7 @@
 
 // May this actor run a blocking road generation right now? Every case below is one where the
 // generation would either write into something shared with all instances or burn a full GPU stall
-// (RebuildRoad ends in FlushRenderingCommands) for output nobody will ever look at.
+// (RebuildRoad ends in a blocking flush, UCSMesh::CountedBlockingFlush) for output nobody will ever look at.
 static bool CSRoad_CanGenerateFor(const AActor* Actor)
 {
 	if (!IsValid(Actor)) return false;
@@ -144,7 +145,7 @@ bool ACSLandscapeRoad::BuildRoadInput(FRoadBuildInput& Input) const
 void ACSLandscapeRoad::EnsureRoadHeightRT()
 {
 	// Match RT_Result (sized by ReadLandscapeDataToTexture) so the depth->result convert is 1:1.
-	if (!RT_Result) return;
+	check(RT_Result);
 	const int32 W = RT_Result->SizeX;
 	const int32 H = RT_Result->SizeY;
 	if (RT_RoadHeight && RT_RoadHeight->SizeX == W && RT_RoadHeight->SizeY == H) return;
@@ -239,7 +240,7 @@ bool ACSLandscapeRoad::EnsureRoadGeometry()
 // Rejected alternatives:
 //   PostLoad               — runs mid-package-load. GetWorld() is not dependable there, the child
 //                            spline actors CollectSplines() walks are not attached yet, and
-//                            RebuildRoad() ends in FlushRenderingCommands, which is the last thing
+//                            RebuildRoad() ends in a blocking flush, which is the last thing
 //                            to do from inside async loading.
 //   OnRegister             — fires per component and is re-entered by every re-registration
 //                            (transform edit, visibility toggle, a construction rerun). A blocking
@@ -277,7 +278,7 @@ void ACSLandscapeRoad::ScheduleEnsureRoadGeometry()
 
 void ACSLandscapeRoad::BuildRoadHeightRT(const FRoadBuildInput& Input, const FBox& WorldBounds, float CameraHeight)
 {
-	if (!RT_RoadHeight || !RT_Result) return;
+	check(RT_RoadHeight && RT_Result);
 	FTextureRenderTargetResource* DepthRes = RT_RoadHeight->GameThread_GetRenderTargetResource();
 	FTextureRenderTargetResource* ResultRes = RT_Result->GameThread_GetRenderTargetResource();
 	if (!DepthRes || !ResultRes) return;
@@ -286,7 +287,6 @@ void ACSLandscapeRoad::BuildRoadHeightRT(const FRoadBuildInput& Input, const FBo
 	const uint32 MaxIdx = FMath::Max(Input.MaxIndices, 192u);
 	const uint32 TriCap = FMath::Max(MaxIdx / 3u, 1u);
 	const FMatrix44f LocalToWorld(GetActorTransform().ToMatrixWithScale());
-	AComputeShaderMeshGenerator* Self = this;
 
 	// Terrain-influence params -> shader inputs (falloff cm -> texel radius via the box mapping).
 	const float Influence = FMath::Clamp(RoadInfluence, 0.0f, 1.0f);
@@ -298,7 +298,7 @@ void ACSLandscapeRoad::BuildRoadHeightRT(const FRoadBuildInput& Input, const FBo
 	const int32 DiffuseIters = FMath::Clamp(FMath::RoundToInt(0.5f * FalloffTexels * FalloffTexels), 0, 256);
 
 	ENQUEUE_RENDER_COMMAND(CSLandscapeRoadHeightmap)(
-	[Self, Input, LocalToWorld, WorldBounds, CameraHeight, DepthRes, ResultRes, MaxVerts, MaxIdx, TriCap, Influence, RoadOffset, DiffuseIters]
+	[Input, LocalToWorld, WorldBounds, CameraHeight, DepthRes, ResultRes, MaxVerts, MaxIdx, TriCap, Influence, RoadOffset, DiffuseIters]
 	(FRHICommandListImmediate& RHICmdList)
 	{
 		const ERHIFeatureLevel::Type FeatureLevel = GMaxRHIFeatureLevel;
@@ -343,7 +343,7 @@ void ACSLandscapeRoad::BuildRoadHeightRT(const FRoadBuildInput& Input, const FBo
 			FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSLandscapeRoad.Rasterize"));
 			FRDGTextureRef DepthTex = RegisterExternalTexture(GraphBuilder, DepthRes->GetRenderTargetTexture(), TEXT("CSLR.Depth"));
 			FRDGTextureRef ResultTex = RegisterExternalTexture(GraphBuilder, ResultRes->GetRenderTargetTexture(), TEXT("CSLR.Result"));
-			Self->RasterizeIndexedMeshToHeightmapRDG(GraphBuilder,
+			RasterizeIndexedMeshToHeightmapRDG(GraphBuilder,
 				PosSRV.GetReference(), IdxSRV.GetReference(), TriCap, LocalToWorld, DepthTex, WorldBounds, CameraHeight);
 
 			// Convert into a temp UAV texture, then copy to RT_Result (not UAV-capable itself).
@@ -357,5 +357,5 @@ void ACSLandscapeRoad::BuildRoadHeightRT(const FRoadBuildInput& Input, const FBo
 		}
 	});
 
-	FlushRenderingCommands();
+	UCSMesh::CountedBlockingFlush();
 }

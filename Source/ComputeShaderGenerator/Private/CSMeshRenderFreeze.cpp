@@ -10,6 +10,8 @@
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
+#include "MaterialDomain.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/ScopeExit.h"
 
@@ -173,7 +175,7 @@ void UCSMeshRenderComponent::MoveFrozen(const FTransform& Delta)
 void UCSMeshRenderComponent::SetFrozenMaterials(const TArray<TObjectPtr<UMaterialInterface>>& SlotMaterials)
 {
 	if (!FrozenComponent || !FrozenComponent->GetStaticMesh()) return;
-	UMaterialInterface* const Default = UCSGpuMeshComponent::GetDefaultSurfaceMaterial();
+	UMaterialInterface* const Default = UMaterial::GetDefaultMaterial(MD_Surface);
 	for (int32 Slot = 0; Slot < FrozenComponent->GetNumMaterials(); Slot++)
 	{
 		// As the GPU mesh draws: a section each in its slot's material, or, with no sections, all of it in MeshMaterial.

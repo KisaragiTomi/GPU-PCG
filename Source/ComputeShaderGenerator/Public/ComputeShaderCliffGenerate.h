@@ -42,17 +42,13 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = CliffGenerate)
 	float RandomRotation = 0;
 
-
-
-
-	ACSCliffGenerateCapture();
-
-	virtual void OnConstruction(const FTransform& Transform) override;
-	
 	bool IsParameterValidMult()
 	{
 		bool Check = true;
 		if (MeshDataAssets.Num() == 0) Check = false;
+		// Every asset feeds the height texture array and the instance containers, so a None slot, or an asset missing
+		// its height map or mesh, would be dereferenced later (the height maps on the render thread).
+		for (const UCSMeshAsset* Asset : MeshDataAssets) if (!Asset || !Asset->CSMeshHeightTexture || !Asset->CSStaticMesh) Check = false;
 		if (RT_HeightNormal == nullptr) Check = false;
 		if (InMeshHeightArray == nullptr) Check = false;
 		if (RT_HeightData == nullptr) Check = false;

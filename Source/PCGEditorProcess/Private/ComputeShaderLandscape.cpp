@@ -7,6 +7,7 @@
 #include "RenderGraphUtils.h"
 #include "RenderGraphBuilder.h"
 #include "ComputeShaderGenerateHelper.h"
+#include "CSMesh.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/StaticMeshActor.h"
 #include "Kismet/KismetRenderingLibrary.h"
@@ -168,6 +169,9 @@ ACSLandscape::ACSLandscape()
 void ACSLandscape::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
+	// Box is a serialized alias of GeneratorBounds: a saved reference that no longer resolves loads as null.
+	if (!Box) Box = GeneratorBounds;
+	if (!Box) return;
 	Box->SetRelativeScale3D(FVector(100, 100, 100));
 	Box->SetRelativeLocation(FVector(0, 0, 50));
 	Box->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
@@ -344,7 +348,7 @@ void ACSLandscape::CopyLandscapeData()
 		}
 		GraphBuilder.Execute();
 	});
-	FlushRenderingCommands();
+	UCSMesh::CountedBlockingFlush();
 
 	bHasResult = true;
 	SaveResultToPersistent();
@@ -439,7 +443,7 @@ void ACSLandscape::RestoreResultFromPersistent()
 	ENQUEUE_RENDER_COMMAND(RestorePersistent)(
 	[RT = RT_Result, Tex = PersistentResult](FRHICommandListImmediate& RHICmdList)
 	{
-		FTextureRenderTargetResource* RTResource = RT->GameThread_GetRenderTargetResource();
+		FTextureRenderTargetResource* RTResource = RT->GetRenderTargetResource();
 		FTextureResource* TexResource = Tex->GetResource();
 		if (RTResource && TexResource)
 		{
@@ -450,7 +454,7 @@ void ACSLandscape::RestoreResultFromPersistent()
 				CopyInfo);
 		}
 	});
-	FlushRenderingCommands();
+	UCSMesh::CountedBlockingFlush();
 
 	bHasResult = true;
 	UE_LOG(LogTemp, Log, TEXT("ACSLandscape::RestoreResultFromPersistent: %s (%dx%d)"),
@@ -506,8 +510,11 @@ void ACSLandscape::PostEditChangeProperty(FPropertyChangedEvent& PropertyChanged
 		|| PropertyName == USceneComponent::GetRelativeRotationPropertyName()
 		|| PropertyName == USceneComponent::GetRelativeScale3DPropertyName())
 	{
-		BoxMin = Box->Bounds.Origin - Box->Bounds.BoxExtent;
-		BoxMax = Box->Bounds.Origin + Box->Bounds.BoxExtent;
+		if (Box)
+		{
+			BoxMin = Box->Bounds.Origin - Box->Bounds.BoxExtent;
+			BoxMax = Box->Bounds.Origin + Box->Bounds.BoxExtent;
+		}
 	}
 
 	// Moving/reshaping the Box (or tweaking BlurRange) just re-merges: the Edit Layer
@@ -691,7 +698,8 @@ void ACSLandscape::EnqueueLayerMerge(
 			GraphBuilder, R_Preview->GetRenderTargetTexture(), TEXT("R_LandscapeMergePreview"));
 		AddCopyTexturePass(GraphBuilder, CurrentResult, RDG_Preview, FRHICopyTextureInfo());
 
-		if (DebugResult && R_Debug)
+		// DebugResult is only created when CapturedShowDebug, which implies R_Debug.
+		if (DebugResult)
 		{
 			FRDGTextureRef RDG_Debug = RegisterExternalTexture(
 				GraphBuilder, R_Debug->GetRenderTargetTexture(), TEXT("R_RealtimeLandscapeDebug"));
@@ -729,10 +737,7 @@ void ACSLandscape::DebugExportRT(UTextureRenderTarget2D* InRT, const FString& As
 	// Build package path: <LevelPackagePath>/DebugRT/<AssetName>
 	UWorld* World = GetWorld();
 	FString LevelPkgPath;
-	if (World && World->GetOutermost())
-	{
-		LevelPkgPath = FPackageName::GetLongPackagePath(World->GetOutermost()->GetName());
-	}
+	if (World) LevelPkgPath = FPackageName::GetLongPackagePath(World->GetOutermost()->GetName());
 	if (LevelPkgPath.IsEmpty())
 	{
 		LevelPkgPath = TEXT("/Game");
@@ -829,6 +834,7 @@ void ACSLandscapeRiver::BoxMatchSpline()
 	FVector SplineMax = SplineBounds.Origin + SplineBounds.BoxExtent;
 	FVector SplineMin = SplineBounds.Origin - SplineBounds.BoxExtent;
 	float BoxScale = (SplineMax - SplineMin).X + TargetRiverWidth * 4;
+	if (!Box) return;
 
 	Box->SetRelativeScale3D(FVector::OneVector * BoxScale / 100);
 	Box->SetWorldLocation(SplineBounds.Origin);
@@ -861,7 +867,7 @@ void ACSLandscapeRiver::RecenterSpline()
 void ACSLandscapeRiver::GenerateRiverBed()
 {
 	CopyLandscapeData();
-	if (!RT_LandscapeData) return;
+	if (!RT_LandscapeData || !Box) return;
 
 	// Ensure spline RTs exist
 	if (!RT_SplineRotateDist) RT_SplineRotateDist = UKismetRenderingLibrary::CreateRenderTarget2D(this, 256, 256, ETextureRenderTargetFormat::RTF_RGBA16f, FLinearColor::Black, true, false);
@@ -948,7 +954,7 @@ void ACSLandscapeRiver::GenerateRiverBed()
 		}
 		GraphBuilder.Execute();
 	});
-	FlushRenderingCommands();
+	UCSMesh::CountedBlockingFlush();
 	
 	MapMax = Orig_LandscapeData.MapMax;
 	MapMin = Orig_LandscapeData.MapMin;
@@ -959,11 +965,15 @@ void ACSLandscapeRiver::GenerateRiverBed()
 
 void ACSLandscapeRiver::SimRiver(TSubclassOf<AActor> ActorClass, int32 SimIteration, FVector SourcePoint, float Size)
 {
-	if (RT_SplineRotateDist == nullptr) return;
+	if (RT_SplineRotateDist == nullptr || !Box) return;
+	// The simulation runs on a shallow water capture: a class that is none or not one would spawn nothing (SpawnActor returns null) or
+	// fail SpawnActor's checked cast, a fatal assert.
+	if (!ActorClass || !ActorClass->IsChildOf(ACSShallowWaterCapture::StaticClass()))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("ACSLandscapeRiver::SimRiver: %s is not a shallow water capture class"), *GetNameSafe(ActorClass.Get()));
+		return;
+	}
 	ACSShallowWaterCapture* SimActor = nullptr;
-	TArray<AActor*> Actors;
-	UGameplayStatics::GetAllActorsOfClass(GetWorld(), ActorClass, Actors);
-	
 	for (TActorIterator<AActor> It(GetWorld(), ActorClass); It; ++It)
 	{
 		SimActor = Cast<ACSShallowWaterCapture>(*It);
@@ -972,6 +982,7 @@ void ACSLandscapeRiver::SimRiver(TSubclassOf<AActor> ActorClass, int32 SimIterat
 	{
 		SimActor = GetWorld()->SpawnActor<ACSShallowWaterCapture>(ActorClass);
 	}
+	if (!SimActor) return;
 	// UKismetRenderingLibrary::ClearRenderTarget2D(this, SimActor->RT_Result);
 	// UKismetRenderingLibrary::ClearRenderTarget2D(this, SimActor->RT_VelocityHeight);
 	SimActor->CaptureSize = (Box->Bounds.BoxExtent * 2).X;

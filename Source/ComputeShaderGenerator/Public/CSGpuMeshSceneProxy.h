@@ -75,11 +75,10 @@ public:
 	virtual uint32 GetMemoryFootprint() const override;
 	virtual void CreateRenderThreadResources(FRHICommandListBase& RHICmdList) override;
 	virtual void DestroyRenderThreadResources() override;
-	virtual void GetDynamicMeshElements(const TArray<const FSceneView*>& Views, const FSceneViewFamily& ViewFamily,
-		uint32 VisibilityMap, FMeshElementCollector& Collector) const override;
 	virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override;
 	virtual bool CanBeOccluded() const override;
 	// GetTypeHash() stays pure-virtual: each concrete proxy must return its own unique hash.
+	// GetDynamicMeshElements is each leaf's own: each splits the draw into its own batches (GetBatchMaterials).
 
 	//~ Lumen surface cache
 	/** Six cards over the local bounds, or null while the proxy takes no part in the surface cache.
@@ -239,9 +238,9 @@ protected:
 	/** The material of every draw batch, batch i drawing from arg set i — the same split
 	 *  GetDynamicMeshElements uses, restated for everything that mirrors those batches outside the
 	 *  mesh-element gather: each BLAS segment and each card-capture batch gets the material of the
-	 *  batch it stands for. The base draws one batch of Material; a leaf with a section table returns
-	 *  one entry per section. Render thread, or the parallel static-mesh gather. */
-	virtual void GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const;
+	 *  batch it stands for. Each leaf returns its own split, one entry per section (one entry in all
+	 *  for a mesh without a section table). Render thread, or the parallel static-mesh gather. */
+	virtual void GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const = 0;
 
 	// Shared vertex factory; created by CreateVertexFactory() and configured by the base from
 	// the registered streams. Heap-held so leaves can substitute a subclass.

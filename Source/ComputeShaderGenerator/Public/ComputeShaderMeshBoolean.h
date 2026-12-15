@@ -205,9 +205,8 @@ struct COMPUTESHADERGENERATOR_API FCSMeshBooleanCapture
  * 可选顶点焊接均在同一个 RDG 中完成。Stage A 不回读；最终 emit 才决定哪些子三角进入输出。
  * RDG 完成后只回读最终状态、有效输出前缀和构建 transient UStaticMesh 所需的源属性。
  *
- * LBVH、fast-winding preprocessing 和 position-weld passes 由父类的 protected
- * convenience API 转发到 CSGpuTriangleUtilities。这里仅保留阈值、采样、属性合并和
- * 拓扑清理等 Boolean policy，避免其他生成器反向依赖本子类。
+ * LBVH、fast-winding preprocessing 和 position-weld passes 直接调用 CSGpuTriangleUtilities。
+ * 这里仅保留阈值、采样、属性合并和拓扑清理等 Boolean policy，避免其他生成器反向依赖本子类。
  */
 UCLASS(Blueprintable)
 class COMPUTESHADERGENERATOR_API AComputeShaderMeshBoolean : public AComputeShaderMeshGenerator

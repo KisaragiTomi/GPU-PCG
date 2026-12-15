@@ -13,7 +13,6 @@
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/StaticMesh.h"
-#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "GlobalShader.h"
 #include "RenderGraphBuilder.h"
@@ -86,11 +85,6 @@ UHierarchicalInstancedStaticMeshComponent* AMeshGeneratorBrushCache::GetOrCreate
 	const FName BaseName(*FString::Printf(TEXT("PaintedInstances_%s"), *Mesh->GetName()));
 	const FName ComponentName = MakeUniqueObjectName(this, UHierarchicalInstancedStaticMeshComponent::StaticClass(), BaseName);
 	UHierarchicalInstancedStaticMeshComponent* NewComponent = NewObject<UHierarchicalInstancedStaticMeshComponent>(this, ComponentName, RF_Transactional);
-	if (!NewComponent)
-	{
-		return nullptr;
-	}
-
 	NewComponent->SetStaticMesh(Mesh);
 	NewComponent->SetMobility(EComponentMobility::Static);
 	NewComponent->SetupAttachment(SceneRoot ? SceneRoot.Get() : GetRootComponent());
@@ -116,11 +110,6 @@ int32 AMeshGeneratorBrushCache::CommitPaintInstances(const TArray<FTransform>& W
 	}
 
 	UHierarchicalInstancedStaticMeshComponent* PaintComponent = GetOrCreatePaintComponent(Mesh);
-	if (!PaintComponent)
-	{
-		return 0;
-	}
-
 	const int32 PreviousInstanceCount = PaintComponent->GetInstanceCount();
 	PaintComponent->AddInstances(WorldTransforms, false, true, false);
 	PaintComponent->MarkRenderStateDirty();

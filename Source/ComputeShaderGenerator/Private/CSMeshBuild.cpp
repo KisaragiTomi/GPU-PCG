@@ -15,14 +15,6 @@ bool CSMB_IsValidTriangleIndex(int32 Index, int32 VertexCount)
 	return Index >= 0 && Index < VertexCount;
 }
 
-bool CSMB_IsFiniteVertex(const FVector& Vertex)
-{
-	return !Vertex.ContainsNaN()
-		&& FMath::IsFinite(Vertex.X)
-		&& FMath::IsFinite(Vertex.Y)
-		&& FMath::IsFinite(Vertex.Z);
-}
-
 bool CSMB_IsDegenerateTriangle(const FVector& A, const FVector& B, const FVector& C)
 {
 	const FVector AB = B - A;
@@ -85,16 +77,17 @@ bool CSMeshBuild::BuildSnapshotFromCSTriangleData(const TArray<FVector>& Vertice
 
 	const bool bUseInputVertexNormals = !bRecomputeNormals && VertexNormals.Num() >= EffectiveVertexCount;
 
-	// Non-finite vertices are dropped, and dropping renumbers: unlike FDynamicMesh3 there is no
-	// "hole" a resident index buffer could point at, so the surviving positions are compacted and
-	// VertexIDMap carries the old -> new mapping for the triangle loop.
+	// Non-finite vertices (ContainsNaN: NaN or Inf in any component) are dropped, and dropping
+	// renumbers: unlike FDynamicMesh3 there is no "hole" a resident index buffer could point at, so
+	// the surviving positions are compacted and VertexIDMap carries the old -> new mapping for the
+	// triangle loop.
 	TArray<int32> VertexIDMap;
 	VertexIDMap.SetNumUninitialized(EffectiveVertexCount);
 	OutSnapshot.Positions.Reserve(EffectiveVertexCount);
 	for (int32 VertexIndex = 0; VertexIndex < EffectiveVertexCount; ++VertexIndex)
 	{
 		const FVector& Vertex = Vertices[VertexIndex];
-		if (!CSMB_IsFiniteVertex(Vertex))
+		if (Vertex.ContainsNaN())
 		{
 			VertexIDMap[VertexIndex] = INDEX_NONE;
 			continue;
@@ -191,7 +184,6 @@ UCSMesh* CSMeshBuild::BuildGpuMeshFromCSTriangleData(UCSMesh* TargetMesh,
 	bool bRecomputeNormals)
 {
 	if (!TargetMesh) TargetMesh = UCSMeshOps::AllocateGpuMesh(Outer, 3, 3);
-	if (!TargetMesh) return nullptr;
 
 	FCSGpuMeshCPUData Snapshot;
 	if (!BuildSnapshotFromCSTriangleData(Vertices, Indices, VertexNormals, VertexCount, IndexCount,

@@ -89,14 +89,6 @@ public:
         }
     }
     
-    void Add(FVector Pos, float Rad)
-    {
-        VDBParticle pa;
-        pa.p = openvdb::Vec3R(Pos.X, Pos.Y, Pos.Z);
-        pa.r = Rad;
-        mParticleList.push_back(pa);
-    }
-    
     /// @return coordinate bbox in the space of the specified transform
     openvdb::CoordBBox getBBox(const openvdb::GridBase& grid)
     {

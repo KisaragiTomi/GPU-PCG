@@ -9,8 +9,7 @@
  * These operations intentionally live in a stateless RDG utility instead of an actor:
  * their inputs and outputs are render-graph buffers, and none of them needs UObject or
  * scene state. Keeping that boundary prevents Boolean-specific lifetime and policy from
- * leaking into other generators while still allowing the base generator to expose small
- * protected convenience wrappers.
+ * leaking into other generators; callers record these passes into their own graphs directly.
  */
 namespace CSGpuTriangleUtilities
 {

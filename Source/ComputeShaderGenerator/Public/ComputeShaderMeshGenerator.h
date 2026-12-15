@@ -10,7 +10,6 @@
 #include "ComputeShaderDebugParams.h"
 #include "CSBoxSceneCollection.h"
 #include "CSGpuMemoryBudget.h"
-#include "CSGpuTriangleUtilities.h"
 #include "ComputeShaderMeshGenerator.generated.h"
 
 class AActor;
@@ -499,10 +498,6 @@ public:
 	// Core System - Scene Extraction and Mesh Output
 	// -------------------------------------------------------------------------
 
-	void BuildBoxSceneTriangleRequests(UWorld* World,
-		const FBox& QueryBox,
-		TArray<FCSStaticMeshTriangleRequest>& OutRequests);
-
 	/**
 	 * Fills the stateless collection's options with this actor's scene-extraction policy.
 	 *
@@ -510,7 +505,7 @@ public:
 	 * genuinely the actor's own is which actor to skip (itself — a generator inside its own
 	 * query box would extract the geometry it is about to replace), which tags to skip, which
 	 * LOD the voxel grid works at, and the authored triangle ceiling. Those four are serialized
-	 * UPROPERTYs, so this hands them over in one place instead of letting three call sites drift.
+	 * UPROPERTYs, so this hands them over in one place instead of letting each call site drift.
 	 *
 	 * Reference points are deliberately *not* prefilled: whether a run filters by distance is a
 	 * per-call decision, and quietly inheriting the actor's list would re-introduce exactly the
@@ -538,7 +533,7 @@ public:
 	/** Converts an ALandscape::RenderHeightmap G16 output into the depth format (CameraHeight - WorldZ)
 	 *  and merges it into an existing OutputHeightmap using min (higher terrain wins).
 	 *  Runs entirely within the supplied FRDGBuilder; must be called on the render thread. */
-	void ConvertLandscapeHeightmapToDepthRDG(
+	static void ConvertLandscapeHeightmapToDepthRDG(
 		FRDGBuilder& GraphBuilder,
 		FRDGTextureRef LandscapeG16Texture,
 		FRDGTextureRef OutputHeightmap,
@@ -585,14 +580,6 @@ public:
 		float CaptureExtent,
 		UTextureRenderTarget2D* OutNormalHeightRT);
 
-	/** GPU triangle extraction from landscape heightmap.
-	 *  Renders the landscape heightmap in GeneratorBounds, then a compute shader converts
-	 *  each texel into 2 triangles (6 world-space vertices) in a StructuredBuffer.
-	 *  Returns readback vertex data as FCSTriangleMeshData.
-	 *  @param TextureSize Resolution of the intermediate heightmap (default 128) */
-	UFUNCTION(BlueprintCallable, Category = "CS Mesh Generator|Heightmap")
-	FCSTriangleMeshData CaptureLandscapeTrianglesGPU(int32 TextureSize = 128);
-
 	/** Generic: rasterize an indexed GPU triangle mesh into OutHeightmap via top-down orthographic
 	 *  projection (texel.x = CameraHeight - WorldZ). A fused kernel (IndexedMeshToHeightmapCS) reads
 	 *  the position/index buffers and rasterizes directly — no intermediate triangle soup. Adds
@@ -603,7 +590,7 @@ public:
 	 *                          triangles from unused capacity rasterize to nothing.
 	 *  @param LocalToWorld     Transforms the (local-space) positions to world.
 	 *  @param OutHeightmap     UAV-capable float heightmap (RDG-registered). */
-	void RasterizeIndexedMeshToHeightmapRDG(
+	static void RasterizeIndexedMeshToHeightmapRDG(
 		FRDGBuilder& GraphBuilder,
 		FRHIShaderResourceView* PositionSRV,
 		FRHIShaderResourceView* IndexSRV,
@@ -740,11 +727,6 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "CS Mesh Generator|Debug", meta = (DevelopmentOnly, DisplayName = "Draw GPU Surface Triangles"))
 	void DrawDebugBoxSceneSurfaceTrianglesGPU(float LifetimeSeconds = 10.0f);
 
-	/** Deprecated compatibility entry point. This path does not spawn an actor or create a DynamicMesh. */
-	UFUNCTION(BlueprintCallable, Category = "CS Mesh Generator|Debug", meta = (DevelopmentOnly, DeprecatedFunction,
-		DeprecationMessage = "Use DrawDebugBoxSceneSurfaceTrianglesGPU instead.", DisplayName = "Draw GPU Surface Triangles (Deprecated)"))
-	void SpawnDebugSurfaceTrianglesDynamicMeshActor(float LifetimeSeconds = 10.0f);
-
 	/** Clears all GPU-only MeshGenerator debug visualization. */
 	UFUNCTION(BlueprintCallable, Category = "CS Mesh Generator|Debug", meta = (DevelopmentOnly))
 	void ClearMeshGeneratorGPUDebug();
@@ -848,50 +830,8 @@ public:
 
 
 	// -------------------------------------------------------------------------
-	// Shared GPU triangle-soup algorithms
+	// GPU memory budget
 	// -------------------------------------------------------------------------
-
-	/**
-	 * Protected convenience entry point for derived generators that need spatial queries.
-	 *
-	 * The implementation is delegated to the stateless CSGpuTriangleUtilities module:
-	 * inheritance provides discoverability to subclasses, while the actor remains free of
-	 * render-resource ownership and Boolean-specific policy.
-	 */
-	static CSGpuTriangleUtilities::FTriangleLBVH AddTriangleLBVHToRDG(
-		FRDGBuilder& GraphBuilder,
-		FRDGBufferSRVRef TriangleSoupSRV,
-		int32 TriangleCount,
-		int32 SortElementCount,
-		const FVector3f& AabbMin,
-		const FVector3f& InvExtent);
-
-	/**
-	 * Builds fast-winding multipoles for a shared LBVH. The base class exposes only
-	 * geometric preprocessing; derived classes retain their own iso thresholds and
-	 * sampling rules because those values describe algorithm policy.
-	 */
-	static FRDGBufferRef AddFastWindingToRDG(
-		FRDGBuilder& GraphBuilder,
-		FRDGBufferSRVRef TriangleSoupSRV,
-		const CSGpuTriangleUtilities::FTriangleLBVH& LBVH,
-		int32 TriangleCount);
-
-	/**
-	 * Finds positional weld representatives on the GPU. Mesh-attribute merging and
-	 * topology cleanup remain with the derived producer because different outputs have
-	 * different seam, material, and winding requirements.
-	 */
-	static FRDGBufferRef AddVertexWeldToRDG(
-		FRDGBuilder& GraphBuilder,
-		FRDGBufferRef OutputTriangleSoup,
-		FRDGBufferRef OutputTriangleCounter,
-		int32 OutputTriangleCapacity,
-		int32 SourceTriangleCapacity,
-		const FVector3f& GridOrigin,
-		float WeldDistance,
-		FRDGBufferSRVRef TriangleFilter = nullptr,
-		uint32 TriangleFilterMask = 0u);
 
 	/**
 	 * Pre-flight VRAM check for a box-scene pipeline, using this actor's budget settings.
@@ -901,13 +841,17 @@ public:
 	 * the triangle estimate, the confirmation policy - is delegated to CSGpuMemoryBudget so
 	 * every generator answers the question the same way.
 	 *
+	 * RequiredActorTags is the extraction's own actor-tag filter, so the estimate counts the components
+	 * the extraction will read.
+	 *
 	 * Must be called on the game thread, before any extraction work. Returns true to proceed.
 	 */
 	bool ConfirmGpuMemoryBudgetForBoxScene(
 		const TCHAR* OperationName,
 		const FBox& QueryBox,
 		const CSGpuMemoryBudget::FTriangleSoupCostModel& Cost,
-		bool bIncludeLandscape) const;
+		bool bIncludeLandscape,
+		const TArray<FName>& RequiredActorTags = TArray<FName>()) const;
 
 	// -------------------------------------------------------------------------
 	// Core System - Lifecycle

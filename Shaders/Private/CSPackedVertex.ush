@@ -5,7 +5,7 @@
 //
 // 所有往这套流写顶点的 kernel（CSMeshOps / RoadBuilder / CSPointArrowMesh / VVVoxel / MeshBoolean /
 // CSNaniteCut / CSGroundRockShell）都 include 这一份：同一条流被两个生产者写成两种编码时，顶点工厂
-// 只会按一种解，症状是那一路的法线或颜色整片错。CPU 侧的镜像（CSMeshOps.cpp、CSGpuInstancedMeshComponent.cpp
+// 只会按一种解，症状是那一路的法线或颜色整片错。CPU 侧的镜像（CSPackedVertex.h、CSMeshOps.cpp
 // 里的同名函数）与这里逐位一致，改编码要三处一起改。
 
 uint PackSnorm8888(float4 V)

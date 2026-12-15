@@ -8,6 +8,7 @@
 
 #include "CSMesh.h"
 #include "CSMeshOps.h"
+#include "CSPackedVertex.h"
 
 #include "Algo/BinarySearch.h" // LowerBound：外部快照的材质槽 → 段号
 #include "Engine/StaticMesh.h"
@@ -47,17 +48,6 @@ static TAutoConsoleVariable<int32> CVarCSGpuInstancedVisibleSourceIndex(
 
 namespace
 {
-	/** CPU twin of PackSnorm8888 in Shaders/Private/CSPackedVertex.ush, so the tangent stream stays one
-	 *  format across every GPU mesh path (VET_PackedNormal / PF_R8G8B8A8_SNORM). */
-	uint32 PackSnorm8888(const FVector4f& V)
-	{
-		const int32 X = FMath::RoundToInt(FMath::Clamp(V.X, -1.0f, 1.0f) * 127.0f);
-		const int32 Y = FMath::RoundToInt(FMath::Clamp(V.Y, -1.0f, 1.0f) * 127.0f);
-		const int32 Z = FMath::RoundToInt(FMath::Clamp(V.Z, -1.0f, 1.0f) * 127.0f);
-		const int32 W = FMath::RoundToInt(FMath::Clamp(V.W, -1.0f, 1.0f) * 127.0f);
-		return (uint32(X) & 0xFF) | ((uint32(Y) & 0xFF) << 8) | ((uint32(Z) & 0xFF) << 16) | ((uint32(W) & 0xFF) << 24);
-	}
-
 	/** Spreads the low 10 bits of V so three of them interleave into a 30-bit Morton code. */
 	uint32 SpreadBits10(uint32 V)
 	{
@@ -340,8 +330,8 @@ void UCSGpuInstancedMeshComponent::SetBaseMeshFromGpuData(const FCSGpuMeshCPUDat
 		if (InMeshData.Tangents.IsValidIndex(A)) Tangent = InMeshData.Tangents[A].GetSafeNormal(UE_SMALL_NUMBER, FVector3f(1.0f, 0.0f, 0.0f));
 		const float Sign = InMeshData.BinormalSigns.IsValidIndex(A) ? InMeshData.BinormalSigns[A] : 1.0f;
 
-		BaseMeshSnapshot.TangentBasis[V * 2 + 0] = PackSnorm8888(FVector4f(Tangent, 0.0f));
-		BaseMeshSnapshot.TangentBasis[V * 2 + 1] = PackSnorm8888(FVector4f(Normal, Sign >= 0.0f ? 1.0f : -1.0f));
+		BaseMeshSnapshot.TangentBasis[V * 2 + 0] = CSPackSnorm8888(FVector4f(Tangent, 0.0f));
+		BaseMeshSnapshot.TangentBasis[V * 2 + 1] = CSPackSnorm8888(FVector4f(Normal, Sign >= 0.0f ? 1.0f : -1.0f));
 
 		for (int32 Set = 0; Set < NumSets; ++Set) BaseMeshSnapshot.TexCoords[V * NumSets + Set] = InMeshData.TexCoordChannels[Set].IsValidIndex(A) ? InMeshData.TexCoordChannels[Set][A] : FVector2f::ZeroVector;
 
@@ -480,8 +470,8 @@ void UCSGpuInstancedMeshComponent::RebuildBaseMeshSnapshot()
 
 			const FVector3f TangentX = LOD.VertexBuffers.StaticMeshVertexBuffer.VertexTangentX(V);
 			const FVector4f TangentZ = LOD.VertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(V);
-			BaseMeshSnapshot.TangentBasis.Add(PackSnorm8888(FVector4f(TangentX, 0.0f)));
-			BaseMeshSnapshot.TangentBasis.Add(PackSnorm8888(TangentZ));
+			BaseMeshSnapshot.TangentBasis.Add(CSPackSnorm8888(FVector4f(TangentX, 0.0f)));
+			BaseMeshSnapshot.TangentBasis.Add(CSPackSnorm8888(TangentZ));
 
 			for (int32 Set = 0; Set < NumSets; ++Set) BaseMeshSnapshot.TexCoords.Add(Set < NumLODSets ? LOD.VertexBuffers.StaticMeshVertexBuffer.GetVertexUV(V, uint32(Set)) : FVector2f::ZeroVector);
 			// alpha 归本组件所有（逐实例随机的载体，见类注释那份通道字典），一律清零；
@@ -910,12 +900,9 @@ int32 UCSGpuInstancedMeshComponent::DebugReadDrawnInstanceCountSync() const
 	// `SetBufferAccessFinal(CounterRef, ERHIAccess::SRVMask)`），读完必须放回去。
 	// A city write's count is in its rows, past the capacity (FCSGpuInstanceSourceGPU::CounterOffset).
 	const uint32 CounterOffset = GpuInstanceSource.IsValid() ? GpuInstanceSource.CounterOffset : 0u;
-	if (!CSMeshReadback::ReadUintBufferSync(Counter, 1u, ECSGpuStreamRole::AuxVertex, Values, CounterOffset) || Values.IsEmpty())
-	{
-		// **读不到不能当 0**：那会让"擦掉之后 GPU 计数器必须归零"这条断言在回读管线自己坏掉时
-		// 假绿 —— 正是这一族 bug 最典型的失效方式。
-		return -1;
-	}
+	// **读不到不能当 0**：那会让"擦掉之后 GPU 计数器必须归零"这条断言在回读管线自己坏掉时
+	// 假绿 —— 正是这一族 bug 最典型的失效方式。
+	if (!CSMeshReadback::ReadUintBufferSync(Counter, 1u, ECSGpuStreamRole::AuxVertex, Values, CounterOffset)) return -1;
 	const uint32 Capacity = GpuInstanceSource.IsValid() ? GpuInstanceSource.Capacity : GpuPointSource.Capacity;
 	// GPU 的 counter 会数到越界丢弃的那些（InterlockedAdd 先加后判），按容量钳 —— 同石阶回读。
 	// 超容量要出声（审查 B4b）：钳过的数对所有断言都像"刚好装满"，而丢了哪些实例由原子序决定。
@@ -1066,7 +1053,6 @@ UMaterialInterface* UCSGpuInstancedMeshComponent::ResolveSlotMaterial(int32 Slot
 
 UMaterialInterface* UCSGpuInstancedMeshComponent::GetSectionMaterial(int32 SectionIndex) const
 {
-	if (InstanceMaterial) return InstanceMaterial;
 	const int32 Slot = BaseMeshSnapshot.Sections.IsValidIndex(SectionIndex) ? BaseMeshSnapshot.Sections[SectionIndex].MaterialIndex : 0;
 	return ResolveSlotMaterial(Slot);
 }
@@ -1163,14 +1149,6 @@ namespace
 	// unity 构建共享 TU，file-local 一律加模块前缀（上面那组老 helper 是同一条纪律的历史遗留，
 	// 名字太泛，新加的一律用 CSGpuInstanced_ 开头）。
 
-	/** PackSnorm8888 的逆。烘焙要把常驻的切线基还原成 float，不能靠 GPU 那份。 */
-	FVector4f CSGpuInstanced_UnpackSnorm8888(uint32 Packed)
-	{
-		auto Component = [](uint32 Byte) { return float(int8(Byte & 0xFFu)) / 127.0f; };
-		return FVector4f(
-			Component(Packed), Component(Packed >> 8), Component(Packed >> 16), Component(Packed >> 24));
-	}
-
 	/** ToPackedARGB 的逆，只取线性域下的 0..1 分量（顶点色在常驻流里就是 8 位量化的）。 */
 	FLinearColor CSGpuInstanced_UnpackColorARGB(uint32 Packed)
 	{
@@ -1215,11 +1193,7 @@ bool UCSGpuInstancedMeshComponent::ReadLiveInstanceRowsSync(TArray<FVector4f>& O
 	TArray<uint32> Raw;
 	// AuxVertex：GPU 实例数据平时停在 SRVMask（生产者的 SetBufferAccessFinal(PackedRef, SRVMask)），
 	// 读完必须放回去，否则下一帧的剔除 pass 在错误的访问状态上撞见它。
-	if (!CSMeshReadback::ReadUintBufferSync(GpuInstanceSource.PackedInstances, Rows * 4u,
-		ECSGpuStreamRole::AuxVertex, Raw) || Raw.Num() < int32(Rows * 4u))
-	{
-		return false;
-	}
+	if (!CSMeshReadback::ReadUintBufferSync(GpuInstanceSource.PackedInstances, Rows * 4u, ECSGpuStreamRole::AuxVertex, Raw)) return false;
 
 	OutRows.SetNumUninitialized(int32(Rows));
 	// buffer 是 Buffer<float4>，回读通路只认 uint32 —— 逐位重解释，不做任何数值转换。
@@ -1248,12 +1222,13 @@ bool UCSGpuInstancedMeshComponent::DebugReadVisibleCountsSync(TArray<int32>& Out
 	if (!Resident.IsValid() || !Resident->IsAllocated() || !GpuLayout.IsValid()) return false;
 
 	const FCSMeshResident::FStream* Counters = Resident->FindStream(ECSGpuStreamRole::AuxVertex, uint8(ECSGpuInstancedAuxSlot::LodCounters));
-	if (!Counters || !Counters->Pooled.IsValid()) return false;
+	if (!Counters) return false;
 
 	// 计数器流固定 CS_GPU_INSTANCED_MAX_LODS 格（见 CSGpuInstancedBuildAuxStreamDescs），只取布局用到的那几级。
 	TArray<uint32> Values;
 	if (!CSMeshReadback::ReadUintBufferSync(Counters->Pooled, CS_GPU_INSTANCED_MAX_LODS, ECSGpuStreamRole::AuxVertex, Values)) return false;
-	if (Values.Num() < int32(GpuLayout.NumLODs)) return false;
+	// RebuildGpuMesh clamps the layout's LOD count to those slots.
+	check(GpuLayout.NumLODs <= uint32(CS_GPU_INSTANCED_MAX_LODS));
 
 	// 游标是 InterlockedAdd 先加后判的，越界的那几次也数进去了 —— 按容量钳，与 BuildArgsCS 写进 args 的是同一个数。
 	OutPerLod.Reserve(int32(GpuLayout.NumLODs));
@@ -1273,12 +1248,12 @@ bool UCSGpuInstancedMeshComponent::DebugReadVisibleSourceIndicesSync(TArray<TArr
 	const FCSMeshResident::FStream* Indices = Resident.IsValid()
 		? Resident->FindStream(ECSGpuStreamRole::AuxVertex, uint8(ECSGpuInstancedAuxSlot::VisibleSourceIndices))
 		: nullptr;
-	if (!Indices || !Indices->Pooled.IsValid()) return false;
+	if (!Indices) return false;
 
 	// 整条流读回来再按"第 Lod 级的区段从 Lod × 容量 起"切（与 BatchElement.UserIndex 同一个算法）。
 	const uint32 TotalSlots = GpuLayout.InstanceCapacity * GpuLayout.NumLODs;
 	TArray<uint32> Values;
-	if (!CSMeshReadback::ReadUintBufferSync(Indices->Pooled, TotalSlots, ECSGpuStreamRole::AuxVertex, Values) || Values.Num() < int32(TotalSlots)) return false;
+	if (!CSMeshReadback::ReadUintBufferSync(Indices->Pooled, TotalSlots, ECSGpuStreamRole::AuxVertex, Values)) return false;
 
 	OutPerLod.SetNum(Counts.Num());
 	for (int32 Lod = 0; Lod < Counts.Num(); ++Lod)
@@ -1448,8 +1423,8 @@ UStaticMesh* UCSGpuInstancedMeshComponent::SaveToStaticMesh(const FTransform& Ba
 			MeshData.Positions[Dst] = FVector3f(
 				BakeComponentToWorld.TransformPosition(FVector(Local4.X, Local4.Y, Local4.Z)));
 
-			const FVector4f TangentX = CSGpuInstanced_UnpackSnorm8888(BaseMeshSnapshot.TangentBasis[Src * 2 + 0]);
-			const FVector4f TangentZ = CSGpuInstanced_UnpackSnorm8888(BaseMeshSnapshot.TangentBasis[Src * 2 + 1]);
+			const FVector4f TangentX = CSUnpackSnorm8888(BaseMeshSnapshot.TangentBasis[Src * 2 + 0]);
+			const FVector4f TangentZ = CSUnpackSnorm8888(BaseMeshSnapshot.TangentBasis[Src * 2 + 1]);
 			const FVector4f Normal4 = NormalMatrix.TransformVector(FVector3f(TangentZ.X, TangentZ.Y, TangentZ.Z));
 			const FVector4f Tangent4 = InstanceToComponent.TransformVector(FVector3f(TangentX.X, TangentX.Y, TangentX.Z));
 			// 组件变换那一段只取旋转：组件本身带非均匀缩放的话法线同样要走逆转置，但实例组件
@@ -1499,10 +1474,10 @@ UStaticMesh* UCSGpuInstancedMeshComponent::SaveToStaticMesh(const FTransform& Ba
 // Cluster build
 // -----------------------------------------------------------------------------
 
-void UCSGpuInstancedMeshComponent::RebuildInstanceData(bool bRebuildGpuMesh)
+void UCSGpuInstancedMeshComponent::RebuildInstanceData()
 {
 	RebuildInstancePacking();
-	if (bRebuildGpuMesh) RebuildGpuMesh();
+	RebuildGpuMesh();
 }
 
 void UCSGpuInstancedMeshComponent::RebuildInstancePacking()
@@ -1846,8 +1821,7 @@ void UCSGpuInstancedMeshComponent::RebuildGpuMesh()
 		FRDGBufferRef Indices = Context.Indices();
 		FRDGBufferRef IndirectArgs = Context.IndirectArgs();
 		FRDGBufferRef MeshCounters = Context.Counters();
-		if (!Positions || !Tangents || !TexCoords || !Colors) return;
-		if (!Indices || !IndirectArgs || !MeshCounters) return;
+		check(Context.HasStandardStreams());
 
 		// ERDGInitialDataFlags::None makes RDG take its own copy, so these arrays only have to
 		// outlive the call — which EditMeshSync's flush guarantees anyway.
@@ -1871,7 +1845,7 @@ void UCSGpuInstancedMeshComponent::RebuildGpuMesh()
 		// one-material base mesh would come out of the saver scattered across dozens of slots that
 		// have no materials behind them. Zero is this mesh's only slot.
 		FRDGBufferRef MaterialIds = Context.MaterialIds();
-		if (MaterialIds) AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(MaterialIds, PF_R32_UINT)), 0u);
+		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(FRDGBufferUAVDesc(MaterialIds, PF_R32_UINT)), 0u);
 
 		// 「可见源行号」布局的那一行零（生产者没给 custom data 时材质读它）：池里拿出来的 buffer 不保证是零，
 		// 而它存在的全部意义就是"读到 0"。旧布局没有这条流，Find 返回空。

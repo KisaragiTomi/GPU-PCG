@@ -28,6 +28,7 @@ void UFoliageConverter::ConvertTransformArrayToFoliage(UFoliageType* InFoliageTy
 
 UStaticMesh* UFoliageConverter::GetStaticMesh(UFoliageType* InFoliageType)
 {
+	if (!GWorld) return nullptr;
 	for (TActorIterator<AInstancedFoliageActor> It(GWorld); It; ++It)
 	{
 		FFoliageInfo* FoliageInfo = It->FindInfo(InFoliageType);
@@ -46,6 +47,7 @@ UStaticMesh* UFoliageConverter::GetStaticMesh(UFoliageType* InFoliageType)
 
 const UFoliageType* UFoliageConverter::GetFoliageType(UStaticMesh* StaticMesh)
 {
+	if (!GWorld) return nullptr;
 	AInstancedFoliageActor* InstancedFoliageActor = nullptr;
 	for (TActorIterator<AInstancedFoliageActor> It(GWorld); It; ++It)
 	{
@@ -65,6 +67,7 @@ const UFoliageType* UFoliageConverter::GetFoliageType(UStaticMesh* StaticMesh)
 
 void UFoliageConverter::GetAllInstancesTransform(UFoliageType* InFoliageType, TArray<FTransform>& OutTransforms)
 {
+	if (!GWorld) return;
 	for (TActorIterator<AInstancedFoliageActor> It(GWorld); It; ++It)
 	{
 		FFoliageInfo* FoliageInfo = It->FindInfo(InFoliageType);
@@ -86,6 +89,7 @@ void UFoliageConverter::GetAllInstancesTransform(UFoliageType* InFoliageType, TA
 
 void UFoliageConverter::RefreshFoliage(UFoliageType* InFoliageType)
 {
+	if (!GWorld) return;
 	for (TActorIterator<AInstancedFoliageActor> It(GWorld); It; ++It)
 	{
 		if (FFoliageInfo* FoliageInfo = It->FindInfo(InFoliageType))
@@ -97,6 +101,7 @@ void UFoliageConverter::RefreshFoliage(UFoliageType* InFoliageType)
 
 const UFoliageType* UFoliageConverter::AddFoliageType(const UFoliageType* InType)
 {
+	if (!GWorld) return nullptr;
 	AInstancedFoliageActor* InstancedFoliageActor = nullptr;
 	for (TActorIterator<AInstancedFoliageActor> It(GWorld); It; ++It)
 	{
@@ -129,10 +134,7 @@ bool UFoliageConverter::RemoveFoliageInstance(UStaticMesh* StaticMesh, const int
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return false;
-	}
+	if (FoliageTypes.Num() == 0) return false;
 
 	if (FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]))
 	{
@@ -162,10 +164,7 @@ bool UFoliageConverter::SetFoliageInstanceTransform(UStaticMesh* StaticMesh, con
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return false;
-	}
+	if (FoliageTypes.Num() == 0) return false;
 
 	FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]);
 	if (!FoliageInfo || !FoliageInfo->Instances.IsValidIndex(InstanceIndex))
@@ -203,10 +202,7 @@ bool UFoliageConverter::SetFoliageInstanceID(UStaticMesh* StaticMesh, int32 Inst
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return false;
-	}
+	if (FoliageTypes.Num() == 0) return false;
 
 	FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]);
 	if (!FoliageInfo || !FoliageInfo->Instances.IsValidIndex(InstanceArray))
@@ -235,10 +231,7 @@ bool UFoliageConverter::GetFoliageInstanceID(UStaticMesh* StaticMesh, int32 Inst
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return false;
-	}
+	if (FoliageTypes.Num() == 0) return false;
 
 	FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]);
 	if (!FoliageInfo || !FoliageInfo->Instances.IsValidIndex(InstanceArray))
@@ -309,10 +302,7 @@ bool UFoliageConverter::AddFoliageInstance(UStaticMesh* StaticMesh, UPrimitiveCo
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return false;
-	}
+	if (FoliageTypes.Num() == 0) return false;
 
 	FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]);
 	if (!FoliageInfo)
@@ -322,11 +312,7 @@ bool UFoliageConverter::AddFoliageInstance(UStaticMesh* StaticMesh, UPrimitiveCo
 
 	FFoliageInstance FoliageInstance;
 	FoliageInfo->ReserveAdditionalInstances(FoliageTypes[0], 1);
-	if (AttachComponent)
-	{
-		FoliageInstance.BaseComponent = AttachComponent;
-	}
-
+	FoliageInstance.BaseComponent = AttachComponent;
 	FoliageInstance.Location = Transform.GetLocation();
 	FoliageInstance.Rotation = Transform.GetRotation().Rotator();
 	const FVector Scale = Transform.GetScale3D();
@@ -358,15 +344,8 @@ UHierarchicalInstancedStaticMeshComponent* UFoliageConverter::FindFoliageInstanc
 
 	TArray<const UFoliageType*> FoliageTypes;
 	InstancedFoliageActor->GetAllFoliageTypesForSource(StaticMesh, FoliageTypes);
-	if (FoliageTypes.Num() == 0 || !FoliageTypes[0])
-	{
-		return nullptr;
-	}
+	if (FoliageTypes.Num() == 0) return nullptr;
 
 	FFoliageInfo* FoliageInfo = InstancedFoliageActor->FindInfo(FoliageTypes[0]);
 	return FoliageInfo ? FoliageInfo->GetComponent() : nullptr;
-}
-
-void UFoliageConverter::AddFoliage()
-{
 }

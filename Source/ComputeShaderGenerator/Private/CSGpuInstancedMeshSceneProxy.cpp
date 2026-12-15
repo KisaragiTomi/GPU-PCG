@@ -349,7 +349,9 @@ FCSGpuInstancedMeshSceneProxy::FCSGpuInstancedMeshSceneProxy(UCSGpuInstancedMesh
 {
 	// The base holds the resident set as a shared reference (not a raw pointer), which is what makes
 	// both teardown orders safe: the component can be destroyed first, or the mesh object collected first.
-	//
+	// The one creation site (CreateSceneProxy) passes a live set; OnStreamsAllocated and RunCulling rely on it.
+	check(Resident.IsValid());
+
 	// The base recomputed Lumen visibility in its own constructor, where this leaf's
 	// WantsRayTracingGeometry() override was not yet visible; recompute with it in place so an
 	// instanced primitive without a BLAS is not reported to Lumen as traceable.
@@ -447,11 +449,10 @@ void FCSGpuInstancedMeshSceneProxy::DestroyRenderThreadResources()
 		bRegisteredForCulling = false;
 	}
 
-	if (DiagnosticReadback)
-	{
-		delete DiagnosticReadback;
-		DiagnosticReadback = nullptr;
-	}
+	delete DiagnosticReadback;
+	DiagnosticReadback = nullptr;
+	// RunCulling reads the readback without a null test while Waiting; leave no Waiting behind it.
+	DiagnosticState = EDiagnosticState::Done;
 
 	InstancedLooseUniformBuffer.SafeRelease();
 	FCSGpuMeshSceneProxy::DestroyRenderThreadResources();
@@ -527,12 +528,12 @@ void FCSGpuInstancedMeshSceneProxy::OnStreamsAllocated(FRHICommandListBase& RHIC
 	// actually adopted: the mesh can be reallocated between proxy creation on the game thread and
 	// this hook running on the render thread, and a generation captured before that would pin the
 	// proxy as stale from birth. See AdoptedAllocationGeneration.
-	AdoptedAllocationGeneration = Resident.IsValid() ? Resident->AllocationGeneration : 0u;
+	AdoptedAllocationGeneration = Resident->AllocationGeneration;
 
 	// 剔除只碰间接参数与本叶子的 aux 流（那一行 custom data 零除外：它只在上传时清一次）。流表变了分配代数就变，
 	// RunCulling 开头那道代数检查会先拦住，所以这张位图不会对着另一张流表用。
 	CullStreamMask = ~0ull;
-	if (Resident.IsValid() && Resident->Streams.Num() <= 64)
+	if (Resident->Streams.Num() <= 64)
 	{
 		CullStreamMask = 0ull;
 		for (int32 Index = 0; Index < Resident->Streams.Num(); ++Index)
@@ -546,7 +547,7 @@ void FCSGpuInstancedMeshSceneProxy::OnStreamsAllocated(FRHICommandListBase& RHIC
 	}
 
 	auto* InstancedVF = static_cast<FCSGpuInstancedMeshVertexFactory*>(VertexFactory.Get());
-	if (!InstancedVF) return;
+	check(InstancedVF);
 
 	if (Layout.bVisibleSourceIndex)
 	{
@@ -628,7 +629,7 @@ void FCSGpuInstancedMeshSceneProxy::RunCulling(FRDGBuilder& GraphBuilder, const 
 	}
 
 	if (!DrawDesc.bValid || !Layout.IsValid()) return;
-	if (!Resident.IsValid() || !Resident->IsAllocated()) return;
+	if (!Resident->IsAllocated()) return;
 	// The set moved out from under the buffers this proxy adopted; anything written now lands
 	// somewhere the draw does not look. See AdoptedAllocationGeneration.
 	if (Resident->AllocationGeneration != AdoptedAllocationGeneration) return;
@@ -860,7 +861,7 @@ void FCSGpuInstancedMeshSceneProxy::RunCulling(FRDGBuilder& GraphBuilder, const 
 		AddEnqueueCopyPass(GraphBuilder, DiagnosticReadback, IndirectArgs, sizeof(uint32) * IndirectArgsPerDraw * uint32(Sections.Num()));
 		DiagnosticState = EDiagnosticState::Waiting;
 	}
-	else if (DiagnosticState == EDiagnosticState::Waiting && DiagnosticReadback && DiagnosticReadback->IsReady())
+	else if (DiagnosticState == EDiagnosticState::Waiting && DiagnosticReadback->IsReady())
 	{
 		const uint32 NumArgs = IndirectArgsPerDraw * uint32(Sections.Num());
 		if (const uint32* Args = static_cast<const uint32*>(DiagnosticReadback->Lock(sizeof(uint32) * NumArgs)))
@@ -918,7 +919,7 @@ void FCSGpuInstancedMeshSceneProxy::GetDynamicMeshElements(const TArray<const FS
 {
 	if (!DrawDesc.bValid || !VertexFactory) return;
 	if (DrawDesc.IndirectArgsBuffer == nullptr || !Layout.IsValid()) return;
-	if (Sections.IsEmpty() || DrawMaterials.Num() != Sections.Num()) return;
+	if (Sections.IsEmpty()) return;
 
 	if (!bLoggedFirstDraw)
 	{

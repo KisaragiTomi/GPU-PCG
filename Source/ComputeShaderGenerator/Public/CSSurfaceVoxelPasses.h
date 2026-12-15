@@ -7,14 +7,13 @@
 
 // 表面体素的“只记录、不提交”接口。
 //
-// AComputeShaderMeshGenerator::PrepareBoxSceneSurfaceVoxelsGPU 会自己开三张 RDG 图
-// （清零 / 分批体素化 / finalize+blur）、把结果 extract 成 pooled buffer，然后
-// FlushRenderingCommands 阻塞 game thread —— 对不需要回读的消费者来说，那次 flush 纯粹是
-// 为了让 game thread 能读一个 IsValid()。
+// AComputeShaderMeshGenerator::PrepareBoxSceneSurfaceVoxelsGPU 与 GetBoxSceneFilteredSurfaceVoxels
+// 把这套 pass 录进自己的一张 RDG 图，结果 extract 成 pooled buffer，要回读时在同一张图里拷回，
+// 并阻塞 game thread 直到图跑完 —— 对不需要回读的消费者来说，那次等待只换来一个能读的 IsValid()。
 //
 // 这里把同一套 pass 拆成“CPU 侧准备”与“往调用者的图里记录”两步，于是体素可以和下游
 // （藤蔓的 space colonization + 建网格）合并进同一张图：没有中间 Execute，没有 pooled
-// extract，也没有 flush。旧接口原样保留给仍需要 pooled/回读语义的调用者。
+// extract，也没有 flush。生成器自己的入口留给需要 pooled buffer 或回读的调用者。
 //
 // 用法：
 //   game thread : Generator->PrepareSurfaceVoxelPassInputs(VoxelSize, 0.0f, Inputs);
@@ -84,8 +83,8 @@ struct FCSSurfaceVoxelPassOutputs
 /**
  * 把清零、分批体素化、finalize 与 blur 全部记录进 GraphBuilder，不 Execute。
  *
- * 分批仍然保留：按三角形数切批，批次之间靠写同一组 UAV 形成依赖，RDG 会自动串行化并复用
- * 每批的三角形临时 buffer，所以显存行为与原来的“每批一张图”接近，但少了批次间的提交开销。
+ * 按三角形数切批，批次之间靠写同一组 UAV 形成依赖，RDG 会自动串行化并复用每批的三角形
+ * 临时 buffer，所以显存峰值是「一批」而不是「全部」。
  *
  * @return 记录成功返回 true；输入无效或没有可体素化的几何返回 false（此时 Out.bValid 为 false）。
  */

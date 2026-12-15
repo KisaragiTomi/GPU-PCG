@@ -636,7 +636,7 @@ bool BuildMesh(UCSMesh* ShellMesh, const FPatternParams& InPattern, int32 Capaci
 	{
 		Context.SetWorldBounds(HardWorldBounds);
 		FRDGBufferRef Positions = Context.Positions();
-		if (!Positions) return;
+		check(Context.HasStandardStreams());
 		FRDGBuilder& GraphBuilder = Context.GraphBuilder;
 		// 上传源必须活到图执行：放进图自己的分配器（NoCopy），不指向任何会先于图结束的数组。
 		uint32* Slots = GraphBuilder.AllocPODArray<uint32>(SlotCount);

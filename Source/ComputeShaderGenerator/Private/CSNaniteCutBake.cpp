@@ -39,8 +39,7 @@ void CSNaniteCutBake_ReadBinormalSigns(UCSMesh* Mesh, int32 NumVertices, TArray<
 	{
 		if (Stream.Desc.Role != ECSGpuStreamRole::TangentBasis || !Stream.Pooled.IsValid()) continue;
 		TArray<uint32> Words;
-		if (!CSMeshReadback::ReadUintBufferSync(Stream.Pooled, uint32(NumVertices) * 2u, ECSGpuStreamRole::TangentBasis, Words)
-			|| Words.Num() < NumVertices * 2)
+		if (!CSMeshReadback::ReadUintBufferSync(Stream.Pooled, uint32(NumVertices) * 2u, ECSGpuStreamRole::TangentBasis, Words))
 		{
 			UE_LOG(LogCSNaniteCutBake, Warning, TEXT("%s Tangent stream readback failed; binormal signs default to +1."), CSNaniteCutBake_LogPrefix);
 			return;

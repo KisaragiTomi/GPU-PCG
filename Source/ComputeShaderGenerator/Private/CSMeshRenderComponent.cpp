@@ -6,6 +6,8 @@
 
 #include "Containers/Ticker.h"   // DeferMeshChanged：FTSTicker（unity 构建下别指望邻居带进来）
 #include "Engine/World.h"        // UWorld::bPostTickComponentUpdate
+#include "MaterialDomain.h"      // MD_Surface
+#include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialRenderProxy.h"
 #include "RHIShaderPlatform.h"   // GMaxRHIShaderPlatform: AttributesShapeShadows before the component has a scene
@@ -23,11 +25,16 @@ FCSMeshRenderSceneProxy::FCSMeshRenderSceneProxy(UCSMeshRenderComponent* Compone
 	// both teardown orders safe: the component can be destroyed first, or the mesh object collected first.
 	//
 	// The TObjectPtr side of the fence ends here: the render thread only ever sees the raw
-	// pointers below. A null slot would become a null GetRenderProxy() mid-frame, so it takes the
-	// same default the base falls back to rather than costing a batch.
-	UMaterialInterface* const DefaultMaterial = UCSGpuMeshComponent::GetDefaultSurfaceMaterial();
+	// pointers below. The one creation site (CreateSceneProxy) passes what ResolveBatchMaterials
+	// just produced, which is never empty and never holds null (see its declaration): every frame
+	// has a batch to draw, and every batch a material to ask for its render proxy.
+	check(!InBatchMaterials.IsEmpty());
 	BatchMaterials.Reserve(InBatchMaterials.Num());
-	for (const TObjectPtr<UMaterialInterface>& Mat : InBatchMaterials) BatchMaterials.Add(Mat ? Mat.Get() : DefaultMaterial);
+	for (const TObjectPtr<UMaterialInterface>& Mat : InBatchMaterials)
+	{
+		check(Mat);
+		BatchMaterials.Add(Mat.Get());
+	}
 
 	// The base derived relevance from MeshMaterial alone, which is a lie the moment a second
 	// material draws: a translucent section on an otherwise opaque mesh would be gathered into no
@@ -47,11 +54,6 @@ void FCSMeshRenderSceneProxy::GetDynamicMeshElements(const TArray<const FSceneVi
 	const FSceneViewFamily& ViewFamily, uint32 VisibilityMap, FMeshElementCollector& Collector) const
 {
 	if (!DrawDesc.bValid || !VertexFactory) return;
-
-	// A proxy with no batches would draw nothing while looking perfectly healthy, and an
-	// invisible mesh is the symptom nobody traces back to a list; the base's single batch is the
-	// floor under that.
-	if (BatchMaterials.Num() == 0) return FCSGpuMeshSceneProxy::GetDynamicMeshElements(Views, ViewFamily, VisibilityMap, Collector);
 
 	// Every batch shares the index buffer and differs only in which arg set it draws from: the
 	// sort made each material's triangles contiguous and wrote that run's counts into its own arg
@@ -75,8 +77,6 @@ void FCSMeshRenderSceneProxy::GetDynamicMeshElements(const TArray<const FSceneVi
 
 void FCSMeshRenderSceneProxy::GetBatchMaterials(TArray<FMaterialRenderProxy*, TInlineAllocator<8>>& OutMaterials) const
 {
-	// The same fallback GetDynamicMeshElements takes: no batch list, one batch of the base material.
-	if (BatchMaterials.Num() == 0) return FCSGpuMeshSceneProxy::GetBatchMaterials(OutMaterials);
 	OutMaterials.Reset(BatchMaterials.Num());
 	for (UMaterialInterface* Mat : BatchMaterials) OutMaterials.Add(Mat->GetRenderProxy());
 }
@@ -228,7 +228,7 @@ void UCSMeshRenderComponent::ResolveBatchMaterials(TArray<TObjectPtr<UMaterialIn
 {
 	OutMaterials.Reset();
 
-	UMaterialInterface* const DefaultMaterial = UCSGpuMeshComponent::GetDefaultSurfaceMaterial();
+	UMaterialInterface* const DefaultMaterial = UMaterial::GetDefaultMaterial(MD_Surface);
 	const FCSMeshResident* Resident = GpuMesh ? GpuMesh->GetResidentPtr() : nullptr;
 	const int32 NumSections = Resident ? Resident->Sections.Num() : 0;
 
