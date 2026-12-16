@@ -2,6 +2,7 @@
 
 #include "CSCityFieldActor.h"
 #include "CSCityGroundResident.h"
+#include "CSCitySplineSample.h"
 #include "Engine/World.h"
 
 UCSCityPathSplineComponent::UCSCityPathSplineComponent(const FObjectInitializer& ObjectInitializer)
@@ -35,15 +36,8 @@ TArray<TPair<FVector2D, FVector2D>> ACSCityPathActor::Pieces() const
 {
 	TArray<TPair<FVector2D, FVector2D>> Out;
 	if (!Path || Path->GetNumberOfSplinePoints() < 2) return Out;
-	const double Length = Path->GetSplineLength();
-	const int32 Count = FMath::Max(FMath::CeilToInt32(Length / 200.0), 1);
-	FVector2D Last(Path->GetLocationAtDistanceAlongSpline(0.0, ESplineCoordinateSpace::World));
-	for (int32 I = 1; I <= Count; I++)
-	{
-		const FVector2D Next(Path->GetLocationAtDistanceAlongSpline(Length * I / Count, ESplineCoordinateSpace::World));
-		Out.Add(TPair<FVector2D, FVector2D>(Last, Next));
-		Last = Next;
-	}
+	const TArray<FVector> Points = CSCity::SampleSpline(*Path, 0.0, Path->GetSplineLength());
+	for (int32 I = 1; I < Points.Num(); I++) Out.Add(TPair<FVector2D, FVector2D>(FVector2D(Points[I - 1]), FVector2D(Points[I])));
 	return Out;
 }
 

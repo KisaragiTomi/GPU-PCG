@@ -48,12 +48,13 @@ uint GroundEnclosureOn;                        // 0: none bound (no side enclose
 float GroundEnclosureBand;                     // how far a band reaches from its road's outer edge (cm; 0: none)
 
 // The one place that says which sides of a road grow a band, from its bits as they are without (CSCity::GroundEnclosureBandSidesCpu says the
-// same): the user's, 12-07, as the words go: a ground road that closes nothing in, neither side enclosed, both sides; a road with a side
-// enclosed (a rim, or within an enclosure) none. Every reader takes the bits this put there.
+// same): every side of a ground road that is not enclosed. The user's, 12-07: a road that closes nothing in (neither side enclosed), both
+// sides; the user's, 12-16: a rim of a network's outside (the outer ring), the side away from what it bounds; a road with both sides enclosed
+// (within an enclosure, or a rim nested within another part) none. Every reader takes the bits this put there.
 uint GroundEnclosureBandSides(uint Bits)
 {
-	if ((Bits & GROUND_ENCLOSURE_GROUND) == 0u || (Bits & (GROUND_ENCLOSURE_LEFT | GROUND_ENCLOSURE_RIGHT)) != 0u) return 0u;
-	return GROUND_ENCLOSURE_BAND_LEFT | GROUND_ENCLOSURE_BAND_RIGHT;
+	if ((Bits & GROUND_ENCLOSURE_GROUND) == 0u) return 0u;
+	return ((Bits & GROUND_ENCLOSURE_LEFT) == 0u ? GROUND_ENCLOSURE_BAND_LEFT : 0u) | ((Bits & GROUND_ENCLOSURE_RIGHT) == 0u ? GROUND_ENCLOSURE_BAND_RIGHT : 0u);
 }
 
 // Whether the ray from Q to +x crosses the chord A -> B, and which way: +1 going up with Q on its left, -1 going down with Q on its right, 0

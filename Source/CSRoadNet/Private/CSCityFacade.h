@@ -364,6 +364,28 @@ struct FFacadeBuilding
 };
 // A plot's building: its box, its seed (from its id) and the ground under it.
 FFacadeBuilding LotBuilding(const FLot& Lot);
+// The massing set by hand on a building (a building actor's, a street plot's override, a lot's look in the field), into an
+// FFacadeBuilding or an FCSCityManualLot: Auto leaves a part to the kit's draws, and a stacking set by hand is one the field leaves
+// as it is (bLockMassing).
+template <typename T>
+void SetMassing(T& To, ECSCityMassShape Shape, ECSCityMassStack Stack, ECSCityMassOverhang Overhang, ECSCityCornerStyle CornerStyle)
+{
+	To.Shape = Shape;
+	To.Stack = Stack;
+	To.Overhang = Overhang;
+	To.bLockMassing = Stack != ECSCityMassStack::Auto;
+	To.CornerStyle = CornerStyle;
+}
+// A building's massing as another holds it, its lock included (a building actor's lot in the field, a lot's building).
+template <typename TTo, typename TFrom>
+void CopyMassing(TTo& To, const TFrom& From)
+{
+	To.Shape = From.Shape;
+	To.Stack = From.Stack;
+	To.Overhang = From.Overhang;
+	To.bLockMassing = From.bLockMassing;
+	To.CornerStyle = From.CornerStyle;
+}
 
 // A building's massing as the GPU drew it, read back. The building's frame: X along its front (FBlock::Front turned clockwise), Y
 // out of its front, from the box's middle. The bay grid is GridX by GridY cells, cell (I, J) at X from -Width / 2 + I * CellX, Y

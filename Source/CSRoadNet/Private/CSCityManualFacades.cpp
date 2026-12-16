@@ -35,11 +35,7 @@ FFacadeBuilding ManualBuilding(const FCSCityManualLot& Lot)
 	Building.Block.Height = Lot.Height;
 	Building.Seed = Lot.Seed;
 	Building.DoorAt = Lot.DoorAt;
-	Building.Shape = Lot.Shape;
-	Building.Stack = Lot.Stack;
-	Building.Overhang = Lot.Overhang;
-	Building.bLockMassing = Lot.bLockMassing;
-	Building.CornerStyle = Lot.CornerStyle;
+	CopyMassing(Building, Lot);
 	Building.Drop = Lot.Drop;
 	Building.DropX = Lot.DropX;
 	Building.DropY = Lot.DropY;
@@ -90,7 +86,7 @@ bool FManualFacades::WriteInto(const FCSCityManualLot& Lot, FFacadePage& Into, b
 {
 	ACSCityFieldActor* Owner = Field.Get();
 	if (!Owner) return false;
-	UCSCityFacadeKit* Kit = Lot.Kit ? Lot.Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Kit = UCSCityFacadeKit::Resolve(Lot.Kit);
 	if (!Kit) return false;
 	TArray<const UCSCityFacadeKit*> Styles;
 	for (const TObjectPtr<UCSCityFacadeKit>& Style : Lot.StyleKits) Styles.Add(Style.Get());

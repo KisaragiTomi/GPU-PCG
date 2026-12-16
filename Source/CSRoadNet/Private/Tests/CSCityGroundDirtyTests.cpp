@@ -8,6 +8,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityGpuDirty.h"
 #include "CSCityGround.h"
+#include "CSCityGroundEnclosedPin.h"
 #include "CSCityGroundFingerprint.h"
 #include "CSCityGroundKit.h"
 #include "CSCityGroundResident.h"
@@ -83,12 +84,14 @@ TMap<FIntPoint, FCSCityGroundDirtyTests_Read> CSCityGroundDirtyTests_ReadAll(con
 // path moved, the road on its own moved, a terrace box painted (by ticks, as the editor runs: nothing waits) and a bite out of a long terrace's
 // end (CityEditGpu B4's wiring: the GPU looks only at the ground tiles the terrace tiles that came out different reach, so a tile whose inputs
 // changed and that was not looked at would show here), the tiles the GPU found changed are exactly those whose inputs changed, every tile written
-// was on its list (none decided on the CPU), and a scan went to the GPU and came back for each.
+// was on its list (none decided on the CPU), and a scan went to the GPU and came back for each. The enclosures off (CSCityGroundEnclosedPin.h).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundDirtyGpuTest, "PCGPlugins.CSRoadNet.City.GroundDirtyGpu",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
 bool FCSCityGroundDirtyGpuTest::RunTest(const FString& Parameters)
 {
+	const FCSCityGroundEnclosedPin Enclosed;
+	if (!Enclosed.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

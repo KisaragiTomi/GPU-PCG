@@ -11,6 +11,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsLayoutGpu.h"
 #include "CSCitySiteGpu.h"
+#include "CSCitySplineSample.h"
 #include "CSCityStreetLotsGpu.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMeshWrite.h"
@@ -112,14 +113,10 @@ double CSCityStreet_Unit(uint64 Hash)
 	return double(Hash >> 11) * (1.0 / 9007199254740992.0);
 }
 
-// A spline's points about 2 m apart, world space, from From to To along it (cm).
+// A stretch of a spline, its points about 2 m apart (CSCity::SampleSpline); none under 1 cm long.
 TArray<FVector> CSCityStreet_Sample(const USplineComponent& Spline, double From, double To)
 {
-	TArray<FVector> Points;
-	if (To - From < 1.0) return Points;
-	const int32 Steps = FMath::Clamp(FMath::CeilToInt32((To - From) / 200.0), 1, 4096);
-	for (int32 S = 0; S <= Steps; S++) Points.Add(Spline.GetLocationAtDistanceAlongSpline(FMath::Lerp(From, To, double(S) / Steps), ESplineCoordinateSpace::World));
-	return Points;
+	return To - From < 1.0 ? TArray<FVector>() : CSCity::SampleSpline(Spline, From, To);
 }
 
 const TCHAR* CSCityStreet_ShapeName(ECSCityMassShape Shape)
@@ -292,7 +289,7 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	if (!Street || IsTemplate() || !GetWorld()) return false;
 	if (!Layout) Layout = MakeUnique<FCSCityStreetActor_Layout>();
 	FCSCityStreetActor_Layout& State = *Layout;
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	const ACSRoadSplineActor* Road = FollowedRoad();
 	const FString Identity = GetPathName(GetOuter());
 	const TSharedRef<FCSCityStreetActor_Request> Request = MakeShared<FCSCityStreetActor_Request>();
@@ -312,8 +309,8 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	if (Road)
 	{
 		const USplineComponent* RoadSpline = Road->Spline;
-		// As the network names the spline it builds (its roads' group).
-		Anchor.Group = CSCityStreet_Hash(RoadSpline->GetPathName(Road->GetOuter()));
+		// The road's id as the network gives it (its roads' group).
+		Anchor.Group = ACSRoadNetworkActor::SplineId(*RoadSpline);
 		const double Width = ACSRoadNetworkActor::RoadWidth(Network, Road->Spline->Prefab);
 		HalfWidth = Width * 0.5;
 		const double Length = RoadSpline->GetSplineLength() * 0.01;
@@ -359,7 +356,9 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	Settings.FillDepth = Settings.MaxDepth;
 	Settings.Seed = Seed;
 
-	// What stands in the way: the network's roads, the special buildings' plots and those of the streets before it.
+	// What stands in the way: the network's roads, the special buildings' plots and those of the streets before it. By level, with or without
+	// a network, and the earlier streets' plots rather than the ground they keep, so that two streets never build on one plot; the network
+	// gathers by network for its own plots (BuildBatchBuildings), an alley region the ground the streets keep (ACSCityAlleyRegion::Generate).
 	TArray<CSCity::FPolygon>& Reserved = Request->Reserved;
 	UWorld* World = GetWorld();
 	for (ACSCityBuildingActor* Building : TActorRange<ACSCityBuildingActor>(World))
@@ -464,7 +463,7 @@ bool ACSCityStreetActor::Relayout(bool bEdit)
 	// anchor's group, else its id) left out.
 	if (AirBlocks.bEnabled && Used)
 	{
-		const double StoreyHeight = FMath::Max(double(Used->StoreyHeight), 100.0);
+		const double StoreyHeight = UCSCityFacadeKit::StoreyCm(Used);
 		const CSCity::FAirLotSettings Air = CSCity::AirLotSettings(AirBlocks, Settings.Setback, StoreyHeight, Settings.MinSize);
 		Scan.Inputs.Add(FUintVector4(1u, 0u, 0u, 4u));
 		Scan.Inputs.Append(Scan.Layout->Reserved);
@@ -536,7 +535,7 @@ void ACSCityStreetActor::PutPlots(const FCSCityStreetActor_Request& Request, TAr
 {
 	FCSCityStreetActor_Layout& State = *Layout;
 	UWorld* World = GetWorld();
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	const ACSRoadSplineActor* Road = FollowedRoad();
 
 	// Each building stands level. Wholly on a terrace, on its top as the GPU sited it (CSCitySiteGpu.h): with a plinth seated there, else
@@ -606,7 +605,7 @@ void ACSCityStreetActor::PutPlots(const FCSCityStreetActor_Request& Request, TAr
 	// What stands on each: its storeys (drawn log-normal between the median and the tenth from the top, scaled by the
 	// own spline's points), its massing, and whether it stands at all; a plot's Overrides before any of it is drawn, and the building maps'
 	// verdict before the draws (CityEditGpu wave 13 S; set by hand > the field > the seed, the house session's ruling of 2026-11-22).
-	const double StoreyHeight = Used ? FMath::Max(double(Used->StoreyHeight), 100.0) : 400.0;
+	const double StoreyHeight = UCSCityFacadeKit::StoreyCm(Used);
 	const double Median = FMath::Max(double(MedianStoreys), 1.0);
 	const double Spread = FMath::Loge(FMath::Max(double(P90Storeys) / Median, 1.0)) / 1.2815516;
 	const uint64 Salt = CSCityStreet_Mix(uint64(uint32(Seed)), 0x57EE7ull);
@@ -649,11 +648,8 @@ void ACSCityStreetActor::PutPlots(const FCSCityStreetActor_Request& Request, TAr
 		CSCity::FFacadeBuilding Building = CSCity::LotBuilding(Lot);
 		Building.Seed = uint32(Draw ^ (Draw >> 32));
 		Building.DoorAt = FMath::Lerp(0.2, 0.8, CSCityStreet_Unit(CSCityStreet_Mix(Draw, 4)));
-		Building.Shape = Override ? Override->MassShape : ECSCityMassShape::Auto;
-		Building.Stack = Override ? Override->MassStack : ECSCityMassStack::Auto;
-		Building.Overhang = Override ? Override->MassOverhang : ECSCityMassOverhang::Auto;
-		Building.bLockMassing = Override && Override->MassStack != ECSCityMassStack::Auto;
-		Building.CornerStyle = Override ? Override->CornerStyle : ECSCityCornerStyle::Auto;
+		// No override: every part Auto, as LotBuilding leaves it.
+		if (Override) CSCity::SetMassing(Building, Override->MassShape, Override->MassStack, Override->MassOverhang, Override->CornerStyle);
 		if (Building.Stack == ECSCityMassStack::Auto && bOverrideStacking)
 		{
 			if (Storeys >= 6 && CSCityStreet_Unit(CSCityStreet_Mix(Draw, 5)) < double(PodiumChance))
@@ -686,7 +682,7 @@ void ACSCityStreetActor::WritePending()
 	FCSCityStreetActor_Layout& State = *Layout;
 	if (State.Pending == 0 || !State.Current) return;
 	const FCSCityStreetActor_Request& Request = *State.Current;
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	if (!AirBlocks.bEnabled || !Used || Request.Anchor.Points.Num() < 2)
 	{
 		State.AirBuildings.Reset();
@@ -707,7 +703,7 @@ void ACSCityStreetActor::WritePending()
 	const uint32 Run = ++State.AirRun;
 	TArray<CSCity::FPolygon> Standing = Request.Reserved;
 	for (const CSCity::FLot& Lot : State.Lots) if (Lot.Corners.Num() >= 3) Standing.Add(Lot.Corners);
-	const double StoreyHeight = FMath::Max(double(Used->StoreyHeight), 100.0);
+	const double StoreyHeight = UCSCityFacadeKit::StoreyCm(Used);
 	// As many bays as its buildings' least size takes, what its plots were laid out with (Relayout); the roads those were laid out among
 	// (CityEditGpu wave 13 C13: its network's road map as the GPU has it when the run runs).
 	CSCity::StartAirLotsRun({ Request.Anchor }, Request.Roads, Standing, CSCity::AirLotSettings(AirBlocks, Request.Settings.Setback, StoreyHeight, Request.Settings.MinSize),
@@ -748,7 +744,7 @@ bool ACSCityStreetActor::WriteModules()
 		State.Pending = 0;
 		return true;
 	}
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	TArray<CSCity::FFacadeBuilding> Buildings = State.PlotBuildings;
 	Buildings.Append(State.AirBuildings);
 	// The kits' tables (CityEditGpu A5): while a mesh one's attachments need is on its way, what was written last stays, and it is laid out
@@ -812,7 +808,7 @@ void ACSCityStreetActor::DescribeMassing()
 	if (!Layout || !GetWorld()) return;
 	const FCSCityStreetActor_Layout& State = *Layout;
 	Plots = State.Lines;
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	TArray<CSCity::FFacadeBuilding> Buildings = State.PlotBuildings;
 	Buildings.Append(State.AirBuildings);
 	if (!Used || Buildings.Num() == 0) return;

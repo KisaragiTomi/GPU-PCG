@@ -7,6 +7,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityGrid.h"
 #include "CSCityGround.h"
+#include "CSCityGroundEnclosedPin.h"
 #include "CSCityGroundKit.h"
 #include "CSCityLayout.h"
 #include "CSCityLotsUnpaintedPin.h"
@@ -554,9 +555,10 @@ bool FCSCityFieldBrushTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// On a network (CSCityGround.h): nothing painted, no ground; the height map filled from the roads (what was painted before left as it was,
-// by the road its height in whole levels, none past the kit's reach), ground tiles over it, drawn, and the height there; an unchanged rebuild
-// writes none; a small terrace painted writes only the tiles near it; vacant plots leave fewer buildings; off, it goes.
+// On a network (CSCityGround.h), the enclosures off (CSCityGroundEnclosedPin.h): nothing painted, no ground; the height map filled from the
+// roads (what was painted before left as it was, by the road its height in whole levels, none past the kit's reach), ground tiles over it,
+// drawn, and the height there; an unchanged rebuild writes none; a small terrace painted writes only the tiles near it; vacant plots leave fewer
+// buildings; off, it goes.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundNetworkTest, "PCGPlugins.CSRoadNet.City.GroundNetwork",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -564,6 +566,8 @@ bool FCSCityGroundNetworkTest::RunTest(const FString& Parameters)
 {
 	const FCSCityLotsUnpaintedPin Unpainted;
 	if (!Unpainted.Holds(*this)) return true;
+	const FCSCityGroundEnclosedPin Enclosed;
+	if (!Enclosed.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

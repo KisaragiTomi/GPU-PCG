@@ -489,6 +489,10 @@ public:
 
 	// /PCGPlugins/CSRoadNet/Houses/Facade/DA_FacadeKit_Simple: boxes put together (Scripts/CS2Road/MakeFacadeKit.py).
 	static UCSCityFacadeKit* Default();
+	// The kit a building is put together from: its own (a building actor's, a street's, a lot's, a network's), else Default().
+	static UCSCityFacadeKit* Resolve(UCSCityFacadeKit* Kit) { return Kit ? Kit : Default(); }
+	// A storey's height (cm), at least StoreyHeight's ClampMin of 1 m, which a kit set from code skips; 4 m without a kit.
+	static double StoreyCm(const UCSCityFacadeKit* Kit) { return Kit ? FMath::Max(double(Kit->StoreyHeight), 100.0) : 400.0; }
 
 	// Loaded or changed: the meshes its attachments need are loaded without waiting (CSCityFacadeKit.cpp), so that the writes find them in
 	// (CSCityFacade.h, the kit's tables).

@@ -1,5 +1,6 @@
 #include "CSCityManualLots.h"
 
+#include "CSCityFacade.h"
 #include "CSCityLayout.h"
 #include "CSCityManualLot.h"
 #include "ComputeShaderGenerateHelper.h"
@@ -139,12 +140,7 @@ void FCSCityManualLotLook::ApplyTo(FCSCityManualLot& Lot) const
 	Lot.StyleKits = StyleKits;
 	Lot.Height = Height;
 	Lot.Setback = Setback;
-	Lot.Shape = Shape;
-	Lot.Stack = Stack;
-	Lot.Overhang = Overhang;
-	Lot.CornerStyle = CornerStyle;
-	// As ACSCityBuildingActor's write has it (CSCityBuildingActor.cpp): a stacking set by hand is one the field leaves as it is.
-	Lot.bLockMassing = Stack != ECSCityMassStack::Auto;
+	CSCity::SetMassing(Lot, Shape, Stack, Overhang, CornerStyle);
 }
 
 bool FCSCityManualLotLook::operator==(const FCSCityManualLotLook& Other) const

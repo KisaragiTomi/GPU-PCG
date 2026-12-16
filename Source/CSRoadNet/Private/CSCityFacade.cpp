@@ -2043,7 +2043,7 @@ FFacadeKitShape KitShape(const UCSCityFacadeKit& Kit, bool bAttachments)
 {
 	FFacadeKitShape Shape;
 	Shape.Bay = FMath::Max(double(Kit.BayWidth), 50.0);
-	Shape.Storey = FMath::Max(double(Kit.StoreyHeight), 100.0);
+	Shape.Storey = UCSCityFacadeKit::StoreyCm(&Kit);
 	Shape.Ground = Kit.GroundStoreyHeight > 0.0f ? FMath::Max(double(Kit.GroundStoreyHeight), 100.0) : 0.0;
 	Shape.WindowChance = FMath::Clamp(double(Kit.WindowChance), 0.0, 1.0);
 	Shape.SideWindowChance = Kit.SideWindowChance < 0.0f ? Shape.WindowChance : FMath::Clamp(double(Kit.SideWindowChance), 0.0, 1.0);

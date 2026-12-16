@@ -26,9 +26,11 @@ constexpr double CSCityGroundEnclosureTests_Half = 300.0;
 constexpr float CSCityGroundEnclosureTests_Band = 5000.0f;
 
 // The bits a road is written down with: a rim bounded on its right (going round its bounded side the plane's way: anticlockwise), on its
-// left, both sides enclosed, a rim nested within another part (its outside enclosed too), a road that closes nothing in (a band both sides).
-constexpr uint32 CSCityGroundEnclosureTests_RimRight = GroundEnclosureBit::Ground | GroundEnclosureBit::Right | GroundEnclosureBit::Rim;
-constexpr uint32 CSCityGroundEnclosureTests_RimLeft = GroundEnclosureBit::Ground | GroundEnclosureBit::Left | GroundEnclosureBit::Rim | GroundEnclosureBit::RimLeft;
+// left, each with a band on its other side (the user's of 12-16), both sides enclosed, a rim nested within another part (its outside enclosed
+// too), a road that closes nothing in (a band both sides).
+constexpr uint32 CSCityGroundEnclosureTests_RimRight = GroundEnclosureBit::Ground | GroundEnclosureBit::Right | GroundEnclosureBit::Rim | GroundEnclosureBit::BandLeft;
+constexpr uint32 CSCityGroundEnclosureTests_RimLeft = GroundEnclosureBit::Ground | GroundEnclosureBit::Left | GroundEnclosureBit::Rim | GroundEnclosureBit::RimLeft
+	| GroundEnclosureBit::BandRight;
 constexpr uint32 CSCityGroundEnclosureTests_Inside = GroundEnclosureBit::Ground | GroundEnclosureBit::Left | GroundEnclosureBit::Right;
 constexpr uint32 CSCityGroundEnclosureTests_NestedRim = CSCityGroundEnclosureTests_Inside | GroundEnclosureBit::Rim | GroundEnclosureBit::RimLeft;
 constexpr uint32 CSCityGroundEnclosureTests_Banded = GroundEnclosureBit::Ground | GroundEnclosureBit::BandLeft | GroundEnclosureBit::BandRight;
@@ -115,30 +117,30 @@ TArray<FCSCityGroundEnclosureTests_Case> CSCityGroundEnclosureTests_Cases()
 		Case.Faces = Faces;
 	};
 	Add(TEXT("square"), { R(1, 101, 102, 0, 0, S, 0, RR), R(2, 102, 103, S, 0, S, S, RR), R(3, 104, 103, 0, S, S, S, RL), R(4, 104, 101, 0, S, 0, 0, RR) },
-		1, 1, 0, 4, 0, 1);
+		1, 1, 0, 4, 4, 1);
 	Out.Last().Windings = { { FVector2D(5000.0, 5000.0), 1 }, { FVector2D(-5000.0, 5000.0), 0 }, { FVector2D(5000.0, 15000.0), 0 } };
 	Add(TEXT("dead ends"), { R(1, 101, 105, 0, 0, 5000, 0, RR), R(2, 105, 102, 5000, 0, S, 0, RR), R(3, 102, 103, S, 0, S, S, RR), R(4, 104, 103, 0, S, S, S, RL),
 		R(5, 104, 101, 0, S, 0, 0, RR), R(6, 105, 106, 5000, 0, 5000, 4000, In), R(7, 103, 107, S, S, 14000, 14000, BB) },
-		1, 1, 0, 5, 1, 1);
+		1, 1, 0, 5, 6, 1);
 	Add(TEXT("two squares"), { R(1, 101, 102, 0, 0, S, 0, RR), R(2, 102, 103, S, 0, 2 * S, 0, RR), R(3, 103, 104, 2 * S, 0, 2 * S, S, RR), R(4, 104, 105, 2 * S, S, S, S, RR),
 		R(5, 106, 105, 0, S, S, S, RL), R(6, 106, 101, 0, S, 0, 0, RR), R(7, 102, 105, S, 0, S, S, In) },
-		2, 1, 0, 6, 0, 1);
+		2, 1, 0, 6, 6, 1);
 	Add(TEXT("a side a viaduct"), { R(1, 101, 102, 0, 0, S, 0, BB), R(2, 102, 103, S, 0, S, S, BB), R(3, 104, 103, 0, S, S, S, 0u, Viaduct),
 		R(4, 104, 101, 0, S, 0, 0, BB) },
 		0, 1, 0, 0, 3, 0);
 	Add(TEXT("big and small"), { R(1, 101, 102, 0, 0, S, 0, RR), R(2, 102, 103, S, 0, S, S, RR), R(3, 103, 104, S, S, 0, S, RR), R(4, 104, 101, 0, S, 0, 0, RR),
 		R(5, 105, 106, 3000, 3000, 3000, 7000, NR), R(6, 106, 107, 3000, 7000, 7000, 7000, NR), R(7, 107, 108, 7000, 7000, 7000, 3000, NR),
 		R(8, 108, 105, 7000, 3000, 3000, 3000, NR), R(9, 109, 110, 1000, 8500, 9000, 8500, In) },
-		2, 3, 2, 8, 0, 2);
+		2, 3, 2, 8, 4, 2);
 	Out.Last().Windings = { { FVector2D(5000.0, 5000.0), 2 }, { FVector2D(1500.0, 1500.0), 1 }, { FVector2D(20000.0, 5000.0), 0 } };
 	Add(TEXT("a lone road in a square"), { R(1, 101, 102, 0, 0, S, 0, RR), R(2, 102, 103, S, 0, S, S, RR), R(3, 103, 104, S, S, 0, S, RR), R(4, 104, 101, 0, S, 0, 0, RR),
 		R(5, 105, 106, 2000, 5000, 8000, 5000, In) },
-		1, 2, 1, 4, 0, 1);
+		1, 2, 1, 4, 4, 1);
 	Add(TEXT("open U"), { R(1, 101, 102, 0, S, 0, 0, BB), R(2, 102, 103, 0, 0, S, 0, BB), R(3, 103, 104, S, 0, S, S, BB) },
 		0, 1, 0, 0, 3, 0);
 	Add(TEXT("star"), { R(1, 101, 102, 0, 0, S, 0, RR), R(2, 102, 103, S, 0, S, S, RR), R(3, 103, 104, S, S, 0, S, RR), R(4, 104, 101, 0, S, 0, 0, RR),
 		R(5, 105, 101, 5000, 5000, 0, 0, In), R(6, 105, 102, 5000, 5000, S, 0, In), R(7, 105, 103, 5000, 5000, S, S, In), R(8, 105, 104, 5000, 5000, 0, S, In) },
-		4, 1, 0, 4, 0, 1);
+		4, 1, 0, 4, 4, 1);
 	Out.Last().Windings = { { FVector2D(2500.0, 1000.0), 1 }, { FVector2D(5000.0, -1000.0), 0 } };
 	Add(TEXT("a lone road"), { R(1, 101, 102, 0, 0, S, 0, BB) },
 		0, 1, 0, 0, 1, 0);
@@ -168,11 +170,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosureFacesTest, "PCGPlugins.CS
 bool FCSCityGroundEnclosureFacesTest::RunTest(const FString& Parameters)
 {
 	using namespace CSRoad;
-	// The one place that says which sides grow a band, as the user put it (12-07): a ground road with neither side enclosed, both.
+	// The one place that says which sides grow a band, as the user put it: every side of a ground road that is not enclosed (12-07: a road that
+	// closes nothing in, both; 12-16: a rim of a network's outside, the side away from what it bounds).
 	TestEqual(TEXT("a road that closes nothing in grows a band both sides"), int32(GroundEnclosureBandSidesCpu(GroundEnclosureBit::Ground)),
 		int32(GroundEnclosureBit::BandLeft | GroundEnclosureBit::BandRight));
-	TestEqual(TEXT("a rim grows none"), int32(GroundEnclosureBandSidesCpu(CSCityGroundEnclosureTests_RimRight)), 0);
+	TestEqual(TEXT("a rim bounded on its right grows one on its left"),
+		int32(GroundEnclosureBandSidesCpu(GroundEnclosureBit::Ground | GroundEnclosureBit::Right | GroundEnclosureBit::Rim)), int32(GroundEnclosureBit::BandLeft));
+	TestEqual(TEXT("a rim bounded on its left grows one on its right"),
+		int32(GroundEnclosureBandSidesCpu(GroundEnclosureBit::Ground | GroundEnclosureBit::Left | GroundEnclosureBit::Rim | GroundEnclosureBit::RimLeft)),
+		int32(GroundEnclosureBit::BandRight));
 	TestEqual(TEXT("a road with both sides enclosed grows none"), int32(GroundEnclosureBandSidesCpu(CSCityGroundEnclosureTests_Inside)), 0);
+	TestEqual(TEXT("a rim nested within another part grows none"), int32(GroundEnclosureBandSidesCpu(CSCityGroundEnclosureTests_NestedRim)), 0);
 	TestEqual(TEXT("no ground road grows none"), int32(GroundEnclosureBandSidesCpu(0u)), 0);
 
 	for (const FCSCityGroundEnclosureTests_Case& Case : CSCityGroundEnclosureTests_Cases())
@@ -243,8 +251,9 @@ bool FCSCityGroundEnclosureFacesTest::RunTest(const FString& Parameters)
 		TestEqual(*FString::Printf(TEXT("%s: band roads"), Case.Name), Block.Bands.Num(), int32(Case.Bands));
 		TestTrue(*FString::Printf(TEXT("%s: nothing left on its way"), Case.Name), !Gpu->HasPending());
 	}
-	// The flips through five updates of one map: an open U and a far road (a first: all four grow bands), the U closed, the far road moved,
-	// the square moved 10 m along x, a side taken out. World cm; a road's box its edges' (half width either side, nothing past its ends).
+	// The flips through five updates of one map: an open U and a far road (a first: all four grow bands), the U closed (its rims grow theirs
+	// outwards), the far road moved, the square moved 10 m along x, a side taken out. World cm; a road's box its edges' (half width either side,
+	// nothing past its ends).
 	{
 		constexpr double S = CSCityGroundEnclosureTests_Side;
 		FRoadMapGpu Map(CSCityGroundEnclosureTests_Origin);
@@ -315,12 +324,12 @@ bool FCSCityGroundEnclosureFacesTest::RunTest(const FString& Parameters)
 			Same(TEXT("flips, closed: the flips"), Block.Flips, FBox2D(FVector2D(-300.0, -300.0), FVector2D(10300.0, 10300.0)));
 			Same(TEXT("flips, closed: the rims"), Block.Rimmed, BoxOf({ R1, R2, R3, R4 }));
 			if (TestEqual(TEXT("flips, closed: outsides with rims"), Block.Faces.Num(), 1)) Same(TEXT("flips, closed: the outside's box"), Block.Faces[0], BoxOf({ R1, R2, R3, R4 }));
-			SameBands(TEXT("closed"), Block, { BoxOf({ Far }) });
+			SameBands(TEXT("closed"), Block, { BoxOf({ R1 }), BoxOf({ R2 }), BoxOf({ R3 }), BoxOf({ R4 }), BoxOf({ Far }) });
 		}
 		if (Step(TEXT("far road moved"), { FarMoved }, {}, Block))
 		{
 			Same(TEXT("flips, far road moved: the flips"), Block.Flips, BoxOf({ Far, FarMoved }));
-			SameBands(TEXT("far road moved"), Block, { BoxOf({ FarMoved }) });
+			SameBands(TEXT("far road moved"), Block, { BoxOf({ R1 }), BoxOf({ R2 }), BoxOf({ R3 }), BoxOf({ R4 }), BoxOf({ FarMoved }) });
 			TestEqual(TEXT("flips, far road moved: outsides with rims"), Block.Faces.Num(), 1);
 		}
 		if (Step(TEXT("square moved"), { Shifted(R1), Shifted(R2), Shifted(R3), Shifted(R4) }, {}, Block))
@@ -397,8 +406,9 @@ bool CSCityGroundEnclosureTests_SameRows(const FGroundRoadRowsRead& A, const FGr
 }
 
 // The maps and their tiles (design.md 10.6): a lone road (a tile on it, one beside it that only its band reaches, one past the band); a square
-// of 200 m (a tile across a side, one inside and one outside with no road near: told by the winding); an open U (a tile in it, its far side's
-// pieces the band's only). No middle, window or reach lies on a piece's line.
+// of 200 m (a tile across a side: its inner edge's pieces enclosed, its outer edge's the band's, each straight edge one piece through the
+// reach; one outside that only the rims' band reaches; one inside and one outside with no road near: told by the winding); an open U (a tile
+// in it, its far side's pieces the band's only). No middle, window or reach lies on a piece's line.
 TArray<FCSCityGroundEnclosureTests_RowsCase> CSCityGroundEnclosureTests_RowsCases()
 {
 	constexpr double S = CSCityGroundEnclosureTests_Side;
@@ -435,7 +445,8 @@ TArray<FCSCityGroundEnclosureTests_RowsCase> CSCityGroundEnclosureTests_RowsCase
 	Add(TEXT("a lone road"), { R(1, 101, 102, 0, 0, S, 0) },
 		{ Probe(TEXT("on it"), 5000, 0, Open, C2 | C10), Probe(TEXT("beside it, in its band only"), 5000, 7000, Open, C6 | C14), Probe(TEXT("past its band"), 5000, 20000, Open, 0u) });
 	Add(TEXT("a square"), { R(1, 101, 102, 0, 0, 2 * S, 0), R(2, 102, 103, 2 * S, 0, 2 * S, 2 * S), R(3, 104, 103, 0, 2 * S, 2 * S, 2 * S), R(4, 104, 101, 0, 2 * S, 0, 0) },
-		{ Probe(TEXT("across a side"), S, 0, Enclosed | Open, C0 | C1), Probe(TEXT("inside, no road near"), S, S, Enclosed, 0u), Probe(TEXT("outside, no road near"), S, -S, Open, 0u) });
+		{ Probe(TEXT("across a side"), S, 0, Enclosed | Open, C1 | C2), Probe(TEXT("outside, in the rims' band only"), S, -8000, Open, C6),
+			Probe(TEXT("inside, no road near"), S, S, Enclosed, 0u), Probe(TEXT("outside, no road near"), S, -1.5 * S, Open, 0u) });
 	// Its far side's pieces (both edges) the band's only.
 	Add(TEXT("an open U"), { R(1, 101, 102, 0, S, 0, 0), R(2, 102, 103, 0, 0, S, 0), R(3, 103, 104, S, 0, S, S) },
 		{ Probe(TEXT("in it"), 4000, 4000, Open, C2 | C10 | C6 | C14) });

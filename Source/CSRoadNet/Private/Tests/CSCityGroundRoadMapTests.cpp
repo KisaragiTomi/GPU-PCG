@@ -6,6 +6,7 @@
 #include "Containers/Ticker.h"
 #include "CSCityFieldActor.h"
 #include "CSCityGround.h"
+#include "CSCityGroundEnclosedPin.h"
 #include "CSCityGroundKit.h"
 #include "CSCityGroundRoads.h"
 #include "CSMeshWrite.h"
@@ -448,7 +449,7 @@ bool FCSCityGroundCutCornerTest::RunTest(const FString& Parameters)
 // An edit ticked as the editor runs it: the crossing road moved 3 m, the build's road map updated, and the ground written once, after that, with
 // the roads as the map has them (tops exactly where the map has no road, faces on its outer edges); edits settling after it writes nothing and
 // has nothing looked at; a look at every tile then finds nothing to write (what was written is the map's ground); a build that waits writes once
-// too.
+// too. The enclosures off (CSCityGroundEnclosedPin.h).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundFollowsRoadMapTest, "PCGPlugins.CSRoadNet.City.GroundFollowsRoadMap",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -456,6 +457,8 @@ bool FCSCityGroundFollowsRoadMapTest::RunTest(const FString& Parameters)
 {
 	const FCSCityGroundRoadMapTests_Switch NoCut(TEXT("CSCity.TerraceRoadCut"), 0);
 	const FCSCityGroundRoadMapTests_Switch NoSquare(TEXT("CSCity.TerraceRoadSquare"), 0);
+	const FCSCityGroundEnclosedPin Enclosed;
+	if (!Enclosed.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{
@@ -561,7 +564,7 @@ bool FCSCityGroundFollowsRoadMapTest::RunTest(const FString& Parameters)
 // Which tiles the map's changes have looked at: a road joined to the east end of a long one (whose key changes with its end node) has the tiles
 // all along the long road looked at, those whose rows did not change (its west) not written, every one whose rows changed written; a stroke
 // of the field off the roads, and a build that changed nothing, have the map look at none; a whole build (the map replaced, every road in
-// another slot) has every tile looked at and only those by the road it moved written.
+// another slot) has every tile looked at and only those by the road it moved written. The enclosures off (CSCityGroundEnclosedPin.h).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundRoadMapDirtyTest, "PCGPlugins.CSRoadNet.City.GroundRoadMapDirty",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -569,6 +572,8 @@ bool FCSCityGroundRoadMapDirtyTest::RunTest(const FString& Parameters)
 {
 	const FCSCityGroundRoadMapTests_Switch NoCut(TEXT("CSCity.TerraceRoadCut"), 0);
 	const FCSCityGroundRoadMapTests_Switch NoSquare(TEXT("CSCity.TerraceRoadSquare"), 0);
+	const FCSCityGroundEnclosedPin Enclosed;
+	if (!Enclosed.Holds(*this)) return true;
 	CSRoadTest::FLibrary& Lib = CSRoadTest::Library();
 	if (!Lib.bLoaded)
 	{

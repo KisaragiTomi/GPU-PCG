@@ -126,15 +126,6 @@ namespace CSCity
 {
 namespace
 {
-// splitmix64.
-uint64 CSCityLotsInterior_Mix(uint64 X)
-{
-	X += 0x9E3779B97F4A7C15ull;
-	X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull;
-	X = (X ^ (X >> 27)) * 0x94D049BB133111EBull;
-	return X ^ (X >> 31);
-}
-
 FIntPoint CSCityLotsInterior_CellOf(const FVector2D& Point)
 {
 	return FIntPoint(FMath::FloorToInt32(Point.X / InteriorRegionCellCm), FMath::FloorToInt32(Point.Y / InteriorRegionCellCm));
@@ -243,7 +234,7 @@ FWaveInteriorField::FWaveInteriorField(double AngleDegrees, double InWave, doubl
 	Spacing = FMath::Max(InSpacing, 100.0);
 	Wave = FMath::Max(InWave, 0.0);
 	Wavelength = FMath::Max(InWavelength, 100.0);
-	const uint64 Drawn = CSCityLotsInterior_Mix(uint64(uint32(Seed)) ^ 0x57A7E5EEDull);
+	const uint64 Drawn = SplitMix64(uint64(uint32(Seed)) ^ 0x57A7E5EEDull);
 	Phase = double(Drawn >> 11) * (UE_DOUBLE_TWO_PI / 9007199254740992.0);
 	const double Values[] = { AngleDegrees, Wave, Wavelength, Spacing, double(Seed), 1.0 };
 	Hash = FXxHash64::HashBuffer(Values, sizeof(Values)).Hash;
@@ -288,7 +279,7 @@ void FWaveInteriorField::ListPieces(const FInteriorRegion& Region, double Reach,
 	for (int64 Line = FirstLine; Line <= LastLine; Line++)
 	{
 		const double S = (double(Line) + 0.5) * Spacing;
-		const uint64 Group = CSCityLotsInterior_Mix(Hash ^ (uint64(uint32(int32(Line))) * 0xD1B54A32D192ED03ull));
+		const uint64 Group = SplitMix64(Hash ^ (uint64(uint32(int32(Line))) * 0xD1B54A32D192ED03ull));
 		for (int64 Index = FirstPiece; Index <= LastPiece; Index++)
 		{
 			const double TA = double(Index) * InteriorPieceCm;
@@ -302,7 +293,7 @@ void FWaveInteriorField::ListPieces(const FInteriorRegion& Region, double Reach,
 			Piece.Line = int32(Line);
 			Piece.Index = int32(Index);
 			Piece.Group = Group;
-			Piece.Id = CSCityLotsInterior_Mix(Group ^ (uint64(uint32(int32(Index))) * 0x9E3779B97F4A7C15ull) ^ 0x1D);
+			Piece.Id = SplitMix64(Group ^ (uint64(uint32(int32(Index))) * 0x9E3779B97F4A7C15ull) ^ 0x1D);
 			Piece.Box = Box;
 		}
 	}

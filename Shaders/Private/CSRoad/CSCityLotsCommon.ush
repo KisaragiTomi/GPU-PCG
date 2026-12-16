@@ -1,5 +1,6 @@
 // What the city's plot passes share (CSCityLots.usf, CSCityAirLots.usf): the terms their fingerprints sum, and the field's facade cells as
-// a tile's fingerprint reads them. Sums only, so that the order the threads add in never shows.
+// a tile's fingerprint reads them. Sums only, so that the order the threads add in never shows. Also splitmix64 on 64-bit words, which the
+// layout (CSCityLotsLayout.usf) and its facing layer (CSCityLotsInterior.usf) draw their choices and ids with.
 #pragma once
 
 // As ACSCityFieldActor::CellCm.
@@ -48,6 +49,48 @@ uint2 LotsStart(uint Salt)
 uint2 LotsMix4(uint2 H, uint4 V)
 {
 	return LotsMix(LotsMix(LotsMix(LotsMix(H, V.x), V.y), V.z), V.w);
+}
+
+// 64-bit words as (low, high): splitmix64, bit for bit the CPU's CSCity::SplitMix64 (CSCityLayout.h).
+uint2 LotsMul32(uint A, uint B)
+{
+	const uint A0 = A & 0xFFFFu;
+	const uint A1 = A >> 16u;
+	const uint B0 = B & 0xFFFFu;
+	const uint B1 = B >> 16u;
+	const uint P00 = A0 * B0;
+	const uint P01 = A0 * B1;
+	const uint P10 = A1 * B0;
+	const uint P11 = A1 * B1;
+	const uint Mid = (P00 >> 16u) + (P01 & 0xFFFFu) + (P10 & 0xFFFFu);
+	return uint2((P00 & 0xFFFFu) | (Mid << 16u), P11 + (P01 >> 16u) + (P10 >> 16u) + (Mid >> 16u));
+}
+
+uint2 LotsMul64(uint2 A, uint2 B)
+{
+	uint2 P = LotsMul32(A.x, B.x);
+	P.y += A.y * B.x + A.x * B.y;
+	return P;
+}
+
+uint2 LotsAdd64(uint2 A, uint2 B)
+{
+	const uint Low = A.x + B.x;
+	return uint2(Low, A.y + B.y + (Low < A.x ? 1u : 0u));
+}
+
+// Shifted right by N, 0 < N < 32.
+uint2 LotsShr64(uint2 A, uint N)
+{
+	return uint2((A.x >> N) | (A.y << (32u - N)), A.y >> N);
+}
+
+uint2 LotsMix64(uint2 X)
+{
+	X = LotsAdd64(X, uint2(0x7F4A7C15u, 0x9E3779B9u));
+	X = LotsMul64(X ^ LotsShr64(X, 30u), uint2(0x1CE4E5B9u, 0xBF58476Du));
+	X = LotsMul64(X ^ LotsShr64(X, 27u), uint2(0x133111EBu, 0x94D049BBu));
+	return X ^ LotsShr64(X, 31u);
 }
 
 // The field's four building maps (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h): a pass that reads them defines LOTS_BUILDING_READS to 1

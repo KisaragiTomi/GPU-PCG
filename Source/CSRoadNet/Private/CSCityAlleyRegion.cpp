@@ -3,6 +3,7 @@
 #include "CSCityBuildingActor.h"
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
+#include "CSCitySplineSample.h"
 #include "CSCityStreetActor.h"
 #include "CSRoadNet.h"
 #include "CSRoadNetworkActor.h"
@@ -44,7 +45,9 @@ void ACSCityAlleyRegion::Generate()
 	for (ACSRoadSplineActor* Old : Generated) if (IsValid(Old)) Old->Destroy();
 	Generated.Reset();
 
-	// The box's rectangle from above, and the plots reserved in it.
+	// The box's rectangle from above, and the plots reserved in it: by level, the buildings placed by hand (the actors and the field's) and
+	// the ground the streets keep, their whole strips rather than their plots (a street gathers the earlier streets' plots for its own
+	// layout, ACSCityStreetActor::Relayout; the network gathers by network, ACSRoadNetworkActor::BuildBatchBuildings).
 	const FTransform Placement = Bounds->GetComponentTransform();
 	const FVector Extent = Bounds->GetUnscaledBoxExtent();
 	TArray<FVector2D> Corners;
@@ -96,9 +99,7 @@ void ACSCityAlleyRegion::Generate()
 		if (!Box.bIsValid || !Box.Intersect(Area) || Width <= 0.0 || ACSRoadNetworkActor::NetworkOf(Road) != Network) continue;
 		CSCity::FRoadLine& Line = SmallRoads.AddDefaulted_GetRef();
 		Line.HalfWidth = Width * 0.5;
-		const double Length = Spline->GetSplineLength();
-		const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Length / 200.0), 1, 4096);
-		for (int32 Step = 0; Step <= Steps; Step++) Line.Points.Add(Spline->GetLocationAtDistanceAlongSpline(Length * Step / Steps, ESplineCoordinateSpace::World));
+		Line.Points = CSCity::SampleSpline(*Spline, 0.0, Spline->GetSplineLength());
 	}
 	const TArray<CSCity::FAlley> Alleys = CSCity::CutAlleys(CSCity::LayoutAlleys(Region, Reserved, Settings), SmallRoads, Reach, Height, double(Network->SplineSettings.JunctionHeight) * 100.0, Settings.MinBlockSize * 0.25);
 

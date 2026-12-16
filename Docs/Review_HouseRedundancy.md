@@ -31,6 +31,13 @@
   - A25 剩下那处（`CSCityFacade.cpp` 建组件前的判空）主会话做完，已删；
   - G8（脚本去重）：E21、E22、E24、E27、E28 做完，已删。槽名改由 C++ 给出（`UCSCityFacadeKit::GetFacadeSlotNames`），截图脚本数全部槽。E19、E25 只剩 Palmsland 那部分，改动在工程 `Saved/CityEditGpu_Wave13/H/G8/patches/g8_4_palmsland_held.patch`（只在本机），等能测 Palmsland 再换进；
   - C13（楼带的道路输入改读路图）做完，已删：楼带和批量楼共用一份路表（`CSRoadNetworkActor_FillRoadTables`），路网在路图写完时排楼带；`UpdateStreets` 每轮的取线、采样和 `FollowedWidth` 那份 `RoadWidth()` 副本一起删了；高架和隧道照旧挡楼块。规则在 `CSRoadNetworkActor.h` 的 `PlotRoads`、`RoadMapReadyForStreets` 两处注释和 `CSCityStreetActor.h` 开头。
+  - G6（楼宇与路网的去重，用户 12-16 答了楼带不读密度、大小之后做）：C11、C15、C16、C17、C25、C26 做完，已删：
+    - C11：路和车库的 id 只在 `ACSRoadNetworkActor::SplineId`、`GarageId` 里算，楼带的 `Anchor.Group` 直接取 `SplineId`；
+    - C15：三种口径写进 `ACSRoadNetworkActor::BuildBatchBuildings`、`ACSCityStreetActor::Relayout`、`ACSCityAlleyRegion::Generate` 的注释；
+    - C16：GPU 那半并进 `CSCityLotsCommon.ush`（`LotsMix64` 等），离线 DXC 编出的 DXIL 逐字节不变；CPU 那半只留 `CSCity::SplitMix64`（`CSCityLayout.h`）；
+    - C17：楼带、小巷、小路共用 `CSCity::SampleSpline`（`CSCitySplineSample.h`）。楼带的采样点逐位不变；小巷、小路的距离改成先除后乘，采样点可能差 1 ulp；小路原来没有段数上限，现在和另外两处一样最多 4096 段（8.19 km 以上才碰得到）；
+    - C25：`UCSCityFacadeKit::Resolve`、`StoreyCm`；
+    - C26：`CSCity::SetMassing`、`CopyMassing`（`CSCityFacade.h`）。
 - **12-16 定不做：** B21（区域的件权重和改由 C++ 预算），已删。它要多开一张 SRV，运行时省得很少，权重取整可能翻，方向也和「逻辑尽量放 GPU」相反。
 - 改动要点都在源码注释里。表里标 🟡 的条目只做了一部分，并写明剩下什么。
 
@@ -53,14 +60,12 @@
 
 ## 结论摘要
 
-- 剩 9 条，按去向分：
+- 剩 3 条，按去向分：
 
   | 去向 | 条数 | 条目 |
   | --- | --- | --- |
-  | GPU 上去重（着色器） | 2 | B24；C16 的 GPU 那半 |
-  | 留在 CPU，照常去重 | 8 | C11、C15、C16 的 CPU 那半、C17、C25、C26；E 组 2 条（都是脚本，各剩 Palmsland 那部分） |
-
-  C16 拆成两半分别计，所以两行加起来是 10。
+  | GPU 上去重（着色器） | 1 | B24 |
+  | 留在 CPU，照常去重 | 2 | E19、E25（都是脚本，各剩 Palmsland 那部分） |
 
 ## 一、方法与口径
 
@@ -70,7 +75,6 @@
 
    | 合并掉的 | 并入 |
    | --- | --- |
-   | A08 | C16 |
    | A18 | B24 |
 
 4. 12-15 按 c7f7e3e 逐条复核：已不存在的删掉，只成立一部分的改写成剩下的那部分。
@@ -88,16 +92,9 @@
 ### 3.2 GPU 上去重
 
 - **城市着色器：** B24，lowbias32 哈希合一，价值低。
-- **楼块着色器：** C16 的 GPU 那半，两份 64 位整数运算并进 `CSCityLotsCommon.ush`。
 
 ### 3.3 留在 CPU 的
 
-- **楼宇与路网：**
-  - C11：身份哈希，楼带的 `Anchor.Group` 要和路网的 `FSplineRoad::Id` 一致；
-  - C15：保留地收集的三种口径，写进注释；
-  - C16 的 CPU 那半：splitmix64 三份；
-  - C17：样条采样，给 GPU 准备输入；
-  - C25、C26。
 - **测试与脚本：** E 组 2 条，都在脚本里，各剩 Palmsland 那部分。
 
 ## 四、逐组明细
@@ -109,12 +106,7 @@
 | **GPU 去重** | 在着色器或 GPU 写入层里合并 |
 | **CPU** | 照常去重 |
 
-### 4.1 立面 C++（1 条）
-
-| ID | 类别 | 位置 | 问题与证据 | 去向与做法 | 置信度 | 进度 |
-| --- | --- | --- | --- | --- | --- | --- |
-
-### 4.2 立面着色器（1 条，GPU 去重）
+### 4.1 立面着色器（1 条，GPU 去重）
 
 范围是 `Shaders/Private/CSRoad/CSCityFacade.usf`。下表是 12-16 G3 换进后离线编的 DXIL 大小：引擎自带的 dxc（`-T cs_6_6 -HV 2021`），`Platform.ush` 打桩。绝对值和引擎实编的不同，只用来比改前改后。
 
@@ -134,18 +126,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | B24 | duplicate | `FacadeHash` 对 `CSCityGroundQuery.ush` 对 `PCGMathCommon.ush` | 同一个 lowbias32 在 `Shaders/` 下有 8 份（`CSRoad/` 下 7 份，另有 `PCGMathCommon.ush`）；两个指纹着色器的合并函数也相同。A18 并入本条 | 放进城市共享 .ush。纯合并不改结果，只有改哈希的输入才会改变抽样结果 | high（价值低） | |
 
-### 4.3 城市楼宇、楼块与路网集成（6 条）
-
-| ID | 类别 | 位置 | 问题与证据 | 去向与做法 | 置信度 | 进度 |
-| --- | --- | --- | --- | --- | --- | --- |
-| C11 | duplicate（耦合） | 身份哈希 4 份 | 楼带的 `Anchor.Group` 必须和网络的 `FSplineRoad::Id` 一致 | **CPU**：共用一个 `SplineId` | high | |
-| C15 | duplicate（已分叉） | 保留地收集：网络（手放楼 + 名下楼带）、楼带（手放楼 + 之前的楼带）、小巷（关卡 ∩ 区域） | 三种口径，各自又加上了场里手放楼的保留区 | **CPU**：B5 已落地，收集 actor 只能在 CPU 上做；口径的差别写进注释 | medium | |
-| C16 | duplicate | splitmix64：GPU 上 `CSCityLotsInterior.usf` 的 `Interior*64` 对 `CSCityLotsLayout.usf` 的 `Layout*64`；CPU 上 `CSCityLayout.cpp`、`CSCityLotsInterior.cpp`、`CSCityLotsLayoutGpu.cpp` 各一份 | GPU 两份除了前缀逐行相同；CPU 三份。A08 并入本条 | 拆两半：**GPU 去重**，并进两个文件都已 include 的 `CSCityLotsCommon.ush`，DXIL 应逐字节不变；**CPU**，共用一份 | high | 🟡 部分：悬空体量那份 11-23 随 C2 删了，GPU 上的哈希与属性场格子已放进 `CSCityLotsCommon.ush`；其余几样随 CPU 楼块布局删掉已经没有了 |
-| C17 | duplicate | 楼带、小巷、小路的样条采样 | 「每约 2 m 取一点」写了三份 | **CPU**：共用一个 `SampleSpline` | high | |
-| C25 | duplicate | 「空 Kit 时取 `Default()`」9 处（楼带占 5 处）；层高钳到 ≥100 cm 5 处 | — | **CPU**：`UCSCityFacadeKit::Resolve`、`StoreyCm` | medium | |
-| C26 | duplicate | 手放楼、楼带、场的手动楼（`CSCityManualLots.cpp`、`CSCityManualFacades.cpp`） | 体量覆盖字段的映射在 4 个文件里各写一遍，`bLockMassing = Stack != Auto` 有 3 份 | **CPU**：抽一个内联 helper | medium | |
-
-### 4.4 测试与脚本（2 条，CPU）
+### 4.2 测试与脚本（2 条，CPU）
 
 | ID | 类别 | 位置 | 问题 | 做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -203,5 +184,4 @@
 ## 六、建议的处理顺序
 
 1. **城市着色器：** B24 的哈希合一价值低，先不做。
-2. **楼宇与路网 CPU：** C11、C15（只写注释）、C16、C17、C25、C26。这几条落在楼带文件或楼块布局着色器里，等用户答了楼带读楼图那一问再做。
-3. **脚本公共模块：** 只剩 E19、E25 的 Palmsland 那部分（g8_4），等能测 Palmsland 再换进。
+2. **脚本公共模块：** 只剩 E19、E25 的 Palmsland 那部分（g8_4），等能测 Palmsland 再换进。

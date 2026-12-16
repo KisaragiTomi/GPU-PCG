@@ -40,7 +40,8 @@
 #error LAYOUT_ROAD_MAP is the candidates' (pass 4) alone, never the facing layer's
 #endif
 
-// The field's building maps (CSCityLotsCommon.ush, CSCityFieldBuildingMaps.h), which the slots and the candidates read.
+// The field's building maps (CSCityLotsCommon.ush, CSCityFieldBuildingMaps.h), which the slots and the candidates read; its splitmix64
+// (LotsMix64), which every draw and id is made with.
 #define LOTS_BUILDING_READS (LAYOUT_PASS == 3 || LAYOUT_PASS == 4)
 #include "CSCityLotsCommon.ush"
 
@@ -171,48 +172,7 @@ uint LayoutFacingItem(uint Listed)
 }
 #endif
 
-// 64-bit words as (low, high): splitmix64, what LayoutLots draws every choice from, exactly.
-uint2 LayoutMul32(uint A, uint B)
-{
-	const uint A0 = A & 0xFFFFu;
-	const uint A1 = A >> 16u;
-	const uint B0 = B & 0xFFFFu;
-	const uint B1 = B >> 16u;
-	const uint P00 = A0 * B0;
-	const uint P01 = A0 * B1;
-	const uint P10 = A1 * B0;
-	const uint P11 = A1 * B1;
-	const uint Mid = (P00 >> 16u) + (P01 & 0xFFFFu) + (P10 & 0xFFFFu);
-	return uint2((P00 & 0xFFFFu) | (Mid << 16u), P11 + (P01 >> 16u) + (P10 >> 16u) + (Mid >> 16u));
-}
-
-uint2 LayoutMul64(uint2 A, uint2 B)
-{
-	uint2 P = LayoutMul32(A.x, B.x);
-	P.y += A.y * B.x + A.x * B.y;
-	return P;
-}
-
-uint2 LayoutAdd64(uint2 A, uint2 B)
-{
-	const uint Low = A.x + B.x;
-	return uint2(Low, A.y + B.y + (Low < A.x ? 1u : 0u));
-}
-
-// Shifted right by N, 0 < N < 32.
-uint2 LayoutShr64(uint2 A, uint N)
-{
-	return uint2((A.x >> N) | (A.y << (32u - N)), A.y >> N);
-}
-
-uint2 LayoutMix64(uint2 X)
-{
-	X = LayoutAdd64(X, uint2(0x7F4A7C15u, 0x9E3779B9u));
-	X = LayoutMul64(X ^ LayoutShr64(X, 30u), uint2(0x1CE4E5B9u, 0xBF58476Du));
-	X = LayoutMul64(X ^ LayoutShr64(X, 27u), uint2(0x133111EBu, 0x94D049BBu));
-	return X ^ LayoutShr64(X, 31u);
-}
-
+// Two 64-bit words as (low, high) (CSCityLotsCommon.ush's LotsMix64): the first below the second.
 bool LayoutLess64(uint2 A, uint2 B)
 {
 	return A.y != B.y ? A.y < B.y : A.x < B.x;
@@ -227,7 +187,7 @@ float LayoutUnit(uint2 Mixed)
 // CSCity::LotId.
 uint2 LayoutLotId(uint2 Anchor, uint Slot, bool bRight)
 {
-	return LayoutMix64(Anchor ^ LayoutMix64(uint2(Slot * 2u + (bRight ? 1u : 0u), 0u)));
+	return LotsMix64(Anchor ^ LotsMix64(uint2(Slot * 2u + (bRight ? 1u : 0u), 0u)));
 }
 
 // A float as a uint that sorts as the float does (an atomic minimum), and back.
@@ -1483,7 +1443,7 @@ uint2 LayoutCentreId(float2 Position, float2 Facing, uint Layer)
 	const int2 Cell = LayoutIds.zw + int2(LayoutIdCell(Position.x * (1.0 / LAYOUT_ID_CELL) + LAYOUT_ID_OFFSET), LayoutIdCell(Position.y * (1.0 / LAYOUT_ID_CELL) + LAYOUT_ID_OFFSET));
 	const float2 Turned = float2(Facing.x * LAYOUT_ID_TURN.x - Facing.y * LAYOUT_ID_TURN.y, Facing.x * LAYOUT_ID_TURN.y + Facing.y * LAYOUT_ID_TURN.x);
 	const uint Eighth = (Turned.x < 0.0 ? 1u : 0u) | (Turned.y < 0.0 ? 2u : 0u) | (abs(Turned.x) < abs(Turned.y) ? 4u : 0u);
-	const uint2 Id = LayoutMix64(uint2(asuint(Cell.x), asuint(Cell.y)) ^ LayoutMix64(uint2(Eighth | (Layer << 3u), LAYOUT_ID_SALT)));
+	const uint2 Id = LotsMix64(uint2(asuint(Cell.x), asuint(Cell.y)) ^ LotsMix64(uint2(Eighth | (Layer << 3u), LAYOUT_ID_SALT)));
 	return any(Id != uint2(0u, 0u)) ? Id : uint2(1u, 0u);
 }
 
@@ -1491,7 +1451,7 @@ uint2 LayoutCentreId(float2 Position, float2 Facing, uint Layer)
 // LayoutDepthFloor (one drawn shallower than that keeps its own), the deepest a plot can be at most. Unpainted it is the depth drawn exactly.
 float LayoutDrawnDepth(uint2 Id, float Scale, float Deepest)
 {
-	const float Drawn = lerp(LayoutSizes1.x, LayoutSizes1.y, LayoutUnit(LayoutMix64(Id ^ LayoutSeed ^ uint2(1u, 0u))));
+	const float Drawn = lerp(LayoutSizes1.x, LayoutSizes1.y, LayoutUnit(LotsMix64(Id ^ LayoutSeed ^ uint2(1u, 0u))));
 	return min(max(Drawn * Scale, min(Drawn, LayoutDepthFloor)), Deepest);
 }
 
@@ -2319,7 +2279,7 @@ void LayoutCandidateCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	float Base = lerp(P0.z, P1.z, (At - P0.w) / max(P1.w - P0.w, 1.0e-6));
 	const float FHS = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S1);
 	const float FHE = LayoutHeightAlong(FirstPoint, NumPoints, At + Side * S0);
-	const float Height = lerp(LayoutSizes1.z, LayoutSizes1.w, LayoutUnit(LayoutMix64(Id ^ LayoutSeed ^ uint2(2u, 0u))));
+	const float Height = lerp(LayoutSizes1.z, LayoutSizes1.w, LayoutUnit(LotsMix64(Id ^ LayoutSeed ^ uint2(2u, 0u))));
 	if (Width < LayoutSizes2.x || LotDepth < LayoutSizes2.x || !LayoutInRegion(Centre))
 	{
 		LayoutWriteNoCandidate(Address);
@@ -2358,7 +2318,7 @@ void LayoutCandidateCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		Drops.w = LotDepth > 0.0 ? 0.5 * (Under[0] + Under[1] - Under[2] - Under[3]) / LotDepth : 0.0;
 	}
 	else Base = bTerrain ? Lowest - 50.0 : Base - 50.0;
-	const uint2 Priority = LayoutMix64(Id ^ LayoutSeed ^ uint2(5u, 0u));
+	const uint2 Priority = LotsMix64(Id ^ LayoutSeed ^ uint2(5u, 0u));
 	const uint Row = Address * LAYOUT_CANDIDATE_STRIDE;
 	LayoutCandidatesRW[Row] = asuint(float4(Front, Along));
 	LayoutCandidatesRW[Row + 1u] = asuint(float4(S0, S1, A, B));
@@ -2598,7 +2558,7 @@ void LayoutResolveCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	const uint2 Id = Keys.xy;
 	if (LayoutFlags.y != 0u)
 	{
-		const uint2 Draw = LayoutShr64(LayoutMix64(Id ^ uint2(LayoutSeedRaw, 0u) ^ uint2(7u, 0u)), 11u);
+		const uint2 Draw = LotsShr64(LotsMix64(Id ^ uint2(LayoutSeedRaw, 0u) ^ uint2(7u, 0u)), 11u);
 		if (LayoutLess64(Draw, LayoutVacancy))
 		{
 			LayoutWriteNoBase(C);

@@ -166,9 +166,10 @@ namespace
 {
 TAutoConsoleVariable<int32> CVarCSCityGroundEnclosed(
 	TEXT("CSCity.GroundEnclosed"),
-	0,
-	TEXT("1: unpainted ground a network's roads close in, and a band along its roads that close nothing in, is level 0 (CSCityGroundEnclosure.h). ")
-	TEXT("0 (the default until the user has seen it): the ground as before, bit for bit. A network writes its ground whole when it flips."),
+	1,
+	TEXT("1 (the default, the user's of 2026-12-16): unpainted ground a network's roads close in, and a band along every side of its roads that is not ")
+	TEXT("closed in, is level 0 (CSCityGroundEnclosure.h); Fill Ground Height Map paints those cells and no others. 0: unpainted ground is none, ")
+	TEXT("the fill paints within the ground kit's Reach of the roads. A network writes its ground whole when it flips."),
 	ECVF_Default);
 
 // The most updates whose readbacks wait to land: past it the oldest go, and the next to land is taken as a first (nothing told is lost).
@@ -218,8 +219,8 @@ bool GroundEnclosedOn()
 
 uint32 GroundEnclosureBandSidesCpu(uint32 Bits)
 {
-	if ((Bits & GroundEnclosureBit::Ground) == 0u || (Bits & (GroundEnclosureBit::Left | GroundEnclosureBit::Right)) != 0u) return 0u;
-	return GroundEnclosureBit::BandLeft | GroundEnclosureBit::BandRight;
+	if ((Bits & GroundEnclosureBit::Ground) == 0u) return 0u;
+	return ((Bits & GroundEnclosureBit::Left) == 0u ? GroundEnclosureBit::BandLeft : 0u) | ((Bits & GroundEnclosureBit::Right) == 0u ? GroundEnclosureBit::BandRight : 0u);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

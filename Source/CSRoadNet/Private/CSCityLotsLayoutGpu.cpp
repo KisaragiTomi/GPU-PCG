@@ -369,15 +369,6 @@ FUintVector4 CSCityLotsLayout_Row(double A, double B, double C, double D)
 	return FUintVector4(CSCityLotsLayout_Bits(A), CSCityLotsLayout_Bits(B), CSCityLotsLayout_Bits(C), CSCityLotsLayout_Bits(D));
 }
 
-// splitmix64 (LayoutLots' Mix).
-uint64 CSCityLotsLayout_Mix(uint64 X)
-{
-	X += 0x9E3779B97F4A7C15ull;
-	X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull;
-	X = (X ^ (X >> 27)) * 0x94D049BB133111EBull;
-	return X ^ (X >> 31);
-}
-
 FUintVector2 CSCityLotsLayout_Words(uint64 X)
 {
 	return FUintVector2(uint32(X), uint32(X >> 32));
@@ -555,7 +546,7 @@ void CSCityLotsLayout_Begin(FLotsLayoutInputs& In, const FLotSettings& Settings,
 	In.bFill = Settings.bFill;
 	In.KeptGrow = float(Settings.bFill ? Settings.Gap * 0.5 : 0.0);
 	In.RivalGrow = float(Settings.bFill ? Settings.Gap : 0.0);
-	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
+	In.Seed = CSCityLotsLayout_Words(SplitMix64(uint64(uint32(Settings.Seed)) + 0x5EEDull));
 	In.SeedRaw = uint32(Settings.Seed);
 	// LotVacant: a plot's draw (its 53 bits) under Vacancy of 2^53.
 	In.bVacancy = Vacancy > 0.0;
@@ -803,7 +794,7 @@ TSharedRef<FLotsLayoutInputs> PackInteriorLayout(const TSharedRef<const ICSCityI
 	In.bFill = true;
 	In.KeptGrow = float(Gap * 0.5);
 	In.RivalGrow = float(Gap);
-	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
+	In.Seed = CSCityLotsLayout_Words(SplitMix64(uint64(uint32(Settings.Seed)) + 0x5EEDull));
 	In.SeedRaw = uint32(Settings.Seed);
 	In.bVacancy = Vacancy > 0.0;
 	In.Vacancy = CSCityLotsLayout_Words(uint64(FMath::Min(FMath::CeilToDouble(FMath::Max(Vacancy, 0.0) * 9007199254740992.0), 9007199254740992.0)));
@@ -883,7 +874,7 @@ TSharedRef<FLotsLayoutInputs> PackFacingInteriorLayout(double FieldAngle, const 
 	In.bFill = true;
 	In.KeptGrow = float(Gap * 0.5);
 	In.RivalGrow = float(Gap);
-	In.Seed = CSCityLotsLayout_Words(CSCityLotsLayout_Mix(uint64(uint32(Settings.Seed)) + 0x5EEDull));
+	In.Seed = CSCityLotsLayout_Words(SplitMix64(uint64(uint32(Settings.Seed)) + 0x5EEDull));
 	In.SeedRaw = uint32(Settings.Seed);
 	In.bVacancy = Vacancy > 0.0;
 	In.Vacancy = CSCityLotsLayout_Words(uint64(FMath::Min(FMath::CeilToDouble(FMath::Max(Vacancy, 0.0) * 9007199254740992.0), 9007199254740992.0)));

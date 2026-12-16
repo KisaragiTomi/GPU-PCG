@@ -20,9 +20,10 @@
 //    bounded and the other not), each taken the way that has its bounded side on its left (a ray to +x, the crossings counted half open, the
 //    side from the sign of a cross product: no division). So a dead end within a loop has both sides enclosed, one outside neither, and a road
 //    or a little network within a loop both.
-//  - The band (the user's, 12-07: a road that closes nothing in grows ground a little way out to either side): the sides GroundEnclosureBandSides
-//    (CSCityGroundEnclosure.ush) gives, the one place that says which: a ground road with neither side enclosed (a dead end, an open block, a
-//    lone road), both sides; one with a side enclosed (a rim, a road within an enclosure), none. How far out (cm from the road's outer edge,
+//  - The band (the user's, 12-07: a road that closes nothing in grows ground a little way out to either side; 12-16: so does a network's
+//    outer ring, outwards): the sides GroundEnclosureBandSides (CSCityGroundEnclosure.ush) gives, the one place that says which: every side of
+//    a ground road that is not enclosed. A dead end, an open block, a lone road, both sides; a rim of a network's outside, the side away from
+//    what it bounds; a road within an enclosure, or a rim nested within another part, none. How far out (cm from the road's outer edge,
 //    GroundEnclosureBandMax at the most) is the network's, given when its enclosures are made; the road rows carry it with each piece
 //    (CSCityGroundRoads.h).
 //  - A road slot's bits (GroundEnclosureBit): its left side enclosed, its right side, a rim, a rim bounded on its left, a ground road, its
@@ -34,8 +35,8 @@
 //    changed far from any road the map's change log holds: a loop closed or opened, a rim dragged; a reader widens it by the band); each
 //    outside's box of its rims (where the enclosures lie, GroundEnclosureFacesMax of them at the most) and the box of every rim; each band
 //    road's box (GroundEnclosureBandsMax at the most) and the box of every one (a reader widens them by the band).
-//  - Off unless CSCity.GroundEnclosed (0 until the user has seen it, wave 11 step 6): the ground makes none and binds none, and its road rows
-//    and their hashes are as before, bit for bit.
+//  - Only with CSCity.GroundEnclosed (1 by default, the user's of 2026-12-16; wave 11 step 6): with it 0 the ground makes none and binds none,
+//    and its road rows and their hashes are as they were without, bit for bit.
 //  - The CPU's twin (FGroundEnclosureCpu) makes the same bits and rims from the map's mirror (the faces' signs and the nests do not hang on an
 //    ulp: the angles are each side's own atan2), and WindingAt the same winding as the GPU's at a point, bit for bit (the same chords and
 //    products, each rounded on its own).
@@ -135,7 +136,7 @@ inline constexpr float GroundEnclosureTurnUnits = 65536.0f;
 inline constexpr int32 GroundEnclosureTurnFull = 411775;
 inline constexpr int32 GroundEnclosureTurnQuarter = 102944;
 
-// CSCity.GroundEnclosed: whether the ground reads the enclosures and the bands (0, the default, until the user has seen it).
+// CSCity.GroundEnclosed: whether the ground reads the enclosures and the bands (1, the default, the user's of 2026-12-16).
 bool GroundEnclosedOn();
 
 // GroundEnclosureBandSides (CSCityGroundEnclosure.ush), the one place that says which sides of a road grow a band: from its bits as they

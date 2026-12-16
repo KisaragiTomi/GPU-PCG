@@ -550,15 +550,16 @@ public:
 	 *  (CSCityGround.h): cut at the roads' surfaces, walled where its levels step and where it stands off a road's edge, written on the
 	 *  GPU in squares of the world about GroundTileSize wide; the free ground between the buildings has the ground kit's props where the field's
 	 *  prop layers ask (CSCityGroundProps.h). Nothing painted, no ground: Fill Ground Height Map paints the map once from the roads. With
-	 *  CSCity.GroundEnclosed (off until the user has seen it), unpainted ground the network's roads close in, and a band along its roads that close
-	 *  nothing in (GroundBandWidth), is level 0 (height 0; CSCityGroundEnclosure.h). It has no collision; its mesh is the GPU's alone until it is
+	 *  CSCity.GroundEnclosed (on by default), unpainted ground the network's roads close in, and a band along every side of its roads that is not
+	 *  closed in (GroundBandWidth), is level 0 (height 0; CSCityGroundEnclosure.h). It has no collision; its mesh is the GPU's alone until it is
 	 *  baked (bBakeNanite). */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (EditCondition = "bBatchBuildings"))
 	bool bBuildGround = false;
 
-	/** How far out the ground reaches to either side of a road that closes nothing in (a dead end, an open block, a lone road), from the road's
-	 *  outer edge (m; round at a dead end); unpainted ground there reads as level 0 (CSCityGroundEnclosure.h). 0: no band. 50 m keeps the deepest
-	 *  plots on the ground (3 m setback and 40 m FillDepth, and some): make it wider for deeper plots. Only with CSCity.GroundEnclosed. */
+	/** How far out the ground reaches from every side of a road that is not closed in (either side of a road that closes nothing in: a dead end,
+	 *  an open block, a lone road; the outer side of the network's outer ring), from the road's outer edge (m; round at a dead end); unpainted
+	 *  ground there reads as level 0 (CSCityGroundEnclosure.h), and Fill Ground Height Map paints no further out. 0: no band. 50 m keeps the
+	 *  deepest plots on the ground (3 m setback and 40 m FillDepth, and some): make it wider for deeper plots. Only with CSCity.GroundEnclosed. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Ground", meta = (ClampMin = "0", ClampMax = "200", UIMin = "0", UIMax = "200", Units = "m", EditCondition = "bBuildGround"))
 	float GroundBandWidth = 50.0f;
 
@@ -841,19 +842,20 @@ public:
 	UFUNCTION(CallInEditor, Category = "CS2 Road", meta = (DisplayName = "Rebuild"))
 	void RebuildAndRelayout();
 
-	/** Paints the city field's height map (its terraces) once from the roads, where nothing is painted yet: every cell within the ground kit's
-	 *  Reach of a road, at the roads' height there plus what the field's elevation channel raises or lowers, to the nearest of the kit's levels
-	 *  (CSCityGround.h). With CSCity.GroundEnclosed also every cell the roads close in and every cell of a band (GroundBandWidth), however far
-	 *  from a road (the nearest roads found within 2 km). What is painted stays; from then on the ground is the map's alone. Makes a field if the
-	 *  level has none. Needs only the road map (any build of the roads), whose bridges and tunnels it leaves out. */
+	/** Paints the city field's height map (its terraces) once from the roads, where nothing is painted yet, at the roads' height there plus what
+	 *  the field's elevation channel raises or lowers, to the nearest of the kit's levels (CSCityGround.h): with CSCity.GroundEnclosed (on by
+	 *  default) the cells the ground takes as level 0 and no others, every cell the roads close in and every cell of a band (GroundBandWidth),
+	 *  however far from a road (the nearest roads found within 2 km); without it every cell within the ground kit's Reach of a road. What is
+	 *  painted stays; from then on the ground is the map's alone. Makes a field if the level has none. Needs only the road map (any build of the
+	 *  roads), whose bridges and tunnels it leaves out. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Ground")
 	void FillGroundHeightMap();
 
 	/** For now (CityEditGpu wave 12, the user's of 2026-12-11; CityEditGpu_Plan.md item 17: where the base lies is painted, the user's ruling of
 	 *  2026-12-14: nothing painted, no base): paints, once, where the base lies from the roads there are. Over the cells the base is laid out
 	 *  over (its box, Lots.BaseArea, rounded out to whole 64 m cells), every building cell with nothing painted on any of the four maps that lies
-	 *  within the ground kit's Reach of a ground road, in an area the roads close in or in a band of GroundBandWidth wider than Reach (where Fill
-	 *  Ground Height Map paints the ground) takes density 100 (built, as wide as with nothing painted before); the cells past them are left
+	 *  in an area the roads close in or in a band (GroundBandWidth; where Fill Ground Height Map paints the ground with CSCity.GroundEnclosed,
+	 *  the enclosures made whatever it says) takes density 100 (built, as wide as with nothing painted before); the cells past them are left
 	 *  unpainted (no base), what is painted stays. The base is laid out again there; nothing follows the roads after: a road moved later leaves
 	 *  the cells as they are. Undoable; saved with the level. Makes a field if the level has none. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "CS2 Road|Lots")
@@ -1045,6 +1047,11 @@ public:
 	// The network an actor of the layout (a spline road, a building, an alley region) belongs to: the
 	// network it hangs under, else its level's only network.
 	static ACSRoadNetworkActor* NetworkOf(const AActor* Actor);
+	// The ids the network gives what it builds, from names below the level (no package or world), so the same in every session and in
+	// PIE: a spline road's (CSRoad::FSplineRoad::Id; a street names the road it follows by it, its plots' group) and a building's
+	// driveway (CSCity::FGarage::Id; the building's lot keeps it to find its driveway).
+	static uint64 SplineId(const UActorComponent& Spline);
+	static uint64 GarageId(const AActor& Building);
 
 	UFUNCTION()
 	TArray<FString> GetRoadPrefabOptions() const;

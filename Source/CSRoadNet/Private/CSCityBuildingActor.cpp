@@ -33,7 +33,7 @@ CSCity::FPolygon CSCityBuildingActor_Hull(const ACSCityBuildingActor& Actor)
 CSCity::FBlock CSCityBuildingActor_Box(const ACSCityBuildingActor& Actor, const CSCity::FPolygon& Hull, bool* bOutWidened = nullptr)
 {
 	CSCity::FBlock Block = CSCity::HullBlock(Hull, Actor.GetActorLocation().Z, double(Actor.Height) * 100.0);
-	const UCSCityFacadeKit* Used = Actor.Kit ? Actor.Kit.Get() : UCSCityFacadeKit::Default();
+	const UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Actor.Kit);
 	const TSharedPtr<const CSCity::FFacadeKitTables> Tables = Hull.Num() >= 3 && Used ? CSCity::FindKitTables(*Used) : nullptr;
 	const double Least = Tables ? Tables->LeastSize(Actor.CornerStyle) : 0.0;
 	const bool bWidened = Block.Width < Least || Block.Depth < Least;
@@ -63,11 +63,7 @@ CSCity::FFacadeBuilding CSCityBuildingActor_Building(const ACSCityBuildingActor&
 	Building.Block = CSCityBuildingActor_Box(Actor, CSCityBuildingActor_Hull(Actor));
 	const FString Identity = Actor.GetPathName(Actor.GetOuter());
 	Building.Seed = uint32(FXxHash64::HashBuffer(*Identity, Identity.Len() * sizeof(TCHAR)).Hash);
-	Building.Shape = Actor.MassShape;
-	Building.Stack = Actor.MassStack;
-	Building.Overhang = Actor.MassOverhang;
-	Building.bLockMassing = Actor.MassStack != ECSCityMassStack::Auto;
-	Building.CornerStyle = Actor.CornerStyle;
+	CSCity::SetMassing(Building, Actor.MassShape, Actor.MassStack, Actor.MassOverhang, Actor.CornerStyle);
 	FVector Door;
 	FVector Facing;
 	if (Actor.GarageDoor(Door, Facing))
@@ -219,7 +215,7 @@ void ACSCityBuildingActor::WriteModules()
 		Status = FString::Printf(TEXT("Not built: its outline as drawn over a path, or its box (widened to %.1f x %.1f m, its kit's least) across a terrace's side"),
 			Box.Width / 100.0, Box.Depth / 100.0);
 	}
-	UCSCityFacadeKit* Used = Kit ? Kit.Get() : UCSCityFacadeKit::Default();
+	UCSCityFacadeKit* Used = UCSCityFacadeKit::Resolve(Kit);
 	if (!Used || !bBuildable)
 	{
 		if (FacadePage) CSCity::RemoveFacadeKey(*FacadePage, FIntPoint::ZeroValue);
@@ -301,18 +297,13 @@ bool ACSCityBuildingActor::MakeManualLot(FCSCityManualLot& Out) const
 	Out.Depth = Building.Block.Depth;
 	Out.DoorAt = Building.DoorAt;
 	Out.Kit = Kit;
-	Out.Shape = Building.Shape;
-	Out.Stack = Building.Stack;
-	Out.Overhang = Building.Overhang;
-	Out.bLockMassing = Building.bLockMassing;
-	Out.CornerStyle = Building.CornerStyle;
+	CSCity::CopyMassing(Out, Building);
 	Out.bHasGarage = bHasGarage;
 	Out.GarageLocation = GetActorTransform().TransformPosition(GarageLocation);
 	Out.GarageRoad = GarageRoad;
 	Out.GarageReach = GarageReach;
 	// The driveway's id as AddGarageRoads gave it, and the network that joined it.
-	const FString Identity = GetPathName(GetOuter()) + TEXT(".Garage");
-	Out.GarageId = FXxHash64::HashBuffer(*Identity, Identity.Len() * sizeof(TCHAR)).Hash;
+	Out.GarageId = ACSRoadNetworkActor::GarageId(*this);
 	Out.GarageNetwork = ACSRoadNetworkActor::NetworkOf(this);
 	return true;
 }

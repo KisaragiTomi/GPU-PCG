@@ -24,12 +24,12 @@
 
 // CityEditGpu wave 11 T, steps 4 and 5 (design.md 8.1, 10.6; CSCityGroundEnclosure.h): the ground of a network whose roads are splines, with
 // CSCity.GroundEnclosed set by each test (and put back after). Where nothing is painted, the ground the roads close round is level 0 (height 0),
-// drawn so and read so (GroundHeightAt, by the CPU's twin), and there is none outside them; painted cells keep their levels, with faces down to
-// 0 round a painted level and none round a painted 0; a side taken out has the ground it closed in go once the enclosures' update has landed,
-// put back has it come again as it was, and nothing far off looked at; a loop within a loop and a road within one leave nothing between them
-// out; along the roads that close nothing in a band (round at a dead end) is level 0 too, and past it nothing; with the switch off, no ground
-// where nothing is painted, as before. Step 5: the height map's fill paints every cell a loop closes in (on a slope: no pit, its levels within
-// its roads') and those of a band wider than the kit's Reach, and nothing else past Reach.
+// drawn so and read so (GroundHeightAt, by the CPU's twin), and outside them only the band the outer ring grows outwards (the user's of 12-16);
+// painted cells keep their levels, with faces down to 0 round a painted level and none round a painted 0; a side taken out has the ground it
+// closed in go once the enclosures' update has landed, put back has it come again as it was, and nothing far off looked at; a loop within a
+// loop and a road within one leave nothing between them out; along the roads that close nothing in a band (round at a dead end) is level 0
+// too, and past it nothing; with the switch off, no ground where nothing is painted, as before. Step 5: the height map's fill paints every cell
+// a loop closes in (on a slope: no pit, its levels within its roads') and those of the bands, and nothing past them.
 
 namespace
 {
@@ -283,10 +283,28 @@ FCSCityGroundEnclosedTests_Faces CSCityGroundEnclosedTests_FacesAlong(const FGro
 	}
 	return Out;
 }
+
+// The boxes listed past the first Outsides (the outsides' rims'): the band roads', one a road the map holds, each its road's box widened by the
+// band and a tile's margin, so that a loop's rims' lie along its sides, within 90 m of the square's outline (73 m: 50 m, 15 m and the road's
+// half width). How many there are, or -1 if any lies elsewhere or there are not Outsides boxes.
+int32 CSCityGroundEnclosedTests_BandBoxes(const TArray<FBox2D>& Boxes, int32 Outsides, const FVector2D& Min, double Side)
+{
+	constexpr double Strip = 9000.0;
+	if (Boxes.Num() < Outsides) return -1;
+	for (int32 I = Outsides; I < Boxes.Num(); I++)
+	{
+		const FBox2D& Box = Boxes[I];
+		const bool bAlong = Box.Max.Y <= Min.Y + Strip || Box.Min.Y >= Min.Y + Side - Strip || Box.Max.X <= Min.X + Strip || Box.Min.X >= Min.X + Side - Strip;
+		if (!bAlong) return -1;
+	}
+	return Boxes.Num() - Outsides;
+}
 }
 
-// Four roads round a square of 256 m, no field, nothing painted: the ground the loop closes in drawn at 0 out to its roads, none outside them;
-// one box listed (the loop's outside's rims), every tile under it and no other, the middle's written.
+// Four roads round a square of 256 m, no field, nothing painted: the ground the loop closes in drawn at 0 out to its roads, and outside them in
+// their band (the user's of 12-16: a network's outer ring grows one outwards; 50 m past their outer edges, round at the corners), none past it;
+// the boxes listed the loop's outside's, then a band box for each road the map holds (a side is more than one), along the sides; every tile
+// under them and no other, the middle's written.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedDefaultTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedDefault",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -304,7 +322,14 @@ bool FCSCityGroundEnclosedDefaultTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("the enclosures: nothing on its way"), Network->IsGroundEnclosurePendingForTest());
 	TestTrue(TEXT("the enclosures: an update landed"), Network->GroundEnclosureLandingsForTest() >= 1);
 	const TArray<FBox2D> Boxes = Network->GroundEnclosureBoxesForTest();
-	if (TestEqual(TEXT("boxes listed: the loop's"), Boxes.Num(), 1))
+	const int32 Bands = CSCityGroundEnclosedTests_BandBoxes(Boxes, 1, FVector2D::ZeroVector, S);
+	const CSRoad::FRoadMapGpu* Map = Network->GetRoadMap();
+	if (TestNotNull(TEXT("road map"), Map))
+	{
+		TestEqual(FString::Printf(TEXT("boxes listed: the loop's outside, then one along its sides for each of the %d roads the map holds"), Map->NumRoads()), Bands,
+			Map->NumRoads());
+	}
+	if (Bands >= 4)
 	{
 		const FBox2D& Loop = Boxes[0];
 		const bool bRound = Loop.Min.X < 0.0 && Loop.Min.Y < 0.0 && Loop.Max.X > S && Loop.Max.Y > S && Loop.Min.X > -3000.0 && Loop.Min.Y > -3000.0 && Loop.Max.X < S + 3000.0
@@ -329,8 +354,9 @@ bool FCSCityGroundEnclosedDefaultTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("tiles written that are not listed"), Unlisted, 0);
 	TestTrue(TEXT("the middle's tile written"), Hashes.Contains(CSCityGroundEnclosedTests_Key(*Network, FVector2D(0.5 * S))));
 	AddInfo(FString::Printf(TEXT("%d tiles listed, %d written"), Listed.Num(), Hashes.Num()));
-	// 30 m from the roads' middles: 22 m off their outer edges, either side.
+	// 30 m from the roads' middles: 22 m off their outer edges, either side; 80 m: 72 m off them, past the band.
 	constexpr double Off = 3000.0;
+	constexpr double Past = 8000.0;
 	CSCityGroundEnclosedTests_Check(*this, *Network, TEXT("built"), {
 		CSCityGroundEnclosedTests_Top(TEXT("the middle"), 0.5 * S, 0.5 * S, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("inside, by the side along y = 0"), 0.5 * S, Off, 0.0),
@@ -338,17 +364,22 @@ bool FCSCityGroundEnclosedDefaultTest::RunTest(const FString& Parameters)
 		CSCityGroundEnclosedTests_Top(TEXT("inside, by the side along y = 256 m"), 0.5 * S, S - Off, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("inside, by the side along x = 0"), Off, 0.5 * S, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("inside, by a corner"), Off, Off, 0.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside, by the side along y = 0"), 0.5 * S, -Off),
-		CSCityGroundEnclosedTests_None(TEXT("outside, by the side along x = 256 m"), S + Off, 0.5 * S),
-		CSCityGroundEnclosedTests_None(TEXT("outside, by the side along y = 256 m"), 0.5 * S, S + Off),
-		CSCityGroundEnclosedTests_None(TEXT("outside, by the side along x = 0"), -Off, 0.5 * S),
-		CSCityGroundEnclosedTests_None(TEXT("outside, by a corner"), -Off, -Off) });
+		CSCityGroundEnclosedTests_Top(TEXT("outside, by the side along y = 0 (its band)"), 0.5 * S, -Off, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside, by the side along x = 256 m (its band)"), S + Off, 0.5 * S, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside, by the side along y = 256 m (its band)"), 0.5 * S, S + Off, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside, by the side along x = 0 (its band)"), -Off, 0.5 * S, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside, by a corner (the bands' round)"), -Off, -Off, 0.0),
+		CSCityGroundEnclosedTests_None(TEXT("outside, past the band along y = 0"), 0.5 * S, -Past),
+		CSCityGroundEnclosedTests_None(TEXT("outside, past the band along x = 256 m"), S + Past, 0.5 * S),
+		CSCityGroundEnclosedTests_None(TEXT("outside, past the band along y = 256 m"), 0.5 * S, S + Past),
+		CSCityGroundEnclosedTests_None(TEXT("outside, past the band along x = 0"), -Past, 0.5 * S),
+		CSCityGroundEnclosedTests_None(TEXT("outside, past the bands by a corner"), -0.75 * Past, -0.75 * Past) });
 	return true;
 }
 
 // The same loop with a field: a +2 square (150 cm) painted well inside it, in one tile, and a square of 0 in another: the first's top at 150 with
 // faces along it all round from 150 down to 0, the default level round it; the second's top at 0 with no face round it (a painted 0 is the
-// default's level); none outside the loop.
+// default's level); outside the loop level 0 in its rims' band, none past it.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedPaintedTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedPainted",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -376,7 +407,8 @@ bool FCSCityGroundEnclosedPaintedTest::RunTest(const FString& Parameters)
 		CSCityGroundEnclosedTests_Top(TEXT("below it"), 9500.0, 5500.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("on the square of 0"), 17000.0, 17000.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("beside it"), 20500.0, 17000.0, 0.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside the loop"), -3000.0, 12800.0) });
+		CSCityGroundEnclosedTests_Top(TEXT("outside the loop, in its rims' band"), -3000.0, 12800.0, 0.0),
+		CSCityGroundEnclosedTests_None(TEXT("outside the loop, past its rims' band"), -8000.0, 12800.0) });
 	FGroundLayout RaisedTile;
 	if (TestTrue(TEXT("the +2 square's tile written"), CSCityGroundEnclosedTests_Layout(*Network, CSCityGroundEnclosedTests_Key(*Network, Raised.GetCenter()), RaisedTile)))
 	{
@@ -394,9 +426,9 @@ bool FCSCityGroundEnclosedPaintedTest::RunTest(const FString& Parameters)
 }
 
 // A loop of 320 m and a +1 square painted 260 m east of it, one of the loop's sides taken out and then put back. Taken out: once the enclosures'
-// update has landed the middle's tile (more than the band from every road left) is no longer listed, its ground gone, and the band along the
-// roads left reaches out of the loop. Put back: the middle's tile written again with the hash it had, the loop's outside without ground again,
-// the same tiles as before. Neither edit has the painted square's tile (from 256 m past the side along x = 320 m) looked at: the flips reach the
+// update has landed the middle's tile (more than the band from every road left) is no longer listed, its ground gone, the roads left banded
+// either side. Put back: the middle's tile written again with the hash it had, the loop's outside with ground in its rims' band only (as by
+// the roads left open), the same tiles as before. Neither edit has the painted square's tile (from 256 m past the side along x = 320 m) looked at: the flips reach the
 // band past the roads (58 m from their middles) and a tile's margin; the road map's changes, the boxes it logs for the roads taken out, put in
 // or rewritten (the side's roads where it meets the one taken out) with their nodes' (60 m and their roads' half width round each), and the
 // ground's reach for them (its margin and the widest half width, 65 m): 133 m past the side. No further.
@@ -421,13 +453,14 @@ bool FCSCityGroundEnclosedLoopEditTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("closed: error"), Network->LastError, FString());
 	const FIntPoint Middle = CSCityGroundEnclosedTests_Key(*Network, FVector2D(0.5 * S));
 	const FIntPoint Far = CSCityGroundEnclosedTests_Key(*Network, Painted.GetCenter());
-	// 30 m either side of the side along x = 0, the middle, the painted square.
+	// 30 m either side of the side along x = 0 and 80 m out of it (past the band), the middle, the painted square.
 	const double Half = 0.5 * S;
 	auto Probes = [&Painted, Half](bool bClosed)
 	{
 		return TArray<FCSCityGroundEnclosedTests_Probe>{
 			CSCityGroundEnclosedTests_Top(TEXT("inside, by the side along x = 0"), 3000.0, Half, 0.0),
-			bClosed ? CSCityGroundEnclosedTests_None(TEXT("outside, by it"), -3000.0, Half) : CSCityGroundEnclosedTests_Top(TEXT("outside, by it (its band)"), -3000.0, Half, 0.0),
+			CSCityGroundEnclosedTests_Top(TEXT("outside, by it (its band)"), -3000.0, Half, 0.0),
+			CSCityGroundEnclosedTests_None(TEXT("outside, past its band"), -8000.0, Half),
 			bClosed ? CSCityGroundEnclosedTests_Top(TEXT("the middle"), Half, Half, 0.0) : CSCityGroundEnclosedTests_None(TEXT("the middle"), Half, Half),
 			CSCityGroundEnclosedTests_Top(TEXT("the painted square"), Painted.GetCenter().X, Painted.GetCenter().Y, 75.0) };
 	};
@@ -482,8 +515,9 @@ bool FCSCityGroundEnclosedLoopEditTest::RunTest(const FString& Parameters)
 }
 
 // A loop of 256 m round one of 96 m, and a road between them ending short of both: nothing between the loops, in the small one, or either side
-// of the road is left out (level 0: the small loop's outside and the road's sides lie in the big loop's), none outside the big loop; two boxes
-// listed, the outsides with rims (the road's has none).
+// of the road is left out (level 0: the small loop's outside and the road's sides lie in the big loop's), outside the big loop level 0 in its
+// rims' band and none past it; the boxes listed the outsides with rims (the road's has none), then the big loop's roads' bands along its sides
+// (the small loop's grow none: its outside lies in the big loop).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedNestedTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedNested",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -499,7 +533,8 @@ bool FCSCityGroundEnclosedNestedTest::RunTest(const FString& Parameters)
 	if (!TestTrue(TEXT("roads"), bRoads)) return false;
 	CSCityGroundEnclosedTests_Build(Network);
 	TestEqual(TEXT("built: error"), Network->LastError, FString());
-	TestEqual(TEXT("boxes listed: the two loops' outsides"), Network->GroundEnclosureBoxesForTest().Num(), 2);
+	const int32 Bands = CSCityGroundEnclosedTests_BandBoxes(Network->GroundEnclosureBoxesForTest(), 2, FVector2D::ZeroVector, S);
+	TestTrue(FString::Printf(TEXT("boxes listed: the two loops' outsides, then the big loop's roads' bands along its sides (%d)"), Bands), Bands >= 4);
 	CSCityGroundEnclosedTests_Check(*this, *Network, TEXT("nested"), {
 		CSCityGroundEnclosedTests_Top(TEXT("between the loops, by the small one"), 5000.0, 12800.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("in the small loop"), 12800.0, 12800.0, 0.0),
@@ -507,10 +542,12 @@ bool FCSCityGroundEnclosedNestedTest::RunTest(const FString& Parameters)
 		CSCityGroundEnclosedTests_Top(TEXT("above the road"), 8000.0, 23500.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("past the road's end"), 15000.0, 21500.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("between the loops, far from both"), 21600.0, 21600.0, 0.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, by its side along y = 0"), 12800.0, -3000.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, by its side along x = 256 m"), S + 3000.0, 12800.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, by its side along y = 256 m"), 12800.0, S + 3000.0),
-		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, by its side along x = 0"), -3000.0, 12800.0) });
+		CSCityGroundEnclosedTests_Top(TEXT("outside the big loop, by its side along y = 0 (its band)"), 12800.0, -3000.0, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside the big loop, by its side along x = 256 m (its band)"), S + 3000.0, 12800.0, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside the big loop, by its side along y = 256 m (its band)"), 12800.0, S + 3000.0, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("outside the big loop, by its side along x = 0 (its band)"), -3000.0, 12800.0, 0.0),
+		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, past its band along y = 0"), 12800.0, -8000.0),
+		CSCityGroundEnclosedTests_None(TEXT("outside the big loop, past its band along x = 0"), -8000.0, 12800.0) });
 	return true;
 }
 
@@ -563,8 +600,8 @@ bool FCSCityGroundEnclosedOffTest::RunTest(const FString& Parameters)
 // The bands (design.md 10): a lone road; a loop of 128 m with a dead end out of its side along x = 428 m; an open U (80 m wide, its sides 100 m,
 // open to +y); a +2 square painted in the lone road's band and a +1 square past it. In every band (both sides of the lone road and of the dead
 // end, the U's within it and without) the ground is level 0, round at the dead ends (none in the corner a square end would fill), and past it
-// none; none outside the loop by its rims (a rim's outside grows no band); the painted squares at their levels. The switch then off: no ground
-// where nothing is painted, the squares as they were, no box listed.
+// none; outside the loop by its rims level 0 in their band (the user's of 12-16), none past it; the painted squares at their levels. The
+// switch then off: no ground where nothing is painted, the squares as they were, no box listed.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedBandTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedBand",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -603,9 +640,12 @@ bool FCSCityGroundEnclosedBandTest::RunTest(const FString& Parameters)
 		CSCityGroundEnclosedTests_Top(TEXT("the dead end: in its band, to -y"), 47800.0, 3400.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("the dead end: past its end, in its band"), 55800.0, 6400.0, 0.0),
 		CSCityGroundEnclosedTests_None(TEXT("the dead end: by its end, where a square end would reach"), 57800.0, 11400.0),
-		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, by its side along y = 0"), 36400.0, -3000.0),
-		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, by its side along x = 300 m"), 27000.0, 6400.0),
-		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, by its side along y = 128 m"), 36400.0, 15800.0),
+		CSCityGroundEnclosedTests_Top(TEXT("the loop: outside it, by its side along y = 0 (its rims' band)"), 36400.0, -3000.0, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("the loop: outside it, by its side along x = 300 m (its rims' band)"), 27000.0, 6400.0, 0.0),
+		CSCityGroundEnclosedTests_Top(TEXT("the loop: outside it, by its side along y = 128 m (its rims' band)"), 36400.0, 15800.0, 0.0),
+		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, past its rims' band along y = 0"), 36400.0, -8000.0),
+		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, past its rims' band along x = 300 m"), 22000.0, 6400.0),
+		CSCityGroundEnclosedTests_None(TEXT("the loop: outside it, past its rims' band along y = 128 m"), 36400.0, 20800.0),
 		CSCityGroundEnclosedTests_Top(TEXT("the U: in it"), 84000.0, 5000.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("the U: outside it, by a side"), 77000.0, 5000.0, 0.0),
 		CSCityGroundEnclosedTests_Top(TEXT("the U: below it"), 84000.0, -3000.0, 0.0),
@@ -636,8 +676,8 @@ bool FCSCityGroundEnclosedBandTest::RunTest(const FString& Parameters)
 // bridge, which closes nothing in): a loop of 300 m on a slope (its side along y = 0 at 0, the one along y = 300 m at 900 cm, the two across
 // rising) and 300 m east of it a lone road with a band of 100 m (wider than the kit's Reach, 60 m). None of the roads a bridge or a tunnel.
 // Every cell the loop closes in painted (no pit), at levels within its roads' heights, the middle halfway (its four sides as far, at 0, 900
-// and twice 450 there), its low side lower than its high; outside it the cells within Reach painted, none past it; by the lone road the cells
-// 80 m off its middle painted at its height (its band), none 130 m off, round at its end.
+// and twice 450 there), its low side lower than its high; outside it the cells in its rims' band painted (100 m, past Reach too), none past
+// it; by the lone road the cells 80 m off its middle painted at its height (its band), none 130 m off, round at its end.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedFillTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedFill",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -734,10 +774,14 @@ bool FCSCityGroundEnclosedFillTest::RunTest(const FString& Parameters)
 		{ TEXT("outside the loop, 30 m from its side along y = 0"), FVector2D(15000.0, -3000.0), true },
 		{ TEXT("outside the loop, 30 m from its side along x = 300 m"), FVector2D(33000.0, 15000.0), true },
 		{ TEXT("outside the loop, 30 m from its side along y = 300 m"), FVector2D(15000.0, 33000.0), true },
-		{ TEXT("outside the loop, 90 m from its side along x = 0"), FVector2D(-9000.0, 15000.0), false },
-		{ TEXT("outside the loop, 90 m from its side along y = 0"), FVector2D(15000.0, -9000.0), false },
-		{ TEXT("outside the loop, 90 m from its side along x = 300 m"), FVector2D(39000.0, 15000.0), false },
-		{ TEXT("outside the loop, 90 m from its side along y = 300 m"), FVector2D(15000.0, 39000.0), false },
+		{ TEXT("outside the loop, 90 m from its side along x = 0 (its rims' band, past Reach)"), FVector2D(-9000.0, 15000.0), true },
+		{ TEXT("outside the loop, 90 m from its side along y = 0 (its rims' band, past Reach)"), FVector2D(15000.0, -9000.0), true },
+		{ TEXT("outside the loop, 90 m from its side along x = 300 m (its rims' band, past Reach)"), FVector2D(39000.0, 15000.0), true },
+		{ TEXT("outside the loop, 90 m from its side along y = 300 m (its rims' band, past Reach)"), FVector2D(15000.0, 39000.0), true },
+		{ TEXT("outside the loop, 130 m from its side along x = 0"), FVector2D(-13000.0, 15000.0), false },
+		{ TEXT("outside the loop, 130 m from its side along y = 0"), FVector2D(15000.0, -13000.0), false },
+		{ TEXT("outside the loop, 130 m from its side along x = 300 m"), FVector2D(43000.0, 15000.0), false },
+		{ TEXT("outside the loop, 130 m from its side along y = 300 m"), FVector2D(15000.0, 43000.0), false },
 		{ TEXT("the lone road: 80 m off, to +y (its band)"), FVector2D(65000.0, 8000.0), true },
 		{ TEXT("the lone road: 80 m off, to -y (its band)"), FVector2D(65000.0, -8000.0), true },
 		{ TEXT("the lone road: past its end, past Reach (its band)"), FVector2D(75000.0, 5000.0), true },
@@ -754,15 +798,85 @@ bool FCSCityGroundEnclosedFillTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+// The fill with a band narrower than the kit's Reach (the user's of 2026-12-16: with CSCity.GroundEnclosed it paints out as far as the band,
+// not to Reach): a loop of 128 m and 300 m east of it a lone road of 100 m, the band 30 m (Reach 60 m). The switch on: the loop's middle
+// painted, and 20 m off the roads' middles outside the loop (its rims' band), off the lone road and past its end; 50 m off them (past the band,
+// within Reach) not. The switch then off and the fill pressed again: those 50 m off painted (within Reach), none 90 m off.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundEnclosedFillBandTest, "PCGPlugins.CSRoadNet.City.GroundEnclosedFillBand",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
+
+bool FCSCityGroundEnclosedFillBandTest::RunTest(const FString& Parameters)
+{
+	const FCSCityGroundEnclosedTests_Switch Enclosed(TEXT("CSCity.GroundEnclosed"), 1);
+	const FCSCityGroundEnclosedTests_Switch NoCut(TEXT("CSCity.TerraceRoadCut"), 0);
+	const FCSCityGroundEnclosedTests_Switch NoSquare(TEXT("CSCity.TerraceRoadSquare"), 0);
+	UWorld* World = nullptr;
+	ACSRoadNetworkActor* Network = nullptr;
+	if (!CSCityGroundEnclosedTests_Begin(*this, World, Network)) return true;
+	Network->GroundBandWidth = 30.0f;
+	constexpr double S = 12800.0;
+	const bool bRoads = CSCityGroundEnclosedTests_Square(World, Network, FVector2D::ZeroVector, S)
+		&& CSCityGroundEnclosedTests_Road(World, Network, FVector(42800.0, 0.0, 0.0), FVector(52800.0, 0.0, 0.0));
+	if (!TestTrue(TEXT("roads"), bRoads)) return false;
+	ACSCityFieldActor* Field = World->SpawnActor<ACSCityFieldActor>();
+	if (!TestNotNull(TEXT("field"), Field)) return false;
+	Field->TerraceStep = 75.0f;
+	CSCityGroundEnclosedTests_Build(Network);
+	TestEqual(TEXT("built: error"), Network->LastError, FString());
+
+	// 20 m off a road's middle: 12 m past its outer edge, in the band; 50 m: 42 m past it, past the band, within Reach; 90 m: past Reach.
+	struct FFillPoint
+	{
+		const TCHAR* Name;
+		FVector2D At;
+		bool bOn;
+		bool bOff;
+	};
+	const FFillPoint Points[] = {
+		{ TEXT("the loop's middle"), FVector2D(0.5 * S), true, true },
+		{ TEXT("outside the loop, 20 m from its side along y = 0"), FVector2D(0.5 * S, -2000.0), true, true },
+		{ TEXT("outside the loop, 20 m from its side along x = 128 m"), FVector2D(S + 2000.0, 0.5 * S), true, true },
+		{ TEXT("outside the loop, 50 m from its side along y = 0"), FVector2D(0.5 * S, -5000.0), false, true },
+		{ TEXT("outside the loop, 50 m from its side along x = 128 m"), FVector2D(S + 5000.0, 0.5 * S), false, true },
+		{ TEXT("outside the loop, 90 m from its side along y = 0"), FVector2D(0.5 * S, -9000.0), false, false },
+		{ TEXT("the lone road: 20 m off, to +y"), FVector2D(47800.0, 2000.0), true, true },
+		{ TEXT("the lone road: 20 m off, to -y"), FVector2D(47800.0, -2000.0), true, true },
+		{ TEXT("the lone road: 20 m past its end"), FVector2D(54800.0, 0.0), true, true },
+		{ TEXT("the lone road: 50 m off, to +y"), FVector2D(47800.0, 5000.0), false, true },
+		{ TEXT("the lone road: 50 m off, to -y"), FVector2D(47800.0, -5000.0), false, true },
+		{ TEXT("the lone road: 90 m off, to +y"), FVector2D(47800.0, 9000.0), false, false } };
+	auto Check = [this, Field, &Points](const TCHAR* Step, bool bOn)
+	{
+		float Top = 0.0f;
+		for (const FFillPoint& Point : Points)
+		{
+			const bool bWanted = bOn ? Point.bOn : Point.bOff;
+			const bool bPainted = Field->TerraceAt(Point.At, Top);
+			TestTrue(FString::Printf(TEXT("%s: %s (%.0f, %.0f): %s"), Step, Point.Name, Point.At.X, Point.At.Y, bWanted ? TEXT("painted") : TEXT("not painted")), bPainted == bWanted);
+		}
+	};
+	Network->FillGroundHeightMap();
+	TestEqual(TEXT("filled: error"), Network->LastError, FString());
+	Check(TEXT("filled"), true);
+
+	// The switch off: within Reach, past the band too.
+	Enclosed.Set(0);
+	Network->FillGroundHeightMap();
+	TestEqual(TEXT("off, filled again: error"), Network->LastError, FString());
+	Check(TEXT("off, filled again"), false);
+	return true;
+}
+
 // CityEditGpu wave 12 (the user's of 2026-12-11: where the base lies painted from the roads there are, for now; ACSRoadNetworkActor::
 // PaintBaseFromRoads; since CityEditGpu_Plan.md item 17, the user's ruling of 2026-12-14, it paints where the base is, nothing painted being no
 // base), with CSCity.LotsBaseDecoupled 1, CSCity.LotsBasePaintedOnly 1 and CSCity.GroundEnclosed 0 (the enclosures are made whatever it says):
 // the loop of 300 m and 300 m east of it a lone road of 100 m, the base's box from (-200, -150) to (800, 450) m (its cells, whole 64 m ones, from
 // (-256, -192) to (832, 512) m), a cube to build with (no plot vacant). Before: a cell 20 m south of the loop with its storeys painted, one 20 m
 // off the lone road with its density; no base plot (no slot over cells all painted). Every building cell of the base's with nothing painted
-// within the kit's Reach (60 m) of the roads or in the loop takes density 100: the loop's middle (150 m from its sides), 30 m off the roads, 40 m
-// past the lone road's end; none 130 m south of the loop, 150 m west, between the loop and the lone road, 120 m off the lone road, 80 m past
-// its end, past the box in its cells, past the base's cells. The two cells painted before keep their words. The base laid out again: plots in
+// in the loop or in the roads' band (50 m past their outer edges: either side of the lone road, outside the loop by its rims) takes density
+// 100: the loop's middle (150 m from its sides), 30 m off the roads, 40 m past the lone road's end; none 62 m south of the loop (within the
+// kit's Reach, past the band), 130 m south of it, 150 m west, between the loop and the lone road, 120 m off the lone road, 80 m past its end,
+// past the box in its cells, past the base's cells. The two cells painted before keep their words. The base laid out again: plots in
 // the loop and by the lone road, every one's middle on a painted cell, none whose middle lies 110 m and more from every road out of the loop.
 // Pressed again, it gives nothing.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityBaseFromRoadsTest, "PCGPlugins.CSRoadNet.City.BaseFromRoads",
@@ -855,6 +969,7 @@ bool FCSCityBaseFromRoadsTest::RunTest(const FString& Parameters)
 	const FProbe Probes[] = {
 		{ TEXT("the loop's middle"), FVector2D(15000.0, 15000.0), true },
 		{ TEXT("30 m south of the loop"), FVector2D(15000.0, -3000.0), true },
+		{ TEXT("62 m south of the loop (within Reach, past the band)"), FVector2D(15000.0, -6200.0), false },
 		{ TEXT("130 m south of the loop"), FVector2D(15000.0, -13000.0), false },
 		{ TEXT("150 m west of the loop"), FVector2D(-15000.0, 10000.0), false },
 		{ TEXT("between the loop and the lone road"), FVector2D(45000.0, 15000.0), false },

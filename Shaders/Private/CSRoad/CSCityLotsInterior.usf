@@ -77,7 +77,8 @@ groupshared float GsRun[INTERIOR_PIECE_STEPS];
 
 #if INTERIOR_PASS == 2
 
-// The facing map read as the field (CSCityLotsCommon.ush's building maps), the ground under the points.
+// The facing map read as the field (CSCityLotsCommon.ush's building maps; its splitmix64 makes the anchors' groups and ids), the ground under
+// the points.
 #define LOTS_BUILDING_READS 1
 #include "CSCityLotsCommon.ush"
 #include "CSCityLotsTerrain.ush"
@@ -231,48 +232,6 @@ void InteriorPieceCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 
 // As CSCityLotsLayoutGpu.h's LotsAnchorSerialShift: where an anchor row's A2.z keeps the serial of the relayout that laid it out last.
 #define INTERIOR_ANCHOR_SERIAL_SHIFT 8u
-
-// 64-bit words as (low, high): splitmix64, as CSCityLotsLayout.usf's LayoutMix64.
-uint2 InteriorMul32(uint A, uint B)
-{
-	const uint A0 = A & 0xFFFFu;
-	const uint A1 = A >> 16u;
-	const uint B0 = B & 0xFFFFu;
-	const uint B1 = B >> 16u;
-	const uint P00 = A0 * B0;
-	const uint P01 = A0 * B1;
-	const uint P10 = A1 * B0;
-	const uint P11 = A1 * B1;
-	const uint Mid = (P00 >> 16u) + (P01 & 0xFFFFu) + (P10 & 0xFFFFu);
-	return uint2((P00 & 0xFFFFu) | (Mid << 16u), P11 + (P01 >> 16u) + (P10 >> 16u) + (Mid >> 16u));
-}
-
-uint2 InteriorMul64(uint2 A, uint2 B)
-{
-	uint2 P = InteriorMul32(A.x, B.x);
-	P.y += A.y * B.x + A.x * B.y;
-	return P;
-}
-
-uint2 InteriorAdd64(uint2 A, uint2 B)
-{
-	const uint Low = A.x + B.x;
-	return uint2(Low, A.y + B.y + (Low < A.x ? 1u : 0u));
-}
-
-// Shifted right by N, 0 < N < 32.
-uint2 InteriorShr64(uint2 A, uint N)
-{
-	return uint2((A.x >> N) | (A.y << (32u - N)), A.y >> N);
-}
-
-uint2 InteriorMix64(uint2 X)
-{
-	X = InteriorAdd64(X, uint2(0x7F4A7C15u, 0x9E3779B9u));
-	X = InteriorMul64(X ^ InteriorShr64(X, 30u), uint2(0x1CE4E5B9u, 0xBF58476Du));
-	X = InteriorMul64(X ^ InteriorShr64(X, 27u), uint2(0x133111EBu, 0x94D049BBu));
-	return X ^ InteriorShr64(X, 31u);
-}
 
 // An int16 pair's values (the low one first).
 int2 InteriorUnpack(uint Word)
@@ -582,7 +541,7 @@ void InteriorFacingCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	// running length (w) and so its pitch the line's as laid, straight (the same expressions as the trace's on it: bit for bit what an unbent
 	// piece had), whatever bends it (where it is bent, its slots read its own length: CSCityLotsLayout.usf's LayoutFacingSlots); its marks after
 	// its points.
-	const uint2 Group = InteriorMix64(uint2(asuint(K + Whole.y), Dir ^ 0x46414345u));
+	const uint2 Group = LotsMix64(uint2(asuint(K + Whole.y), Dir ^ 0x46414345u));
 	[unroll] for (uint Which = 0u; Which < 2u; Which++)
 	{
 		const uint Anchor = Which == 0u ? Anchor0 : Anchor1;
@@ -608,7 +567,7 @@ void InteriorFacingCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		const uint Slots = Total < InteriorAnchor.z + InteriorGap ? 0u : max(1u, InteriorRoundHalfUp(Total, InteriorAnchor.w, Room));
 		const float Pitch = Slots > 0u ? Total / float(Slots) : InteriorAnchor.w;
 		const int WorldPiece = (Which == 0u ? Owned0 : Owned1) + Whole.x;
-		const uint2 Id = InteriorMix64(Group ^ InteriorMix64(uint2(asuint(WorldPiece), 0x1Du)));
+		const uint2 Id = LotsMix64(Group ^ LotsMix64(uint2(asuint(WorldPiece), 0x1Du)));
 		InteriorPutAnchor(Anchor, Id, Group, First, Count, Slots, Pitch, Total, Room);
 	}
 }

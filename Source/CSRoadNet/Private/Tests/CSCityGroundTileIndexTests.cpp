@@ -8,6 +8,7 @@
 #include "CSCityBuildingActor.h"
 #include "CSCityFieldActor.h"
 #include "CSCityGround.h"
+#include "CSCityGroundEnclosedPin.h"
 #include "CSCityGroundKit.h"
 #include "CSCityGroundResident.h"
 #include "CSCityLayout.h"
@@ -348,7 +349,8 @@ bool FCSCityGroundEdgesByTerraceTileTest::RunTest(const FString& Parameters)
 // the side road moved across the street's north plots (C1 derives the plots near it again on the GPU). Only the building tiles whose plots
 // changed are put in again (none made anew, the others kept, under all of what the plots' set holds uploaded); the ground tiles the GPU looked at
 // since are only those the updates touched (the plots', the roads'), not every tile (before wave 6 G6, a plot laid out again had every tile
-// looked at); every tile's plots read are the CPU's gathering, bit for bit, and the index the CPU's tests'.
+// looked at); every tile's plots read are the CPU's gathering, bit for bit, and the index the CPU's tests'. The enclosures off
+// (CSCityGroundEnclosedPin.h).
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundLotsByBuildingTileTest, "PCGPlugins.CSRoadNet.City.GroundLotsByBuildingTile",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -356,6 +358,8 @@ bool FCSCityGroundLotsByBuildingTileTest::RunTest(const FString& Parameters)
 {
 	const FCSCityLotsUnpaintedPin Unpainted;
 	if (!Unpainted.Holds(*this)) return true;
+	const FCSCityGroundEnclosedPin Enclosed;
+	if (!Enclosed.Holds(*this)) return true;
 	if (!CSCityGroundTileIndexTests_Ready(*this)) return true;
 	UWorld* World = FAutomationEditorCommonUtils::CreateNewMap();
 	if (!TestNotNull(TEXT("editor world"), World)) return false;

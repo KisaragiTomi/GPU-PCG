@@ -4,17 +4,8 @@ namespace CSCity
 {
 namespace
 {
-// splitmix64: what every choice of the layout is drawn from, so the same inputs give the same city.
-uint64 CSCityLayout_Mix(uint64 X)
-{
-	X += 0x9E3779B97F4A7C15ull;
-	X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull;
-	X = (X ^ (X >> 27)) * 0x94D049BB133111EBull;
-	return X ^ (X >> 31);
-}
-
 // [0, 1)
-double CSCityLayout_Unit(uint64 X) { return double(CSCityLayout_Mix(X) >> 11) * (1.0 / 9007199254740992.0); }
+double CSCityLayout_Unit(uint64 X) { return double(SplitMix64(X) >> 11) * (1.0 / 9007199254740992.0); }
 
 double CSCityLayout_Cross(const FVector2D& A, const FVector2D& B) { return A.X * B.Y - A.Y * B.X; }
 
@@ -246,7 +237,7 @@ TArray<FAlley> LayoutAlleys(const FPolygon& Region, const TArray<FPolygon>& Rese
 	};
 	TArray<FBlock> Stack;
 	Stack.Add({ Region, 1, 0 });
-	const uint64 Seed = CSCityLayout_Mix(uint64(uint32(Settings.Seed)));
+	const uint64 Seed = SplitMix64(uint64(uint32(Settings.Seed)));
 	while (Stack.Num() > 0)
 	{
 		const FBlock Block = Stack.Pop();
@@ -257,8 +248,8 @@ TArray<FAlley> LayoutAlleys(const FPolygon& Region, const TArray<FPolygon>& Rese
 		if (Long <= Settings.BlockSize || Block.Depth >= 20) continue;
 		const FVector2D Range = CSCityLayout_Project(Block.Polygon, Axis);
 		const FVector2D Across(-Axis.Y, Axis.X);
-		const double Shift = (CSCityLayout_Unit(Seed ^ CSCityLayout_Mix(Block.Path * 4 + 1)) * 2.0 - 1.0) * Settings.Jitter;
-		const double Turn = FMath::DegreesToRadians((CSCityLayout_Unit(Seed ^ CSCityLayout_Mix(Block.Path * 4 + 2)) * 2.0 - 1.0) * Settings.TurnJitter);
+		const double Shift = (CSCityLayout_Unit(Seed ^ SplitMix64(Block.Path * 4 + 1)) * 2.0 - 1.0) * Settings.Jitter;
+		const double Turn = FMath::DegreesToRadians((CSCityLayout_Unit(Seed ^ SplitMix64(Block.Path * 4 + 2)) * 2.0 - 1.0) * Settings.TurnJitter);
 		const FVector2D Direction = Across * FMath::Cos(Turn) + Axis * FMath::Sin(Turn);
 		// The jittered middle first, then further out, until a split clears the plots and leaves
 		// both halves wide enough; with none, the block stays whole.
@@ -435,7 +426,7 @@ TArray<FAlley> CutAlleys(const TArray<FAlley>& Alleys, const TArray<FRoadLine>& 
 
 uint64 LotId(uint64 AnchorId, int32 Slot, bool bRight)
 {
-	return CSCityLayout_Mix(AnchorId ^ CSCityLayout_Mix(uint64(Slot) * 2 + (bRight ? 1 : 0)));
+	return SplitMix64(AnchorId ^ SplitMix64(uint64(Slot) * 2 + (bRight ? 1 : 0)));
 }
 
 double LotStrip(const FLotSettings& Settings)
@@ -541,7 +532,7 @@ FBlock HullBlock(const FPolygon& Footprint, double Base, double Height)
 int32 LotMesh(const FLot& Lot, int32 Seed, int32 Count)
 {
 	if (Count <= 0) return INDEX_NONE;
-	return int32(CSCityLayout_Mix(Lot.Id ^ CSCityLayout_Mix(uint64(uint32(Seed)) + 0x5EEDull) ^ 6) % uint64(Count));
+	return int32(SplitMix64(Lot.Id ^ SplitMix64(uint64(uint32(Seed)) + 0x5EEDull) ^ 6) % uint64(Count));
 }
 
 FTransform LotInstance(const FLot& Lot, const FBox& Bounds, double FrontYaw)

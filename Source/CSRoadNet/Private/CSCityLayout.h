@@ -139,6 +139,17 @@ double LotRoadHeight(const FLot& Lot, const FVector2D& Point);
 // platform (CSCityFacade.h).
 void SeatLot(FLot& Lot, double Base, TFunctionRef<double(const FVector2D&)> Ground);
 
+// splitmix64: what the plots' ids and draws come from (LotId, LotMesh, the alleys' jitter, the interior pieces, the layout's seed), so
+// that the same inputs give the same city. The GPU's layout and interior draw the same in two 32-bit words (CSCityLotsCommon.ush's
+// LotsMix64).
+inline uint64 SplitMix64(uint64 X)
+{
+	X += 0x9E3779B97F4A7C15ull;
+	X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull;
+	X = (X ^ (X >> 27)) * 0x94D049BB133111EBull;
+	return X ^ (X >> 31);
+}
+
 // The id of the plot in slot Slot (from 0 at the anchor's start) on its right (bRight) or left: what the layout gives it
 // (CSCityLotsLayoutGpu.h, on the GPU), so it depends only on its anchor line, side and slot. The streets' layouts, the parity's
 // and the tests' runs only: the network's take a plot's id from its slot's middle (CityEditGpu wave 11 L, FLotsLayoutInputs'
