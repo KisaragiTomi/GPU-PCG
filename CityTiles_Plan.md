@@ -8,7 +8,7 @@
 - 路面 tile 按世界坐标归属：`CSRoadTiles.h`（`FTileFrame`），路网平移、转角度也对齐世界。
 - 楼 dirty tile 按世界坐标归属，默认 256 m：`CSRoadNetworkActor.h` 的 `BuildingTileSize`、`CSCityLotsGpu.h`。
 - 地面格 36 → 32 m，地面 data 取 32 m × 2^k，台地 tile 默认 256 m（512 格）、至少 64 格：`CSCityGround.h`、`CSCityFieldActor.h`。
-- 退役旧花坛推车（地面附属物方案的 6b）和空地风格的迁移：`CSCityFieldActor.h` 开头、`CSCityGroundProps.h`、`CSCityGroundKit.h`。
+- 退役旧花坛推车和空地风格（地面附属物方案的 6b）：`CSCityGroundProps.h`、`CSCityGroundKit.h`；属性场格子空出来的位见 `CSCityFieldActor.h` 开头。
 
 ## 1. 用户的裁决
 
@@ -34,11 +34,14 @@
 
 ### 2.3 地面 data 只等碰得到它的楼 dirty tile
 
-现在地面要等楼 dirty tile 全写完才写（`CSCityLotsGpu.h`）。格线对齐以后，可以改成一块地面 data 只等碰得到它的那几块楼 dirty tile。没排。
+现在地面要等楼 dirty tile 全写完才写（闸门 `ACSRoadNetworkActor::WriteGroundAfterLots`，说明在 `CSCityLotsGpu.h`）。格线对齐以后，可以改成一块地面 data 只等碰得到它的那几块楼 dirty tile。
 
-### 2.4 迁移代码的去留
+12-16 评估过，先不做（第十三轮包 K，`Saved/CityEditGpu_Wave13/K/design.md`）：
 
-`CSCityFieldGapStyles.cpp` 的加载时迁移和 `CSCity.GapStyles` 命令还留着。插件里有属性场的 6 个关卡 11-30 都开过：`L_NCBlocksHill`、`L_NCGroundProps` 迁移后已存盘，另外 4 个没有空地风格。另一份 PCGPlugins 副本里的关卡没查过，查完再删。
+- 「等全部」只在一次编辑的楼 dirty tile 一批（`MaxTilesPerBatch`，16 块）写不完时才多等。现有建地面的关卡里楼 dirty tile 最多 12 块，拖路、刷楼图、手放楼、整网重写都多等 0 帧。
+- 地面晚出的大头在地面自己：每次构建只写 16 块地面 data，加上扫描往返。
+- 只有老铺法（2 km 框）或切换铺法的那一次晚 1–4 帧（约 10–40 ms）；载入时后到的楼块 derive 拖 5–7 帧，只一次。Palmsland 不建地面。
+- 重开的时机：2.2 把楼 dirty tile 改小（64 m 时同一面积多 16 倍），或者出现建地面、一次整网重写超过一批的大关卡。量 2.2 的批数时一起看。
 
 ## 3. 要测的
 

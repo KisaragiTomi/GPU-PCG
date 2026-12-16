@@ -10,6 +10,7 @@
 #include "CSCityFieldActor.h"
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
+#include "CSCityTestUtils.h"
 #include "CSMeshWrite.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
@@ -86,13 +87,6 @@ ACSRoadSplineActor* CSCityLotsCentreIdTests_Road(UWorld* World, ACSRoadNetworkAc
 	return Road;
 }
 
-TSet<uint64> CSCityLotsCentreIdTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
-	return Out;
-}
-
 // Every field of two plots bit for bit; what differs first, for the message.
 bool CSCityLotsCentreIdTests_SameLot(const CSCity::FLot& A, const CSCity::FLot& B, FString& OutWhy)
 {
@@ -145,7 +139,7 @@ bool CSCityLotsCentreIdTests_SameLooks(const TArray<CSCity::FLot>& A, const TArr
 // The street layer's base plots: the base's, less the interior layer's.
 TArray<CSCity::FLot> CSCityLotsCentreIdTests_StreetBase(const ACSRoadNetworkActor* Network)
 {
-	const TSet<uint64> Interior = CSCityLotsCentreIdTests_Ids(Network->InteriorLotsForTest(true));
+	const TSet<uint64> Interior = CSCityTestUtils::Ids(Network->InteriorLotsForTest(true));
 	return Network->BaseLotsForTest().FilterByPredicate([&Interior](const CSCity::FLot& Lot) { return !Interior.Contains(Lot.Id); });
 }
 
@@ -193,8 +187,8 @@ bool FCSCityLotsCentreIdsTest::RunTest(const FString& Parameters)
 	const TArray<CSCity::FLot> Before = Network->LotsForTest();
 	const TArray<CSCity::FLot> Base = Network->BaseLotsForTest();
 	const int32 InteriorBase = Network->InteriorLotsForTest(true).Num();
-	const TSet<uint64> BaseIds = CSCityLotsCentreIdTests_Ids(Base);
-	const TSet<uint64> StreetIds = CSCityLotsCentreIdTests_Ids(CSCityLotsCentreIdTests_StreetBase(Network));
+	const TSet<uint64> BaseIds = CSCityTestUtils::Ids(Base);
+	const TSet<uint64> StreetIds = CSCityTestUtils::Ids(CSCityLotsCentreIdTests_StreetBase(Network));
 	const TSet<uint64> FarIds = CSCityLotsCentreIdTests_FarIds(Network);
 	const int32 Pieces = Before.FilterByPredicate([&BaseIds](const CSCity::FLot& Lot) { return !BaseIds.Contains(Lot.Id); }).Num();
 	AddInfo(FString::Printf(TEXT("built: %d plots standing, %d of them pieces past a plot's first; %d base plots, %d of the interior layer, %d of the street's off the crossing"), Before.Num(),
@@ -202,7 +196,7 @@ bool FCSCityLotsCentreIdsTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("built: interior plots in the base (%d)"), InteriorBase), InteriorBase >= 40);
 	TestTrue(FString::Printf(TEXT("built: street plots in the base (%d)"), StreetIds.Num()), StreetIds.Num() >= 20);
 	TestTrue(FString::Printf(TEXT("built: the street's plots off the crossing (%d)"), FarIds.Num()), FarIds.Num() >= 8);
-	TestEqual(TEXT("built: plots standing with an id of their own"), CSCityLotsCentreIdTests_Ids(Before).Num(), Before.Num());
+	TestEqual(TEXT("built: plots standing with an id of their own"), CSCityTestUtils::Ids(Before).Num(), Before.Num());
 	TestEqual(TEXT("built: base plots with an id of their own"), BaseIds.Num(), Base.Num());
 
 	// The Rebuild button again: every plot as it was.
@@ -233,7 +227,7 @@ bool FCSCityLotsCentreIdsTest::RunTest(const FString& Parameters)
 	CSCityLotsCentreIdTests_Place(Street, To, From);
 	Network->RebuildAndRelayout();
 	TestEqual(TEXT("reversed: error"), Network->LastError, FString());
-	const TSet<uint64> Reversed = CSCityLotsCentreIdTests_Ids(Network->BaseLotsForTest());
+	const TSet<uint64> Reversed = CSCityTestUtils::Ids(Network->BaseLotsForTest());
 	TestTrue(FString::Printf(TEXT("reversed: the same base plots by id (%d, were %d)"), Reversed.Num(), BaseIds.Num()), Reversed.Num() == BaseIds.Num() && Reversed.Includes(BaseIds));
 	CSCityLotsCentreIdTests_Place(Street, From, To);
 
@@ -254,13 +248,13 @@ bool FCSCityLotsCentreIdsTest::RunTest(const FString& Parameters)
 
 	// The network moved 100 m east with its roads: the base laid out afresh, every slot's middle moved.
 	const TArray<CSCity::FLot> Placed = Network->LotsForTest();
-	const TSet<uint64> PlacedStreet = CSCityLotsCentreIdTests_Ids(CSCityLotsCentreIdTests_StreetBase(Network));
+	const TSet<uint64> PlacedStreet = CSCityTestUtils::Ids(CSCityLotsCentreIdTests_StreetBase(Network));
 	const int32 Bases = Network->LotBasesForTest();
 	Network->SetActorLocation(FVector(10000.0, 0.0, 0.0));
 	Network->Rebuild();
 	TestEqual(TEXT("moved: error"), Network->LastError, FString());
 	TestEqual(TEXT("moved: laid out afresh"), Network->LotBasesForTest(), Bases + 1);
-	const TSet<uint64> MovedStreet = CSCityLotsCentreIdTests_Ids(CSCityLotsCentreIdTests_StreetBase(Network));
+	const TSet<uint64> MovedStreet = CSCityTestUtils::Ids(CSCityLotsCentreIdTests_StreetBase(Network));
 	TestTrue(FString::Printf(TEXT("moved: street plots (%d, were %d)"), MovedStreet.Num(), PlacedStreet.Num()), MovedStreet.Num() * 4 >= PlacedStreet.Num() * 3);
 	TestEqual(TEXT("moved: street plots with an id one had before"), MovedStreet.Intersect(PlacedStreet).Num(), 0);
 

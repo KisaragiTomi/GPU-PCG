@@ -28,12 +28,15 @@ mesh (read back from the GPU), the totals by type and by mesh, the set's CheckPr
 Meshes of the set that stand nowhere are listed, not failed: the vending machines, which only a narrow band along the walls lets
 stand, may miss a tile or all. The log's last line is "done" (every check passed) or "FAILED".
 """
-import json
 import math
 import os
+import sys
 import time
 
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
 
 # The demo's layout, as MakeNCGroundProps.py's: ground tiles TILE_M square from x = 0, district k on tiles 4k..4k+3, its type
 # and its tiles' dirts in that order; types painted to BAND_M either side of the street (y = 0), dirts to DIRT_BAND_M, type 0 past them.
@@ -44,9 +47,6 @@ DIRT_BAND_M = BAND_M + 4.0
 GROUND_KIT = "/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Ground"
 OLD_KIT_MESHES = ("SM_NC_Planter_W300_D150", "SM_NC_PlanterTree_W200", "SM_NC_CartShop_W240", "SM_NC_CartShop_W300")
 W, H = 1920, 1080
-# Each view: at least this many frames and seconds (eye adaptation and Lumen settle in time, not in frames).
-WARMUP = 48
-SECONDS = 3.0
 # Straight down: the street upright (+X up, +Y right), or across (+X right, +Y down, as the editor's top view).
 TOP_UPRIGHT = unreal.Rotator(roll=0.0, pitch=-90.0, yaw=0.0)
 TOP_ACROSS = unreal.Rotator(roll=0.0, pitch=-90.0, yaw=-90.0)
@@ -56,8 +56,8 @@ world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_wor
 OUT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "NCGroundPropsShots")
 networks = [a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSRoadNetworkActor"]
 fields = [a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSCityFieldActor"]
-STATE = {"ticks": 0, "phase": "wait", "view": -1, "frames": 0, "elapsed": 0.0, "handle": None, "since": time.time(), "components": -1,
-         "steady": 0, "done": []}
+# The wait for the props: since when, and their components' number the last look and how many looks running it held.
+STATE = {"since": time.time(), "components": -1, "steady": 0}
 
 
 def log(text):
@@ -100,18 +100,6 @@ def make_views():
 
 
 views = make_views()
-
-
-def show_map(channel):
-    """The field's map over the shots: a capture draws as a game view, so hidden-in-game has to go too (as NCSlopeShots.py)."""
-    for field in fields:
-        field_map = field.get_editor_property("map")
-        field_map.set_editor_property("always_show", True)
-        field.set_editor_property("brush_channel", getattr(unreal.CSCityFieldChannel, channel), notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
-        field_map.set_hidden_in_game(False)
-        # Its proxy made again, with the channel and the flag it was given.
-        field_map.set_visibility(False)
-        field_map.set_visibility(True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------
@@ -247,10 +235,8 @@ def summarise(network):
     summary = {"counts": {"t{} {} d{}".format(kind, name, dirt): counts.get((kind, name, dirt), {}) for kind, name, dirt, _ in tiles()},
                "by_type": {str(kind): n for kind, n in sorted(by_type.items())}, "by_mesh": dict(sorted(by_mesh.items())), "never": never,
                "outside": outside, "old_kit": old, "checks": checks, "problems": problems, "network": {k: str(v) for k, v in stats.items()},
-               "set": prop_set.get_path_name() if prop_set else None, "components": components, "shots": STATE["done"]}
-    os.makedirs(OUT_DIR, exist_ok=True)
-    with open(os.path.join(OUT_DIR, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2, ensure_ascii=False)
+               "set": prop_set.get_path_name() if prop_set else None, "components": components, "shots": shots.done}
+    ue_shots.write_json(OUT_DIR, summary)
 
     log("network: " + ", ".join("{} {}".format(k, v) for k, v in stats.items()))
     log("set {}: {}".format(summary["set"], "; ".join(problems) if problems else "CheckProps: every prop can be placed"))
@@ -274,39 +260,6 @@ def summarise(network):
 # The shots.
 # ---------------------------------------------------------------------------------------------------------------------------------
 
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
-
-
-def begin(index):
-    name, eye, rotation, fov, channel = views[index]
-    if channel:
-        show_map(channel)
-    comp.set_editor_property("fov_angle", fov)
-    capture.set_actor_location_and_rotation(eye, rotation, False, True)
-    STATE["view"] = index
-    STATE["frames"] = 0
-    STATE["elapsed"] = 0.0
-
-
-def finish():
-    unreal.unregister_slate_post_tick_callback(STATE["handle"])
-    passed = summarise(networks[0]) if len(networks) == 1 else False
-    ACTORS.destroy_actor(capture)
-    if passed:
-        log("done")
-    else:
-        unreal.log_error("NCGROUNDPROPSSHOT FAILED")
-    unreal.SystemLibrary.quit_editor()
-
-
 def landed(network):
     """The props' writes have landed: nothing pending and the props' components there, their number the same three looks running;
     or 180 s have gone by."""
@@ -326,58 +279,23 @@ def landed(network):
     return False
 
 
-def step(delta):
-    STATE["ticks"] += 1
-    # Let streaming, the proxies and the first Lumen frames settle, and the props land, before the first shot.
-    if STATE["ticks"] < 60:
-        return
-    if STATE["phase"] == "wait":
-        if STATE["ticks"] % 10 == 0 and landed(networks[0]):
-            STATE["phase"] = "shots"
-            begin(0)
-        return
-    comp.capture_scene()
-    STATE["frames"] += 1
-    STATE["elapsed"] += delta
-    if STATE["frames"] < WARMUP or STATE["elapsed"] < SECONDS:
-        return
-    name = views[STATE["view"]][0]
-    unreal.RenderingLibrary.export_render_target(world, rt, OUT_DIR, name + ".png")
-    STATE["done"].append(name)
-    log("shot " + name)
-    if STATE["view"] + 1 < len(views):
-        begin(STATE["view"] + 1)
-    else:
-        finish()
+def begin(view):
+    if view[4]:
+        ue_shots.show_field_map(fields, view[4])
 
 
-def tick(delta):
-    # Anything going wrong ends it: a callback that raises every tick never quits the editor.
-    try:
-        step(delta)
-    except Exception as error:
-        unreal.log_error("NCGROUNDPROPSSHOT failed: {}".format(error))
-        unreal.unregister_slate_post_tick_callback(STATE["handle"])
-        unreal.SystemLibrary.quit_editor()
-
+# Each view: at least 48 frames and 3 seconds (eye adaptation and Lumen settle in time, not in frames). After the first 60 ticks
+# (streaming, the proxies and the first Lumen frames) the props are looked at every 10 ticks until they have landed.
+shots = ue_shots.Shots("NCGROUNDPROPSSHOT", OUT_DIR, views, width=W, height=H, seconds=3.0, ready=lambda: landed(networks[0]), ready_every=10,
+                       on_begin=begin, on_finish=lambda: summarise(networks[0]) if len(networks) == 1 else False)
 
 if len(networks) != 1 or len(fields) != 1:
     unreal.log_error("NCGROUNDPROPSSHOT {} networks and {} fields in {}, wanted one of each: open L_NCGroundProps".format(len(networks), len(fields), world.get_name()))
-    ACTORS.destroy_actor(capture)
+    ACTORS.destroy_actor(shots.capture)
     unreal.SystemLibrary.quit_editor()
 else:
-    network = networks[0]
-    # The network does not tick in a background editor: all of it in one go, whatever video memory another editor holds.
-    network.set_editor_property("min_free_video_memory", 0)
-    network.set_editor_property("max_tiles_per_batch", 0)
-    network.rebuild()
-    # The sun high from the south-west and more sky, so that the props' shaded sides read from above and along the street. Nothing
-    # is saved.
-    for actor in ACTORS.get_all_level_actors():
-        if isinstance(actor, unreal.DirectionalLight):
-            actor.set_actor_rotation(unreal.Rotator(roll=0.0, pitch=-50.0, yaw=35.0), False)
-        if isinstance(actor, unreal.SkyLight):
-            actor.get_component_by_class(unreal.SkyLightComponent).set_intensity(3.0)
-    os.makedirs(OUT_DIR, exist_ok=True)
+    ue_shots.build_network(networks[0])
+    # The sun high from the south-west and more sky, so that the props' shaded sides read from above and along the street.
+    ue_shots.turn_sun(pitch=-50.0, yaw=35.0, sky=3.0)
     log("{} views; waiting for the props".format(len(views)))
-    STATE["handle"] = unreal.register_slate_post_tick_callback(tick)
+    shots.start()

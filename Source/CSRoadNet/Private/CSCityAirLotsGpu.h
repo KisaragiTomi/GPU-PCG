@@ -14,8 +14,8 @@
 //    distance from the block to each; its half width its prefab's default (the plots' table, FLotsRoadSource's z; past the table the widest).
 //    A record is looked for in the map's grid round the block grown by JunctionMargin, the widest half width and 8 cm, in the first 8 cells
 //    each way and 4096 items in all, once (in the first cell its box shares with that). A spline whose id, bAlley or bPlots alone changed
-//    reaches the map by FRoadMapGpu::Retag before the scan starts. A run's own roads are stretches (CSCityLotsGpu.h's ForEachRoadStretch: its
-//    lines as given, a stretch as long as one keeps within 2 cm of straight), the true distance from the block to the stretch.
+//    reaches the map by FRoadMapGpu::Retag before the scan starts. A run of its own reads its roads so too, from the map it is given
+//    (CityEditGpu wave 13 C13: a street's, its network's; none, no road).
 //  - None overlaps a plot or a reserved polygon in front of its building line (a corner plot of a cross street pokes there): the network's
 //    plots as they stand on the GPU (C1's current set) and its reserved plots as the plots keep from them (half a Gap more); a run's own
 //    polygons as given.
@@ -30,17 +30,17 @@
 //    tile scanned listed with it and summed into its lots lane (and the field's cells over them into its field lane), so that a tile is
 //    written again only when its blocks changed. The list comes back with the scan (FGpuDirtyResult::Extra); the CPU only keeps the anchors'
 //    slots (FAirAnchorTable) and hands each written tile what came back for it.
-//  - A run of its own (StartAirLotsRun: a street, tests): its anchors as lines, the roads and polygons in its way uploaded with it, every block
-//    that stays read back.
+//  - A run of its own (StartAirLotsRun: a street, tests): its anchors as lines and the polygons in its way uploaded with it, the roads a road
+//    map's, every block that stays read back.
 //
 // Numbers: an anchor is 80 B on the GPU (5k anchors: 400 kB); a scan's scratch is 16 B a point of its anchors (Palmsland, every tile: ~0.5 M
 // points, 8 MB) and 96 B a block that came through, two grids of 64 k buckets (256 kB each) and a few items a box. Not measured yet.
 //
 // A network's scan reads the road map as the scan was started (FLotsPrintInputs::Roads), written once a build's detection round trip lands
 // (CityEditGpu C3), which the scan waits for (CityEditGpu P8, CSCityLotsGpu.h; the user, 2026-12-03: the buildings wait for the roads, no
-// second scan after it), so that it sees the roads as they are. A run of its own always takes its own roads. The two sources are
-// AirCandidatesCS's two AIR_ROAD_MAP permutations (1 the map, 0 a run's stretches), so that the 0 one's code stays what it was
-// (CSCityAirLots.usf, AirNearRoadMap).
+// second scan after it), so that it sees the roads as they are. A run of its own reads the map it is given as the run finds it (a street's
+// runs start once its network's map is ready: CSCityStreetActor.cpp; CityEditGpu wave 13 C13, which took out the runs' own road lines and
+// AirCandidatesCS's permutation that read them).
 #pragma once
 
 #include "CoreMinimal.h"
@@ -129,10 +129,6 @@ struct FAirLotsPlan
 	TArray<FUintVector4> List;
 	uint32 Points = 0;
 	uint32 Capacity = 0;
-	// A run's own roads (stretches as ForEachRoadStretch packs them) and the grid cells they take at most.
-	TArray<FUintVector4> Roads;
-	int32 NumRoads = 0;
-	int64 RoadCells = 0;
 	// The polygons in the way (AirPolygons' rows) and the cells they take at most; the cells a plot's piece takes at most.
 	TArray<FUintVector4> Polygons;
 	int32 NumPolygons = 0;
@@ -152,8 +148,8 @@ struct FAirLotsPlan
 // What the passes read of the caller's graph: the road map and the plots' current set (NumPieceItems pieces, LotPieces a plot).
 struct FAirLotsGraphInputs
 {
-	// CityEditGpu P8 step 3: the network's roads from the road map (set: the plan's Roads are not read; none: the plan's own Roads, binned
-	// here), each prefab's half width from Clearance's z (FLotsRoadSource, by the map's prefab id; null: no table, every road's half width 0).
+	// CityEditGpu P8 step 3: the roads from the road map (none: no road; CityEditGpu wave 13 C13, a run of its own's too), each prefab's half
+	// width from Clearance's z (FLotsRoadSource, by the map's prefab id; null: no table, every road's half width 0).
 	const CSRoad::FRoadMapGpuData* RoadMap = nullptr;
 	const TArray<FVector4f>* Clearance = nullptr;
 	FRDGBufferSRVRef Pieces = nullptr;
@@ -176,7 +172,7 @@ FRDGBufferRef AddAirLotsPasses(FRDGBuilder& GraphBuilder, const FAirLotsPlan& Pl
 struct FAirLotsStats
 {
 	// Blocks that came through the roads and the plots, those past the scratch's capacity, those past the list's; items past a grid's
-	// capacity (the obstacles', the blocks', a run's roads').
+	// capacity (the obstacles', the blocks'; the third, a run's roads' until CityEditGpu wave 13 C13, no grid's now: 0).
 	uint32 CameThrough = 0;
 	uint32 OverCapacity = 0;
 	uint32 OverList = 0;
@@ -186,9 +182,10 @@ struct FAirLotsStats
 // The list read back: each block in the world with the index of the tile it was listed for.
 void ReadAirLots(const uint32* Words, uint32 NumWords, const FVector2D& Origin, TFunctionRef<void(int32 Tile, FAirLot&&)> Each, FAirLotsStats& OutStats);
 
-// A run of its own (a street's, tests'): its anchors' lines (FRoadLine: Points, Id, Group, HalfWidth, Setback, Sides), the roads in its way,
-// the polygons in its way; the blocks land on the game thread, sorted by id, with the city's GPU writes (CSMeshWrite::LandMeshWrites brings
-// them on). Settings.Setback is a line's that sets none.
-void StartAirLotsRun(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Obstacles, const FAirLotSettings& Settings,
+// A run of its own (a street's, tests'): its anchors' lines (FRoadLine: Points, Id, Group, HalfWidth, Setback, Sides), the roads in its way
+// (CityEditGpu wave 13 C13: a road map's, read as the network's scans read theirs, with its Clearance table; null: none), the polygons in its
+// way; the blocks land on the game thread, sorted by id, with the city's GPU writes (CSMeshWrite::LandMeshWrites brings them on).
+// Settings.Setback is a line's that sets none.
+void StartAirLotsRun(const TArray<FRoadLine>& Anchors, const TSharedPtr<const FLotsLayoutRoadMap>& Roads, const TArray<FPolygon>& Obstacles, const FAirLotSettings& Settings,
 	TFunction<void(TArray<FAirLot>&&)> Landed);
 }

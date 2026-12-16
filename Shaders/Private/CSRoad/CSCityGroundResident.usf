@@ -39,9 +39,10 @@ void GroundResidentPackCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const uint4 Row = InputData[Head.w + uint(InputTile.y - asint(Head.y))];
 	if (InputKind == INPUT_LOTS)
 	{
-		// A plot: its middle, its front's way; its half width and half depth, and (CityEditGpu item 15) its ground floor's place plus 1.
+		// A plot: its middle, its front's way; its half width and half depth, and (CityEditGpu item 15) its ground floor's place plus 1 and
+		// its building's base (world z: it does not move with the tile).
 		InputOut[I * 2u] = uint4(Col.x, Row.x, C0.x, C0.y);
-		InputOut[I * 2u + 1u] = uint4(C0.z, C0.w, InputData[Record + 2u].x, 0u);
+		InputOut[I * 2u + 1u] = uint4(C0.z, C0.w, InputData[Record + 2u].x, InputData[Record + 2u].y);
 		return;
 	}
 	if (InputKind == INPUT_TERRACE_EDGES)

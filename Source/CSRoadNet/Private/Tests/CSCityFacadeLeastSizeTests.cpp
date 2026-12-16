@@ -67,11 +67,12 @@ CSCity::FRoadLine FacadeLeastSizeTests_Line(uint64 Id, double X0, double X1, dou
 	return Line;
 }
 
-// The air blocks along Anchors laid out on the GPU (CSCityAirLotsGpu.h, a run of its own), waited for.
+// The air blocks along Anchors laid out on the GPU (CSCityAirLotsGpu.h, a run of its own), waited for. No road but the anchor's own, which a
+// block never keeps off (CityEditGpu wave 13 C13: a run's roads are a road map's, none here; each call has one anchor).
 TArray<CSCity::FAirLot> FacadeLeastSizeTests_Air(const TArray<CSCity::FRoadLine>& Anchors, const CSCity::FAirLotSettings& Settings)
 {
 	TArray<CSCity::FAirLot> Out;
-	CSCity::StartAirLotsRun(Anchors, Anchors, {}, Settings, [&Out](TArray<CSCity::FAirLot>&& Air) { Out = MoveTemp(Air); });
+	CSCity::StartAirLotsRun(Anchors, nullptr, {}, Settings, [&Out](TArray<CSCity::FAirLot>&& Air) { Out = MoveTemp(Air); });
 	CSMeshWrite::LandMeshWrites();
 	return Out;
 }

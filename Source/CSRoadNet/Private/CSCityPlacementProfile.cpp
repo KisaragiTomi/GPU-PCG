@@ -1,13 +1,12 @@
 #include "CSCityPlacementProfile.h"
+#include "CSCityProfileIdentity.h"
 #include "Engine/StaticMesh.h"
 
 bool UCSCityPlacementProfile::ValidateData(FString& Error) const
 {
 	Error.Reset();
 	auto Fail = [&Error](const FString& Message) { Error = Message; return false; };
-	if (!ProfileId.IsValid() || SchemaVersion != 1 || DataRevision < 1) return Fail(TEXT("Invalid profile identity or version."));
-	if (SourceMesh.IsNull() || SourceGeometryHash.Len() != 64) return Fail(TEXT("Source mesh and SHA-256 source fingerprint are required."));
-	for (TCHAR Ch : SourceGeometryHash) if (!FChar::IsHexDigit(Ch)) return Fail(TEXT("Source fingerprint must be hexadecimal."));
+	if (!CSCity::ValidateProfileIdentity(*this, TEXT("profile"), Error)) return false;
 	if (State == ECSCityPlacementState::Ready && Regions.IsEmpty()) return Fail(TEXT("A ready profile needs at least one region."));
 	TSet<FGuid> Ids;
 	for (const FCSCityPlacementRegion& Region : Regions)

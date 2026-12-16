@@ -3,7 +3,7 @@
 // (CSCityFieldGpu.h: FBuildingMapsResident), which the brush and the box tools write (FieldDabCS, one byte of a word a dab) and the CPU's copy
 // (the field's BuildingPages) follows by readback, once a stroke. That copy is for saving, undo and the map only: no CPU code reads the maps to
 // lay out or build anything (the user's rulings of 2026-11-06 and 11-23); the plots' passes read a copy of the pool (FBuildingMapsGpu:
-// CSCityLotsLayout.usf, CSCityLots.usf).
+// CSCityLotsLayout.usf, CSCityLots.usf; the city streets' scan, CSCityStreetLots.usf).
 //
 // A cell's word (0 in a byte: not painted there; the plots then go by the network's settings, or by its seed). CityEditGpu_Plan.md item 17 (the
 // user's ruling of 2026-12-14; CSCityLotsGpu.h, PaintedOnly): a cell with all four 0 has no decoupled base over it, the base lying only where
@@ -15,7 +15,8 @@
 //  - byte 2, storeys (1..255);
 //  - byte 3, facing: the way a building's front faces, (b - 1) * 360 / 255 degrees of UE yaw (0 = +X, 90 = +Y).
 // What each does is the plots' (CSCityLotsLayoutGpu.h: density, size and facing, as the base is laid out; CSCityLotsGpu.h: storeys, as each plot
-// is derived). Painting one never changes another's byte (a dab writes its byte's mask), and taking one off writes 0 there.
+// is derived) and the city streets' (CSCityStreetLotsGpu.h: storeys, and density's no-build alone, under each plot as laid out; CityEditGpu
+// wave 13 S). Painting one never changes another's byte (a dab writes its byte's mask), and taking one off writes 0 there.
 #pragma once
 
 #include "CoreMinimal.h"

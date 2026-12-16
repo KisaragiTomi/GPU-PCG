@@ -12,13 +12,12 @@ Output: Saved/NCSlopeShots/<level>, <view>.png and summary.json (each actor's dr
 """
 import json
 import os
+import sys
 
 import unreal
 
-W, H = 1600, 900
-WARMUP = 48
-SLOTS = ("Wall", "Window", "Door", "Corner", "Parapet", "Roof", "CornerInner", "GroundWall", "GroundWindow", "RoofCorner", "ParapetCorner", "Soffit", "Column", "Plinth", "PlinthCorner", "Platform", "Stair")
-SLOTS += tuple(style + piece for style in ("Square", "Chamfer", "Round", "RoundLarge") for piece in ("Corner", "Roof", "Parapet", "Plinth"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
 
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
 world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -27,28 +26,52 @@ OUT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "NCSlopeShots", LEVEL)
 streets = [a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSCityStreetActor"]
 networks = [a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSRoadNetworkActor"]
 for network in networks:
-    # The network does not tick in a background editor.
-    network.set_editor_property("min_free_video_memory", 0)
-    # All of it in one go: the ground waits for the buildings.
-    network.set_editor_property("max_tiles_per_batch", 0)
-    network.rebuild()
-# The sun from the cameras' side, more sky, so that the shaded sides can be read. Nothing is saved.
-for actor in ACTORS.get_all_level_actors():
-    if isinstance(actor, unreal.DirectionalLight):
-        actor.set_actor_rotation(unreal.Rotator(roll=0.0, pitch=-35.0, yaw=62.0), False)
-    if isinstance(actor, unreal.SkyLight):
-        actor.get_component_by_class(unreal.SkyLightComponent).set_intensity(3.0)
+    ue_shots.build_network(network)
+# The sun from the cameras' side, more sky, so that the shaded sides can be read.
+ue_shots.turn_sun(pitch=-35.0, yaw=62.0, sky=3.0)
+
+# The sloping streets of L_NCSlopeStreets and roads of L_NCSlopeRoad by their labels (MakeNCSimpleModules.py's SLOPE_STREETS and
+# SLOPE_ROADS), and the names their views go by. Where they run and how they rise is read off the level.
+SLOPES = {"Round 4%": "round", "Pilotis 4%": "pilotis", "Chamfer 8%": "chamfer", "Batch buildings": "batch", "Street under a road": "hung"}
 
 
-def street_views(name, y, rise, low_x=3000.0, high_x=9000.0):
-    """A street at y (cm), rising rise (cm) over 120 m: from above, along it from the sidewalk at both ends, and one building's
-    front from across the street."""
-    z = lambda x: rise * x / 12000.0
+def slopes():
+    """The level's sloping streets and roads of SLOPES, across the level (by y): (name, y, rise, length), in cm, from their splines'
+    ends."""
+    out = []
+    for actor in ACTORS.get_all_level_actors():
+        name = SLOPES.get(actor.get_actor_label())
+        if not name:
+            continue
+        spline = actor.get_editor_property("street" if actor.get_class().get_name() == "CSCityStreetActor" else "spline")
+        start = spline.get_location_at_spline_point(0, unreal.SplineCoordinateSpace.WORLD)
+        end = spline.get_location_at_spline_point(spline.get_number_of_spline_points() - 1, unreal.SplineCoordinateSpace.WORLD)
+        out.append((name, round(start.y, 1), round(end.z - start.z, 1), round(end.x - start.x, 1)))
+    return sorted(out, key=lambda slope: slope[1])
+
+
+def slope_views(camera_y, camera_z):
+    """The overview from (-50 m, camera_y, camera_z) onto the middle of the sloping streets or roads, then each one's views."""
+    found = slopes()
+    if not found:
+        unreal.log_error("NCSLOPESHOT no street or road labelled as in SLOPES in " + LEVEL)
+        return []
+    middle = unreal.Vector(found[0][3] * 0.5, (found[0][1] + found[-1][1]) * 0.5, 0.0)
+    out = [("overview", unreal.Vector(-5000.0, camera_y, camera_z), middle, 65.0)]
+    for name, y, rise, length in found:
+        out += street_views(name, y, rise, length)
+    return out
+
+
+def street_views(name, y, rise, length, low_x=3000.0, high_x=9000.0):
+    """A street at y (cm), rising rise (cm) over length (cm) from x = 0: from above, along it from the sidewalk at both ends, and one
+    building's front from across the street."""
+    z = lambda x: rise * x / length
     side = y - 1200.0   # the sidewalk of the street's -Y side
     return [
-        (name + "_top", unreal.Vector(6000.0, y - 7000.0, 5500.0), unreal.Vector(6000.0, y, 300.0), 70.0),
+        (name + "_top", unreal.Vector(length * 0.5, y - 7000.0, 5500.0), unreal.Vector(length * 0.5, y, 300.0), 70.0),
         (name + "_uphill", unreal.Vector(-800.0, y - 400.0, z(0.0) + 220.0), unreal.Vector(4500.0, side - 1200.0, z(4500.0) + 200.0), 60.0),
-        (name + "_downhill", unreal.Vector(12800.0, y - 400.0, z(12000.0) + 300.0), unreal.Vector(7500.0, side - 1200.0, z(7500.0) + 100.0), 60.0),
+        (name + "_downhill", unreal.Vector(length + 800.0, y - 400.0, z(length) + 300.0), unreal.Vector(7500.0, side - 1200.0, z(7500.0) + 100.0), 60.0),
         (name + "_front", unreal.Vector(low_x, y + 300.0, z(low_x) + 900.0), unreal.Vector(low_x, side - 1400.0, z(low_x) + 100.0), 80.0),
         (name + "_front2", unreal.Vector(high_x, y + 300.0, z(high_x) + 900.0), unreal.Vector(high_x, side - 1400.0, z(high_x) + 100.0), 80.0),
         (name + "_close", unreal.Vector(low_x - 1100.0, side + 250.0, z(low_x) + 180.0), unreal.Vector(low_x + 400.0, side - 900.0, z(low_x) + 150.0), 70.0),
@@ -105,7 +128,7 @@ def blocks_views():
                                   ("corner_nw", 0.0, 10000.0, 300.0, 1, -1), ("corner_ne", 10000.0, 10000.0, 800.0, -1, -1)):
         cx, cy = x + sx * 1200.0, y + sy * 1200.0
         out.append((name + "_close", unreal.Vector(cx + sx * 900.0, cy + sy * 900.0, z + 900.0), unreal.Vector(cx - sx * 100.0, cy - sy * 100.0, z), 70.0))
-    # The steep street (CSCityGround.h, AddBlocksSteepStreet.py): east from (200, 100) m, 6 to 24 m up; the ground by it in levels, by
+    # The steep street (CSCityGround.h; STEEP_STREET in MakeNCSimpleModules.py): east from (200, 100) m, 6 to 33 m up; the ground by it in levels, by
     # the avenue it leaves following the avenue. And the outside of the hill's south-west bend from above: the face filling the margin's round
     # turn in to a right angle.
     out += [("steep_top", unreal.Vector(24500.0, 4000.0, 6500.0), unreal.Vector(24500.0, 10000.0, 1500.0), 70.0),
@@ -176,11 +199,9 @@ elif LEVEL == "L_NCTerraces":
 elif LEVEL == "L_NCCornerTest":
     views = corner_test_views()
 elif LEVEL == "L_NCSlopeStreets":
-    views = [("overview", unreal.Vector(-5000.0, -9000.0, 11000.0), unreal.Vector(6000.0, 13000.0, 0.0), 65.0)]
-    views += street_views("round", 0.0, 480.0) + street_views("pilotis", 13000.0, 480.0) + street_views("chamfer", 26000.0, 960.0)
+    views = slope_views(-9000.0, 11000.0)
 else:
-    views = [("overview", unreal.Vector(-5000.0, -6000.0, 9000.0), unreal.Vector(6000.0, 6500.0, 0.0), 65.0)]
-    views += street_views("batch", 0.0, 600.0) + street_views("hung", 13000.0, 600.0)
+    views = slope_views(-6000.0, 9000.0)
 
 # NCSLOPE_SLANT=<cm>: L_NCCornerTest with a parallelogram of the height map painted at that height across the street's north edge east of
 # the crossing, its sides at 60 degrees to the street: how the walls meet the road's edge at a slant, the higher level in the acute angle at
@@ -242,27 +263,12 @@ if os.environ.get("NCSLOPE_ONLY"):
     wanted = [w.strip() for w in os.environ["NCSLOPE_ONLY"].split(",") if w.strip()]
     views = [v for v in views if any(v[0].startswith(w) for w in wanted)]
 
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
-
-STATE = {"ticks": 0, "view": -1, "frames": 0, "handle": None, "done": []}
-
 
 def modules():
     """Each street's drawn modules per slot, read back from the GPU (blocking)."""
     out = {}
     for street in streets:
-        counts = {}
-        for slot, component in zip(SLOTS, street.get_editor_property("facade")):
-            if component:
-                counts[slot] = component.debug_read_drawn_instance_count_sync()
+        counts = ue_shots.drawn_modules(street)
         out[street.get_actor_label()] = {"status": street.get_editor_property("status"), "buildings": street.get_editor_property("num_buildings"), "modules": counts, "plots": list(street.get_editor_property("plots"))}
     for network in networks:
         ground = {}
@@ -290,71 +296,16 @@ def modules():
     return out
 
 
-def show_map(channel):
-    """The field's map over the shots: a capture draws as a game view, so hidden-in-game has to go too."""
-    for actor in ACTORS.get_all_level_actors():
-        if actor.get_class().get_name() != "CSCityFieldActor":
-            continue
-        field_map = actor.get_editor_property("map")
-        field_map.set_editor_property("always_show", True)
-        actor.set_editor_property("brush_channel", getattr(unreal.CSCityFieldChannel, channel), notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
-        field_map.set_hidden_in_game(False)
-        # Its proxy made again, with the channel and the flag it was given.
-        field_map.set_visibility(False)
-        field_map.set_visibility(True)
-
-
-def begin(index):
-    name, location, target, fov = views[index]
-    if name in MAP_VIEWS:
-        show_map(MAP_VIEWS[name])
-    comp.set_editor_property("fov_angle", fov)
-    capture.set_actor_location_and_rotation(location, unreal.MathLibrary.find_look_at_rotation(location, target), False, True)
-    STATE["view"] = index
-    STATE["frames"] = 0
+def begin(view):
+    if view[0] in MAP_VIEWS:
+        ue_shots.show_field_map([a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSCityFieldActor"], MAP_VIEWS[view[0]])
 
 
 def finish():
-    unreal.unregister_slate_post_tick_callback(STATE["handle"])
-    os.makedirs(OUT_DIR, exist_ok=True)
     drawn = modules()
-    with open(os.path.join(OUT_DIR, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump({"actors": drawn, "shots": STATE["done"]}, f, indent=2, ensure_ascii=False)
+    ue_shots.write_json(OUT_DIR, {"actors": drawn, "shots": shots.done})
     unreal.log("NCSLOPESHOT " + json.dumps(drawn))
-    ACTORS.destroy_actor(capture)
-    unreal.log("NCSLOPESHOT done")
-    unreal.SystemLibrary.quit_editor()
 
 
-def tick(delta):
-    # Anything going wrong ends it: a callback that raises every tick never quits the editor.
-    try:
-        step()
-    except Exception as error:
-        unreal.log_error("NCSLOPESHOT failed: {}".format(error))
-        unreal.unregister_slate_post_tick_callback(STATE["handle"])
-        unreal.SystemLibrary.quit_editor()
-
-
-def step():
-    STATE["ticks"] += 1
-    # Let streaming, the proxies, the facade writes and the first Lumen frames settle before the first shot.
-    if STATE["ticks"] < 60:
-        return
-    if STATE["view"] < 0:
-        begin(0)
-    comp.capture_scene()
-    STATE["frames"] += 1
-    if STATE["frames"] < WARMUP:
-        return
-    name = views[STATE["view"]][0]
-    unreal.RenderingLibrary.export_render_target(world, rt, OUT_DIR, name + ".png")
-    STATE["done"].append(name)
-    unreal.log("NCSLOPESHOT shot " + name)
-    if STATE["view"] + 1 < len(views):
-        begin(STATE["view"] + 1)
-    else:
-        finish()
-
-
-STATE["handle"] = unreal.register_slate_post_tick_callback(tick)
+shots = ue_shots.Shots("NCSLOPESHOT", OUT_DIR, views, on_begin=begin, on_finish=finish)
+shots.start()

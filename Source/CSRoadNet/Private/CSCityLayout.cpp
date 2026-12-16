@@ -18,13 +18,6 @@ double CSCityLayout_Unit(uint64 X) { return double(CSCityLayout_Mix(X) >> 11) * 
 
 double CSCityLayout_Cross(const FVector2D& A, const FVector2D& B) { return A.X * B.Y - A.Y * B.X; }
 
-FBox2D CSCityLayout_Box(const FPolygon& Polygon)
-{
-	FBox2D Box(ForceInit);
-	for (const FVector2D& P : Polygon) Box += P;
-	return Box;
-}
-
 // The extent of a polygon along Axis (unit).
 FVector2D CSCityLayout_Project(const FPolygon& Polygon, const FVector2D& Axis)
 {
@@ -272,7 +265,7 @@ TArray<FAlley> LayoutAlleys(const FPolygon& Region, const TArray<FPolygon>& Rese
 		for (const double Place : { 0.5 + Shift, 0.5 - Shift, 0.4, 0.6, 0.3, 0.7 })
 		{
 			// A point on the long axis at Place, through the middle of the block's width.
-			const FVector2D Middle = CSCityLayout_Box(Block.Polygon).GetCenter();
+			const FVector2D Middle = FBox2D(Block.Polygon).GetCenter();
 			const FVector2D Point = Middle + Axis * (Range.X + (Range.Y - Range.X) * Place - Middle.Dot(Axis));
 			FVector2D A;
 			FVector2D B;

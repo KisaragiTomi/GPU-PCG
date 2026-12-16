@@ -480,50 +480,6 @@ int32 LotsGridCells(const FVector2D& RelMin, const FVector2D& RelMax)
 	return int32(FMath::Clamp<int64>(X * Y, 1, 1 << 20));
 }
 
-void ForEachRoadStretch(TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group, const FVector2D& Origin,
-	TFunctionRef<void(const FUintVector4& Row0, const FUintVector4& Row1, const FUintVector4& Head, const FVector2D& RelMin, const FVector2D& RelMax)> Each)
-{
-	const double Reach = HalfWidth + Setback * 0.5;
-	TArray<FVector2D> Kept;
-	for (int32 S = 0; S + 1 < Points.Num();)
-	{
-		int32 E = S + 1;
-		while (E + 1 < Points.Num())
-		{
-			const FVector2D From(Points[S]);
-			const FVector2D To(Points[E + 1]);
-			bool bStraight = true;
-			for (int32 J = S + 1; J <= E && bStraight; J++) bStraight = FVector2D::Distance(FVector2D(Points[J]), FMath::ClosestPointOnSegment2D(FVector2D(Points[J]), From, To)) <= 2.0;
-			if (!bStraight) break;
-			E++;
-		}
-		if (Kept.Num() == 0) Kept.Add(FVector2D(Points[S]));
-		Kept.Add(FVector2D(Points[E]));
-		S = E;
-	}
-	for (int32 I = 0; I + 1 < Kept.Num(); I++)
-	{
-		const FVector2D A = Kept[I];
-		const FVector2D B = Kept[I + 1];
-		const FVector2D Along = (B - A).GetSafeNormal();
-		if (Along.IsNearlyZero()) continue;
-		const FVector2D Across(-Along.Y, Along.X);
-		const FVector2D Corners[4] = { A - Along * Reach - Across * Reach, B + Along * Reach - Across * Reach, B + Along * Reach + Across * Reach, A - Along * Reach + Across * Reach };
-		FVector2D Min = Corners[0];
-		FVector2D Max = Corners[0];
-		for (const FVector2D& Corner : Corners)
-		{
-			Min = FVector2D::Min(Min, Corner);
-			Max = FVector2D::Max(Max, Corner);
-		}
-		const FVector2D P0 = Corners[0] - Origin;
-		const FVector2D P1 = Corners[1] - Origin;
-		const FVector2D P2 = Corners[2] - Origin;
-		const FVector2D P3 = Corners[3] - Origin;
-		Each(CSCityLots_Row(P0.X, P0.Y, P1.X, P1.Y), CSCityLots_Row(P2.X, P2.Y, P3.X, P3.Y), FUintVector4(CSCityLots_Bits(Setback * 0.5), 1u, uint32(Group), uint32(Group >> 32)), Min - Origin, Max - Origin);
-	}
-}
-
 bool PackPolygonRows(const FPolygon& Polygon, double GrowBy, const FVector2D& Origin, TArray<FUintVector4>& Out, FVector2D& OutRelMin, FVector2D& OutRelMax, uint32 Kind)
 {
 	if (Polygon.Num() < 3) return false;

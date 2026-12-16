@@ -30,13 +30,18 @@ their round ones takes it instead of none at all (CityEditGpu wave 12 W2, 2026-1
 
 Updates the kits in place; makes the level only when it does not exist (delete it to make it again).
 """
+import os
+import sys
+
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
 
 NC = "/Game/BuildingGenerator/Cyberpunk2077"
 FOLDER = NC + "/Tests/FacadeKit"
 COPIES = FOLDER + "/Meshes"
 LEVEL = FOLDER + "/L_FacadeKit_CharterHill"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 
 ASSETS = unreal.EditorAssetLibrary
@@ -223,20 +228,10 @@ def make_types_level(kits):
     if ASSETS.does_asset_exist(path):
         log("{} exists; delete it to make it again".format(path))
         return
-    if not LEVELS.new_level_from_template(path, TEMPLATE):
-        fail("could not create {} from {}".format(path, TEMPLATE))
+    if not ue_levels.new_level(path):
+        fail("could not create {} from {}".format(path, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(9000.0, 10500.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(350.0, 400.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(9000.0, 10500.0, 0.0), unreal.Vector(350.0, 400.0, 1.0))
     building_class = unreal.load_class(None, "/Script/CSRoadNet.CSCityBuildingActor")
     for r, (kit_name, row) in enumerate(TYPE_ROWS):
         for c, (label, width, depth, height, shape, stack, overhang) in enumerate(row):
@@ -265,20 +260,10 @@ def make_level(kits):
     if ASSETS.does_asset_exist(LEVEL):
         log("{} exists; delete it to make it again".format(LEVEL))
         return
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
-        fail("could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        fail("could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(2500.0, 3000.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(160.0, 160.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(2500.0, 3000.0, 0.0), unreal.Vector(160.0, 160.0, 1.0))
 
     building_class = unreal.load_class(None, "/Script/CSRoadNet.CSCityBuildingActor")
 

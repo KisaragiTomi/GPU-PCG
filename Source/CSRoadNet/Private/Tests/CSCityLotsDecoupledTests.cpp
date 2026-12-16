@@ -21,6 +21,7 @@
 #include "CSCityLotsInterior.h"
 #include "CSCityManualLot.h"
 #include "CSCityStreetActor.h"
+#include "CSCityTestUtils.h"
 #include "CSMeshWrite.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
@@ -191,24 +192,12 @@ bool CSCityLotsDecoupledTests_SameLot(const CSCity::FLot& A, const CSCity::FLot&
 		&& Field(TEXT("drop"), A.Drop == B.Drop && A.DropX == B.DropX && A.DropY == B.DropY);
 }
 
-// A copy of Lots in a fixed order, whatever order they were read in (a base's is its rows'): by id, then by middle.
-TArray<CSCity::FLot> CSCityLotsDecoupledTests_Sorted(TArray<CSCity::FLot> Lots)
-{
-	Lots.Sort([](const CSCity::FLot& A, const CSCity::FLot& B)
-	{
-		if (A.Id != B.Id) return A.Id < B.Id;
-		if (A.Centre.X != B.Centre.X) return A.Centre.X < B.Centre.X;
-		return A.Centre.Y < B.Centre.Y;
-	});
-	return Lots;
-}
-
 // Two sets of plots (each by id) the same bit for bit; the first difference in OutWhy.
 bool CSCityLotsDecoupledTests_Same(const TArray<CSCity::FLot>& InA, const TArray<CSCity::FLot>& InB, FString& OutWhy)
 {
 	OutWhy.Reset();
-	const TArray<CSCity::FLot> A = CSCityLotsDecoupledTests_Sorted(InA);
-	const TArray<CSCity::FLot> B = CSCityLotsDecoupledTests_Sorted(InB);
+	const TArray<CSCity::FLot> A = CSCityTestUtils::Sorted(InA);
+	const TArray<CSCity::FLot> B = CSCityTestUtils::Sorted(InB);
 	if (A.Num() != B.Num())
 	{
 		OutWhy = FString::Printf(TEXT("%d plots against %d"), A.Num(), B.Num());
@@ -223,8 +212,8 @@ bool CSCityLotsDecoupledTests_Same(const TArray<CSCity::FLot>& InA, const TArray
 bool CSCityLotsDecoupledTests_SameShapes(const TArray<CSCity::FLot>& InA, const TArray<CSCity::FLot>& InB, FString& OutWhy)
 {
 	OutWhy.Reset();
-	const TArray<CSCity::FLot> A = CSCityLotsDecoupledTests_Sorted(InA);
-	const TArray<CSCity::FLot> B = CSCityLotsDecoupledTests_Sorted(InB);
+	const TArray<CSCity::FLot> A = CSCityTestUtils::Sorted(InA);
+	const TArray<CSCity::FLot> B = CSCityTestUtils::Sorted(InB);
 	if (A.Num() != B.Num())
 	{
 		OutWhy = FString::Printf(TEXT("%d plots against %d"), A.Num(), B.Num());
@@ -261,17 +250,10 @@ int32 CSCityLotsDecoupledTests_Kept(const TArray<CSCity::FLot>& Lots, const TArr
 	return Kept;
 }
 
-TSet<uint64> CSCityLotsDecoupledTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
-	return Out;
-}
-
 // How many plots of Was stand among Lots, in whatever shape (by id).
 int32 CSCityLotsDecoupledTests_Standing(const TArray<CSCity::FLot>& Lots, const TArray<CSCity::FLot>& Was)
 {
-	const TSet<uint64> Ids = CSCityLotsDecoupledTests_Ids(Lots);
+	const TSet<uint64> Ids = CSCityTestUtils::Ids(Lots);
 	int32 Standing = 0;
 	for (const CSCity::FLot& Lot : Was) Standing += Ids.Contains(Lot.Id) ? 1 : 0;
 	return Standing;
@@ -281,7 +263,7 @@ int32 CSCityLotsDecoupledTests_Standing(const TArray<CSCity::FLot>& Lots, const 
 void CSCityLotsDecoupledTests_Split(const ACSRoadNetworkActor* Network, TArray<CSCity::FLot>& OutStreet, TArray<CSCity::FLot>& OutInterior)
 {
 	OutInterior = Network->InteriorLotsForTest(false);
-	const TSet<uint64> Interior = CSCityLotsDecoupledTests_Ids(OutInterior);
+	const TSet<uint64> Interior = CSCityTestUtils::Ids(OutInterior);
 	OutStreet = Network->LotsForTest().FilterByPredicate([&Interior](const CSCity::FLot& Lot) { return !Interior.Contains(Lot.Id); });
 }
 
@@ -604,7 +586,7 @@ bool FCSCityLotsDecoupledDragTest::RunTest(const FString& Parameters)
 	const TArray<CSCity::FLot> North = StreetBefore.FilterByPredicate([](const CSCity::FLot& Lot) { return Lot.Centre.Y > 0.0; });
 	TestTrue(FString::Printf(TEXT("built: street plots north of the street (%d)"), North.Num()), North.Num() >= 8);
 	TestTrue(FString::Printf(TEXT("built: interior plots (%d)"), InteriorBefore.Num()), InteriorBefore.Num() >= 16);
-	const TSet<uint64> InteriorBase = CSCityLotsDecoupledTests_Ids(Network->InteriorLotsForTest(true));
+	const TSet<uint64> InteriorBase = CSCityTestUtils::Ids(Network->InteriorLotsForTest(true));
 	const int32 Bases = Network->LotBasesForTest();
 	const double Gap = double(Network->Lots.Gap) * 100.0;
 	const double Half = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5;
@@ -1227,7 +1209,7 @@ bool FCSCityLotsDecoupledHeightTest::RunTest(const FString& Parameters)
 	CSCityLotsDecoupledTests_Split(Network, StreetBefore, InteriorBefore);
 	const TArray<CSCity::FLot> North = StreetBefore.FilterByPredicate([](const CSCity::FLot& Lot) { return Lot.Centre.Y > 0.0; });
 	TestTrue(FString::Printf(TEXT("built: street plots north of the street (%d)"), North.Num()), North.Num() >= 6);
-	const TSet<uint64> InteriorBase = CSCityLotsDecoupledTests_Ids(Network->InteriorLotsForTest(true));
+	const TSet<uint64> InteriorBase = CSCityTestUtils::Ids(Network->InteriorLotsForTest(true));
 	const int32 Bases = Network->LotBasesForTest();
 	const double Gap = double(Network->Lots.Gap) * 100.0;
 	const double Half = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5;

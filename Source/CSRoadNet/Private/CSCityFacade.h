@@ -158,6 +158,7 @@
 #include "CoreMinimal.h"
 #include "CSCityFacadeKit.h"
 #include "CSCityLayout.h"
+#include "CSRoad/CSCityFacadeShared.ush"     // the numbers the passes share with C++ (Shaders/Private, only #define)
 #include "RenderGraphDefinitions.h"
 #include "RenderGraphResources.h"
 
@@ -170,31 +171,36 @@ namespace CSCity
 {
 enum class EFacadeSlot : uint8 { Wall, Window, Door, Corner, Parapet, Roof, CornerInner, GroundWall, GroundWindow, RoofCorner, ParapetCorner, Soffit, Column, Plinth, PlinthCorner, Platform, Stair };
 // The slots above, then four for each corner style after the kit's own: its corner, roof, parapet and plinth pieces; then the
-// pipes' four pieces (FCSCityFacadePipes).
-inline constexpr int32 FacadeBaseSlots = 17;
-inline constexpr int32 FacadeCornerStyles = 4;
+// pipes' four pieces (FCSCityFacadePipes). The numbers are CSCityFacadeShared.ush's, as the passes have them (CSCityFacade.cpp checks
+// the enums against them).
+inline constexpr int32 FacadeBaseSlots = int32(FACADE_STYLE_SLOTS);
+inline constexpr int32 FacadeCornerStyles = FACADE_STYLES - 1;
 enum class EFacadePipePiece : uint8 { Straight, Elbow, Tee, Bracket };
-inline constexpr int32 FacadePipeSlot = FacadeBaseSlots + FacadeCornerStyles * 4;
-inline constexpr int32 FacadeSlots = FacadePipeSlot + 4;
-// The meshes a kit's attachments are drawn with, a slot each after the modules' (FacadeSlots + its index); as many pieces.
-inline constexpr int32 FacadeAttachSlots = 16;
+inline constexpr int32 FacadePipeSlot = int32(FACADE_PIPE);
+inline constexpr int32 FacadeSlots = int32(FACADE_SLOTS);
+// The meshes a kit's attachments are drawn with, a slot each after the modules' (FacadeSlots + its index); FACADE_MAX_PIECES pieces at
+// most.
+inline constexpr int32 FacadeAttachSlots = FACADE_ATTACH_SLOTS;
 inline constexpr int32 FacadeAllSlots = FacadeSlots + FacadeAttachSlots;
 enum class EFacadeCornerPiece : uint8 { Corner, Roof, Parapet, Plinth };
 // The slot of a corner style's piece (ECSCityCornerStyle; Auto is the kit's own).
 int32 FacadeCornerSlot(ECSCityCornerStyle Style, EFacadeCornerPiece Piece);
-// The plain corner, after the corner styles: no piece at all, the walls running to the corner (CSCityFacade.usf's FACADE_CORNER_PLAIN), what
-// a building's outer corners take when its box has no room for the bays their pieces take and neither the kit's square corner nor its own
-// takes none (FFacadeMassing::CornerFallback), unless they take a whole side of it: then it is dropped (FFacadeMassing::bDropped).
-inline constexpr int32 FacadePlainCorner = FacadeCornerStyles + 1;
+// The other way: the style and the piece of a slot that is a corner's piece (Auto: the kit's own Corner, RoofCorner, ParapetCorner and
+// PlinthCorner). False for any other slot, the inner corner's too (it has no style).
+bool FacadeCornerOfSlot(int32 Slot, ECSCityCornerStyle& OutStyle, EFacadeCornerPiece& OutPiece);
+// The plain corner, after the corner styles: no piece at all, the walls running to the corner (CSCityFacadeShared.ush's FACADE_CORNER_PLAIN),
+// what a building's outer corners take when its box has no room for the bays their pieces take and neither the kit's square corner nor its
+// own takes none (FFacadeMassing::CornerFallback), unless they take a whole side of it: then it is dropped (FFacadeMassing::bDropped).
+inline constexpr int32 FacadePlainCorner = FACADE_CORNER_PLAIN;
 
 // A kit's attachments as the passes read them (CSCityFacadeAttach.cpp; CSCityFacade.usf has the rows' layout): the pieces that
 // go on (Ready, with a category and a wall mount, their own or their support's) and each slot's placement regions that face
 // sideways and allow a category of theirs.
 struct FFacadeAttachKit
 {
-	// 11 rows a piece (CSCityFacade.usf's ATTACH_PIECE_F): its box in its mount's frame (along, up; then out, with its clearance and
-	// weight), its heights, and for each of 2 parts its frame there (3 rows) and its bounds. One a piece: its category bit, parts |
-	// sample grid, its parts' meshes.
+	// ATTACH_PIECE_F rows a piece (CSCityFacadeShared.ush): its box in its mount's frame (along, up; then out, with its clearance and
+	// weight), its heights, and for each of its FACADE_MAX_PARTS parts its frame there (3 rows) and its bounds. One a piece: its category
+	// bit, parts | sample grid, its parts' meshes.
 	TArray<FVector4f> PiecesF;
 	TArray<FUintVector4> PiecesU;
 	// 3 rows a triangle (module-local; the first's w its region's area share up to it), 1 a region (first triangle, triangles,
@@ -285,7 +291,7 @@ uint64 KitHash(const UCSCityFacadeKit& Kit);
 uint64 HashKitShape(const UCSCityFacadeKit& Kit, const FFacadeKitShape& Shape);
 
 // No wall under two bays besides what its corners take (CityEditGpu wave 12 W2, user rulings 2026-12-09 and 12-10; CSCityFacade.usf's
-// FACADE_MIN_WALL and MassLeastGrid), as the CPU sees it, in float as the GPU has it:
+// MassLeastGrid, by CSCityFacadeShared.ush's FACADE_MIN_WALL and MASS_* rule numbers), as the CPU sees it, in float as the GPU has it:
 // A corner style's piece's width along the walls as the prepare pass takes it (the cell passes' FacadeStyleWidth): 0 without a piece.
 float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
 // The bays an outer corner Corner wide takes off each wall it ends whose cells are Cell long, as the prepare pass counts them (MassEat: a bay
@@ -293,13 +299,13 @@ float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
 int32 FacadeCornerBays(float Corner, float Cell);
 // The bays the prepare pass gives a box Length long along an axis whose four corners are Corner wide, from the count it rounds Length to
 // the kit's bays: the fewest from that up whose walls keep two bays besides what the corners take, any past the rounded count no narrower
-// than 0.8 of the kit's bay; 0 when there is none such (it then gives the corners a style that takes no bays, or drops the building where
-// they would take a whole side: FFacadeMassing::bDropped).
+// than MASS_LEAST_BAY (0.8) of the kit's bay; 0 when there is none such (it then gives the corners a style that takes no bays, or drops the
+// building where they would take a whole side: FFacadeMassing::bDropped).
 int32 FacadeLeastBays(const FFacadeKitShape& Shape, float Corner, float Length);
 // The least size across and deep of a building of the kit whose corners take Style (a style it has no piece for: its own), from which up
-// the prepare pass always finds it room (FacadeLeastBays) and two bays of 0.8 of the kit's fit (user ruling 2026-12-10: a building too
-// narrow is held to a least width; the streets, the air blocks and the buildings laid out by hand keep to it): a quarter of a centimetre
-// over the last length that falls short.
+// the prepare pass always finds it room (FacadeLeastBays) and two bays of MASS_LEAST_BAY of the kit's fit (user ruling 2026-12-10: a
+// building too narrow is held to a least width; the streets, the air blocks and the buildings laid out by hand keep to it): a quarter of a
+// centimetre over the last length that falls short.
 float FacadeLeastSize(const FFacadeKitShape& Shape, ECSCityCornerStyle Style);
 
 // A kit's tables as the writes take them (CityEditGpu A5, CSCityFacadeKit.cpp): its shape, its hash, and the mesh of each slot (null where it
@@ -451,6 +457,7 @@ struct FFacadeLayout
 // keep out of); their modules are in the counts and boxes too, in Building's frame, and the massing is Building's.
 FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0, int32 StyleKits = 0,
 	TConstArrayView<FFacadeBuilding> Others = {});
+// Building's massing as LayoutFacade has it alone, from the count graph only (MassFacades of the one building): no modules written.
 FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0, int32 StyleKits = 0);
 // Each building's massing as one bank of a write draws it (Buildings' order; none for a building with no box), waiting for the GPU: what a
 // write no longer reads back (CityEditGpu A7), for whoever asks (ACSCityStreetActor::DescribeMassing).
@@ -527,9 +534,11 @@ TArray<FFacadeFamilyForTest> FacadePageFamiliesForTest(const FFacadePage& Page);
 
 // CityEditGpu item 15 (2026-12-14; CSCityLotShape.ush): a road network's plots' ground floors as its writes' prepare passes draw them, a
 // uint4 each (the lowest tier's rectangle, the two cuts, the grid), which the ground props keep off and face instead of the plots' boxes
-// (CSCityGroundQuery.ush's GroundLotWallDist). The network hands out ranges of it (a building tile's plots) and never reads it; the buffer
-// lives on the render thread, where every write and read of it is queued in order, so a write asked for before a ground write is in it when
-// that one's passes run. It only grows: what it held is kept (a range let go is given again).
+// (CSCityGroundQuery.ush's GroundLotWallDist). An overhang's ground floor also carries LOT_SHAPE_OVERHANG and the room under the overhang
+// over the base (whole cm), so that a prop whose top reaches it keeps off the whole plot (the user's ruling of 2026-12-15: tall props keep
+// off the upper tier, low ones may stand under it). The network hands out ranges of it (a building tile's plots) and never reads it; the
+// buffer lives on the render thread, where every write and read of it is queued in order, so a write asked for before a ground write is in
+// it when that one's passes run. It only grows: what it held is kept (a range let go is given again).
 class FFacadeShapePool
 {
 public:

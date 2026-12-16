@@ -12,18 +12,18 @@ Output: Saved/CS2CityShots, <view>.png and summary.json (with the timings).
 """
 import json
 import os
+import sys
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
+
 OUT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "CS2CityShots")
-W, H = 1600, 900
-# Lumen keeps history across frames: one capture per frame until it settles.
-WARMUP = 48
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 ALWAYS = unreal.PropertyAccessChangeNotifyMode.ALWAYS
 
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 level_actors = ACTORS.get_all_level_actors()
 network = next(a for a in level_actors if a.get_class().get_name() == "CSRoadNetworkActor")
 avenue = next(a for a in level_actors if a.get_actor_label() == "Avenue")
@@ -77,56 +77,11 @@ views = [
     ("townhall", unreal.Vector(-15000.0, -6000.0, 6500.0), unreal.Vector(-6000.0, 3500.0, 800.0)),
 ]
 
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("fov_angle", 50.0)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
-
-STATE = {"ticks": 0, "view": -1, "frames": 0, "handle": None, "done": []}
-
-
-def begin(index):
-    name, location, target = views[index]
-    capture.set_actor_location_and_rotation(location, unreal.MathLibrary.find_look_at_rotation(location, target), False, True)
-    STATE["view"] = index
-    STATE["frames"] = 0
-
 
 def finish():
-    unreal.unregister_slate_post_tick_callback(STATE["handle"])
-    os.makedirs(OUT_DIR, exist_ok=True)
-    with open(os.path.join(OUT_DIR, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump({"build": stats, "timings": timings, "shots": STATE["done"]}, f, indent=2, ensure_ascii=False)
-    ACTORS.destroy_actor(capture)
-    unreal.log("CS2CITYSHOT done")
-    unreal.SystemLibrary.quit_editor()
+    ue_shots.write_json(OUT_DIR, {"build": stats, "timings": timings, "shots": shots.done})
 
 
-def tick(delta):
-    STATE["ticks"] += 1
-    # Let streaming, the proxies and the first Lumen frames settle before the first shot.
-    if STATE["ticks"] < 30:
-        return
-    if STATE["view"] < 0:
-        begin(0)
-    comp.capture_scene()
-    STATE["frames"] += 1
-    if STATE["frames"] < WARMUP:
-        return
-    name = views[STATE["view"]][0]
-    unreal.RenderingLibrary.export_render_target(world, rt, OUT_DIR, name + ".png")
-    STATE["done"].append(name)
-    unreal.log("CS2CITYSHOT shot " + name)
-    if STATE["view"] + 1 < len(views):
-        begin(STATE["view"] + 1)
-    else:
-        finish()
-
-
-STATE["handle"] = unreal.register_slate_post_tick_callback(tick)
+# 30 ticks before the first view: streaming, the proxies and the first Lumen frames.
+shots = ue_shots.Shots("CS2CITYSHOT", OUT_DIR, views, fov=50.0, settle_ticks=30, on_finish=finish)
+shots.start()

@@ -10,6 +10,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityTestUtils.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -176,13 +177,6 @@ TArray<CSCity::FLot> CSCityLotsReslotTests_Facing(const TArray<CSCity::FLot>& Lo
 		return FMath::Abs(Facing.Y) < 1e-3 && FMath::Abs(FMath::Abs(Middle.X - X) - Front) < 2.0 && (Middle.X - X) * Facing.X < 0.0;
 	});
 }
-
-TSet<uint64> CSCityLotsReslotTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
-	return Out;
-}
 }
 
 // A side street drawn after the base: it has no plots of its own until the edit settles, then the street layer lays out its two sides from
@@ -255,8 +249,8 @@ bool FCSCityLotsReslotTest::RunTest(const FString& Parameters)
 	const TArray<CSCity::FLot> AlongMoved = CSCityLotsReslotTests_Facing(Moved, 10000.0, Front);
 	const double Far = Front + (double(Network->Lots.FillDepth) + double(Network->Lots.Gap)) * 100.0 + 1000.0;
 	auto Away = [Far](const TArray<CSCity::FLot>& Lots) { return Lots.FilterByPredicate([Far](const CSCity::FLot& Lot) { return Lot.Centre.Y > Far; }); };
-	const TSet<uint64> AwayBefore = CSCityLotsReslotTests_Ids(Away(Along));
-	const TSet<uint64> AwayMoved = CSCityLotsReslotTests_Ids(Away(AlongMoved));
+	const TSet<uint64> AwayBefore = CSCityTestUtils::Ids(Away(Along));
+	const TSet<uint64> AwayMoved = CSCityTestUtils::Ids(Away(AlongMoved));
 	TestTrue(FString::Printf(TEXT("moved: plots facing it away from the street (%d)"), AwayMoved.Num()), AwayMoved.Num() >= 4);
 	TestEqual(TEXT("moved: as many of them as before"), AwayMoved.Num(), AwayBefore.Num());
 	TestEqual(TEXT("moved: of them, those with an id one had before"), AwayMoved.Intersect(AwayBefore).Num(), 0);
@@ -331,7 +325,7 @@ bool FCSCityLotsInteriorReslotTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("settled: error"), Network->LastError, FString());
 	TestEqual(TEXT("settled: one reslot"), Network->LotReslotsForTest(), 1);
 	const TArray<CSCity::FLot> Interior = Network->InteriorLotsForTest(false);
-	TSet<uint64> InteriorIds = CSCityLotsReslotTests_Ids(Interior);
+	TSet<uint64> InteriorIds = CSCityTestUtils::Ids(Interior);
 	const TArray<CSCity::FLot> Street = Network->LotsForTest().FilterByPredicate([&InteriorIds](const CSCity::FLot& Lot) { return !InteriorIds.Contains(Lot.Id); });
 	TestTrue(FString::Printf(TEXT("settled: the side street's plots (%d street plots)"), Street.Num()), Street.Num() > Before.Num() - InteriorBefore.Num());
 	// How near each interior plot comes to each street plot: a Gap at least (two centimetres spared).

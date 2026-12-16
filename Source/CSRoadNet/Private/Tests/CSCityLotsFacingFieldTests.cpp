@@ -19,6 +19,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsGpu.h"
 #include "CSCityLotsInterior.h"
+#include "CSCityTestUtils.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -278,23 +279,11 @@ FString CSCityLotsFacingFieldTests_Diff(const CSCity::FLot& L, const CSCity::FLo
 	return FString(TEXT("nothing"));
 }
 
-// The plots by id, then by where they stand (two plots of one id come out in the same order either way).
-TArray<CSCity::FLot> CSCityLotsFacingFieldTests_Sorted(TArray<CSCity::FLot> Lots)
-{
-	Lots.Sort([](const CSCity::FLot& A, const CSCity::FLot& B)
-	{
-		if (A.Id != B.Id) return A.Id < B.Id;
-		if (A.Centre.X != B.Centre.X) return A.Centre.X < B.Centre.X;
-		return A.Centre.Y < B.Centre.Y;
-	});
-	return Lots;
-}
-
 // Tests that two sets of plots are the same bit for bit, naming the first difference.
 void CSCityLotsFacingFieldTests_Expect(FAutomationTestBase& Test, const TCHAR* What, const TArray<CSCity::FLot>& A, const TArray<CSCity::FLot>& B)
 {
-	const TArray<CSCity::FLot> L = CSCityLotsFacingFieldTests_Sorted(A);
-	const TArray<CSCity::FLot> R = CSCityLotsFacingFieldTests_Sorted(B);
+	const TArray<CSCity::FLot> L = CSCityTestUtils::Sorted(A);
+	const TArray<CSCity::FLot> R = CSCityTestUtils::Sorted(B);
 	FString Why;
 	if (L.Num() != R.Num()) Why = FString::Printf(TEXT("%d plots against %d"), L.Num(), R.Num());
 	for (int32 I = 0; Why.IsEmpty() && I < L.Num(); I++)

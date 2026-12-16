@@ -120,6 +120,8 @@ struct FFarViewContext;
 class FFacadeShapePool;
 struct FFacadeShapesOut;
 struct FGroundLot;
+// CityEditGpu wave 13 C13
+struct FLotsLayoutRoadMap;
 }
 class UCSCityFacadeKit;
 class UCSCityGroundKit;
@@ -487,12 +489,13 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 RoadsGraphed = 0;
 
-	/** Fill the plots along the roads with buildings (put together from BuildingKit, or BuildingMeshes), clear of the roads, of each other and
-	 *  of the plots ACSCityBuildingActors reserve. Only roads CS2 zones along have plots (not highways or bridges);
-	 *  on the snapshot's terrain the buildings stand on the ground, and none front a road 3 m above or below it. A
-	 *  plot belongs to the spline it faces (its segment, side and place along it), so editing one road leaves the
-	 *  buildings along the others as they were. Drawn in tiles of BuildingTileSize; a rebuild rewrites only the tiles whose
-	 *  buildings changed. */
+	/** Buildings on the batch plots (put together from BuildingKit, or BuildingMeshes), clear of the roads, of each other, of the paths and the
+	 *  terraces' edges and of the plots ACSCityBuildingActors reserve. The plots are laid out and kept on the GPU (CSCityLotsGpu.h): by
+	 *  default a base of rows over Lots.BaseArea where the city field's building maps are painted, facing the way they are painted, which the
+	 *  roads only cut (the user's rulings of 2026-12-08 and 12-14); and a street layer along the roads, a plot fronting its road only where
+	 *  the road is within 3 m of the ground it stands on. An edit derives again only the plots near it, and a plot's id, which draws its
+	 *  looks, is its middle's (2026-12-07): one that does not move keeps its building. Drawn in tiles of BuildingTileSize; the GPU finds the
+	 *  tiles whose buildings changed and only those are written again. */
 	UPROPERTY(EditAnywhere, Category = "CS2 Road|Buildings")
 	bool bBatchBuildings = false;
 
@@ -788,7 +791,11 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 NumJoinedGarages = 0;
 
-	/** The city streets (ACSCityStreetActor) the last build laid out with its roads, and those whose buildings changed. */
+	/** The city streets (ACSCityStreetActor) the last build laid out with its roads, and of those how many it counts rebuilt: with a build
+	 *  that waits, those that wrote their buildings again (the GPU found them changed); else every one whose layout it started, counted
+	 *  before anything is back. CityEditGpu wave 13 C13: laid out once the build's road map is written (RoadMapReadyForStreets: their layouts
+	 *  read the roads off the map on the GPU); until then StreetsRebuilt is 0. A build that only writes tiles still waiting leaves the streets
+	 *  alone and counts none rebuilt. */
 	UPROPERTY(VisibleAnywhere, Transient, Category = "CS2 Road|Stats")
 	int32 NumStreets = 0;
 
@@ -948,6 +955,16 @@ public:
 	const CSRoad::FRoadMapGpu* GetRoadMap() const { return RoadMap.Get(); }
 	// Tests: the road map, made if there is none yet (to write synthetic roads into: FRoadMapGpu::WriteSyntheticForTest).
 	CSRoad::FRoadMapGpu& EnsureRoadMapForTest() { return EnsureRoadMap(); }
+	// CityEditGpu wave 13 C13 (Saved/CityEditGpu_Wave13/S/C13/design.md): the roads the city streets lay their plots out among
+	// (CSCityLotsLayoutGpu.h's FLotsLayoutRoadMap): the road map with the network's prefabs' tables as they were when it was last made ready for
+	// the streets (RoadMapReadyForStreets), which their layouts and air blocks read on the GPU; null until a build has written the map.
+	TSharedPtr<const CSCity::FLotsLayoutRoadMap> PlotRoads() const { return StreetRoads; }
+	// CityEditGpu wave 13 C13. Tests: the streets' tables made again from the road map as it is now (synthetic roads make nothing ready:
+	// FRoadMapGpu::WriteSyntheticForTest); whether the streets wait for the road map; a spline's roads given no plots along them, or plots again
+	// (as a garage's driveway has none: what the next build gathers of that spline changes in that alone).
+	void RefillPlotRoadsForTest();
+	bool IsStreetsAwaitingRoadMapForTest() const { return bStreetsAwaitRoadMap; }
+	void SetSplinePlotsForTest(const UCSRoadSplineComponent* Component, bool bPlots);
 	// CityEditGpu C3 P7. Tests: how many times the lane table was written whole once edits settled (CSRoadNetworkPreview.h: StartLaneResync);
 	// the table marked out of step, as an update it refused leaves it (CSRoadLanesGpu.h).
 	int32 LaneResyncsForTest() const { return LaneResyncs; }
@@ -1489,6 +1506,24 @@ private:
 	bool bLotsAwaitRoadMap = false;
 	void AwaitRoadMapForLots(const CSRoad::FSplineNetworkDiff* Diff);
 	void RoadMapReadyForLots(bool bWait);
+	// CityEditGpu wave 13 C13 (Saved/CityEditGpu_Wave13/S/C13/design.md 4.4, 4.5): the city streets read their roads off the road map (PlotRoads),
+	// so a build that may change the roads lays them out once its map is written: UpdateStreets marks them waiting as the build starts its
+	// buildings (every build but one that only writes what is still pending, whatever changed: a whole build replaces the map, flags and all, and
+	// one in tiles always comes to its batch stage); RoadMapReadyForStreets, where the map is written (before RoadMapReadyForLots: the batch
+	// buildings keep out of the streets' plots), makes the streets' tables again from the map and lays every street out (LayOutStreets); with
+	// bWait their layouts are back before it returns and, when one wrote and there are batch buildings, those are laid out again with the build's
+	// splines and network (Splines, Network: the reserved plots that changed are what is new to them), its held work joining what waits for the
+	// map. A build that fails before its map leaves the wait to the next one that writes it. A street's own edits never wait (they read the map
+	// as it is); one made while a build waits is laid out again when the map is ready. StreetRoads: what PlotRoads gives.
+	bool bStreetsAwaitRoadMap = false;
+	TSharedPtr<const CSCity::FLotsLayoutRoadMap> StreetRoads;
+	void RoadMapReadyForStreets(bool bWait, const TArray<CSRoad::FSplineRoad>* Splines, const TSharedPtr<const CSRoad::FSavedNetwork>& Network, CSRoad::FAssets& Assets,
+		const CSRoad::FSavedTerrain* Terrain);
+	// The streets' tables made again from the road map as it is now (PlotRoads; null with no map).
+	void RefillStreetRoads(CSRoad::FAssets& Assets);
+	// Every street of this network laid out again in name order with the roads as PlotRoads has them (with bWait, back before it returns),
+	// NumStreets and StreetsRebuilt counted.
+	void LayOutStreets(bool bWait);
 public:
 	// CityEditGpu wave 4 L. Tests: every plot standing in the building tiles (as written, by id); the base as the GPU holds it (read back: waits
 	// for the GPU); how many times the base was laid out; the base plots the last build derived again; whether plots or tiles are still to land.
@@ -1535,9 +1570,10 @@ private:
 	// the base is laid out when there is none or what it is made from changed; otherwise the plots within reach of what changed are derived
 	// again on the GPU, and the tiles whose fingerprints changed written when that lands.
 	void BuildBatchBuildings(const TArray<CSRoad::FSplineRoad>& Splines, const TSharedPtr<const CSRoad::FSavedNetwork>& Network, CSRoad::FAssets& Assets, const CSRoad::FSavedTerrain* Terrain, const CSRoad::FSplineNetworkDiff* Diff);
-	// The city streets that are this network's, in name order, each laid out with the roads as built (Roads, the
-	// network's space) near it and the width of the road it follows; before the batch buildings, which keep out of them.
-	void UpdateStreets(const TArray<CSRoad::FSplineRoad>& Splines, const TArray<CSRoad::FRoadSpec>& Roads, CSRoad::FAssets& Assets, bool bWait);
+	// The city streets that are this network's, counted (NumStreets; StreetsRebuilt 0) and marked to wait for the road map this build writes
+	// (CityEditGpu wave 13 C13: they are laid out there, RoadMapReadyForStreets, before the batch buildings that keep out of them take the
+	// reserved plots that changed; with none, only their tables are made again there).
+	void UpdateStreets();
 	void ClearBuildingTiles();
 	void ClearGroundTiles();
 	// What a prop stroke's write takes again of the last ground write (PropsChanged): the blocks the city keeps, the tile size.

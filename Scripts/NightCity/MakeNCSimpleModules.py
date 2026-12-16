@@ -104,19 +104,22 @@ import hashlib
 import json
 import math
 import os
+import sys
 import uuid
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
+import ue_mesh_build
+
 FOLDER = "/PCGPlugins/CSRoadNet/Houses/NCSimple"
 PARENT = "/PCGPlugins/CSRoadNet/Houses/Facade/M_FacadeKit"
 LEVEL = FOLDER + "/L_NCSimpleShapes"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 
 ASSETS = unreal.EditorAssetLibrary
 TOOLS = unreal.AssetToolsHelpers.get_asset_tools()
-EDIT = unreal.MaterialEditingLibrary
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
 LEVELS = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
 
@@ -152,82 +155,12 @@ def part_materials():
     if not parent:
         fail("no {} (run Scripts/CS2Road/MakeFacadeKit.py first)".format(PARENT))
         return None
-    out = {}
-    for name, (rgb, roughness) in PARTS.items():
-        path = "{}/MI_NC_{}".format(FOLDER, name)
-        if ASSETS.does_asset_exist(path):
-            made = ASSETS.load_asset(path)
-        else:
-            made = TOOLS.create_asset("MI_NC_" + name, FOLDER, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
-            log("made " + path)
-        EDIT.set_material_instance_parent(made, parent)
-        wanted = unreal.LinearColor(rgb[0], rgb[1], rgb[2], 1.0)
-        # The setters report False even when they took the value: read it back instead.
-        EDIT.set_material_instance_vector_parameter_value(made, "Colour", wanted)
-        EDIT.set_material_instance_scalar_parameter_value(made, "Roughness", roughness)
-        EDIT.update_material_instance(made)
-        got = EDIT.get_material_instance_vector_parameter_value(made, "Colour")
-        if abs(got.r - wanted.r) > 1e-3 or abs(got.g - wanted.g) > 1e-3 or abs(got.b - wanted.b) > 1e-3:
-            fail("{}: Colour reads back {}".format(path, got))
-        ASSETS.save_loaded_asset(made, False)
-        out[name] = made
-    return out
+    return ue_mesh_build.part_materials(FOLDER, "MI_NC_", PARTS, parent, log, fail)
 
 
 # ---------------------------------------------------------------------------
 # Geometry
 # ---------------------------------------------------------------------------
-
-def quad(desc, group, corners, normal, axes):
-    """A face of its own four vertices (flat normals), wound so that it faces along normal (UE: a triangle
-    a, b, c faces away from cross(b - a, c - a))."""
-    a, b, c = corners[0], corners[1], corners[2]
-    e1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-    e2 = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-    cross = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
-    if cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] > 0.0:
-        corners = [corners[0], corners[3], corners[2], corners[1]]
-    instances = []
-    for p in corners:
-        vertex = desc.create_vertex()
-        desc.set_vertex_position(vertex, unreal.Vector(p[0], p[1], p[2]))
-        instance = desc.create_vertex_instance(vertex)
-        desc.set_vertex_instance_uv(instance, unreal.Vector2D(p[axes[0]] / 100.0, p[axes[1]] / 100.0), 0)
-        instances.append(instance)
-    desc.create_triangle(group, [instances[0], instances[1], instances[2]])
-    desc.create_triangle(group, [instances[0], instances[2], instances[3]])
-
-
-def box(desc, group, lo, hi):
-    """The six faces of the box lo..hi (cm)."""
-    x0, y0, z0 = lo
-    x1, y1, z1 = hi
-    quad(desc, group, [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], (1, 0, 0), (1, 2))
-    quad(desc, group, [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)], (-1, 0, 0), (1, 2))
-    quad(desc, group, [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], (0, 1, 0), (0, 2))
-    quad(desc, group, [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], (0, -1, 0), (0, 2))
-    quad(desc, group, [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], (0, 0, 1), (0, 1))
-    quad(desc, group, [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)], (0, 0, -1), (0, 1))
-
-
-def face(desc, group, corners, normal, axes):
-    """A flat polygon of its own vertices (a fan from its first), wound so that it faces along normal."""
-    a, b, c = corners[0], corners[1], corners[2]
-    e1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-    e2 = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-    cross = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
-    if cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] > 0.0:
-        corners = [corners[0]] + list(reversed(corners[1:]))
-    instances = []
-    for p in corners:
-        vertex = desc.create_vertex()
-        desc.set_vertex_position(vertex, unreal.Vector(p[0], p[1], p[2]))
-        instance = desc.create_vertex_instance(vertex)
-        desc.set_vertex_instance_uv(instance, unreal.Vector2D(p[axes[0]] / 100.0, p[axes[1]] / 100.0), 0)
-        instances.append(instance)
-    for k in range(1, len(instances) - 1):
-        desc.create_triangle(group, [instances[0], instances[k], instances[k + 1]])
-
 
 class Faces(tuple):
     """An entry of a module's list that is no box: (part, "faces", [(corners, normal, uv axes), ...]). skin, for a wall
@@ -490,38 +423,11 @@ def build_mesh(name, boxes, materials):
     # Building a mesh again in place trips FRenderResource's check once it is loaded and has render data.
     if ASSETS.does_asset_exist(path):
         return ASSETS.load_asset(path)
-    desc = unreal.StaticMesh.create_static_mesh_description()
-    parts = []
-    for part, _, _ in boxes:
-        if part not in parts:
-            parts.append(part)
-    groups = {}
-    for part in parts:
-        group = desc.create_polygon_group()
-        desc.set_polygon_group_material_slot_name(group, part)
-        groups[part] = group
-    for part, lo, hi in boxes:
-        if lo == "faces":
-            for corners, normal, axes in hi:
-                face(desc, groups[part], corners, normal, axes)
-            continue
-        if hi[0] - lo[0] <= 0.01 or hi[1] - lo[1] <= 0.01 or hi[2] - lo[2] <= 0.01:
-            continue
-        box(desc, groups[part], lo, hi)
-    mesh = ASSETS.load_asset(path) if ASSETS.does_asset_exist(path) else TOOLS.create_asset("SM_NC_" + name, FOLDER, unreal.StaticMesh, None)
+    desc, parts = ue_mesh_build.boxes_description(boxes)
+    mesh = ue_mesh_build.build_static_mesh(FOLDER, "SM_NC_" + name, desc, parts, materials)
     if not mesh:
         fail("could not make " + path)
         return None
-    mesh.set_editor_property("static_materials", [unreal.StaticMaterial(material_interface=materials[part], material_slot_name=part) for part in parts])
-    # Nanite before the build; and never a fast build (memory: ue-staticmesh-fastbuild-no-nanite).
-    nanite = mesh.get_editor_property("nanite_settings")
-    nanite.set_editor_property("enabled", True)
-    nanite.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.RELATIVE_ERROR)
-    nanite.set_editor_property("fallback_relative_error", 0.0)
-    mesh.set_editor_property("nanite_settings", nanite)
-    mesh.build_from_static_mesh_descriptions([desc], False, False)
-    mesh.set_editor_property("light_map_resolution", 16)
-    ASSETS.save_loaded_asset(mesh, False)
     b = mesh.get_bounding_box()
     log("{:28s} {:5d} triangles, box ({:.0f}, {:.0f}, {:.0f}) .. ({:.0f}, {:.0f}, {:.0f}), Nanite {}".format(
         name, desc.get_triangle_count(), b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z, mesh.get_editor_property("nanite_settings").get_editor_property("enabled")))
@@ -663,20 +569,10 @@ def make_level(kits):
     if ASSETS.does_asset_exist(LEVEL):
         log("{} exists; delete it to make it again".format(LEVEL))
         return
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
-        fail("could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        fail("could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(8000.0, 13000.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(300.0, 400.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(8000.0, 13000.0, 0.0), unreal.Vector(300.0, 400.0, 1.0))
 
     building_class = unreal.load_class(None, "/Script/CSRoadNet.CSCityBuildingActor")
 
@@ -740,20 +636,10 @@ def make_types_level(kits):
     if ASSETS.does_asset_exist(path):
         log("{} exists; delete it to make it again".format(path))
         return
-    if not LEVELS.new_level_from_template(path, TEMPLATE):
-        fail("could not create {} from {}".format(path, TEMPLATE))
+    if not ue_levels.new_level(path):
+        fail("could not create {} from {}".format(path, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(12500.0, 20000.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(500.0, 700.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(12500.0, 20000.0, 0.0), unreal.Vector(500.0, 700.0, 1.0))
     building_class = unreal.load_class(None, "/Script/CSRoadNet.CSCityBuildingActor")
     for r, (kit_name, row) in enumerate(TYPES):
         for c, (label, width, depth, height, shape, stack, overhang) in enumerate(row):
@@ -791,12 +677,8 @@ def make_types_level(kits):
     line.update_spline()
     # A street rising 6 m over its 150 m on a tilted slab, and its buildings: each one stands level, a step up from the last.
     y = (len(TYPES) + 1) * TYPES_ROW
-    slab = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(7500.0, y, 300.0), unreal.Rotator(roll=0.0, pitch=math.degrees(math.atan2(600.0, 15000.0)), yaw=0.0))
-    slab.set_actor_label("Sloping ground")
-    slab.set_actor_scale3d(unreal.Vector(160.0, 100.0, 1.0))
-    component = slab.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(7500.0, y, 300.0), unreal.Vector(160.0, 100.0, 1.0), label="Sloping ground",
+                           rotation=unreal.Rotator(roll=0.0, pitch=math.degrees(math.atan2(600.0, 15000.0)), yaw=0.0))
     climb = ACTORS.spawn_actor_from_class(unreal.CSCityStreetActor, unreal.Vector(0.0, y, 0.0))
     climb.set_actor_label("Street on a slope")
     climb.set_editor_property("fabric", unreal.CSCityFabric.MID_MIXED, notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
@@ -819,26 +701,17 @@ def new_level(path):
     if ASSETS.does_asset_exist(path):
         log("{} exists; delete it to make it again".format(path))
         return False
-    if not LEVELS.new_level_from_template(path, TEMPLATE):
-        fail("could not create {} from {}".format(path, TEMPLATE))
+    if not ue_levels.new_level(path):
+        fail("could not create {} from {}".format(path, ue_levels.TEMPLATE))
         return False
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
     return True
 
 
 def sloping_ground(label, y, length, rise, width=120.0, below=0.0):
     """Ground rising rise (cm) over length (cm) along +X from (0, y, -below), width metres across."""
-    slab = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(length * 0.5, y, rise * 0.5 - below), unreal.Rotator(roll=0.0, pitch=math.degrees(math.atan2(rise, length)), yaw=0.0))
-    slab.set_actor_label(label)
     # Past both ends of the street, along the slope.
-    slab.set_actor_scale3d(unreal.Vector((length + 6000.0) * 0.01, width, 1.0))
-    component = slab.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    slab = ue_levels.ground_plane(unreal.Vector(length * 0.5, y, rise * 0.5 - below), unreal.Vector((length + 6000.0) * 0.01, width, 1.0), label=label,
+                                  rotation=unreal.Rotator(roll=0.0, pitch=math.degrees(math.atan2(rise, length)), yaw=0.0))
     return slab
 
 
@@ -876,7 +749,7 @@ SLOPE_STREETS = (
     ("Pilotis 4%", "DA_NCSimple_Pilotis", 130.0, 4.8, 36.0, 4.0, 0.8),
     ("Chamfer 8%", "DA_NCSimple_Chamfer", 260.0, 9.6, 24.0, 6.0, 0.0),
 )
-# L_NCSlopeRoad: two parallel roads rising 6 m over 120 m, 100 m apart.
+# L_NCSlopeRoad: two parallel roads rising 6 m over 120 m, 130 m apart.
 SLOPE_ROADS = (("Batch buildings", 0.0), ("Street under a road", 13000.0))
 
 
@@ -952,12 +825,7 @@ def make_field_test(kits):
     path = FOLDER + "/L_NCFieldTest"
     if not new_level(path):
         return
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(10000.0, 0.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(300.0, 200.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(10000.0, 0.0, 0.0), unreal.Vector(300.0, 200.0, 1.0))
     street = ACTORS.spawn_actor_from_class(unreal.CSCityStreetActor, unreal.Vector(0.0, 0.0, 0.0))
     street.set_actor_label("Street")
     street.set_editor_property("fabric", unreal.CSCityFabric.MID_MIXED, notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
@@ -1035,7 +903,7 @@ BLOCK_GRID = (0.0, 100.0, 200.0)
 BLOCK_HEIGHTS = ((0.0, 2.0, 4.0), (3.0, 8.0, 6.0), (6.0, 10.0, 12.0))
 # The hill's one steep street (CSCityGround.h): on east from the avenue's junction at y = 100 m, rising 27 m over 90 m (30 %,
 # 17 degrees), past the ground kit's StepSlope (15 degrees), so that the ground by it stands in levels; by the others (8 % at most) the ground
-# follows the roads. Added to the saved level by AddBlocksSteepStreet.py, so as not to make the rest again.
+# follows the roads.
 STEEP_STREET = ((200.0, 100.0, 6.0), (290.0, 100.0, 33.0))
 
 
@@ -1317,11 +1185,6 @@ def _unit(v):
     return (v[0] / length, v[1] / length, v[2] / length)
 
 
-def _first(result):
-    """A Blueprint call's return value (Python gives it with the out parameters as a tuple)."""
-    return result[0] if isinstance(result, tuple) else result
-
-
 def _breaks(values):
     """The values in order, each within 1e-6 of the one before dropped."""
     out = []
@@ -1476,7 +1339,7 @@ def placement_regions(name, entries):
     for surface, adds in lines.values():
         found += _surface_regions(surface, adds, [], "Round" if surface.last > 1 else "Cut")
     for kind_, corners, n in polygons:
-        # A flat face of no box (a round roof's top): a fan from its first corner, as face() makes it.
+        # A flat face of no box (a round roof's top): a fan from its first corner, as ue_mesh_build.face makes it.
         positions = [tuple(float(c) for c in p) for p in corners]
         triangles = []
         for k in range(1, len(positions) - 1):
@@ -1549,8 +1412,8 @@ def check_regions(mesh, regions):
             p = point.get_editor_property("position")
             gap = math.sqrt(_dot(_sub((p.x, p.y, p.z), query), _sub((p.x, p.y, p.z), query)))
             triangle = point.get_editor_property("triangle_id")
-            normal = _first(unreal.GeometryScript_MeshQueries.get_triangle_face_normal(dynamic, triangle))
-            material = _first(unreal.GeometryScript_Materials.get_triangle_material_id(dynamic, triangle))
+            normal = ue_mesh_build.first(unreal.GeometryScript_MeshQueries.get_triangle_face_normal(dynamic, triangle))
+            material = ue_mesh_build.first(unreal.GeometryScript_Materials.get_triangle_material_id(dynamic, triangle))
             facing = _dot((normal.x, normal.y, normal.z), n)
             if abs(gap - 0.5) > 0.05 or facing < 0.99 or not (0 <= material < len(solid) and solid[material]):
                 problems.append("{} at ({:.1f}, {:.1f}, {:.1f}): mesh {:.2f} cm away, facing {:.3f}, material {}".format(
@@ -1636,11 +1499,6 @@ PLACEMENT_ROWS = (
 )
 
 
-def _srgb(c):
-    """Linear to sRGB: the overlay's colours reach M_NCProp_VertexColor (which decodes them) untransformed."""
-    return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1.0 / 2.4) - 0.055
-
-
 def _overlay(location, regions, material, label):
     """A DynamicMeshActor at location with the areas' triangles 1 cm out along their normals, in their kinds' colours."""
     points, triangles, colours, normals = [], [], [], []
@@ -1653,20 +1511,17 @@ def _overlay(location, regions, material, label):
                 sums[k] = (sums[k][0] + n[0], sums[k][1] + n[1], sums[k][2] + n[2])
             # A profile's triangle faces out along cross(b - a, c - a); a mesh's faces the other way.
             triangles.append(unreal.IntVector(base + a, base + c, base + b))
+        # Encoded sRGB: the overlay's colours reach M_NCProp_VertexColor (which decodes them) untransformed.
         rgb = KIND_COLOURS[region["kind"]]
         for p, s in zip(positions, sums):
             n = _unit(s)
             points.append(unreal.Vector(p[0] + n[0], p[1] + n[1], p[2] + n[2]))
             normals.append(unreal.Vector(n[0], n[1], n[2]))
-            colours.append(unreal.LinearColor(_srgb(rgb[0]), _srgb(rgb[1]), _srgb(rgb[2]), 0.0))
+            colours.append(unreal.LinearColor(ue_mesh_build.srgb(rgb[0]), ue_mesh_build.srgb(rgb[1]), ue_mesh_build.srgb(rgb[2]), 0.0))
     actor = ACTORS.spawn_actor_from_class(unreal.DynamicMeshActor, location)
     actor.set_actor_label(label)
     component = actor.get_editor_property("dynamic_mesh_component")
-    dynamic = component.get_dynamic_mesh()
-    dynamic = _first(unreal.GeometryScript_MeshEdits.add_vertices_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(points)))
-    dynamic = _first(unreal.GeometryScript_MeshEdits.add_triangles_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_triangle_list(triangles), 0))
-    dynamic = _first(unreal.GeometryScript_VertexColors.set_mesh_per_vertex_colors(dynamic, unreal.GeometryScript_List.convert_array_to_color_list(colours)))
-    _first(unreal.GeometryScript_Normals.set_mesh_per_vertex_normals(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(normals)))
+    ue_mesh_build.fill_dynamic_mesh(component.get_dynamic_mesh(), points, normals, colours, triangles)
     component.set_material(0, material)
     component.set_editor_property("cast_shadow", False)
     return actor
@@ -1678,15 +1533,11 @@ def make_placement_level(meshes, regions_by_module):
     if ASSETS.does_asset_exist(PLACEMENT_LEVEL) and not ASSETS.delete_asset(PLACEMENT_LEVEL):
         fail("could not delete {} to make it again".format(PLACEMENT_LEVEL))
         return
-    if not LEVELS.new_level_from_template(PLACEMENT_LEVEL, TEMPLATE):
-        fail("could not create {} from {}".format(PLACEMENT_LEVEL, TEMPLATE))
+    if not ue_levels.new_level(PLACEMENT_LEVEL):
+        fail("could not create {} from {}".format(PLACEMENT_LEVEL, ue_levels.TEMPLATE))
         return
     for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-        elif isinstance(actor, unreal.DirectionalLight):
+        if isinstance(actor, unreal.DirectionalLight):
             # From -X and +Y, onto the faces of most modules.
             actor.set_actor_rotation(unreal.Rotator(0.0, -40.0, -45.0), False)
     material = unreal.load_asset(OVERLAY_MATERIAL)

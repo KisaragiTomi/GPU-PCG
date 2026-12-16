@@ -94,7 +94,7 @@ namespace
 {
 // Each kind's rows and constants (CSCityGroundResident.h), in EGroundInput's order.
 constexpr uint32 CSCityGroundResident_Rows[GroundInputKinds] = { 2u, 3u, 2u };
-// CityEditGpu item 15: a plot's second its ground floor's place (CSCityLotShape.ush).
+// CityEditGpu item 15: a plot's second its ground floor's place and its building's base (CSCityLotShape.ush).
 constexpr uint32 CSCityGroundResident_Consts[GroundInputKinds] = { 2u, 2u, 1u };
 // As CSCityGroundGpuInputs.cpp's: a side of an outline edge with no terrace (the shader's TERRACE_NONE).
 constexpr float CSCityGroundResident_NoTerrace = -1e9f;
@@ -302,8 +302,8 @@ void CSCityGroundResident_EdgeElements(TConstArrayView<FGroundTerraceEdge> Edges
 	}
 }
 
-// Plots: their front's way, half width and depth, and (CityEditGpu item 15) their ground floor's place in the pool plus 1 (0: none), taken by
-// the tiles GroundLotTiles gives.
+// Plots: their front's way, half width and depth, and (CityEditGpu item 15) their ground floor's place in the pool plus 1 (0: none) and their
+// building's base (world z: the pack moves it as it is), taken by the tiles GroundLotTiles gives.
 void CSCityGroundResident_LotElements(TConstArrayView<FGroundLot> Lots, double LotReach, double TileCm, TArray<FCSCityGroundResident_Element>& Out)
 {
 	Out.Reset();
@@ -312,7 +312,7 @@ void CSCityGroundResident_LotElements(TConstArrayView<FGroundLot> Lots, double L
 		FCSCityGroundResident_Element& One = Out.AddDefaulted_GetRef();
 		const FVector2D Front = Lot.Front.GetSafeNormal();
 		One.Consts[0] = CSCityGroundResident_Floats(float(Front.X), float(Front.Y), float(Lot.HalfWidth), float(Lot.HalfDepth));
-		One.Consts[1] = CSCityGroundResident_Floats(float(Lot.Shape + 1), 0.0f, 0.0f, 0.0f);
+		One.Consts[1] = CSCityGroundResident_Floats(float(Lot.Shape + 1), float(Lot.Base), 0.0f, 0.0f);
 		One.Xs[0] = Lot.Centre.X;
 		One.Ys[0] = Lot.Centre.Y;
 		One.NumPoints = 1;

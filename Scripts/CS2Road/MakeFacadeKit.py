@@ -24,7 +24,13 @@ spans X and Y from 0 with its top at Z = 0.
 Makes the meshes that do not exist (delete one to make it again: building a mesh again in place trips FRenderResource's
 check once it is loaded and has render data), and updates the kit in place.
 """
+import os
+import sys
+
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_mesh_build
 
 FOLDER = "/PCGPlugins/CSRoadNet/Houses/Facade"
 KIT = "DA_FacadeKit_Simple"
@@ -78,64 +84,9 @@ def parent_material():
     return made
 
 
-def part_materials(parent):
-    out = {}
-    for name, (rgb, roughness) in PARTS.items():
-        path = "{}/MI_Facade_{}".format(FOLDER, name)
-        if ASSETS.does_asset_exist(path):
-            made = ASSETS.load_asset(path)
-        else:
-            made = TOOLS.create_asset("MI_Facade_" + name, FOLDER, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
-            log("made " + path)
-        EDIT.set_material_instance_parent(made, parent)
-        wanted = unreal.LinearColor(rgb[0], rgb[1], rgb[2], 1.0)
-        # The setters report False even when they took the value: read it back instead.
-        EDIT.set_material_instance_vector_parameter_value(made, "Colour", wanted)
-        EDIT.set_material_instance_scalar_parameter_value(made, "Roughness", roughness)
-        EDIT.update_material_instance(made)
-        got = EDIT.get_material_instance_vector_parameter_value(made, "Colour")
-        if abs(got.r - wanted.r) > 1e-3 or abs(got.g - wanted.g) > 1e-3 or abs(got.b - wanted.b) > 1e-3:
-            fail("{}: Colour reads back {}".format(path, got))
-        ASSETS.save_loaded_asset(made, False)
-        out[name] = made
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Meshes
 # ---------------------------------------------------------------------------
-
-def quad(desc, group, corners, normal, axes):
-    """A face of its own four vertices (flat normals), wound so that it faces along normal (UE: a triangle
-    a, b, c faces away from cross(b - a, c - a))."""
-    a, b, c = corners[0], corners[1], corners[2]
-    e1 = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-    e2 = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-    cross = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
-    if cross[0] * normal[0] + cross[1] * normal[1] + cross[2] * normal[2] > 0.0:
-        corners = [corners[0], corners[3], corners[2], corners[1]]
-    instances = []
-    for p in corners:
-        vertex = desc.create_vertex()
-        desc.set_vertex_position(vertex, unreal.Vector(p[0], p[1], p[2]))
-        instance = desc.create_vertex_instance(vertex)
-        desc.set_vertex_instance_uv(instance, unreal.Vector2D(p[axes[0]] / 100.0, p[axes[1]] / 100.0), 0)
-        instances.append(instance)
-    desc.create_triangle(group, [instances[0], instances[1], instances[2]])
-    desc.create_triangle(group, [instances[0], instances[2], instances[3]])
-
-
-def box(desc, group, lo, hi):
-    """The six faces of the box lo..hi (cm)."""
-    x0, y0, z0 = lo
-    x1, y1, z1 = hi
-    quad(desc, group, [(x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1)], (1, 0, 0), (1, 2))
-    quad(desc, group, [(x0, y0, z0), (x0, y1, z0), (x0, y1, z1), (x0, y0, z1)], (-1, 0, 0), (1, 2))
-    quad(desc, group, [(x0, y1, z0), (x1, y1, z0), (x1, y1, z1), (x0, y1, z1)], (0, 1, 0), (0, 2))
-    quad(desc, group, [(x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1)], (0, -1, 0), (0, 2))
-    quad(desc, group, [(x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)], (0, 0, 1), (0, 1))
-    quad(desc, group, [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0)], (0, 0, -1), (0, 1))
-
 
 T = 25.0      # wall thickness
 H = 400.0     # storey
@@ -191,36 +142,11 @@ def build_mesh(name, boxes, materials):
     path = "{}/SM_Facade_{}".format(FOLDER, name)
     if ASSETS.does_asset_exist(path):
         return ASSETS.load_asset(path)
-    desc = unreal.StaticMesh.create_static_mesh_description()
-    # One polygon group per part, in the order of the mesh's material slots (a group the builder finds no slot
-    # name for takes the slot of its index).
-    parts = []
-    for part, _, _ in boxes:
-        if part not in parts:
-            parts.append(part)
-    groups = {}
-    for part in parts:
-        group = desc.create_polygon_group()
-        desc.set_polygon_group_material_slot_name(group, part)
-        groups[part] = group
-    for part, lo, hi in boxes:
-        box(desc, groups[part], lo, hi)
-
-    mesh = TOOLS.create_asset("SM_Facade_" + name, FOLDER, unreal.StaticMesh, None)
+    desc, parts = ue_mesh_build.boxes_description(boxes)
+    mesh = ue_mesh_build.build_static_mesh(FOLDER, "SM_Facade_" + name, desc, parts, materials)
     if not mesh:
         fail("could not make " + path)
         return None
-    mesh.set_editor_property("static_materials", [unreal.StaticMaterial(material_interface=materials[part], material_slot_name=part) for part in parts])
-    # Nanite before the build; and never a fast build, which keeps no source geometry to build Nanite from
-    # (memory: ue-staticmesh-fastbuild-no-nanite).
-    nanite = mesh.get_editor_property("nanite_settings")
-    nanite.set_editor_property("enabled", True)
-    nanite.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.RELATIVE_ERROR)
-    nanite.set_editor_property("fallback_relative_error", 0.0)
-    mesh.set_editor_property("nanite_settings", nanite)
-    mesh.build_from_static_mesh_descriptions([desc], False, False)
-    mesh.set_editor_property("light_map_resolution", 16)
-    ASSETS.save_loaded_asset(mesh, False)
     bounds = mesh.get_bounding_box()
     log("{}: {} triangles, {} slots, box {} .. {}, Nanite {}".format(path, desc.get_triangle_count(), mesh.get_num_sections(0), bounds.min, bounds.max,
                                                                    mesh.get_editor_property("nanite_settings").get_editor_property("enabled")))
@@ -259,7 +185,7 @@ def make_kit(meshes):
 
 
 def run():
-    materials = part_materials(parent_material())
+    materials = ue_mesh_build.part_materials(FOLDER, "MI_Facade_", PARTS, parent_material(), log, fail)
     meshes = {}
     for name, boxes in module_boxes().items():
         meshes[name] = build_mesh(name, boxes, materials)

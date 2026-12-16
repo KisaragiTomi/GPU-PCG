@@ -10,8 +10,10 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsUnpaintedPin.h"
 #include "CSCityStreetActor.h"
+#include "CSCityTestUtils.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSMeshWrite.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -20,33 +22,52 @@
 
 namespace
 {
-// The blocks along Anchors laid out on the GPU (CSCityAirLotsGpu.h, a run of its own), waited for.
+// The blocks along Anchors laid out on the GPU (CSCityAirLotsGpu.h, a run of its own), waited for. CityEditGpu wave 13 C13: a run reads its
+// roads off a road map, so Roads are written into one of their own as straight roads (these lines are straight: each from its first point to
+// its last), each of a prefab named for its half width, its spline its group (else its id: the anchor's own road a block never keeps off); a
+// prefab's half width in its row of the table the blocks read the map with.
 TArray<CSCity::FAirLot> CSCityAirTests_Layout(const TArray<CSCity::FRoadLine>& Anchors, const TArray<CSCity::FRoadLine>& Roads, const TArray<CSCity::FPolygon>& Obstacles,
 	const CSCity::FAirLotSettings& Settings)
 {
+	CSRoad::FRoadMapGpu Map(FVector2D::ZeroVector);
+	TArray<CSRoad::FRoadMapSyntheticRoad> Synthetic;
+	for (int32 I = 0; I < Roads.Num(); I++)
+	{
+		const CSCity::FRoadLine& Line = Roads[I];
+		if (Line.Points.Num() < 2) continue;
+		CSRoad::FRoadMapSyntheticRoad& Road = Synthetic.AddDefaulted_GetRef();
+		Road.Key = uint64(I) + 1u;
+		Road.StartNode = 2u * uint64(I) + 1u;
+		Road.EndNode = 2u * uint64(I) + 2u;
+		Road.Start = Line.Points[0];
+		Road.End = Line.Points.Last();
+		Road.HalfWidth = Line.HalfWidth;
+		Road.Prefab = FString::Printf(TEXT("AirTest%.0f"), Line.HalfWidth);
+		Road.Group = Line.Group != 0 ? Line.Group : Line.Id;
+	}
+	Map.WriteSyntheticForTest(Synthetic);
+	const TSharedRef<CSCity::FLotsLayoutRoadMap> Table = MakeShared<CSCity::FLotsLayoutRoadMap>();
+	Table->Map = Map.GetData();
+	Table->Clearance.SetNumZeroed(int32(Map.NumPrefabs()));
+	for (const CSRoad::FRoadMapSyntheticRoad& Road : Synthetic)
+	{
+		const int32 Id = int32(Map.PrefabId(Road.Prefab));
+		if (Table->Clearance.IsValidIndex(Id)) Table->Clearance[Id] = FVector4f(float(Road.HalfWidth), 0.0f, float(Road.HalfWidth), 0.0f);
+	}
 	TArray<CSCity::FAirLot> Out;
-	CSCity::StartAirLotsRun(Anchors, Roads, Obstacles, Settings, [&Out](TArray<CSCity::FAirLot>&& Air) { Out = MoveTemp(Air); });
+	CSCity::StartAirLotsRun(Anchors, Table, Obstacles, Settings, [&Out](TArray<CSCity::FAirLot>&& Air) { Out = MoveTemp(Air); });
 	CSMeshWrite::LandMeshWrites();
 	return Out;
 }
 
-// A plain box's kit, with soffits.
+// A plain box's kit with soffits, its ground storey 4.5 m.
 CSCity::FFacadeKitShape CSCityAirTests_Kit()
 {
 	using CSCity::EFacadeSlot;
-	CSCity::FFacadeKitShape Kit;
-	for (int32 Slot = 0; Slot <= int32(EFacadeSlot::GroundWindow); Slot++) Kit.bHas[Slot] = true;
-	Kit.bHas[int32(EFacadeSlot::Soffit)] = true;
-	Kit.Bay = 300.0;
-	Kit.Storey = 400.0;
+	CSCity::FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.Ground = 450.0;
-	Kit.Parapet = 110.0;
-	for (const EFacadeSlot Slot : { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow }) Kit.Bounds[int32(Slot)] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Parapet)] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 0.0, 110.0));
-	Kit.Bounds[int32(EFacadeSlot::Roof)] = FBox(FVector(0.0, 0.0, -20.0), FVector(300.0, 300.0, 0.0));
+	Kit.bHas[int32(EFacadeSlot::Soffit)] = true;
 	Kit.Bounds[int32(EFacadeSlot::Soffit)] = FBox(FVector(0.0, 0.0, -25.0), FVector(300.0, 300.0, 0.0));
-	Kit.Bounds[int32(EFacadeSlot::CornerInner)] = FBox(FVector(0.0, 0.0, 0.0), FVector(100.0, 100.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Corner)] = FBox(FVector(0.0, -40.0, 0.0), FVector(40.0, 0.0, 400.0));
 	return Kit;
 }
 

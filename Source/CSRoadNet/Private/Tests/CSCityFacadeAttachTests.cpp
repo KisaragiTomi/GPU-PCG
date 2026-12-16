@@ -5,50 +5,22 @@
 #include "CSCityAttachmentProfile.h"
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
+#include "CSCityTestUtils.h"
 #include "Engine/StaticMesh.h"
-#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 
 namespace
 {
-// A Night City prop's profile (Scripts/NightCity/MakeNCSimpleAttachmentAssets.py) copied, so that the test sets its placement.
-UCSCityAttachmentProfile* FacadeAttachTests_Piece(const TCHAR* Name, FName Category, float Preferred, float Spread, float Lowest, UCSCityAttachmentProfile* Support = nullptr)
-{
-	const FString Path = FString::Printf(TEXT("/PCGPlugins/CSRoadNet/Props/Attachment/DA_Attachment_NCProp_%s.DA_Attachment_NCProp_%s"), Name, Name);
-	UCSCityAttachmentProfile* Source = LoadObject<UCSCityAttachmentProfile>(nullptr, *Path);
-	if (!Source) return nullptr;
-	UCSCityAttachmentProfile* Piece = DuplicateObject<UCSCityAttachmentProfile>(Source, GetTransientPackage());
-	Piece->Placement.Category = Category;
-	Piece->Placement.PreferredHeight = Preferred;
-	Piece->Placement.HeightSpread = Spread;
-	Piece->Placement.MinHeight = Lowest;
-	Piece->Placement.MaxHeight = 0.0f;
-	Piece->Placement.Clearance = 10.0f;
-	Piece->Placement.Support = Support;
-	return Piece;
-}
-
 // A Night City kit (Scripts/NightCity/MakeNCSimpleModules.py) copied, carrying air conditioners on brackets at any height from
 // 2.5 m and two signs most at home at 3.8 m: the unit is entry 0.
 UCSCityFacadeKit* FacadeAttachTests_Kit(const TCHAR* Name, float Density)
 {
-	const FString Path = FString::Printf(TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/%s.%s"), Name, Name);
-	UCSCityFacadeKit* Source = LoadObject<UCSCityFacadeKit>(nullptr, *Path);
-	UCSCityAttachmentProfile* Bracket = FacadeAttachTests_Piece(TEXT("AC_Bracket_W88"), NAME_None, 0.0f, 0.0f, 0.0f);
-	UCSCityAttachmentProfile* Unit = FacadeAttachTests_Piece(TEXT("AC_D_W83"), TEXT("AirConditioner"), 0.0f, 0.0f, 250.0f, Bracket);
-	UCSCityAttachmentProfile* Arm = FacadeAttachTests_Piece(TEXT("Sign_NeonArm_W80"), TEXT("sign"), 380.0f, 150.0f, 250.0f);
-	UCSCityAttachmentProfile* Board = FacadeAttachTests_Piece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
-	if (!Source || !Bracket || !Unit || !Arm || !Board) return nullptr;
-	UCSCityFacadeKit* Kit = DuplicateObject<UCSCityFacadeKit>(Source, GetTransientPackage());
-	Kit->Attachments.Reset();
-	for (const TPair<UCSCityAttachmentProfile*, float>& Entry : { TPair<UCSCityAttachmentProfile*, float>(Unit, 2.0f), TPair<UCSCityAttachmentProfile*, float>(Arm, 1.0f), TPair<UCSCityAttachmentProfile*, float>(Board, 1.0f) })
-	{
-		FCSCityFacadeAttachment& Attachment = Kit->Attachments.AddDefaulted_GetRef();
-		Attachment.Piece = Entry.Key;
-		Attachment.Weight = Entry.Value;
-	}
-	Kit->AttachmentDensity = Density;
-	return Kit;
+	UCSCityAttachmentProfile* Bracket = CSCityTestUtils::NCPiece(TEXT("AC_Bracket_W88"), NAME_None, 0.0f, 0.0f, 0.0f);
+	UCSCityAttachmentProfile* Unit = CSCityTestUtils::NCPiece(TEXT("AC_D_W83"), TEXT("AirConditioner"), 0.0f, 0.0f, 250.0f, Bracket);
+	UCSCityAttachmentProfile* Arm = CSCityTestUtils::NCPiece(TEXT("Sign_NeonArm_W80"), TEXT("sign"), 380.0f, 150.0f, 250.0f);
+	UCSCityAttachmentProfile* Board = CSCityTestUtils::NCPiece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
+	if (!Bracket || !Unit || !Arm || !Board) return nullptr;
+	return CSCityTestUtils::NCKitWithAttachments(Name, Density, { { Unit, 2.0f }, { Arm, 1.0f }, { Board, 1.0f } });
 }
 
 // Whether two kept pieces' boxes (the building's frame) come closer than the larger clearance less Slack: the passes' own test.
@@ -95,7 +67,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityAttachmentPlacementTest, "PCGPlugins.CSR
 
 bool FCSCityAttachmentPlacementTest::RunTest(const FString& Parameters)
 {
-	UCSCityAttachmentProfile* Piece = FacadeAttachTests_Piece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
+	UCSCityAttachmentProfile* Piece = CSCityTestUtils::NCPiece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
 	if (!TestNotNull(TEXT("a prop's profile"), Piece)) return false;
 	FString Error;
 	TestTrue(TEXT("preferred height and spread"), Piece->ValidateData(Error));

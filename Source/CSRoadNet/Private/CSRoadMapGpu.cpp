@@ -974,8 +974,9 @@ void FRoadMapGpu::PutIn(const FRoadMapRoad& Road, FPending& Pending)
 	}
 	Entry->Flags = Road.Flags & (RoadMapFlag::Alley | RoadMapFlag::Plots);
 	Entry->Group = Road.Group;
+	// CityEditGpu wave 13 C13: its steps beside its flags (CSRoadMap.usf's RoadMapWriteCS writes them into its deck row's w).
 	Pending.Writes.Add(Entry->Slot, TPair<FUintVector4, FUintVector4>(
-		FUintVector4(uint32(Entry->Slot), uint32(Road.Entity), Entry->Flags, Road.Prefab),
+		FUintVector4(uint32(Entry->Slot), uint32(Road.Entity), Entry->Flags | (FMath::Min(Road.Steps, 0xFFFFu) << 16), Road.Prefab),
 		FUintVector4(uint32(NodeSlotsOf[0]), uint32(NodeSlotsOf[1]), uint32(Road.Group), uint32(Road.Group >> 32))));
 	Pending.Raw.Remove(Entry->Slot);
 	Pending.Tags.Remove(Entry->Slot);

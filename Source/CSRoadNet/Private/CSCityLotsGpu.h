@@ -138,8 +138,9 @@
 //    level on it).
 //  - Storeys (CityEditGpu wave 8 L8; the field's building maps, CSCityFieldBuildingMaps.h): every piece written, the base's as it is too, takes
 //    its height from the storeys painted under it: of the 4 m cells whose middles lie in its Width by Depth rectangle, the count painted most
-//    often (the smaller of two as often; the user's choice of 2026-11-23), times the kit's storey (LotsStoreyHeight; a style kit of another
-//    storey rounds it to its own); none painted there: the height drawn for it. Only the height changes, so only the plot lane of the tiles
+//    often (the smaller of two as often; the user's choice of 2026-11-23; CSCityLotsStoreys.ush's LotsPieceStoreys, which the city streets'
+//    scan shares, CSCityStreetLotsGpu.h), times the kit's storey (LotsStoreyHeight; a style kit of another storey rounds it to its own); none
+//    painted there: the height drawn for it. Only the height changes, so only the plot lane of the tiles
 //    under a stroke changes and they are written again, their plots where they were (nothing else is laid out). A storey of another size
 //    derives every base plot again.
 //  - Seat (CityEditGpu wave 12 D1, the user's rulings of 2026-12-08; CSCity.LotsSeatInDerive, LotsSeatInDerive). 0: every piece keeps the
@@ -434,11 +435,6 @@ struct FLotsPrintInputs
 	FLotsRoadSource Roads;
 };
 
-// A road's line (world cm) as a street's own run of air blocks takes it (StartAirLotsRun, CSCityAirLotsGpu.h): stretches as long as it keeps
-// within 2 cm of straight, each a box as wide as the road and half its setback each side and as far past its ends: its corners (relative to
-// Origin) and (half the setback, flags 1, Group's two words), with the box round it.
-void ForEachRoadStretch(TConstArrayView<FVector> Points, double HalfWidth, double Setback, uint64 Group, const FVector2D& Origin,
-	TFunctionRef<void(const FUintVector4& Row0, const FUintVector4& Row1, const FUintVector4& Head, const FVector2D& RelMin, const FVector2D& RelMax)> Each);
 // A polygon (world) grown by GrowBy as the plots' reserved rows have it (LOTS_RESERVED_STRIDE rows: the corners' count and Kind (an
 // ELotsReserved for the plots' rows), then eight corners relative to Origin; past eight corners, the smallest box round it); false and nothing
 // added for fewer than three corners.

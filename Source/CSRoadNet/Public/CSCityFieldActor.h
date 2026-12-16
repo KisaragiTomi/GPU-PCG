@@ -5,24 +5,14 @@
 // CSCityFacade.usf, CSCityGround.usf, CSCityGroundProps.usf). Each sample looks at several cells and goes by their average: a face
 // stands out or not by the cells along it, a corner takes the style on at least half of the four cells round it.
 //
-// A cell: 2 bits of overhang (ECSCityOverhangField), 3 of corner style (ECSCityCornerStyle), 3 spare (bits 5 and 6 held the retired gap
-// styles: below). A height: half metres up or down, only a bias on the ground's height map where it is filled from the roads
+// A cell: 2 bits of overhang (ECSCityOverhangField), 3 of corner style (ECSCityCornerStyle), 3 spare (bits 5 to 7, unset in
+// every saved level). A height: half metres up or down, only a bias on the ground's height map where it is filled from the roads
 // (ACSRoadNetworkActor's Fill Ground Height Map); the ground stands at its terraces' heights (CSCityGround.h). A building style, a layer of its own like
 // the heights: which of a road network's (or a street's) StyleKits the buildings over the cells are put together from, 1 the first, 0
 // (or unset) the network's own kit; each building, and each air block over the street, takes the style most of the cells along its
 // walls have (CSCityFacade.usf), so every building is all one kit and the styles change only from one building to the next. What is
 // set on a building or a plot by hand wins over the field, and the field over what the seed draws. One a level; a second is not looked
 // at.
-//
-// The gap styles are retired (the ground props plan's 6b; the user's rulings of 2026-11-27 and 11-30; CSCityFieldGapStyles.cpp): bits 5 and 6
-// of a cell held one (Auto 0, Planter 1, NightMarket 2, Empty 3) for the ground kit's planters and cart shops, which are gone, and nothing
-// reads them now. A field registering with any of them set (saved before, or pasted) moves them, in memory, before its pages go up to the GPU
-// (MigrateGapStyles): where the cell's prop type is unset, Planter becomes type 1, NightMarket 4 and Empty 0 (nothing, whatever the prop set's
-// AutoType says); Auto, no bits, leaves it unset; no density is written (the type's own); a type painted already stays; the bits are cleared
-// and a 4 m page left with nothing goes (the terrace pages left as they are). It logs one Warning a field and dirties nothing, so the level on
-// disk keeps the bits until it is saved: the console's CSCity.GapStyles lists each field of the world (its level, what moved when it
-// registered, the cells still holding a style, whether its package is dirty), CSCity.GapStyles Mark dirties those that moved, so that a
-// save writes them as moved. Registered again, a field finds nothing to move. The move stays until every level with a field is saved so.
 //
 // Terraces (CSCityGround.h) are a layer of their own: 0.5 m cells, 128 to a page, each the terrace's top as a whole number
 // of TerraceStep, a page all one value kept as that value. Their outlines are turned into straight edges (CSCityTerrace.h), which a ground
@@ -184,8 +174,8 @@
 // The four building maps (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h has the rules and the bytes): a building's density, size, storeys and
 // facing a 4 m cell, a 32-bit word a cell in pages of their own (BuildingPages; on the GPU a pool of their own, a page table apart from the 4 m
 // field's), painted, boxed, read back, saved and undone as the field's other layers are. Nothing on the CPU reads them but the map, saving and
-// undo: the road networks' plot passes read their copy (GpuBuildingMaps). A stroke or a box tells what stands there once (Changed), as the 4 m
-// field's channels do.
+// undo: the road networks' plot passes and the city streets' scans (storeys and no-build alone, CityEditGpu wave 13 S) read their copy
+// (GpuBuildingMaps). A stroke or a box tells what stands there once (Changed), as the 4 m field's channels do.
 //
 // Ground props (CSCityGroundProps.h) have three layers of their own: a type, a density and a dirt a cell, floats, -1 unset, kept in
 // pages of their own (PropPages; on the GPU their own pool), not in the field's, so that a prop stroke changes neither the field's pages
@@ -564,7 +554,8 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "City Field|Ground Props")
 	void SetPropDirtInBox(FVector2D Min, FVector2D Max, float Dirt);
 
-	/** The batch buildings' density over the cells of a world box (cm, x and y): 1..100 % of a plot's frontage; 0 takes it off. */
+	/** The batch buildings' density over the cells of a world box (cm, x and y): 1..100 % of a plot's frontage; below 0 no-build (the city
+	 *  streets' plots over it stand open too); 0 takes it off. */
 	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
 	void SetBuildingDensityInBox(FVector2D Min, FVector2D Max, float Percent);
 
@@ -572,7 +563,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
 	void SetBuildingSizeInBox(FVector2D Min, FVector2D Max, float Metres);
 
-	/** The batch buildings' storeys over them, 1..255; 0 takes it off. */
+	/** The batch buildings' and the city streets' storeys over them, 1..255; 0 takes it off. */
 	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
 	void SetBuildingStoreysInBox(FVector2D Min, FVector2D Max, int32 Storeys);
 
@@ -613,8 +604,9 @@ public:
 	// table over their pool there and a float4 a cell (CityEditGpu G4, CSCityFieldProps.h), made again when they have changed; while a stroke
 	// is on, the copy from before it. The road networks' fingerprints read their cells there (CityEditGpu G3, CSCityGroundFingerprint.h).
 	TSharedPtr<CSCity::FPropFieldGpu> PropField() const;
-	// CityEditGpu wave 8 L8: the same of the four building maps (CSCityFieldBuildingMaps.h), which only the road networks' plot passes read:
-	// their copy for the GPU (null with none painted), made again when they have changed; while a stroke is on, the copy from before it.
+	// CityEditGpu wave 8 L8: the same of the four building maps (CSCityFieldBuildingMaps.h), which only the road networks' plot passes and the
+	// city streets' scans read: their copy for the GPU (null with none painted), made again when they have changed; while a stroke is on, the
+	// copy from before it.
 	TSharedPtr<CSCity::FBuildingMapsGpu> GpuBuildingMaps() const;
 	// How far any height goes from 0 (cm).
 	double MaxElevation() const;
@@ -784,22 +776,6 @@ public:
 	// without waiting for anything (Layer: 0 the cell, 1 the building style, 2 the height).
 	const CSCity::FFieldResident* FieldResidentForTest() const { return FieldGpu.Get(); }
 	uint8 FieldByteForTest(int32 CellX, int32 CellY, int32 Layer) const;
-	// The retired gap styles (at the top of this file; CSCityFieldGapStyles.cpp): what the move found when the field registered, summed over the
-	// times it found any: the cells by the style they held (Planter, NightMarket, Empty), those of them whose prop type was painted already
-	// (kept), and the 4 m pages it left with nothing (dropped).
-	struct FGapStyleMigration
-	{
-		int32 Cells[3] = {};
-		int32 KeptTypes = 0;
-		int32 DroppedPages = 0;
-		int32 Total() const { return Cells[0] + Cells[1] + Cells[2]; }
-	};
-	const FGapStyleMigration& GapStylesMigrated() const { return GapStyles; }
-	// How many cells of the CPU's copy hold a gap style (none once moved).
-	int32 GapStyleCellsLeft() const;
-	// Tests: a cell's byte (its 4 m layer) written into the CPU's copy as it is, its page made if it has none: nothing told, nothing on the GPU
-	// (register the field again for that, as a load does).
-	void SetFieldByteForTest(int32 CellX, int32 CellY, uint8 Byte);
 	// Tests (CityEditGpu wave 8 L8): the building maps' pool on the GPU (null before the first), and a cell's word as the CPU's copy has it
 	// now, without waiting for anything.
 	const CSCity::FBuildingMapsResident* BuildingResidentForTest() const { return BuildingGpu.Get(); }
@@ -1059,10 +1035,6 @@ private:
 	bool WriteBox(CSCity::EPageKind Kind, const CSCity::FPageDab& Dab);
 	CSCity::FPagePool* PoolOf(CSCity::EPageKind Kind) const;
 	void DropEmptyPages();
-	// The retired gap styles moved to prop types (at the top of this file), from PostRegisterAllComponents once the CPU's copy has caught up and
-	// before the pages go up to the GPU; what it found summed into GapStyles (never saved, copied or undone).
-	void MigrateGapStyles();
-	FGapStyleMigration GapStyles;
 	FBox2D BrushBox() const;
 	FBox2D PaintedBox() const;
 	uint8 ValueAt(const FVector2D& World) const;

@@ -9,6 +9,7 @@
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsGpu.h"
+#include "CSCityTestUtils.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadNetworkFile.h"
@@ -230,13 +231,6 @@ TMap<uint64, CSCity::FLot> CSCityLotsSeatTests_ById(const TArray<CSCity::FLot>& 
 {
 	TMap<uint64, CSCity::FLot> Out;
 	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id, Lot);
-	return Out;
-}
-
-TSet<uint64> CSCityLotsSeatTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
 	return Out;
 }
 
@@ -565,7 +559,7 @@ bool FCSCityLotsSeatSlopeTest::RunTest(const FString& Parameters)
 	Network->Rebuild();
 	TestEqual(TEXT("off: error"), Network->LastError, FString());
 	const TArray<CSCity::FLot> InteriorOff = Network->InteriorLotsForTest(false);
-	const TSet<uint64> InteriorIds = CSCityLotsSeatTests_Ids(InteriorOff);
+	const TSet<uint64> InteriorIds = CSCityTestUtils::Ids(InteriorOff);
 	const TArray<CSCity::FLot> StreetOff = Network->LotsForTest().FilterByPredicate([&InteriorIds](const CSCity::FLot& Lot) { return !InteriorIds.Contains(Lot.Id); });
 	TestTrue(FString::Printf(TEXT("off: street plots (%d)"), StreetOff.Num()), StreetOff.Num() >= 8);
 	auto Spread = [&Terrain](const CSCity::FLot& Lot)
@@ -596,7 +590,7 @@ bool FCSCityLotsSeatSlopeTest::RunTest(const FString& Parameters)
 	FString Why;
 	bool bSame = CSCityLotsSeatTests_SameShapes(InteriorOn, InteriorOff, Why);
 	TestTrue(FString::Printf(TEXT("on: every interior plot one there was, where it was (%s)"), *Why), bSame);
-	const TSet<uint64> Standing = CSCityLotsSeatTests_Ids(InteriorOn);
+	const TSet<uint64> Standing = CSCityTestUtils::Ids(InteriorOn);
 	int32 SteepStanding = 0;
 	int32 GentleGone = 0;
 	for (const CSCity::FLot& Lot : InteriorOff)

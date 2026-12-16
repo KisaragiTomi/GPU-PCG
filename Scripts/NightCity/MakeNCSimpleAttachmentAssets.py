@@ -14,6 +14,8 @@ import uuid
 import unreal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ue_levels
 from NCSimpleAttachmentGeometry import specs, source_points, check_exposure
 from ExportPlacementSources import read_source
 
@@ -240,13 +242,8 @@ def make_level(rows, profiles, previews):
         return
     levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     actors = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-    assert levels.new_level_from_template(LEVEL, '/Engine/Maps/Templates/Template_Default')
+    assert ue_levels.new_level(LEVEL)
     for actor in actors.get_all_level_actors():
-        if isinstance(actor, unreal.StaticMeshActor):
-            comp = actor.get_component_by_class(unreal.StaticMeshComponent)
-            mesh = comp.get_editor_property('static_mesh')
-            if mesh and mesh.get_name() == 'SM_Template_Map_Floor':
-                actors.destroy_actor(actor)
         if isinstance(actor, unreal.DirectionalLight):
             actor.set_actor_rotation(unreal.Rotator(pitch=-45, yaw=-110), False)
     for i, row in enumerate(rows):

@@ -10,21 +10,18 @@ Output: Saved/NCFacadeKitShots, <view>.png and summary.json (each building's dra
 """
 import json
 import os
+import sys
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
+
 OUT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "NCFacadeKitShots")
-W, H = 1600, 900
-# Lumen keeps history across frames: one capture per frame until it settles.
-WARMUP = 48
-SLOTS = ("Wall", "Window", "Door", "Corner", "Parapet", "Roof")
 
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 buildings = [a for a in ACTORS.get_all_level_actors() if a.get_class().get_name() == "CSCityBuildingActor"]
-# Rebuilt as the editor's property change does (Rebuild is not exposed to Python).
-for building in buildings:
-    building.set_editor_property("height", building.get_editor_property("height"), notify_mode=unreal.PropertyAccessChangeNotifyMode.ALWAYS)
+ue_shots.rebuild_buildings(buildings)
 
 views = [
     ("overview", unreal.Vector(-3500.0, -6500.0, 4500.0), unreal.Vector(2500.0, 2000.0, 600.0)),
@@ -35,70 +32,12 @@ views = [
     ("b_back", unreal.Vector(3200.0, 6600.0, 900.0), unreal.Vector(2200.0, 4000.0, 700.0)),
 ]
 
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("fov_angle", 60.0)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
-
-STATE = {"ticks": 0, "view": -1, "frames": 0, "handle": None, "done": []}
-
-
-def modules():
-    """Each building's drawn modules per slot, read back from the GPU (blocking)."""
-    out = {}
-    for building in buildings:
-        counts = {}
-        for slot, component in zip(SLOTS, building.get_editor_property("facade")):
-            if component:
-                counts[slot] = component.debug_read_drawn_instance_count_sync()
-        out[building.get_actor_label()] = counts
-    return out
-
-
-def begin(index):
-    name, location, target = views[index]
-    capture.set_actor_location_and_rotation(location, unreal.MathLibrary.find_look_at_rotation(location, target), False, True)
-    STATE["view"] = index
-    STATE["frames"] = 0
-
 
 def finish():
-    unreal.unregister_slate_post_tick_callback(STATE["handle"])
-    os.makedirs(OUT_DIR, exist_ok=True)
-    drawn = modules()
-    with open(os.path.join(OUT_DIR, "summary.json"), "w", encoding="utf-8") as f:
-        json.dump({"modules": drawn, "shots": STATE["done"]}, f, indent=2, ensure_ascii=False)
+    drawn = {building.get_actor_label(): ue_shots.drawn_modules(building) for building in buildings}
+    ue_shots.write_json(OUT_DIR, {"modules": drawn, "shots": shots.done})
     unreal.log("NCFACADESHOT modules " + json.dumps(drawn))
-    ACTORS.destroy_actor(capture)
-    unreal.log("NCFACADESHOT done")
-    unreal.SystemLibrary.quit_editor()
 
 
-def tick(delta):
-    STATE["ticks"] += 1
-    # Let streaming, the proxies, the facade writes and the first Lumen frames settle before the first shot.
-    if STATE["ticks"] < 60:
-        return
-    if STATE["view"] < 0:
-        begin(0)
-    comp.capture_scene()
-    STATE["frames"] += 1
-    if STATE["frames"] < WARMUP:
-        return
-    name = views[STATE["view"]][0]
-    unreal.RenderingLibrary.export_render_target(world, rt, OUT_DIR, name + ".png")
-    STATE["done"].append(name)
-    unreal.log("NCFACADESHOT shot " + name)
-    if STATE["view"] + 1 < len(views):
-        begin(STATE["view"] + 1)
-    else:
-        finish()
-
-
-STATE["handle"] = unreal.register_slate_post_tick_callback(tick)
+shots = ue_shots.Shots("NCFACADESHOT", OUT_DIR, views, fov=60.0, on_finish=finish)
+shots.start()

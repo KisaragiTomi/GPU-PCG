@@ -6,6 +6,7 @@
 #include "CSCityLotsGpu.h"
 #include "CSCityLotsInterior.h"
 #include "CSRoadGpuGeometry.h"
+#include "CSRoadMapGpu.h"
 #include "CSRoadNetworkFile.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "GlobalShader.h"
@@ -147,7 +148,9 @@ public:
 	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsLayoutCandidateCS, FGlobalShader);
 
 	class FFacingDim : SHADER_PERMUTATION_BOOL("LAYOUT_FACING");
-	using FPermutationDomain = TShaderPermutationDomain<FFacingDim>;
+	// CityEditGpu wave 13 C13: 1 reads the roads from the road map (a street's, FLotsLayoutInputs::RoadMap), never with the facing layer.
+	class FRoadMapDim : SHADER_PERMUTATION_BOOL("LAYOUT_ROAD_MAP");
+	using FPermutationDomain = TShaderPermutationDomain<FFacingDim, FRoadMapDim>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LayoutSlots)
@@ -198,9 +201,19 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LayoutFacingTiles)
 		SHADER_PARAMETER(uint32, LayoutFacingPerTile)
 		SHADER_PARAMETER(uint32, LayoutFacingAnchors)
+		// CityEditGpu wave 13 C13 (FRoadMapDim 1): the road map, bound by this pass alone, and the network's table by its prefab ids
+		// (FLotsLayoutRoadMap::Prefabs, one row at least) with how many rows it has. Neither is bound for the 0 one, which reads neither.
+		SHADER_PARAMETER_STRUCT_INCLUDE(FCSRoadMapParameters, RoadMap)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, LayoutRoadPrefabs)
+		SHADER_PARAMETER(uint32, LayoutNumRoadPrefabs)
 	END_SHADER_PARAMETER_STRUCT()
 
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		const FPermutationDomain Permutation(Parameters.PermutationId);
+		if (Permutation.Get<FFacingDim>() && Permutation.Get<FRoadMapDim>()) return false;
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -686,7 +699,8 @@ int32 LotsAnchorRoom(const FRoadLine& Anchor, const FLotSettings& Settings, doub
 }
 
 TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved,
-	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, TArray<FLotsAnchorPlace>* OutPlaces)
+	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom, double SizeCap, TArray<FLotsAnchorPlace>* OutPlaces,
+	TSharedPtr<const FLotsLayoutRoadMap> RoadMap)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(CSCity_PackLotsLayout);
 	const TSharedRef<FLotsLayoutInputs> Out = MakeShared<FLotsLayoutInputs>();
@@ -694,7 +708,19 @@ TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, c
 	CSCityLotsLayout_Begin(In, Settings, Vacancy, Origin);
 	double MaxClearance = 0.0;
 	double MaxClaim = 0.0;
-	CSCityLotsLayout_Roads(In, Roads, Settings, Origin, MaxClearance, MaxClaim);
+	// CityEditGpu wave 13 C13: a street's roads from the road map, no segment packed; the farthest a road keeps a plot and claims, the most of
+	// every prefab its table knows (no less than those of the roads near it: the candidates' query reaches as far or further, nothing else).
+	if (RoadMap)
+	{
+		In.RoadMap = RoadMap;
+		for (const FVector4f& Prefab : RoadMap->Prefabs)
+		{
+			if (Prefab.W != 0.0f) continue;
+			MaxClearance = FMath::Max(MaxClearance, double(Prefab.X) + double(Prefab.Y) * 0.5);
+			MaxClaim = FMath::Max(MaxClaim, double(Prefab.X) + double(Prefab.Y));
+		}
+	}
+	else CSCityLotsLayout_Roads(In, Roads, Settings, Origin, MaxClearance, MaxClaim);
 	CSCityLotsLayout_Reserved(In, Reserved, Origin);
 	// The anchors and their slots (LayoutLots' split, in double): a candidate address a slot a side, each anchor's after the last's. The widest a
 	// painted size makes a slot.
@@ -1203,11 +1229,21 @@ FLotsLayoutBuffers AddLotsLayoutPasses(FRDGBuilder& GraphBuilder, const FLotsLay
 		Params->LayoutFacingTiles = FacingList;
 		Params->LayoutFacingPerTile = FacingAddresses;
 		Params->LayoutFacingAnchors = FacingAnchors;
+		// CityEditGpu wave 13 C13: a street's roads from the road map (FLotsLayoutInputs::RoadMap; never the facing or the interior layer's), the
+		// map in this frame and the network's table.
+		const FLotsLayoutRoadMap* RoadMap = !Facing && !In.Interior ? In.RoadMap.Get() : nullptr;
+		if (RoadMap)
+		{
+			CSRoad::SetRoadMapParameters(GraphBuilder, RoadMap->Map.Get(), In.Origin, Params->RoadMap);
+			Params->LayoutRoadPrefabs = CSCityLotsLayout_Upload(GraphBuilder, RoadMap->Prefabs, TEXT("CSCityLotsLayout.RoadPrefabs"));
+			Params->LayoutNumRoadPrefabs = uint32(RoadMap->Prefabs.Num());
+		}
 		FCSCityLotsLayoutCandidateCS::FPermutationDomain Permutation;
 		Permutation.Set<FCSCityLotsLayoutCandidateCS::FFacingDim>(Facing != nullptr);
+		Permutation.Set<FCSCityLotsLayoutCandidateCS::FRoadMapDim>(RoadMap != nullptr);
 		TShaderMapRef<FCSCityLotsLayoutCandidateCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel), Permutation);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Candidates (%u%s)", NumCandidates, Facing ? TEXT(", facing") : TEXT("")), Shader, Params,
-			FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(NumCandidates, GroupsX)), 1));
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLotsLayout.Candidates (%u%s%s)", NumCandidates, Facing ? TEXT(", facing") : TEXT(""),
+			RoadMap ? TEXT(", road map") : TEXT("")), Shader, Params, FIntVector(int32(GroupsX), int32(FMath::DivideAndRoundUp(NumCandidates, GroupsX)), 1));
 	}
 
 	// The give-way, a thread a candidate, the candidates binned by the box they keep rivals in (all of them: one that changed bears on those

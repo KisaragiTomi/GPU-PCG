@@ -50,11 +50,6 @@ int32 CSCityGarageTests_NodesNear(const TArray<CSRoad::FSavedNode>& Nodes, const
 	for (int32 N = 0; N < Nodes.Num(); N++) Found += Edges[N] == Degree && FVector2d::Distance(FVector2d(Nodes[N].Position.x, Nodes[N].Position.z), P) <= Within ? 1 : 0;
 	return Found;
 }
-
-FVector CSCityGarageTests_ToUnreal(const FVector3d& V)
-{
-	return FVector(V.X, -V.Z, V.Y) * 100.0;
-}
 }
 
 // A garage 33 m north of a 200 m road, its door facing it: a driveway from the door straight to the road's centre line,
@@ -205,17 +200,8 @@ bool FCSCityGarageNetworkTest::RunTest(const FString& Parameters)
 		TArray<FVector2D> Out;
 		const TArray<CSRoad::FSplineRoad>* Splines = Network->SplinesForTest();
 		if (!Splines || Splines->Num() < 2 || Splines->Last().bPlots) return Out;
-		const CSRoad::FSplineRoad& Road = Splines->Last();
-		for (int32 K = 0; K <= 64; K++)
-		{
-			const double T = K / 64.0;
-			const double U = 1.0 - T;
-			const FVector3d A = Road.Points[0];
-			const FVector3d D = Road.Points[1];
-			const FVector3d B = A + Road.Leave[0] / 3.0;
-			const FVector3d C = D - Road.Arrive[1] / 3.0;
-			Out.Add(FVector2D(CSCityGarageTests_ToUnreal(A * (U * U * U) + B * (3.0 * U * U * T) + C * (3.0 * U * T * T) + D * (T * T * T))));
-		}
+		const CSRoad::FCSRoadSplineNetwork_Curve Curve = CSRoad::CSRoadSplineNetwork_Segment(Splines->Last(), 0);
+		for (int32 K = 0; K <= 64; K++) Out.Add(FVector2D(CSRoadNetworkActor_ToUnreal(Curve.Position(K / 64.0))));
 		return Out;
 	};
 	auto JunctionsAt = [&](const FVector2D& World)

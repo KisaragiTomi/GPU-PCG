@@ -2933,8 +2933,6 @@ void ACSCityFieldActor::PostRegisterAllComponents()
 	Super::PostRegisterAllComponents();
 	// CityEditGpu G1: a stroke's pages still on their way land first: the pages below are all of them.
 	EnsureCpuCopy();
-	// The retired gap styles moved to prop types (at the top of CSCityFieldActor.h), before the pages and the prop layers go up again below.
-	MigrateGapStyles();
 	NumPages = Pages.Num();
 	NumTerracePages = TerracePages.Num();
 	TerraceRevision++;

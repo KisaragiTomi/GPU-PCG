@@ -64,6 +64,97 @@ struct FSplineRoad
 	TArray<FSplinePointData> Data;
 };
 
+// A spline segment as the network reads it: the cubic Bezier its Hermite tangents make. Splines are worked on in double: a fixed
+// spline's points and tangents, read back as they were written, give its edges' float control points bit for bit.
+struct FCSRoadSplineNetwork_Curve
+{
+	FVector3d A = FVector3d::ZeroVector;
+	FVector3d B = FVector3d::ZeroVector;
+	FVector3d C = FVector3d::ZeroVector;
+	FVector3d D = FVector3d::ZeroVector;
+
+	FVector3d Position(double T) const
+	{
+		const double S = 1.0 - T;
+		return A * (S * S * S) + B * (3.0 * S * S * T) + C * (3.0 * S * T * T) + D * (T * T * T);
+	}
+
+	FVector3d Tangent(double T) const
+	{
+		const double S = 1.0 - T;
+		return (B - A) * (3.0 * S * S) + (C - B) * (6.0 * S * T) + (D - C) * (3.0 * T * T);
+	}
+
+	FVector3d Curvature(double T) const { return ((C - B * 2.0 + A) * (1.0 - T) + (D - C * 2.0 + B) * T) * 6.0; }
+
+	void Split(double T, FCSRoadSplineNetwork_Curve& Left, FCSRoadSplineNetwork_Curve& Right) const
+	{
+		const FVector3d AB = FMath::Lerp(A, B, T);
+		const FVector3d BC = FMath::Lerp(B, C, T);
+		const FVector3d CD = FMath::Lerp(C, D, T);
+		const FVector3d ABC = FMath::Lerp(AB, BC, T);
+		const FVector3d BCD = FMath::Lerp(BC, CD, T);
+		const FVector3d P = FMath::Lerp(ABC, BCD, T);
+		Left = { A, AB, ABC, P };
+		Right = { P, BCD, CD, D };
+	}
+
+	// The part from T0 to T1.
+	FCSRoadSplineNetwork_Curve Cut(double T0, double T1) const
+	{
+		FCSRoadSplineNetwork_Curve Head = *this;
+		FCSRoadSplineNetwork_Curve Tail;
+		if (T1 < 1.0) Split(T1, Head, Tail);
+		if (T0 <= 0.0) return Head;
+		FCSRoadSplineNetwork_Curve Part;
+		Head.Split(T0 / T1, Tail, Part);
+		return Part;
+	}
+
+	// Moves an end together with its control point, so the end tangent stays.
+	void MoveStart(const FVector3d& To)
+	{
+		B += To - A;
+		A = To;
+	}
+
+	void MoveEnd(const FVector3d& To)
+	{
+		C += To - D;
+		D = To;
+	}
+
+	// A straight segment's control points: a third and two thirds of the way from its start to its end.
+	void Straighten()
+	{
+		B = FMath::Lerp(A, D, 1.0 / 3.0);
+		C = FMath::Lerp(A, D, 2.0 / 3.0);
+	}
+
+	FBox3d Box() const
+	{
+		FBox3d Result(A, A);
+		Result += B;
+		Result += C;
+		Result += D;
+		return Result;
+	}
+};
+
+// Segment I of a spline (to the next point; a closed spline's last back to point 0) as its piece starts out: its control points a third
+// of its end tangents in, a straight one's (Linear) on the line between its ends. Every point needs both tangents.
+inline FCSRoadSplineNetwork_Curve CSRoadSplineNetwork_Segment(const FSplineRoad& Road, int32 I)
+{
+	const int32 J = (I + 1) % Road.Points.Num();
+	FCSRoadSplineNetwork_Curve Curve;
+	Curve.A = Road.Points[I];
+	Curve.B = Road.Points[I] + Road.Leave[I] / 3.0;
+	Curve.C = Road.Points[J] - Road.Arrive[J] / 3.0;
+	Curve.D = Road.Points[J];
+	if (Road.Linear.IsValidIndex(I) && Road.Linear[I]) Curve.Straighten();
+	return Curve;
+}
+
 struct FSplineNetworkSettings
 {
 	// Longer segments are split (0: never).
@@ -236,3 +327,8 @@ bool BuildSplineNetwork(FAssets& Assets, const TArray<FSplineRoad>& Splines, con
 // back into the same edges, in their content order rather than the snapshot's.
 void ChainNetwork(const TArray<FSavedNode>& Nodes, const TArray<FRoadSpec>& Roads, TArray<FSplineRoad>& OutSplines);
 }
+
+// The network's space (Unity metres, y up) to an actor's (cm, z up) and back, both exact: ACSRoadNetworkActor's splines are read and
+// what is built from them is placed with these.
+inline FVector CSRoadNetworkActor_ToUnreal(const FVector3d& V) { return FVector(V.X, -V.Z, V.Y) * 100.0; }
+inline FVector3d CSRoadNetworkActor_ToUnity(const FVector& V) { return FVector3d(V.X, V.Z, -V.Y) / 100.0; }

@@ -1,0 +1,48 @@
+// The storeys the field's building maps give a plot (CSCityFieldBuildingMaps.h): the one rule the road networks' derive (CSCityLots.usf,
+// LOTS_PASS 4) and the city streets' scan (CSCityStreetLots.usf, STREET_PASS 2; CityEditGpu wave 13 S) both take a plot's painted storeys by,
+// so that a street's plot and a batch plot under the same strokes are given the same count.
+//
+// The includer first includes CSCityLotsCommon.ush with LOTS_BUILDING_READS 1 (the maps' bindings, LotsBuildingCellOf, LotsBuildingWord,
+// LotsBuildingByte) and declares groupshared uint GsStoreys[256], the counts the function keeps (one thread of a group at a time uses them).
+#pragma once
+
+#if !LOTS_BUILDING_READS
+#error CSCityLotsStoreys.ush reads the building maps: LOTS_BUILDING_READS 1 and CSCityLotsCommon.ush first
+#endif
+
+// The storeys the building maps give a piece (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h): of the 4 m cells whose middles lie in its Width
+// by Depth rectangle (Centre, its front N), the count painted there most often, the smaller of two as often (the user's choice, 2026-11-23); 0
+// where none is painted (the plot then keeps the height drawn for it). The rule is this function's alone. Thread 0's (GsStoreys is its).
+uint LotsPieceStoreys(float2 Centre, float2 N, float Width, float Depth)
+{
+	if (LotsBuildingOn == 0u || Width <= 0.0 || Depth <= 0.0) return 0u;
+	const float2 X = float2(N.y, -N.x);
+	const float2 Half = abs(X) * (0.5 * Width) + abs(N) * (0.5 * Depth);
+	const int2 First = LotsBuildingCellOf(Centre - Half);
+	const int2 Last = min(LotsBuildingCellOf(Centre + Half), First + int2(31, 31));
+	for (uint B = 0u; B < 256u; B++) GsStoreys[B] = 0u;
+	uint Painted = 0u;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int Cx = First.x; Cx <= Last.x; Cx++)
+		{
+			const float2 Middle = (float2(int2(Cx, Y) - LotsBuildingOriginCell) + 0.5) * LOTS_BUILDING_CELL;
+			const float2 D = Middle - Centre;
+			if (abs(dot(D, X)) > 0.5 * Width || abs(dot(D, N)) > 0.5 * Depth) continue;
+			const uint Storeys = LotsBuildingByte(LotsBuildingWord(int2(Cx, Y)), LOTS_MAP_STOREYS);
+			if (Storeys == 0u) continue;
+			GsStoreys[Storeys]++;
+			Painted++;
+		}
+	}
+	if (Painted == 0u) return 0u;
+	uint Best = 0u;
+	uint Most = 0u;
+	for (uint V = 1u; V < 256u; V++)
+	{
+		if (GsStoreys[V] <= Most) continue;
+		Most = GsStoreys[V];
+		Best = V;
+	}
+	return Best;
+}

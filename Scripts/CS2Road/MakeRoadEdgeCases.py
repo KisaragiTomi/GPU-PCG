@@ -34,11 +34,13 @@ try:
     import unreal
 except ImportError:
     unreal = None
+else:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import ue_levels
 
 LEVEL = "/PCGPlugins/CSRoadNet/L_RoadEdgeCases"
 FOLDER = "/PCGPlugins/CSRoadNet"
 GROUND_MATERIAL = FOLDER + "/M_SplineRoadDemoGround"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 TILE = 256.0
 GOLDEN_BASE = ["acute-y", "asymmetric-tee", "bridge-transition", "cross", "curve", "curved-viaduct", "elevated-cross", "elevated-mixed", "five-way",
                "highway-merge", "mixed-width", "multi-crossing", "oblique-cross", "six-way", "slope", "sloped-junction", "stacked-cross", "tee"]
@@ -291,25 +293,16 @@ def build():
     scenes = all_scenes(missing)
     if missing:
         unreal.log_warning("CS2EDGECASES no golden data for {} in Data/CS2Road/Golden; left out".format(", ".join(missing)))
-    if not levels.new_level_from_template(LEVEL, TEMPLATE):
-        unreal.log_error("CS2EDGECASES could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        unreal.log_error("CS2EDGECASES could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
 
     # The template's floor gives way to a ground 0.25 m under the roads, over every scene.
-    for actor in actors.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            actors.destroy_actor(actor)
     boxes = [scene.bounds() for scene in scenes]
     lo_x, lo_y = min(b[0] for b in boxes) - 300.0, min(b[1] for b in boxes) - 300.0
     hi_x, hi_y = max(b[2] for b in boxes) + 300.0, max(b[3] for b in boxes) + 300.0
-    ground = actors.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector((lo_x + hi_x) * 50.0, (lo_y + hi_y) * 50.0, -25.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(hi_x - lo_x, hi_y - lo_y, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, assets.load_asset(GROUND_MATERIAL))
+    ue_levels.ground_plane(unreal.Vector((lo_x + hi_x) * 50.0, (lo_y + hi_y) * 50.0, -25.0), unreal.Vector(hi_x - lo_x, hi_y - lo_y, 1.0),
+                           assets.load_asset(GROUND_MATERIAL))
 
     network = actors.spawn_actor_from_class(unreal.load_class(None, "/Script/CSRoadNet.CSRoadNetworkActor"), unreal.Vector(0.0, 0.0, 0.0))
     network.set_actor_label("CS2 Edge Cases")

@@ -23,14 +23,18 @@ NCPIPES_REBUILD=1 deletes the meshes, the material and the level first and makes
 """
 import math
 import os
+import sys
 
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
+import ue_mesh_build
 
 FOLDER = "/PCGPlugins/CSRoadNet/Props/Pipes"
 MATERIAL = "M_NCPipe_VertexColor"
 KITS = "/PCGPlugins/CSRoadNet/Houses/NCSimple"
 LEVEL = KITS + "/L_NCPipes"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 REBUILD = os.environ.get("NCPIPES_REBUILD") == "1"
 
 ASSETS = unreal.EditorAssetLibrary
@@ -62,17 +66,6 @@ def log(text):
 
 def fail(text):
     unreal.log_error("NCPIPES " + text)
-
-
-def first(result):
-    return result[0] if isinstance(result, tuple) else result
-
-
-def srgb(value):
-    """A linear channel encoded sRGB: copying a dynamic mesh into a static mesh takes its vertex colours as sRGB (see
-    MakeNCSimpleProps.py)."""
-    value = min(max(value, 0.0), 1.0)
-    return value * 12.92 if value <= 0.0031308 else 1.055 * value ** (1.0 / 2.4) - 0.055
 
 
 # ---------------------------------------------------------------------------
@@ -252,17 +245,7 @@ def make_material():
     if not made:
         fail("could not make " + path)
         return None
-
-    def node(cls, x, y, **props):
-        expression = EDIT.create_material_expression(made, cls, x, y)
-        for key, value in props.items():
-            expression.set_editor_property(key, value)
-        return expression
-
-    def wire(a, a_out, b, b_in):
-        if not EDIT.connect_material_expressions(a, a_out, b, b_in):
-            fail("could not wire {}.{} to {}.{}".format(a.get_name(), a_out, b.get_name(), b_in))
-
+    node, wire = ue_mesh_build.expression_tools(made, fail)
     vc = node(unreal.MaterialExpressionVertexColor, -1500, 0)
     # The build stores vertex colours sRGB and the shader reads them raw.
     colour = node(unreal.MaterialExpressionPower, -1250, -250, const_exponent=2.2)
@@ -308,43 +291,12 @@ def build_mesh(name, mesh_data, material):
     for k, (p, n, c) in enumerate(mesh_data.corners):
         positions.append(unreal.Vector(p[0], p[1], p[2]))
         normals.append(unreal.Vector(n[0], n[1], n[2]))
-        colours.append(unreal.LinearColor(srgb(c[0]), srgb(c[1]), srgb(c[2]), c[3]))
+        colours.append(unreal.LinearColor(ue_mesh_build.srgb(c[0]), ue_mesh_build.srgb(c[1]), ue_mesh_build.srgb(c[2]), c[3]))
         if k % 3 == 2:
             triangles.append(unreal.IntVector(k - 2, k - 1, k))
-    dynamic = unreal.DynamicMesh()
-    dynamic = first(unreal.GeometryScript_MeshEdits.add_vertices_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(positions)))
-    dynamic = first(unreal.GeometryScript_MeshEdits.add_triangles_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_triangle_list(triangles), 0))
-    dynamic = first(unreal.GeometryScript_VertexColors.set_mesh_per_vertex_colors(dynamic, unreal.GeometryScript_List.convert_array_to_color_list(colours)))
-    dynamic = first(unreal.GeometryScript_Normals.set_mesh_per_vertex_normals(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(normals)))
-    if dynamic.get_triangle_count() != len(triangles):
-        fail("{}: {} triangles in the dynamic mesh, {} asked for".format(name, dynamic.get_triangle_count(), len(triangles)))
-    mesh = TOOLS.create_asset("SM_NCPipe_" + name, FOLDER, unreal.StaticMesh, None)
+    mesh = ue_mesh_build.vertex_colour_static_mesh(FOLDER, "SM_NCPipe_", name, positions, normals, colours, triangles, material, "Pipe", fail)
     if not mesh:
-        fail("could not make " + path)
         return None
-    options = unreal.GeometryScriptCopyMeshToAssetOptions()
-    options.set_editor_property("enable_recompute_normals", False)
-    options.set_editor_property("enable_recompute_tangents", False)
-    options.set_editor_property("replace_materials", True)
-    options.set_editor_property("new_materials", [material])
-    options.set_editor_property("new_material_slot_names", ["Pipe"])
-    # Nanite on, its fallback the full mesh; never a fast build (memory: ue-staticmesh-fastbuild-no-nanite).
-    nanite = unreal.MeshNaniteSettings()
-    nanite.set_editor_property("enabled", True)
-    nanite.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.RELATIVE_ERROR)
-    nanite.set_editor_property("fallback_relative_error", 0.0)
-    options.set_editor_property("apply_nanite_settings", True)
-    options.set_editor_property("new_nanite_settings", nanite)
-    options.set_editor_property("emit_transaction", False)
-    target = unreal.GeometryScriptMeshWriteLOD()
-    target.set_editor_property("lod_index", 0)
-    result = unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(dynamic, mesh, options, target, False)
-    outcome = result[1] if isinstance(result, tuple) and len(result) > 1 else None
-    if outcome is not None and outcome != unreal.GeometryScriptOutcomePins.SUCCESS:
-        fail("{}: copy to the static mesh: {}".format(name, outcome))
-        return None
-    mesh.set_editor_property("light_map_resolution", 16)
-    ASSETS.save_loaded_asset(mesh, False)
     b = mesh.get_bounding_box()
     log("{:9s} {:5d} triangles, box ({:.0f}, {:.0f}, {:.0f}) .. ({:.0f}, {:.0f}, {:.0f})".format(name, len(triangles), b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z))
     return mesh
@@ -405,23 +357,14 @@ def make_level():
             log("{} exists; NCPIPES_LEVEL=1 makes it again".format(LEVEL))
             return
         ASSETS.delete_asset(LEVEL)
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
+    if not ue_levels.new_level(LEVEL):
         fail("could not create " + LEVEL)
         return
     for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-        elif isinstance(actor, unreal.DirectionalLight):
+        if isinstance(actor, unreal.DirectionalLight):
             actor.set_actor_rotation(unreal.Rotator(0.0, -35.0, 30.0), False)
     length = 9000.0
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(length * 0.5, 0.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(length / 100.0 + 60.0, 120.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(length * 0.5, 0.0, 0.0), unreal.Vector(length / 100.0 + 60.0, 120.0, 1.0))
     kit = review_kit()
     if not kit:
         return

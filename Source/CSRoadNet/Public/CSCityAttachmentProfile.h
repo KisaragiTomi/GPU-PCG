@@ -15,9 +15,12 @@
 //    attempt is kept only if its whole footprint lands on an allowed region of the simple module's placement profile, and
 //    attempts are made mutually exclusive by their boxes in 8 rounds (CSCityFacade). Seven DA_NCSimple_* kits carry 3 air
 //    conditioners and 5 signs; review level L_NCFacadeAttachments.
-//  - Limits: exclusion and "not into another building" only within one write (one road tile, one street actor); the other
-//    building is its whole box; only wall bays and outer corners grow parts (no columns, parapets, roof units); rounded walls
-//    with windows have no room; no classification of walls hidden by a neighbour; no stable identity of GPU results.
+//  - Limits: exclusion and "not into another building" only within one write (a network's building tile, a street actor, a
+//    building actor). There every other building holds its own massing, whichever style kit draws it, and the kits'
+//    attachments keep out of each other too: the overlapped part of buildings is no placeable surface (user, 11-13), and
+//    CSCityFacade.usf's FACADE_STYLES_APART is 0 (user, 11-23; 1 would bring back whole boxes between kits). Only wall bays
+//    and outer corners grow parts (no columns, parapets, roof units); rounded walls with windows have no room; no
+//    classification of walls hidden by a neighbour; no stable identity of GPU results.
 // ---------------------------------------------------------------------------------------------------------------------
 
 #include "CoreMinimal.h"

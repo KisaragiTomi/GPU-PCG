@@ -47,7 +47,9 @@
 // every candidate gives way again, and only the rows that come out otherwise are written and listed; the base is the same function of the
 // same inputs, so what a relayout gives is what laying out all of it again gives.
 // The roads as LayoutLots takes them: each line's segments with the steps LayoutLots splits them in (worked out here in double), binned by
-// box in a hashed grid of 32 m cells, the points made on the GPU; the reserved plots and the candidates likewise binned.
+// box in a hashed grid of 32 m cells, the points made on the GPU; the reserved plots and the candidates likewise binned. A street's
+// (CityEditGpu wave 13 C13, FLotsLayoutRoadMap): read from the road map instead, each road near a candidate made into points on the GPU at the
+// steps the network's CPU sampled its centre curve in (the map's deck row), each pair of them a segment as above (in floats, the map's frame).
 // Draws are LayoutLots' exactly (splitmix64 in two 32-bit words), and so are ids from an anchor, slot and side (CSCity::LotId: the streets',
 // the parity's and the tests' runs). The network's layouts take a plot's id from its slot's middle instead (bCentreIds; CityEditGpu wave 11
 // L, the user's ruling of 2026-12-07): the world's LotsIdCellCm cell it lies in, the eighth its side faces, its layer; so a plot keeps its
@@ -77,6 +79,7 @@
 namespace CSRoad
 {
 struct FSavedTerrain;
+class FRoadMapGpuData;
 }
 
 namespace CSCity
@@ -85,6 +88,18 @@ class FBuildingMapsGpu;
 class ICSCityInteriorField;
 struct FInteriorLayout;
 struct FInteriorRegion;
+
+// CityEditGpu wave 13 C13: the roads a street's layout reads from its network's road map (CSRoadMapGpu.h; CSCityLotsLayout.usf's
+// LAYOUT_ROAD_MAP 1) in place of road lines, as the network gives them once its map is ready (ACSRoadNetworkActor::PlotRoads): the map (null:
+// no road), and two tables by the map's prefab ids, filled alike (ACSRoadNetworkActor's CSRoadNetworkActor_FillRoadTables): Prefabs, the
+// layout's (x the prefab's default half width, y its plot setback, cm; z 1 where its roads have plots; w 1 for a prefab the road assets do
+// not know), and Clearance, the batch plots' (CSCityLotsGpu.h's FLotsRoadSource), which a street's air blocks read as the network's do.
+struct FLotsLayoutRoadMap
+{
+	TSharedPtr<const CSRoad::FRoadMapGpuData> Map;
+	TArray<FVector4f> Prefabs;
+	TArray<FVector4f> Clearance;
+};
 
 // How a layout's plots stand on the ground (the network's Place, ACSRoadNetworkActor::BuildBatchBuildings): the snapshot's terrain (none: the
 // road's heights), the network's transform between the world and the terrain's space, a kit with a plinth.
@@ -222,6 +237,9 @@ struct FLotsLayoutInputs
 	// on the GPU from it (Anchors, AnchorPoints and Segments stay empty), a candidate off its region is none, and its rows are flagged as the
 	// interior's. None: a layout of anchors along roads, as ever.
 	TSharedPtr<const FInteriorLayout> Interior;
+	// CityEditGpu wave 13 C13: a street's roads from the road map (PackLotsLayout's RoadMap; Segments then stay empty), which the candidates
+	// read in their LAYOUT_ROAD_MAP 1 permutation. None: its segments, as ever.
+	TSharedPtr<const FLotsLayoutRoadMap> RoadMap;
 };
 
 // A base row: LAYOUT_BASE_STRIDE uint4 a candidate address, CSCityLotsLayout.usf's LayoutBaseRows (LotFromBaseRow reads it back).
@@ -249,10 +267,12 @@ struct FLotsAnchorPlace
 // A layout packed: LayoutLots' inputs (Anchors, Roads, Reserved, Settings) with the network's Place, relative to Origin; with Vacancy above 0,
 // LotVacant's plots left out. SlotRoom above 0: the narrowest size the building maps paint, and each anchor side has room for as many slots
 // as fit along it that far apart (an anchor with room and no slot still packed); else room for its slots. SizeCap: the widest size painted.
-// Each anchor's row and addresses after the last packed's; OutPlaces: each anchor's place (CityEditGpu wave 9 L8).
+// Each anchor's row and addresses after the last packed's; OutPlaces: each anchor's place (CityEditGpu wave 9 L8). CityEditGpu wave 13 C13:
+// with RoadMap (a street's), the roads read from the road map in place of Roads, none of which is packed; the farthest a road keeps a plot and
+// claims then the most its table's known prefabs do.
 TSharedRef<FLotsLayoutInputs> PackLotsLayout(const TArray<FRoadLine>& Anchors, const TArray<FRoadLine>& Roads, const TArray<FPolygon>& Reserved,
 	const FLotSettings& Settings, double Vacancy, const FLotsLayoutPlace& Place, const FVector2D& Origin, double SlotRoom = 0.0, double SizeCap = 0.0,
-	TArray<FLotsAnchorPlace>* OutPlaces = nullptr);
+	TArray<FLotsAnchorPlace>* OutPlaces = nullptr, TSharedPtr<const FLotsLayoutRoadMap> RoadMap = nullptr);
 
 // CityEditGpu wave 9 L8: an anchor's room a side as PackLotsLayout gives it (0: none, it packs no address).
 int32 LotsAnchorRoom(const FRoadLine& Anchor, const FLotSettings& Settings, double SlotRoom);

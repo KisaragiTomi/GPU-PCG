@@ -5,11 +5,22 @@
 // with the flags below. The grid fills the plot's box: a column is the box's width over the columns, counted from its left side (the
 // building's X, its front turned clockwise), a row its depth over the rows, counted from its back; the plot's frame is CSCityGroundQuery.ush's
 // GroundLotDist's.
+//
+// An overhang (CityEditGpu item 15, the user's ruling of 2026-12-15: a prop as tall as the room under an overhang keeps off it, a low one may
+// stand under it): a tier standing on cells the ground floor's rectangle leaves out (only CSCityFacade.usf's STACK_OVERHANG stacks one, the
+// whole grid over a narrower base). Its row says so (LOT_SHAPE_OVERHANG), and how much room the overhang leaves under it: from the
+// building's base to the underside of that tier (its floor less the deepest piece its kit hangs under a floor, a soffit or roof tile or a
+// corner style's roof piece), whole cm rounded down. What reaches that high keeps off what stands up there as well (LotShapeAbove): the whole
+// grid less the cuts, which is all the tiers stand on together (the whole grid is the lowest tier's rectangle, or the overhanging tier's; no
+// tier reaches past it; the cuts are cut out of every tier).
 
 #pragma once
 
 #define LOT_SHAPE_SET (1u << 16)        // written: the plot's building was put together
 #define LOT_SHAPE_DROPPED (1u << 17)    // dropped as too narrow (CSCityFacade.usf's FACADE_MASS_DROPPED): nothing stands on the plot
+#define LOT_SHAPE_OVERHANG (1u << 18)   // a tier stands out past the ground floor (an overhang): the room under it in the bits below
+#define LOT_SHAPE_CLEAR_SHIFT 19u       // from this bit: the room under the overhang, whole cm over the building's base, rounded down
+#define LOT_SHAPE_CLEAR_MAX 8191u       // the most those 13 bits hold
 
 // How far P is from the box Lo to Hi (negative in it). Sides at +-1e9 stand for none: only the nearer side of each axis is ever taken.
 float LotShapeBoxDist(float2 P, float2 Lo, float2 Hi)
@@ -32,17 +43,24 @@ void LotShapeRect(uint Rect, float2 Half, float2 Cell, bool bOpen, uint2 Grid, o
 	if (R.w >= Grid.y) Hi.y = 1e9;
 }
 
-// How far a point is from a plot's ground floor (negative in it): Local in the plot's frame, Half its half width and depth. The lowest
-// tier's rectangle less the cuts (a lower bound off the floor, exact but near a cut's inner corners; inside it only the sign is kept to);
-// 1e9 for a building dropped.
-float LotShapeDist(float2 Local, float2 Half, uint4 Shape)
+// Whether what has its top at Top (world z) reaches the room under the plot's overhang, its building's base at Base (world z): then the
+// overhang is in its way too (LotShapeDist's bAbove). Touching the underside counts; never without an overhang.
+bool LotShapeAbove(uint4 Shape, float Base, float Top)
+{
+	return (Shape.w & LOT_SHAPE_OVERHANG) != 0u && Top >= Base + float(Shape.w >> LOT_SHAPE_CLEAR_SHIFT);
+}
+
+// How far a point is from what stands on a plot (negative in it): Local in the plot's frame, Half its half width and depth; bAbove: as high
+// as the room under its overhang (LotShapeAbove). The lowest tier's rectangle, or with bAbove the whole grid's, less the cuts (a lower bound
+// off the floor, exact but near a cut's inner corners; inside it only the sign is kept to); 1e9 for a building dropped.
+float LotShapeDist(float2 Local, float2 Half, uint4 Shape, bool bAbove)
 {
 	const uint2 Grid = uint2(Shape.w & 255u, (Shape.w >> 8) & 255u);
 	if ((Shape.w & LOT_SHAPE_DROPPED) != 0u || Shape.x == 0u || Grid.x == 0u || Grid.y == 0u) return 1e9;
 	const float2 Cell = 2.0 * Half / float2(Grid);
 	float2 Lo;
 	float2 Hi;
-	LotShapeRect(Shape.x, Half, Cell, false, Grid, Lo, Hi);
+	LotShapeRect(bAbove ? (Grid.x << 8) | (Grid.y << 24) : Shape.x, Half, Cell, false, Grid, Lo, Hi);
 	float Dist = LotShapeBoxDist(Local, Lo, Hi);
 	if (Shape.y != 0u)
 	{

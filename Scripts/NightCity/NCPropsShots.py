@@ -9,19 +9,20 @@ Needs the real editor (in UnrealEditor-Cmd the captures come out black). Nothing
 Output: Saved/NCPropsShots, <view>.png.
 """
 import os
+import sys
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
+
 OUT_DIR = os.path.join(unreal.Paths.project_saved_dir(), "NCPropsShots")
-W, H = 1600, 900
-# Each view: at least this many frames and seconds (eye adaptation and Lumen settle in time, not in frames; a fast
-# editor runs 48 frames in under a second), and longer after the sun has gone down.
-WARMUP = 48
+# Each view: at least 48 frames and SECONDS (eye adaptation and Lumen settle in time, not in frames; a fast editor runs 48
+# frames in under a second), and longer after the sun has gone down.
 SECONDS = 3.0
 NIGHT_SECONDS = 10.0
 
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 
 # The wall's face is at Y = 0 from X = -800 to 3800; the ground props stand in rows at Y = 700 and 1350.
 DAY = [
@@ -42,18 +43,7 @@ NIGHT = [
     ("night_utilities", unreal.Vector(2900.0, 1300.0, 420.0), unreal.Vector(2900.0, 0.0, 300.0), 70.0),
 ]
 views = DAY + NIGHT
-
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
-
-STATE = {"ticks": 0, "view": -1, "frames": 0, "elapsed": 0.0, "wait": SECONDS, "handle": None, "night": False}
+STATE = {"night": False}
 
 
 def go_night():
@@ -71,45 +61,12 @@ def go_night():
     unreal.log("NCPROPSSHOT night")
 
 
-def begin(index):
-    name, location, target, fov = views[index]
-    STATE["wait"] = SECONDS
-    if name.startswith("night") and not STATE["night"]:
+def begin(view):
+    # The first night view waits longer: the eyes adapt to the dark.
+    if view[0].startswith("night") and not STATE["night"]:
         go_night()
-        STATE["wait"] = NIGHT_SECONDS
-    comp.set_editor_property("fov_angle", fov)
-    capture.set_actor_location_and_rotation(location, unreal.MathLibrary.find_look_at_rotation(location, target), False, True)
-    STATE["view"] = index
-    STATE["frames"] = 0
-    STATE["elapsed"] = 0.0
+        return NIGHT_SECONDS
+    return None
 
 
-def finish():
-    unreal.unregister_slate_post_tick_callback(STATE["handle"])
-    ACTORS.destroy_actor(capture)
-    unreal.log("NCPROPSSHOT done")
-    unreal.SystemLibrary.quit_editor()
-
-
-def tick(delta):
-    STATE["ticks"] += 1
-    if STATE["ticks"] < 60:
-        return
-    if STATE["view"] < 0:
-        begin(0)
-    comp.capture_scene()
-    STATE["frames"] += 1
-    STATE["elapsed"] += delta
-    if STATE["frames"] < WARMUP or STATE["elapsed"] < STATE["wait"]:
-        return
-    name = views[STATE["view"]][0]
-    unreal.RenderingLibrary.export_render_target(world, rt, OUT_DIR, name + ".png")
-    unreal.log("NCPROPSSHOT shot " + name)
-    if STATE["view"] + 1 < len(views):
-        begin(STATE["view"] + 1)
-    else:
-        finish()
-
-
-os.makedirs(OUT_DIR, exist_ok=True)
-STATE["handle"] = unreal.register_slate_post_tick_callback(tick)
+ue_shots.Shots("NCPROPSSHOT", OUT_DIR, views, seconds=SECONDS, on_begin=begin).start()

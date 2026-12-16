@@ -1,7 +1,9 @@
-// The city layout around a road network, in the ground plane (UE centimetres, x/y, z up): the alleys
-// laid out beforehand (a region split into blocks, keeping out of reserved plots) and the plots of
-// the batch buildings along the roads. Plain geometry with no engine state: ACSCityAlleyRegion,
-// ACSCityBuildingActor and ACSRoadNetworkActor feed it.
+// The city layout's plain geometry, in the ground plane (UE centimetres, x/y, z up): convex polygons; the alleys
+// laid out beforehand (a region split into blocks, keeping out of reserved plots) and cut back at the roads; and
+// the plots as the CPU sees them: a plot and its id, how far an input reaches, its seat, its building's box and
+// mesh, and the network's record of the tiles it wrote. The plots themselves are laid out and kept on the GPU
+// (CSCityLotsLayoutGpu.h, CSCityLotsGpu.h), the CPU's own layout of them being gone. No engine state: the alley
+// regions, the buildings placed by hand, the streets and the road networks feed it.
 #pragma once
 
 #include "CoreMinimal.h"

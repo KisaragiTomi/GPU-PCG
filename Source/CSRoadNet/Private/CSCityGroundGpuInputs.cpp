@@ -157,8 +157,9 @@ void CSCityGround_Inputs(const FGroundKitShape& Shape, const FGroundTile& Tile, 
 		const FVector2D Centre = Lot.Centre - Middle;
 		const FVector2D Front = Lot.Front.GetSafeNormal();
 		Job.Lots.Add(FVector4f(float(Centre.X), float(Centre.Y), float(Front.X), float(Front.Y)));
-		// CityEditGpu item 15: its ground floor's place in the pool, plus 1, as a float (exact to 2^24; 0: none).
-		Job.Lots.Add(FVector4f(float(Lot.HalfWidth), float(Lot.HalfDepth), float(Lot.Shape + 1), 0.0f));
+		// CityEditGpu item 15: its ground floor's place in the pool, plus 1, as a float (exact to 2^24; 0: none), and its building's base,
+		// world z as the ground's heights are (the origin is at z 0): the room under an overhang is measured from it (CSCityLotShape.ush).
+		Job.Lots.Add(FVector4f(float(Lot.HalfWidth), float(Lot.HalfDepth), float(Lot.Shape + 1), float(Lot.Base)));
 	}
 	Job.TerraceEdges.Reserve(Tile.TerraceEdges.Num() * 3);
 	for (const FGroundTerraceEdge& Edge : Tile.TerraceEdges)

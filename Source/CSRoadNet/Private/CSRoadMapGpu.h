@@ -86,7 +86,8 @@
 //    a fingerprint of the cells would only have a tile written again from the same stale output.
 //  - An edit's map goes up the tick its detection lands, after BuildBatchBuildings ran. The plots' derive and building dirty tile scan of a
 //    build that may change the roads (and a new base's layout) start once the map is written and retagged, and the network's plots and air
-//    blocks (CityEditGpu C2) read their roads from it (CityEditGpu P8, CSCityLotsGpu.h, CSCityAirLotsGpu.h).
+//    blocks (CityEditGpu C2) read their roads from it (CityEditGpu P8, CSCityLotsGpu.h, CSCityAirLotsGpu.h). The city streets are laid out
+//    then too, just before the plots are let go (CityEditGpu wave 13 C13, ACSRoadNetworkActor::RoadMapReadyForStreets).
 //
 // Numbers (estimates, unless said measured): 49 float4s (784 B) a road, 10 (160 B) a node; Palmsland ~5.7 k roads and about as many nodes: ~5.4 MB,
 // the grid 1 MB of offsets and a few items a road. An update uploads 32 B a road written and 80 B a node, and bins every record again; its
@@ -97,10 +98,13 @@
 //
 // Readers (CityEditGpu C3): the ground (P2) and the terraces' cut (P3); the terrain layer (P4); the bridge piers (P6) and the ground height
 // map's fill, from the mirror (CSRoadBridgePiers.h, ACSRoadNetworkActor::FillGroundHeightMap); the network's plots and air blocks (P8,
-// CSCityLotsGpu.h, CSCityAirLotsGpu.h). The traffic's lanes are a table of their own (CSRoadLanesGpu.h), written from
-// the builds' geometry, not from the map; nothing is made again for the whole network once edits stop (P7, CSRoadTiles.h).
+// CSCityLotsGpu.h, CSCityAirLotsGpu.h); the city streets (wave 13 C13): their plots' layout (CSCityLotsLayout.usf's LAYOUT_ROAD_MAP, a
+// road's points as many as the CPU's steps in its deck row's w), their scan's road inputs (CSCityStreetLots.usf's STREET_AIR_ROADS) and
+// their air blocks (CSCityAirLotsGpu.h). ROADMAP_PLOTS is read by the plots' facing and the streets' layout. The traffic's lanes are a
+// table of their own (CSRoadLanesGpu.h), written from the builds' geometry, not from the map; nothing is made again for the whole network
+// once edits stop (P7, CSRoadTiles.h).
 // Not done: paths (ACSCityPathActor) are not in it; the carriageway's own edges are not kept apart from the outer ones; nothing reads
-// ROADMAP_ALLEY or ROADMAP_PLOTS yet.
+// ROADMAP_ALLEY yet.
 #pragma once
 
 #include "CoreMinimal.h"
@@ -131,7 +135,8 @@ struct FPooledGeometry;
 inline constexpr uint32 RoadMapRoadStride = 49;
 // The row of a road's record that holds its deck's bottom (ROADMAP_DECK_ROW): x below its surface, in the build's metres, as the bridge piers
 // take it (CSRoadBridgePiers::Deck: its edge composition's FMath::Min(-0.35f, m_HeightRange.min)), bit for bit; y, z its spline's id
-// (FRoadMapRoad::Group: its low and high 32 bits, as asuint; 0 none); w reserved (0).
+// (FRoadMapRoad::Group: its low and high 32 bits, as asuint; 0 none); w the steps its centre curve is sampled in (FRoadMapRoad::Steps, as a
+// float; 0 none).
 inline constexpr uint32 RoadMapDeckRow = 48;
 inline constexpr uint32 RoadMapNodeStride = 10;
 inline constexpr int32 RoadMapNodeRoads = 16;
@@ -187,6 +192,10 @@ struct FRoadMapRoad
 	uint64 Group = 0;
 	double HalfWidth = 0.0;
 	FBox2D Reach = FBox2D(ForceInit);
+	// CityEditGpu wave 13 C13: how many even steps of its parameter the network's CPU samples its centre curve in (CSRoadNetworkActor.cpp's
+	// CSRoadNetworkActor_SampleSteps: 1 .. 256; 0 none), written into its deck row's w (RoadMapDeckRow), where the streets' layout reads it
+	// (CSCityLotsLayout.usf's LayoutMapSteps) so that it takes the points the CPU took, a float's rounding of the count never in it.
+	uint32 Steps = 0;
 };
 
 // A road held by its key, as Retag takes it: its flags (RoadMapFlag::Alley, Plots; others are left out) and its spline (0 none).

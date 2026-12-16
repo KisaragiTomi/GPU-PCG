@@ -30,13 +30,17 @@ check). NCPROPS_REBUILD=1 in the environment deletes the level, the props and th
 """
 import math
 import os
+import sys
 
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
+import ue_mesh_build
 
 FOLDER = "/PCGPlugins/CSRoadNet/Props"
 MATERIAL = "M_NCProp_VertexColor"
 LEVEL = FOLDER + "/L_NCProps"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 REBUILD = os.environ.get("NCPROPS_REBUILD") == "1"
 
 ASSETS = unreal.EditorAssetLibrary
@@ -123,17 +127,7 @@ def make_material():
     if not made:
         fail("could not make " + path)
         return None
-
-    def node(cls, x, y, **props):
-        expression = EDIT.create_material_expression(made, cls, x, y)
-        for key, value in props.items():
-            expression.set_editor_property(key, value)
-        return expression
-
-    def wire(a, a_out, b, b_in):
-        if not EDIT.connect_material_expressions(a, a_out, b, b_in):
-            fail("could not wire {}.{} to {}.{}".format(a.get_name(), a_out, b.get_name(), b_in))
-
+    node, wire = ue_mesh_build.expression_tools(made, fail)
     vc = node(unreal.MaterialExpressionVertexColor, -1500, 0)
     # The build stores vertex colours sRGB (StaticMeshBuilder: ToFColor(true)) and the shader reads them raw.
     colour = node(unreal.MaterialExpressionPower, -1250, -250, const_exponent=2.2)
@@ -1408,19 +1402,6 @@ GROUND_PLACEHOLDERS = {
 }
 
 
-def first(result):
-    """A Geometry Script call's dynamic mesh (Python returns it with the out parameters as a tuple)."""
-    return result[0] if isinstance(result, tuple) else result
-
-
-def srgb(value):
-    """A linear channel encoded sRGB. A dynamic mesh's vertex colours are taken as sRGB when it is copied into a static
-    mesh (FConversionToMeshDescriptionOptions::bTransformVtxColorsSRGBToLinear), so the palette goes in encoded: it
-    comes out linear in the mesh description, the build stores it sRGB again, the material decodes it."""
-    value = min(max(value, 0.0), 1.0)
-    return value * 12.92 if value <= 0.0031308 else 1.055 * value ** (1.0 / 2.4) - 0.055
-
-
 def build_mesh(name, prop, material):
     path = "{}/SM_NCProp_{}".format(FOLDER, name)
     if ASSETS.does_asset_exist(path):
@@ -1441,47 +1422,16 @@ def build_mesh(name, prop, material):
         base = len(positions)
         for point in points:
             positions.append(unreal.Vector(point[0], point[1], point[2]))
-            colours.append(unreal.LinearColor(srgb(colour[0]), srgb(colour[1]), srgb(colour[2]), colour[3]))
+            colours.append(unreal.LinearColor(ue_mesh_build.srgb(colour[0]), ue_mesh_build.srgb(colour[1]), ue_mesh_build.srgb(colour[2]), colour[3]))
             normals.append(unreal.Vector(flat[0], flat[1], flat[2]))
         for k in range(1, len(points) - 1):
             triangles.append(unreal.IntVector(base, base + k, base + k + 1))
-    dynamic = unreal.DynamicMesh()
-    dynamic = first(unreal.GeometryScript_MeshEdits.add_vertices_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(positions)))
-    dynamic = first(unreal.GeometryScript_MeshEdits.add_triangles_to_mesh(dynamic, unreal.GeometryScript_List.convert_array_to_triangle_list(triangles), 0))
-    dynamic = first(unreal.GeometryScript_VertexColors.set_mesh_per_vertex_colors(dynamic, unreal.GeometryScript_List.convert_array_to_color_list(colours)))
-    # Each face's own flat normal. The asset build's recompute (bRecomputeNormals) blends faces whose corners merely sit
-    # at the same place: a dish's front cap took the backward normals of the cone round its rim and went dark in the sun.
-    dynamic = first(unreal.GeometryScript_Normals.set_mesh_per_vertex_normals(dynamic, unreal.GeometryScript_List.convert_array_to_vector_list(normals)))
-    made = dynamic.get_triangle_count()
-    if made != len(triangles):
-        fail("{}: {} triangles in the dynamic mesh, {} asked for".format(name, made, len(triangles)))
-    mesh = TOOLS.create_asset("SM_NCProp_" + name, FOLDER, unreal.StaticMesh, None)
+    # Each face's own flat normal, kept (no recompute). The asset build's recompute (bRecomputeNormals) blends faces whose
+    # corners merely sit at the same place: a dish's front cap took the backward normals of the cone round its rim and went
+    # dark in the sun.
+    mesh = ue_mesh_build.vertex_colour_static_mesh(FOLDER, "SM_NCProp_", name, positions, normals, colours, triangles, material, "Prop", fail)
     if not mesh:
-        fail("could not make " + path)
         return None
-    options = unreal.GeometryScriptCopyMeshToAssetOptions()
-    options.set_editor_property("enable_recompute_normals", False)
-    options.set_editor_property("enable_recompute_tangents", False)
-    options.set_editor_property("replace_materials", True)
-    options.set_editor_property("new_materials", [material])
-    options.set_editor_property("new_material_slot_names", ["Prop"])
-    # Nanite on, its fallback the full mesh; never a fast build (memory: ue-staticmesh-fastbuild-no-nanite).
-    nanite = unreal.MeshNaniteSettings()
-    nanite.set_editor_property("enabled", True)
-    nanite.set_editor_property("fallback_target", unreal.NaniteFallbackTarget.RELATIVE_ERROR)
-    nanite.set_editor_property("fallback_relative_error", 0.0)
-    options.set_editor_property("apply_nanite_settings", True)
-    options.set_editor_property("new_nanite_settings", nanite)
-    options.set_editor_property("emit_transaction", False)
-    target = unreal.GeometryScriptMeshWriteLOD()
-    target.set_editor_property("lod_index", 0)
-    result = unreal.GeometryScript_AssetUtils.copy_mesh_to_static_mesh(dynamic, mesh, options, target, False)
-    outcome = result[1] if isinstance(result, tuple) and len(result) > 1 else None
-    if outcome is not None and outcome != unreal.GeometryScriptOutcomePins.SUCCESS:
-        fail("{}: copy to the static mesh: {}".format(name, outcome))
-        return None
-    mesh.set_editor_property("light_map_resolution", 16)
-    ASSETS.save_loaded_asset(mesh, False)
     bounds = mesh.get_bounding_box()
     log("{:22s} {:5d} triangles, box ({:.0f}, {:.0f}, {:.0f}) .. ({:.0f}, {:.0f}, {:.0f}), Nanite {}".format(
         name, len(triangles), bounds.min.x, bounds.min.y, bounds.min.z, bounds.max.x, bounds.max.y, bounds.max.z,
@@ -1521,14 +1471,9 @@ def make_level(meshes):
     if ASSETS.does_asset_exist(LEVEL):
         log("{} exists; delete it (or NCPROPS_REBUILD=1) to make it again".format(LEVEL))
         return
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
-        fail("could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        fail("could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
 
     def shape(label, mesh, location, scale):
         actor = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(*location))

@@ -20,6 +20,10 @@
 // LAYOUT_DENSITY_NONE; CityEditGpu_Plan.md item 17, with LayoutPaintedOnly a cell with nothing painted too) is unused; a candidate's virtual
 // roads are its own tile's anchors' points (no road segment, no grid of them), the steps between them kept clear of whole (LayoutTry),
 // claiming nothing.
+// LAYOUT_ROAD_MAP 1 (CityEditGpu wave 13 C13: the streets, CSCityStreetActor.cpp's Relayout), pass 4 only and never with LAYOUT_FACING: no
+// segment rows are packed; a candidate reads the roads from the road map (CSRoadMap.ush) in their place (LayoutGatherMapRoads,
+// LayoutReadSegment): a road's centre curve made into points as the network's CPU sampled it for the streets until then, each of its
+// segments then a road's segment as LayoutLots makes it into points.
 
 #include "/Engine/Public/Platform.ush"
 
@@ -28,6 +32,12 @@
 #endif
 #ifndef LAYOUT_FACING
 #define LAYOUT_FACING 0
+#endif
+#ifndef LAYOUT_ROAD_MAP
+#define LAYOUT_ROAD_MAP 0
+#endif
+#if LAYOUT_ROAD_MAP && (LAYOUT_FACING || LAYOUT_PASS != 4)
+#error LAYOUT_ROAD_MAP is the candidates' (pass 4) alone, never the facing layer's
 #endif
 
 // The field's building maps (CSCityLotsCommon.ush, CSCityFieldBuildingMaps.h), which the slots and the candidates read.
@@ -69,6 +79,13 @@
 // LOTS_RESERVED_SLACK, which a street's reserved plot may come past a piece's back by before the derive cuts it: a back Shrink stops this
 // much nearer one lies well inside that, not on it. Both far above the floats' error, too little to see.
 #define LAYOUT_RESERVED_SLACK 0.25
+// How far over a whole number of metres a road map chord may be and still be cut in that many steps (LayoutReadSegment; in metres, so 1 mm).
+// A chord that is a whole number of metres (a straight road an even number of metres long, cut in 2 m chords) comes out a few thousandths of
+// a centimetre over or under it in floats, which would cut it in one step more or not at random; where a chord is cut finer than the one
+// before, a stretch at its start is claimed by no point (0.165 m where 2 m chords go from 2 steps to 3), so a plot whose back meets the
+// claim there moves (CityEditGpu wave 13 C13: City.StreetRoadsGolden, 6.45 cm). Far above the floats' error; a chord this little over a
+// whole number of metres has one step less, its points at most 1 mm a step farther apart.
+#define LAYOUT_MAP_STEP_SLACK 0.001
 // A plot's id from its slot's middle (LayoutCentreId; CityEditGpu wave 11 L): the world's cells it is taken to (cm; as CSCityLotsLayoutGpu.h's
 // LotsIdCellCm: two slots' middles on one side lie three quarters of a frontage or a size painted apart at least, 3 m at the network's least
 // frontage, more than a cell's diagonal), how far into a cell they are offset, the farthest cell either way; the facing turned by 22.5 degrees
@@ -1276,6 +1293,14 @@ uint LayoutRegionOn;
 uint LayoutFacingAnchors;
 #define LAYOUT_FACING_MAX_ANCHORS 1024u
 #endif
+#if LAYOUT_ROAD_MAP
+// CityEditGpu wave 13 C13: the road map (FCSRoadMapParameters; RoadMapOn 0: no road), and the network's table by the map's prefab ids
+// (CSCityLotsLayoutGpu.h's FLotsLayoutRoadMap::Prefabs: x the prefab's default half width, y its plot setback (cm), z 1 where its roads have
+// plots, w 1 for one the network does not know), LayoutNumRoadPrefabs rows (one at least is bound).
+#include "CSRoadMap.ush"
+StructuredBuffer<float4> LayoutRoadPrefabs;
+uint LayoutNumRoadPrefabs;
+#endif
 
 #include "CSCityLotsTerrain.ush"
 
@@ -1316,6 +1341,93 @@ FLayoutSegment LayoutReadSegment(uint Segment)
 	S.Steps = uint(clamp(ceil(distance(S.A, S.B) / 100.0), 1.0, float(LAYOUT_MAX_STEPS)));
 	S.Count = min(S.Steps + (Step + 2u == A2.y ? 1u : 0u), LAYOUT_MAX_STEPS);
 	S.bZoned = false;
+	return S;
+}
+#elif LAYOUT_ROAD_MAP
+// 1 / N as the nearest float, for N of 1 .. 256 (the first 33 RoadMapRcpBits'; the bits, so that nothing parses them).
+static const uint LayoutRcpBits[257] =
+{
+	0x00000000u, 0x3F800000u, 0x3F000000u, 0x3EAAAAABu, 0x3E800000u, 0x3E4CCCCDu, 0x3E2AAAABu, 0x3E124925u,
+	0x3E000000u, 0x3DE38E39u, 0x3DCCCCCDu, 0x3DBA2E8Cu, 0x3DAAAAABu, 0x3D9D89D9u, 0x3D924925u, 0x3D888889u,
+	0x3D800000u, 0x3D70F0F1u, 0x3D638E39u, 0x3D579436u, 0x3D4CCCCDu, 0x3D430C31u, 0x3D3A2E8Cu, 0x3D321643u,
+	0x3D2AAAABu, 0x3D23D70Au, 0x3D1D89D9u, 0x3D17B426u, 0x3D124925u, 0x3D0D3DCBu, 0x3D088889u, 0x3D042108u,
+	0x3D000000u, 0x3CF83E10u, 0x3CF0F0F1u, 0x3CEA0EA1u, 0x3CE38E39u, 0x3CDD67C9u, 0x3CD79436u, 0x3CD20D21u,
+	0x3CCCCCCDu, 0x3CC7CE0Cu, 0x3CC30C31u, 0x3CBE82FAu, 0x3CBA2E8Cu, 0x3CB60B61u, 0x3CB21643u, 0x3CAE4C41u,
+	0x3CAAAAABu, 0x3CA72F05u, 0x3CA3D70Au, 0x3CA0A0A1u, 0x3C9D89D9u, 0x3C9A90E8u, 0x3C97B426u, 0x3C94F209u,
+	0x3C924925u, 0x3C8FB824u, 0x3C8D3DCBu, 0x3C8AD8F3u, 0x3C888889u, 0x3C864B8Au, 0x3C842108u, 0x3C820821u,
+	0x3C800000u, 0x3C7C0FC1u, 0x3C783E10u, 0x3C74898Du, 0x3C70F0F1u, 0x3C6D7304u, 0x3C6A0EA1u, 0x3C66C2B4u,
+	0x3C638E39u, 0x3C607038u, 0x3C5D67C9u, 0x3C5A740Eu, 0x3C579436u, 0x3C54C77Bu, 0x3C520D21u, 0x3C4F6475u,
+	0x3C4CCCCDu, 0x3C4A4588u, 0x3C47CE0Cu, 0x3C4565C8u, 0x3C430C31u, 0x3C40C0C1u, 0x3C3E82FAu, 0x3C3C5264u,
+	0x3C3A2E8Cu, 0x3C381703u, 0x3C360B61u, 0x3C340B41u, 0x3C321643u, 0x3C302C0Bu, 0x3C2E4C41u, 0x3C2C7692u,
+	0x3C2AAAABu, 0x3C28E83Fu, 0x3C272F05u, 0x3C257EB5u, 0x3C23D70Au, 0x3C2237C3u, 0x3C20A0A1u, 0x3C1F1166u,
+	0x3C1D89D9u, 0x3C1C09C1u, 0x3C1A90E8u, 0x3C191F1Au, 0x3C17B426u, 0x3C164FDAu, 0x3C14F209u, 0x3C139A86u,
+	0x3C124925u, 0x3C10FDBCu, 0x3C0FB824u, 0x3C0E7835u, 0x3C0D3DCBu, 0x3C0C08C1u, 0x3C0AD8F3u, 0x3C09AE41u,
+	0x3C088889u, 0x3C0767ABu, 0x3C064B8Au, 0x3C053408u, 0x3C042108u, 0x3C03126Fu, 0x3C020821u, 0x3C010204u,
+	0x3C000000u, 0x3BFE03F8u, 0x3BFC0FC1u, 0x3BFA232Du, 0x3BF83E10u, 0x3BF6603Eu, 0x3BF4898Du, 0x3BF2B9D6u,
+	0x3BF0F0F1u, 0x3BEF2EB7u, 0x3BED7304u, 0x3BEBBDB3u, 0x3BEA0EA1u, 0x3BE865ACu, 0x3BE6C2B4u, 0x3BE52598u,
+	0x3BE38E39u, 0x3BE1FC78u, 0x3BE07038u, 0x3BDEE95Cu, 0x3BDD67C9u, 0x3BDBEB62u, 0x3BDA740Eu, 0x3BD901B2u,
+	0x3BD79436u, 0x3BD62B81u, 0x3BD4C77Bu, 0x3BD3680Du, 0x3BD20D21u, 0x3BD0B6A0u, 0x3BCF6475u, 0x3BCE168Au,
+	0x3BCCCCCDu, 0x3BCB8728u, 0x3BCA4588u, 0x3BC907DAu, 0x3BC7CE0Cu, 0x3BC6980Cu, 0x3BC565C8u, 0x3BC43730u,
+	0x3BC30C31u, 0x3BC1E4BCu, 0x3BC0C0C1u, 0x3BBFA030u, 0x3BBE82FAu, 0x3BBD6910u, 0x3BBC5264u, 0x3BBB3EE7u,
+	0x3BBA2E8Cu, 0x3BB92144u, 0x3BB81703u, 0x3BB70FBBu, 0x3BB60B61u, 0x3BB509E7u, 0x3BB40B41u, 0x3BB30F63u,
+	0x3BB21643u, 0x3BB11FD4u, 0x3BB02C0Bu, 0x3BAF3ADEu, 0x3BAE4C41u, 0x3BAD602Bu, 0x3BAC7692u, 0x3BAB8F6Au,
+	0x3BAAAAABu, 0x3BA9C84Au, 0x3BA8E83Fu, 0x3BA80A81u, 0x3BA72F05u, 0x3BA655C4u, 0x3BA57EB5u, 0x3BA4A9CFu,
+	0x3BA3D70Au, 0x3BA3065Eu, 0x3BA237C3u, 0x3BA16B31u, 0x3BA0A0A1u, 0x3B9FD80Au, 0x3B9F1166u, 0x3B9E4CADu,
+	0x3B9D89D9u, 0x3B9CC8E1u, 0x3B9C09C1u, 0x3B9B4C70u, 0x3B9A90E8u, 0x3B99D723u, 0x3B991F1Au, 0x3B9868C8u,
+	0x3B97B426u, 0x3B97012Eu, 0x3B964FDAu, 0x3B95A025u, 0x3B94F209u, 0x3B944581u, 0x3B939A86u, 0x3B92F114u,
+	0x3B924925u, 0x3B91A2B4u, 0x3B90FDBCu, 0x3B905A38u, 0x3B8FB824u, 0x3B8F177Au, 0x3B8E7835u, 0x3B8DDA52u,
+	0x3B8D3DCBu, 0x3B8CA29Cu, 0x3B8C08C1u, 0x3B8B7034u, 0x3B8AD8F3u, 0x3B8A42F8u, 0x3B89AE41u, 0x3B891AC7u,
+	0x3B888889u, 0x3B87F781u, 0x3B8767ABu, 0x3B86D905u, 0x3B864B8Au, 0x3B85BF37u, 0x3B853408u, 0x3B84A9FAu,
+	0x3B842108u, 0x3B839930u, 0x3B83126Fu, 0x3B828CC0u, 0x3B820821u, 0x3B81848Eu, 0x3B810204u, 0x3B808081u,
+	0x3B800000u
+};
+
+// How many even steps of its parameter a road's centre curve is made into points at: the network's CPU count (CSRoadNetworkActor.cpp's
+// CSRoadNetworkActor_SampleSteps, 1 .. 256: about 2 m apart along its control polygon, in the network's own metres), as the map was written
+// with it (its deck row's w, CSRoadMapGpu.h's FRoadMapRoad::Steps); a record with none (0: one written as it is, a test's) 2 m apart along
+// its control polygon here (the map's cm).
+uint LayoutMapSteps(uint Road, FRoadMapCurve K)
+{
+	const float W = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + ROADMAP_DECK_ROW].w;
+	if (W >= 1.0 && W <= 256.0) return uint(W);
+	const float Polygon = distance(K.A, K.B) + distance(K.B, K.C) + distance(K.C, K.D);
+	return RoadMapFinite(Polygon) ? uint(clamp(ceil(Polygon * 0.005), 1.0, 256.0)) : 1u;
+}
+
+// A road's point S of N (0 .. N; the map's frame): the curve's start and end themselves, between them RoadMapPointOn at S times the float
+// nearest 1 / N, as RoadMapChordPoint takes its chords' points (no division: every call the same bits).
+float2 LayoutMapPoint(FRoadMapCurve K, uint S, uint N)
+{
+	if (S == 0u) return K.A.xy;
+	if (S >= N) return K.D.xy;
+	precise const float T = RoadMapKeep(float(S) * asfloat(LayoutRcpBits[min(N, 256u)]));
+	return RoadMapPointOn(K, T).xy;
+}
+
+// LayoutGatherMapRoads' segment (its road's slot << 8, its index I): from the road's point I to the next (LayoutMapPoint's, in this frame),
+// as many steps as LayoutLots makes it in (a metre or less apart: CSCityLotsLayout_Roads' count of its length, uncapped; a chord a whole
+// number of metres long within LAYOUT_MAP_STEP_SLACK in that many), its reach half a step and a little, one point more on the road's last;
+// its half width and setback the table's for its prefab, its group its spline's (the deck row's), its plots where the record's PLOTS flag
+// (its spline's bPlots) and its prefab's both say so.
+FLayoutSegment LayoutReadSegment(uint Segment)
+{
+	const uint Road = Segment >> 8u;
+	const uint I = Segment & 255u;
+	const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+	const uint N = LayoutMapSteps(Road, K);
+	const float4 Prefab = LayoutRoadPrefabs[min(RoadMapPrefabOf(Road), max(LayoutNumRoadPrefabs, 1u) - 1u)];
+	FLayoutSegment S;
+	S.A = LayoutMapPoint(K, I, N) - RoadMapShift;
+	S.B = LayoutMapPoint(K, I + 1u, N) - RoadMapShift;
+	S.Tangent = LayoutSafeNormal(S.B - S.A);
+	S.HalfWidth = Prefab.x;
+	S.Setback = Prefab.y;
+	const float Length = distance(S.A, S.B);
+	S.Steps = RoadMapFinite(Length) ? uint(clamp(ceil(Length / 100.0 - LAYOUT_MAP_STEP_SLACK), 1.0, 16777216.0)) : 1u;
+	S.Reach = Length / float(S.Steps) * 0.501;
+	S.Group = RoadMapGroupOf(Road);
+	S.Count = min(S.Steps + (I + 1u == N ? 1u : 0u), LAYOUT_MAX_STEPS);
+	S.bZoned = (RoadMapFlagsOf(Road) & ROADMAP_PLOTS) != 0u && Prefab.z != 0.0;
 	return S;
 }
 #else
@@ -1596,6 +1708,76 @@ bool LayoutGatherSegments(float2 Min, float2 Max, uint Thread)
 	return any(LayoutCellOf(Max) > Last);
 }
 
+#if LAYOUT_ROAD_MAP
+// LayoutGatherSegments with the roads from the road map: of every valid record (bridges and tunnels too, as the CPU's roads were) whose box
+// meets the query's, once (in the first of the map's cells its box shares with the query's, as RoadMapAt), the segments (LayoutReadSegment's)
+// whose box, a centimetre round it, meets the query's (no point of another bears on it). The same cells as the segments' grid (32 m both,
+// their origins whole 64 m pages apart), LAYOUT_MAX_QUERY_CELLS each way. True (all threads, in uniform flow: a barrier) when something may
+// be unseen, as with the segments: the box takes more cells than that; or a bucket's items past LAYOUT_MAX_BUCKET or the grid's room, a
+// record of a prefab the table does not know (no plot rather than one on a road), a slot past what GsSeg can name.
+bool LayoutGatherMapRoads(float2 Min, float2 Max, uint Thread)
+{
+	if (RoadMapOn == 0u) return false;
+	const float2 QLo = Min + RoadMapShift;
+	const float2 QHi = Max + RoadMapShift;
+	if (!RoadMapFinite2(QLo) || !RoadMapFinite2(QHi)) return true;
+	const int2 First = RoadMapCellOf(QLo * RoadMapInvCell);
+	const int2 Reached = RoadMapCellOf(QHi * RoadMapInvCell);
+	const int2 Last = min(Reached, First + int2(LAYOUT_MAX_QUERY_CELLS - 1, LAYOUT_MAX_QUERY_CELLS - 1));
+	bool bCut = false;
+	[loop] for (int Y = First.y; Y <= Last.y; Y++)
+	{
+		[loop] for (int X = First.x; X <= Last.x; X++)
+		{
+			const int2 Cell = int2(X, Y);
+			const uint Bucket = RoadMapBucket(Cell);
+			const uint Begin = RoadMapGridOffsets[Bucket];
+			const uint Stop = RoadMapGridOffsets[Bucket + 1u];
+			const uint End = min(min(Stop, Begin + LAYOUT_MAX_BUCKET), RoadMapItems);
+			if (End < Stop) bCut = true;
+			[loop] for (uint I = Begin + Thread; I < End; I += 64u)
+			{
+				const uint Road = RoadMapGridItems[I];
+				if ((Road & ROADMAP_ITEM_NODE) != 0u) continue;
+				if ((RoadMapFlagsOf(Road) & ROADMAP_VALID) == 0u) continue;
+				const float4 Box = RoadMapRoads[Road * ROADMAP_ROAD_STRIDE + 1u];
+				if (!RoadMapFinite2(Box.xy) || !RoadMapFinite2(Box.zw)) continue;
+				if (any(Box.xy > QHi) || any(Box.zw < QLo)) continue;
+				if (any(RoadMapCellOf(max(Box.xy, QLo) * RoadMapInvCell) != Cell)) continue;
+				const uint Prefab = RoadMapPrefabOf(Road);
+				if (Prefab >= LayoutNumRoadPrefabs || Road >= 0x1000000u)
+				{
+					bCut = true;
+					continue;
+				}
+				if (LayoutRoadPrefabs[Prefab].w != 0.0)
+				{
+					bCut = true;
+					continue;
+				}
+				const FRoadMapCurve K = RoadMapCurveOf(Road, 0u);
+				const uint N = LayoutMapSteps(Road, K);
+				float2 A = K.A.xy;
+				[loop] for (uint S = 0u; S < N; S++)
+				{
+					const float2 B = LayoutMapPoint(K, S + 1u, N);
+					if (LayoutBoxesMeet(min(A, B) - 1.0, max(A, B) + 1.0, QLo, QHi))
+					{
+						uint At;
+						InterlockedAdd(GsNumSeg, 1u, At);
+						if (At < LAYOUT_MAX_SEGMENTS) GsSeg[At] = (Road << 8u) | S;
+					}
+					A = B;
+				}
+			}
+		}
+	}
+	if (bCut) InterlockedOr(GsFail, 16u);
+	GroupMemoryBarrierWithGroupSync();
+	return any(Reached > Last) || (GsFail & 16u) != 0u;
+}
+#endif
+
 #if LAYOUT_FACING
 // The facing layer's virtual roads in a box: the steps of the anchors of Anchor's tile whose ends' box meets it (LayoutReadSegment's), a thread a
 // step of each. Never cut (no cells).
@@ -1806,6 +1988,8 @@ void LayoutCandidateCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	const float Reach = LayoutSizes2.z + Deepest + Gap;
 #if LAYOUT_FACING
 	const bool bSegmentsCut = LayoutGatherSteps(Slot.x, StripMin - Reach, StripMax + Reach, Thread);
+#elif LAYOUT_ROAD_MAP
+	const bool bSegmentsCut = LayoutGatherMapRoads(StripMin - Reach, StripMax + Reach, Thread);
 #else
 	const bool bSegmentsCut = LayoutGatherSegments(StripMin - Reach, StripMax + Reach, Thread);
 #endif

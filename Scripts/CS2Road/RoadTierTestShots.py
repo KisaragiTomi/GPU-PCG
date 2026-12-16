@@ -19,13 +19,16 @@ Output: Saved/CS2RoadTierShots, <view>.png and summary.json. Prints CS2ROADTIERS
 import json
 import math
 import os
+import sys
 import time
 import traceback
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_shots
+
 OUT_DIR = os.path.join(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_saved_dir()), "CS2RoadTierShots")
-W, H = 1600, 900
 # Lumen keeps history across frames: one capture per frame until it settles.
 WARMUP = 48
 # Ticks the counts must stay as they are, and the longest wait for the network to settle (seconds): the first build
@@ -110,16 +113,7 @@ def set_spline_points(road, points):
     spline.update_spline()
 
 
-rt = unreal.RenderingLibrary.create_render_target2d(world, W, H, unreal.TextureRenderTargetFormat.RTF_RGBA8, unreal.LinearColor(0, 0, 0, 1), False)
-capture = ACTORS.spawn_actor_from_class(unreal.SceneCapture2D, unreal.Vector(0, 0, 0))
-comp = capture.get_component_by_class(unreal.SceneCaptureComponent2D)
-comp.set_editor_property("texture_target", rt)
-comp.set_editor_property("capture_source", unreal.SceneCaptureSource.SCS_FINAL_COLOR_LDR)
-comp.set_editor_property("fov_angle", 50.0)
-comp.set_editor_property("capture_every_frame", False)
-comp.set_editor_property("capture_on_movement", False)
-# Without a view state the level's post-process exposure does not apply and Lumen never runs.
-comp.set_editor_property("always_persist_rendering_state", True)
+capture, comp, rt = ue_shots.make_capture(fov=50.0)
 
 SUMMARY = {"build": None, "houses": None, "edits": [], "failed": []}
 STATE = {"start": time.time(), "logged": 0.0, "phase": "settle", "then": None, "settle_start": time.time(), "timeout": FIRST_TIMEOUT,
@@ -163,8 +157,7 @@ def shoot(views, after):
 
 
 def begin_view(view):
-    name, location, target = view
-    capture.set_actor_location_and_rotation(location, unreal.MathLibrary.find_look_at_rotation(location, target), False, True)
+    ue_shots.aim(capture, view[1], view[2])
     STATE["view"] = view
     STATE["frames"] = 0
 

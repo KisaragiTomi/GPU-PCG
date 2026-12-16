@@ -25,7 +25,9 @@
 // Terms score a candidate: each a trapezoid over one measure (0 outside [A, D], 1 on [B, C], straight between; A == B or C == D a hard
 // edge that itself counts 1; ">= x" is B = x with C and D large), multiplied within a group (and), the best group taken (or); no
 // terms score 1 (GroundPropScore). v1 has no zone layer: all painted ground is Forecourt, KerbDist is the ground's RoadDist (to the
-// road's outer edge), WallDist its PlotDist (lots and reserved areas), Dirt the interpolated dirt; DoorDist, CrossingDist, Width,
+// road's outer edge), WallDist the distance to the nearest building's ground floor (CityEditGpu item 15: its plot's rectangle where the
+// network has none, and the reserved areas'), or for a prop as tall as the room under a building's overhang to that building's whole
+// footprint (the user's ruling of 2026-12-15), Dirt the interpolated dirt; DoorDist, CrossingDist, Width,
 // Linger and Sheltered have no source and their terms count 1 (CheckProps lists the profiles that have such terms). Facing, the
 // spacing groups and Layer are in the table for the placement; ClusterCount, ClusterGap and LingerEmit are kept on the profile only,
 // which v1 does not read (and the hash leaves out).
@@ -40,9 +42,7 @@
 // (ACSRoadNetworkActor::PropsChanged) writes the props of the tiles whose cells it changed and nothing else: no ground, no plot layout.
 //
 // The ground kit's planters and cart shops and the field's gap styles that placed them are retired (the plan's 6b, the user's ruling of
-// 2026-11-27): the props are all that stands on the free ground. A field saved with gap styles moves them into the type layer when it
-// registers (CSCityFieldActor.h): Planter as type 1, NightMarket as 4, Empty as 0 (nothing, whatever AutoType says), Auto left unset; the
-// densities left to the types (the user's ruling of 2026-11-30).
+// 2026-11-27): the props are all that stands on the free ground.
 //
 // Not done yet (the ground props plan's later steps): the assets (MakeNCGroundProps.py). The field's map colours the types itself until it
 // can see the set's MapColor.
@@ -81,7 +81,8 @@ enum class ECSCityPropMeasure : uint8
 {
 	/** From the kerb, the road's outer edge (v1: the ground's RoadDist). */
 	KerbDist,
-	/** From the nearest wall (v1: the ground's PlotDist, to lots and reserved areas). */
+	/** From the nearest wall (v1: the nearest building's ground floor, else its plot's or a reserved area's rectangle; for a prop as tall as
+	 *  the room under a building's overhang, that building's whole footprint). */
 	WallDist,
 	/** From the nearest door. No source in v1: its terms count 1. */
 	DoorDist,

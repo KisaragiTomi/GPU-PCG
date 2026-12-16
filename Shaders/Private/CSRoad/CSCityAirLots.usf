@@ -3,9 +3,9 @@
 // AIR_PASS (set by the C++) picks the entry, each with its own parameters:
 //  0 AirAnchorWriteCS: the anchors that came or went written into their slots.
 //  1 AirGridCountCS, 2 AirGridScanCS, 3 AirGridFillCS: boxes binned into a hashed grid (the plots and polygons in the way, the blocks that came
-//    through, or a run's own road stretches).
+//    through).
 //  4 AirCandidatesCS: a thread group an anchor: its line, then each of its slots on each side drawn and tried against the roads (the road
-//    map's in its AIR_ROAD_MAP 1 permutation, CityEditGpu P8 step 3) and the plots.
+//    map's, CityEditGpu P8 step 3; a run of its own too since wave 13 C13, which took out its own road stretches) and the plots.
 //  5 AirResolveCS: a thread a block that came through: dropped where it meets one that goes before it, else listed for its tile with its terms
 //    summed into the tile's fingerprints.
 // Sums and counts only where threads meet, so that the order the atomics list things in never shows (the blocks are told apart by their ids).
@@ -14,9 +14,6 @@
 
 #ifndef AIR_PASS
 #define AIR_PASS 0
-#endif
-#ifndef AIR_ROAD_MAP
-#define AIR_ROAD_MAP 0
 #endif
 
 #define LOTS_FIELD_READS (AIR_PASS == 5)
@@ -27,7 +24,6 @@
 #define AIR_BLOCK_STRIDE 6u
 #define AIR_OUT_HEAD 8u
 #define AIR_OUT_WORDS 28u
-#define AIR_SEGMENT_STRIDE 3u
 #define AIR_PIECE_STRIDE 7u
 #define AIR_POLYGON_STRIDE 5u
 #define AIR_MAX_VERTS 8u
@@ -40,9 +36,8 @@
 #define AIR_ANCHOR_VALID 0x10000u
 #define AIR_SOURCE_OBSTACLES 0u
 #define AIR_SOURCE_BLOCKS 1u
-#define AIR_SOURCE_SEGMENTS 2u
 // The counters: blocks that came through (some past the capacity), those past it. Each grid's items past its capacity are counted apart
-// (AirGridStats: the obstacles', the blocks', a run's stretches').
+// (AirGridStats: the obstacles', the blocks').
 #define AIR_COUNT_BLOCKS 0u
 #define AIR_COUNT_BLOCKS_OVER 1u
 
@@ -84,12 +79,11 @@ void AirAnchorWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 #if AIR_PASS == 1 || AIR_PASS == 3
 
 uint AirItemSource;
-uint AirNumItems;                              // the obstacles: the plots' pieces then the polygons; the blocks: the capacity; the stretches: slots
+uint AirNumItems;                              // the obstacles: the plots' pieces then the polygons; the blocks: the capacity
 uint AirNumPieceItems;
 StructuredBuffer<uint4> AirPieces;             // the plots' current set: AIR_PIECE_STRIDE a piece, three a plot
 StructuredBuffer<uint4> AirPolygons;           // AIR_POLYGON_STRIDE a polygon: (corners, 0, 0, 0), then eight corners
 StructuredBuffer<uint4> AirBlocksIn;           // AIR_BLOCK_STRIDE a block
-StructuredBuffer<uint4> AirSegments;           // AIR_SEGMENT_STRIDE a stretch: four corners, then (extra, flags, group)
 StructuredBuffer<uint> AirCountersIn;
 float AirInvCell;
 
@@ -104,16 +98,6 @@ bool AirItemBox(uint Item, out float2 Min, out float2 Max)
 		const uint4 R5 = AirBlocksIn[Item * AIR_BLOCK_STRIDE + 5u];
 		Min = min(min(asfloat(R4.xy), asfloat(R4.zw)), min(asfloat(R5.xy), asfloat(R5.zw)));
 		Max = max(max(asfloat(R4.xy), asfloat(R4.zw)), max(asfloat(R5.xy), asfloat(R5.zw)));
-		return true;
-	}
-	if (AirItemSource == AIR_SOURCE_SEGMENTS)
-	{
-		const uint4 R0 = AirSegments[Item * AIR_SEGMENT_STRIDE];
-		const uint4 R1 = AirSegments[Item * AIR_SEGMENT_STRIDE + 1u];
-		const uint4 Head = AirSegments[Item * AIR_SEGMENT_STRIDE + 2u];
-		if ((Head.y & 1u) == 0u) return false;
-		Min = min(min(asfloat(R0.xy), asfloat(R0.zw)), min(asfloat(R1.xy), asfloat(R1.zw)));
-		Max = max(max(asfloat(R0.xy), asfloat(R0.zw)), max(asfloat(R1.xy), asfloat(R1.zw)));
 		return true;
 	}
 	if (Item < AirNumPieceItems)
@@ -294,19 +278,12 @@ StructuredBuffer<float4> AirLinePoints;        // a run's lines, as its anchors 
 RWStructuredBuffer<float4> AirPointsRW;        // each listed anchor's points: xyz, its length along to there
 uint AirNumAnchors;
 uint AirGroupsX;
-StructuredBuffer<uint4> AirSegments;           // a run's own roads' stretches (CSCityLotsGpu.cpp's ForEachRoadStretch), the grid they are binned in
-StructuredBuffer<uint> AirBandOffsets;
-StructuredBuffer<uint> AirBandItems;
-uint AirBandSide;
-float AirBandInvCell;
-#if AIR_ROAD_MAP
-// CityEditGpu P8 step 3 (the network's scans): in this permutation the roads come from the road map (FCSRoadMapParameters; RoadMapOn 0: no
-// road) and no stretch is read; each prefab's half width by the map's id (FLotsRoadSource's z), how many there are, the widest of them.
+// CityEditGpu P8 step 3: the roads from the road map (FCSRoadMapParameters; RoadMapOn 0: no road); each prefab's half width by the map's id
+// (FLotsRoadSource's z), how many there are, the widest of them.
 #include "CSRoadMap.ush"
 StructuredBuffer<float4> AirClearance;
 uint AirNumClearance;
 float AirRoadHalfMax;
-#endif
 StructuredBuffer<uint4> AirPieces;             // what is in the way, binned (1-3)
 StructuredBuffer<uint4> AirPolygons;
 uint AirNumPieceItems;
@@ -415,63 +392,13 @@ float AirRectSegment(float2 Q[AIR_MAX_VERTS], float2 A, float2 B)
 	return Near;
 }
 
-// Whether a road not of the anchor's own (Mine) comes within its half width and Margin of the block (the junctions and cross streets).
-bool AirNearRoad(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine, float Margin)
-{
-	const float2 QMin = Min - Margin;
-	const float2 QMax = Max + Margin;
-	const int2 CellMin = int2(floor(QMin * AirBandInvCell));
-	const int2 CellMax = min(int2(floor(QMax * AirBandInvCell)), CellMin + int2(7, 7));
-	uint Visits = 0u;
-	[loop] for (int Y = CellMin.y; Y <= CellMax.y; Y++)
-	{
-		[loop] for (int X = CellMin.x; X <= CellMax.x; X++)
-		{
-			const int2 Cell = int2(X, Y);
-			const uint Bucket = AirBucket(Cell, AirBandSide);
-			const uint First = AirBandOffsets[Bucket];
-			const uint Last = AirBandOffsets[Bucket + 1u];
-			[loop] for (uint J = First; J < Last && Visits < AIR_MAX_VISITS; J++)
-			{
-				Visits++;
-				const uint Slot = AirBandItems[J];
-				const uint4 R0 = AirSegments[Slot * AIR_SEGMENT_STRIDE];
-				const uint4 R1 = AirSegments[Slot * AIR_SEGMENT_STRIDE + 1u];
-				const uint4 Head = AirSegments[Slot * AIR_SEGMENT_STRIDE + 2u];
-				if ((Head.y & 1u) == 0u || (Head.z == Mine.x && Head.w == Mine.y)) continue;
-				const float2 P0 = asfloat(R0.xy);
-				const float2 P1 = asfloat(R0.zw);
-				const float2 P2 = asfloat(R1.xy);
-				const float2 P3 = asfloat(R1.zw);
-				const float2 SMin = min(min(P0, P1), min(P2, P3));
-				const float2 SMax = max(max(P0, P1), max(P2, P3));
-				const int2 OMin = int2(floor(SMin * AirBandInvCell));
-				const int2 OMax = int2(floor(SMax * AirBandInvCell));
-				// Another cell's in this bucket, or seen already at the first cell the two share.
-				if (any(Cell < OMin) || any(Cell > OMax) || any(Cell != max(OMin, CellMin))) continue;
-				if (any(SMax < QMin) || any(SMin > QMax)) continue;
-				// The stretch's line and the road's half width: its box is the line grown by the half width and half the setback (Head.x) every way.
-				const float Reach = 0.5 * length(P3 - P0);
-				const float2 Along = normalize(P1 - P0);
-				const float2 A = 0.5 * (P0 + P3) + Along * Reach;
-				const float2 B = 0.5 * (P1 + P2) - Along * Reach;
-				if (AirRectSegment(Q, A, B) < Reach - asfloat(Head.x) + Margin) return true;
-			}
-		}
-	}
-	return false;
-}
-
-#if AIR_ROAD_MAP
-// CityEditGpu P8 step 3 (AIR_ROAD_MAP 1): AirNearRoad with the roads from the road map. Every valid record (bridges and tunnels too, as the
-// stretches) whose spline (RoadMapGroupOf, the deck row's y, z) is not the anchor's own, once (in the first of the map's cells its box shares
-// with the query's); its centre curve as the map's chords; near when a chord comes within its prefab's half width (AirClearance's z; a prefab
-// past the table as wide as the widest, AirRoadHalfMax: kept clear, never missed) and Margin of the block, as a stretch's line does in
-// AirNearRoad (its reach less half its setback). A record's box is its curves' control points', not grown by its width as a stretch's is: the
-// query's box is grown by the widest half width too. At most 8 cells a way and AIR_MAX_VISITS items, as AirNearRoad.
-// A permutation, not a uniform choosing between the two: dxc carries precise (here and in the map's chords) back through every operand, integer
-// ones too, into the block's line and corners that both tests take; in one entry some 90 of those float ops lost their fast-math flags, so the
-// stretches' test (a run's own roads, the 0 permutation) was no longer the code it had been.
+// Whether a road not of the anchor's own (Mine) comes within its half width and Margin of the block (the junctions and cross streets), the roads
+// from the road map (CityEditGpu P8 step 3; since wave 13 C13 for a run of its own too, whose own road stretches went). Every valid record
+// (bridges and tunnels too) whose spline (RoadMapGroupOf, the deck row's y, z) is not the anchor's own, once (in the first of the map's cells
+// its box shares with the query's); its centre curve as the map's chords; near when a chord comes within its prefab's half width
+// (AirClearance's z; a prefab past the table as wide as the widest, AirRoadHalfMax: kept clear, never missed) and Margin of the block. A
+// record's box is its curves' control points', not grown by its width: the query's box is grown by the widest half width too. At most 8 cells
+// a way and AIR_MAX_VISITS items.
 bool AirNearRoadMap(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine, float Margin)
 {
 	if (RoadMapOn == 0u) return false;
@@ -526,7 +453,6 @@ bool AirNearRoadMap(float2 Q[AIR_MAX_VERTS], float2 Min, float2 Max, uint2 Mine,
 	}
 	return false;
 }
-#endif
 
 // Whether a plot or a polygon in the way overlaps Open (the block's part in front of the building line).
 bool AirHitsObstacle(float2 Open[AIR_MAX_VERTS])
@@ -707,11 +633,7 @@ void AirCandidatesCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		AirRect(Middle, Along, Outward, 0.5 * Width, Front, Back, Q);
 		const float2 Min = min(min(Q[0], Q[1]), min(Q[2], Q[3]));
 		const float2 Max = max(max(Q[0], Q[1]), max(Q[2], Q[3]));
-#if AIR_ROAD_MAP
 		if (AirNearRoadMap(Q, Min, Max, Mine, AirSizes2.y)) continue;
-#else
-		if (AirNearRoad(Q, Min, Max, Mine, AirSizes2.y)) continue;
-#endif
 		// Clear of what stands in front of the building line (its embed behind it is meant to go into what stands there).
 		float2 Open[AIR_MAX_VERTS];
 		AirRect(Middle, Along, Outward, 0.5 * Width, Front, max(Front + 1.0, BuildingLine - 10.0), Open);

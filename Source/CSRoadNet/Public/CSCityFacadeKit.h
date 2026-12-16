@@ -480,6 +480,13 @@ public:
 	// The slots in CSCity::EFacadeSlot's order, then the corner styles' pieces, then the pipes' (CSCity::EFacadePipePiece's order).
 	const FCSCityFacadeModule& Module(int32 Slot) const;
 
+	/** The facade's slot names, in the order a building's Facade array holds its components (a street's, for each of its kits in turn):
+	 *  CSCity::EFacadeSlot's, each corner style's four pieces ("SquareCorner"), the pipes' four ("PipeStraight"), then the attachments'
+	 *  ("Attachment0"). For scripts, which cannot enumerate those plain enums (Scripts/ue_shots.py); CSCityFacadeKit.cpp holds the names
+	 *  to the enums, so that a slot added, moved or renamed there does not compile until its name follows. */
+	UFUNCTION(BlueprintPure, Category = "Facade")
+	static TArray<FName> GetFacadeSlotNames();
+
 	// /PCGPlugins/CSRoadNet/Houses/Facade/DA_FacadeKit_Simple: boxes put together (Scripts/CS2Road/MakeFacadeKit.py).
 	static UCSCityFacadeKit* Default();
 

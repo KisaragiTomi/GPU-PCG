@@ -101,7 +101,7 @@ bool FCSCityStreetGpuTest::RunTest(const FString& Parameters)
 		if (WantScans >= 0) TestEqual(Case + TEXT(": scans"), Scans() - ScansBefore, WantScans);
 		TestEqual(Case + TEXT(": written"), Street->WritesForTest() - WritesBefore, bWantWritten ? 1 : 0);
 	};
-	Change(TEXT("laid out again, nothing changed"), [&]() { Street->UpdateFromNetwork({}, 0.0); }, 1, false);
+	Change(TEXT("laid out again, nothing changed"), [&]() { Street->UpdateFromNetwork(); }, 1, false);
 	Change(TEXT("an edit, nothing changed"), [&]() { Street->Rebuild(); }, 1, true);
 	TestEqual(TEXT("an edit, nothing changed: the same plots"), Street->PlotCorners().Num(), Plots);
 

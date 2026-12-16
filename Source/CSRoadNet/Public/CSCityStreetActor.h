@@ -5,11 +5,14 @@
 // fabric preset fills in the plots and heights of one of Night City's fabrics (measured by Scripts/NightCity/nc_fabric.py).
 // Edits stay local: a plot can be emptied or given its storeys and massing (Overrides, which come before any draw), a
 // special building (ACSCityBuildingActor) dropped on the street takes its place, and the spline's points' scale (Z)
-// scales the storeys near them.
+// scales the storeys near them. The city field's building maps (CityEditGpu wave 13 S; CSCityStreetLotsGpu.h, CSCity.StreetBuildingMaps)
+// give a plot the storeys painted under it and leave one open where no-build is painted under it, after its Overrides and before any
+// draw; they never move a plot (their density 1..100 %, size and facing are not read).
 //
 // It stands on its own: a level with no road network is enough to try a kit or a fabric. Hung under a road (an
 // ACSRoadSplineActor) with bFollowRoad it lines a stretch of that road instead of its own spline. Belonging to a road
-// network (NetworkOf), it keeps clear of the network's roads as built, and reserves its strip of ground: the network's
+// network (NetworkOf), it keeps clear of the network's roads as its road map has them (CityEditGpu wave 13 C13: read on the GPU,
+// ACSRoadNetworkActor::PlotRoads; none before the network's first build), and reserves its strip of ground: the network's
 // batch plots and the alleys keep out of it, so the stretch it lines is its own.
 //
 // What the GPU draws of its buildings is not read back with every write (CityEditGpu A7, 2026-11-18: 64 B a building, only for Plots'
@@ -20,9 +23,9 @@
 // (CSCityStreetLotsGpu.h) whose plots, and the GPU's verdict on what changed since the scan before, come back a frame or two later:
 //  - An edit of the street (Rebuild: its construction script, a move, its spline, an undo, a load, a kit's meshes in) is written once its
 //    layout is back, whatever the verdict, and has what comes after it follow (LayoutAfter).
-//  - A change about it (the field, a path or a terrace, FieldChanged; the network's roads, UpdateFromNetwork; a street before it or a
-//    building placed by hand, RelayoutStreets) is written only when the verdict says a lane changed, and has what comes after it follow
-//    only when its plots changed.
+//  - A change about it (the field, a path or a terrace, FieldChanged; the network's roads, UpdateFromNetwork once the network's road map is
+//    written; a street before it or a building placed by hand, RelayoutStreets) is written only when the verdict says a lane changed, and
+//    has what comes after it follow only when its plots changed.
 //  - Layouts land in the order they were started; one that lands after a later one only adds what it found to what is to be written.
 //  - The plots as they stand on the ground: on a terrace at its top (the GPU's site); else with bOnGround on what the physics traces
 //    find under them (the CPU's, only when the plots changed: the GPU has no world's collision), else at the street's height.
@@ -97,11 +100,11 @@ struct CSROADNET_API FCSCityStreetLot
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plot", meta = (ClampMin = "0"))
 	int32 Slot = 0;
 
-	/** Nothing built there: the plot stays open (and still reserved). */
+	/** Nothing built there: the plot stays open (and still reserved). Its row says so whatever the city field paints there (no-build too). */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plot")
 	bool bEmpty = false;
 
-	/** 0: drawn as the others are. */
+	/** 0: the storeys the city field paints under it, else drawn as the others are. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Plot", meta = (ClampMin = "0", EditCondition = "!bEmpty"))
 	int32 Storeys = 0;
 
@@ -292,11 +295,11 @@ public:
 	// if the GPU finds anything changed, written again; nothing when the box is clear of it (a street of no network:
 	// ACSCityFieldActor::GroundChanged).
 	void FieldChanged(const FBox2D& Box);
-	// The network's part (NetworkOf): its roads as built (world space) near the street, and the width of the road it
-	// follows (0: none). Lays the plots out with them; the network's batch plots come after. With bWait (a build that waits: they
-	// read its ground next), the layout and its air blocks are back before it returns: true when it wrote. Else: true when a layout
-	// was started.
-	bool UpdateFromNetwork(const TArray<CSCity::FRoadLine>& Roads, double FollowedWidth, bool bWait = false);
+	// The network's part (NetworkOf), once its road map is written (CityEditGpu wave 13 C13: ACSRoadNetworkActor's RoadMapReadyForStreets):
+	// lays the plots out with the roads as the map has them now (its layout reads them on the GPU). With bWait (a build that waits: the
+	// network's batch plots and ground read its plots next), the layout and its air blocks are back before it returns: true when it wrote.
+	// Else: true when a layout was started.
+	bool UpdateFromNetwork(bool bWait = false);
 	// The street's centre line as laid out from (world space, points about 2 m apart), along the followed road's
 	// stretch or the own spline.
 	TArray<FVector> CentreLine() const;
@@ -310,6 +313,13 @@ public:
 	int32 WritesForTest() const { return Writes; }
 	// Tests: whether its modules are unloaded, far from every view (CityEditGpu wave 11 U; CSCityFacade.h, "Residency").
 	bool IsFacadeUnloadedForTest() const { return bFacadeUnloaded; }
+	// CityEditGpu wave 13 C13. Tests: the layouts it started since it was made; its network's road map's serial when the latest of them
+	// started (0: no map); the lanes the latest one back found changed (CSCityStreetLotsGpu.h's StreetLane*; 0 before one).
+	int32 LayoutsStartedForTest() const;
+	uint64 LayoutMapSerialForTest() const;
+	uint32 LayoutMaskForTest() const;
+	// CityEditGpu wave 13 C13. Tests: its air blocks' footprints as last landed (world space, counter-clockwise rectangles).
+	TArray<TArray<FVector2D>> AirBlockCornersForTest() const;
 
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void PostRegisterAllComponents() override;

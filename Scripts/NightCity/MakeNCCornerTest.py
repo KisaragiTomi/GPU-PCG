@@ -13,14 +13,19 @@ Makes the level if it is not there, else sets its network and its roads' points 
 by NCSlopeShots.py.
 The network lays out batch buildings, every plot left empty: it writes the ground once those are written, so without them there is none.
 """
+import os
+import sys
+
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
 
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 ASSETS = unreal.EditorAssetLibrary
 ACTORS = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
 LEVELS = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
 PATH = "/PCGPlugins/CSRoadNet/Houses/NCSimple/L_NCCornerTest"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 GROUND_KIT = "/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Ground"
 BUILDING_KIT = "/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Styles"
 # As MakeNCSimpleModules.py: Night City's street, wide sidewalks.
@@ -74,14 +79,9 @@ def run():
         set_roads(networks[0])
         rebuild_and_save(networks[0])
         return
-    if not LEVELS.new_level_from_template(PATH, TEMPLATE):
+    if not ue_levels.new_level(PATH):
         unreal.log_error("CORNERTEST could not create {}".format(PATH))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
     network = ACTORS.spawn_actor_from_class(unreal.load_class(None, "/Script/CSRoadNet.CSRoadNetworkActor"), unreal.Vector(0.0, 0.0, 0.0))
     network.set_actor_label("Corner test roads")
     set_network(network)

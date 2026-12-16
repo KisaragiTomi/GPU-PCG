@@ -84,7 +84,7 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("storeys listed for every building"), Storeys.Num(), Street->NumBuildings);
 	for (const int32 Count : Storeys) TestTrue(TEXT("storeys within the fabric's range"), Count >= Street->MinStoreys && Count <= Street->MaxStoreys);
 	TestTrue(TEXT("modules drawn"), CSCityStreetTests_Modules(Street) > 0);
-	TestFalse(TEXT("unchanged: nothing written"), Street->UpdateFromNetwork({}, 0.0, /*bWait*/ true));
+	TestFalse(TEXT("unchanged: nothing written"), Street->UpdateFromNetwork(/*bWait*/ true));
 
 	// R0 left open, R1 twelve storeys.
 	const int32 Before = Street->NumBuildings;
@@ -140,13 +140,14 @@ bool FCSCityStreetTest::RunTest(const FString& Parameters)
 	{
 		TArray<FVector4f> Instances;
 		if (!Component || !Component->HasInstanceSourceGPU() || !Component->DebugReadInstanceRowsSync(Instances)) continue;
-		const int32 Drawn = FMath::Min(Component->DebugReadDrawnInstanceCountSync(), Instances.Num() / 5);
+		const int32 Drawn = FMath::Min(Component->DebugReadDrawnInstanceCountSync(), Instances.Num() / CS_GPU_INSTANCED_ROW_FLOAT4S);
 		for (int32 I = 0; I < Drawn; I++)
 		{
-			const FVector4f& AxisX = Instances[I * 5];
-			const FVector4f& AxisY = Instances[I * 5 + 1];
-			const FVector4f& AxisZ = Instances[I * 5 + 2];
-			const FVector4f& Origin = Instances[I * 5 + 3];
+			const int32 Row = I * CS_GPU_INSTANCED_ROW_FLOAT4S;
+			const FVector4f& AxisX = Instances[Row];
+			const FVector4f& AxisY = Instances[Row + 1];
+			const FVector4f& AxisZ = Instances[Row + 2];
+			const FVector4f& Origin = Instances[Row + 3];
 			Rows++;
 			Tilted += FMath::Abs(AxisX.Z) > 1e-3f || FMath::Abs(AxisY.Z) > 1e-3f || FMath::Abs(AxisZ.X) > 1e-3f || FMath::Abs(AxisZ.Y) > 1e-3f ? 1 : 0;
 			Lowest = FMath::Min(Lowest, Origin.Z);

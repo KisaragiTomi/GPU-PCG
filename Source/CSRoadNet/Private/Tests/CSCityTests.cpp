@@ -12,6 +12,7 @@
 #include "CSCityLotsCoupledPin.h"
 #include "CSCityLotsLayoutGpu.h"
 #include "CSCityLotsUnpaintedPin.h"
+#include "CSCityTestUtils.h"
 #include "CSGpuInstancedMeshComponent.h"
 #include "CSGpuInstancedNaniteComponent.h"
 #include "CSMesh.h"
@@ -266,30 +267,6 @@ FCSCityTestsOutline CSCityTests_Outline(const CSCity::FFacadeMassing& M, int32 T
 	return Out;
 }
 
-CSCity::FFacadeKitShape CSCityTests_Kit()
-{
-	CSCity::FFacadeKitShape Kit;
-	// The plain box's slots; round corners and overhangs have tests of their own.
-	for (int32 Slot = 0; Slot <= int32(CSCity::EFacadeSlot::GroundWindow); Slot++) Kit.bHas[Slot] = true;
-	Kit.Bay = 300.0;
-	Kit.Storey = 400.0;
-	Kit.Parapet = 110.0;
-	using CSCity::EFacadeSlot;
-	for (const EFacadeSlot Slot : { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow }) Kit.Bounds[int32(Slot)] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Parapet)] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 0.0, 110.0));
-	Kit.Bounds[int32(EFacadeSlot::Roof)] = FBox(FVector(0.0, 0.0, -20.0), FVector(300.0, 300.0, 0.0));
-	Kit.Bounds[int32(EFacadeSlot::CornerInner)] = FBox(FVector(0.0, 0.0, 0.0), FVector(100.0, 100.0, 400.0));
-	// A corner 40 cm along the sides and into the building: the passes take it from the piece's box.
-	Kit.Bounds[int32(EFacadeSlot::Corner)] = FBox(FVector(0.0, -40.0, 0.0), FVector(40.0, 0.0, 400.0));
-	return Kit;
-}
-
-// The kit's corner: its piece's size, which is the corner's width and depth.
-void CSCityTests_SetCorner(CSCity::FFacadeKitShape& Kit, double Size)
-{
-	Kit.Bounds[int32(CSCity::EFacadeSlot::Corner)] = FBox(FVector(0.0, -Size, 0.0), FVector(Size, 0.0, 400.0));
-}
-
 // Every wall, window and door cell's box.
 TArray<FBox> CSCityTests_Cells(const CSCity::FFacadeLayout& Layout)
 {
@@ -322,7 +299,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeLayoutTest, "PCGPlugins.CSRoadNet.
 
 bool FCSCityFacadeLayoutTest::RunTest(const FString& Parameters)
 {
-	const CSCity::FFacadeKitShape Kit = CSCityTests_Kit();
+	const CSCity::FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	CSCity::FFacadeBuilding Building;
 	Building.Block.Width = 1240.0;
 	Building.Block.Depth = 680.0;
@@ -425,7 +402,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeMassingTest, "PCGPlugins.CSRoadNet
 
 bool FCSCityFacadeMassingTest::RunTest(const FString& Parameters)
 {
-	CSCity::FFacadeKitShape Kit = CSCityTests_Kit();
+	CSCity::FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	CSCity::FFacadeBuilding Building;
 	Building.Block.Width = 1800.0;
 	Building.Block.Depth = 1200.0;
@@ -573,10 +550,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeRoundCornersTest, "PCGPlugins.CSRo
 bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	FFacadeKitShape Kit = CSCityTests_Kit();
+	FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.bHas[int32(EFacadeSlot::RoofCorner)] = true;
 	Kit.Bounds[int32(EFacadeSlot::RoofCorner)] = FBox(FVector(0.0, -300.0, -20.0), FVector(300.0, 0.0, 0.0));
-	CSCityTests_SetCorner(Kit, 300.0);
+	CSCityTestUtils::SetCorner(Kit, 300.0);
 	FFacadeBuilding Building;
 	Building.Block.Width = 1800.0;
 	Building.Block.Depth = 1200.0;
@@ -606,7 +583,7 @@ bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 
 	// Two bays' radius, on 18 x 18 m: (2 + 2) x 2 = 8 bays a storey.
 	FFacadeKitShape Big = Kit;
-	CSCityTests_SetCorner(Big, 600.0);
+	CSCityTestUtils::SetCorner(Big, 600.0);
 	FFacadeBuilding Deep = Building;
 	Deep.Block.Depth = 1800.0;
 	const FFacadeLayout Two = LayoutFacade(Big, Deep);
@@ -639,7 +616,7 @@ bool FCSCityFacadeRoundCornersTest::RunTest(const FString& Parameters)
 
 	// A pilaster with a roof piece: in a 300 cm bay a 100 cm piece keeps its size, and tiles fill the rest of the bay.
 	FFacadeKitShape Thinner = Kit;
-	CSCityTests_SetCorner(Thinner, 100.0);
+	CSCityTestUtils::SetCorner(Thinner, 100.0);
 	const FFacadeLayout Pilaster = LayoutFacade(Thinner, Building);
 	TestEqual(TEXT("pilaster: the walls keep their bays"), Pilaster.FacadeCells, 3u * 20u);
 	double Area = 0.0;
@@ -665,7 +642,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeOverhangTest, "PCGPlugins.CSRoadNe
 bool FCSCityFacadeOverhangTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	FFacadeKitShape Kit = CSCityTests_Kit();
+	FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.bHas[int32(EFacadeSlot::Soffit)] = true;
 	Kit.bHas[int32(EFacadeSlot::Column)] = true;
 	Kit.Bounds[int32(EFacadeSlot::Column)] = FBox(FVector(0.0, -80.0, 0.0), FVector(80.0, 0.0, 400.0));
@@ -794,7 +771,7 @@ bool FCSCityFacadePlinthTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("sloping street: the road's height at each end of the front"), WrongHeights, 0);
 	TestEqual(TEXT("sloping street: seated at the high end, the ground falling away"), WrongSeats, 0);
 
-	FFacadeKitShape Kit = CSCityTests_Kit();
+	FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.bHas[int32(EFacadeSlot::Plinth)] = true;
 	Kit.bHas[int32(EFacadeSlot::Platform)] = true;
 	Kit.bHas[int32(EFacadeSlot::Stair)] = true;
@@ -873,7 +850,7 @@ bool FCSCityFacadePlinthTest::RunTest(const FString& Parameters)
 	// Behind a corner piece taking a bay, the floor and the platform's sides go back as far, so no ground shows behind it.
 	Building.Stack = ECSCityMassStack::None;
 	FFacadeKitShape Round = Kit;
-	CSCityTests_SetCorner(Round, 300.0);
+	CSCityTestUtils::SetCorner(Round, 300.0);
 	const FFacadeLayout Rounded = LayoutFacade(Round, Building);
 	for (const FBox& Box : Rounded.Boxes[int32(EFacadeSlot::Platform)]) TestTrue(TEXT("round corners: the floor goes back a bay"), FMath::IsNearlyEqual(Box.Min.Y, 300.0, 0.1) && FMath::IsNearlyEqual(Box.GetSize().Y, 400.0, 0.1));
 	int32 Sides = 0;
@@ -899,7 +876,7 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	if (!TestNotNull(TEXT("field"), Field)) return false;
 	TestTrue(TEXT("nothing painted: nothing on the GPU"), Field->GpuBytes() == 0 && !Field->GpuField().IsValid());
 
-	FFacadeKitShape Kit = CSCityTests_Kit();
+	FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.bHas[int32(EFacadeSlot::Soffit)] = true;
 	Kit.Bounds[int32(EFacadeSlot::Soffit)] = FBox(FVector(0.0, 0.0, -25.0), FVector(300.0, 300.0, 0.0));
 	// 18 x 12 m, front +Y, six storeys, in the middle of a field cell's page.
@@ -1017,7 +994,7 @@ bool FCSCityFacadeFieldTest::RunTest(const FString& Parameters)
 	};
 	TestTrue(TEXT("street: buildings"), Street->NumBuildings >= 5);
 	TestEqual(TEXT("street: no overhangs drawn"), Lines(TEXT("overhang")), 0);
-	TestFalse(TEXT("street: unchanged, nothing written"), Street->UpdateFromNetwork({}, 0.0, /*bWait*/ true));
+	TestFalse(TEXT("street: unchanged, nothing written"), Street->UpdateFromNetwork(/*bWait*/ true));
 	const int32 Writes = Street->WritesForTest();
 	Field->SetOverhangInBox(FVector2D(-2000.0, -5000.0), FVector2D(14000.0, 8000.0), ECSCityOverhangField::Always);
 	CSMeshWrite::LandMeshWrites();
@@ -1076,7 +1053,7 @@ bool FCSCityFacadeByOriginTest::RunTest(const FString& Parameters)
 	const int32 Plinth = int32(EFacadeSlot::Plinth);
 	const int32 Roof = int32(EFacadeSlot::Roof);
 	const int32 Inner = int32(EFacadeSlot::CornerInner);
-	FFacadeKitShape Flush = CSCityTests_Kit();
+	FFacadeKitShape Flush = CSCityTestUtils::BoxKit();
 	Flush.bHas[Plinth] = true;
 	Flush.Bounds[Plinth] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 100.0));
 	Flush.PlinthSink = 50.0;

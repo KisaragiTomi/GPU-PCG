@@ -2,6 +2,7 @@
 // the 16 x 16 (type, dirt) the props a cell picks from, the types, and the hash of it all; and what CheckProps says of it.
 #include "CSCityGroundProps.h"
 
+#include "CSCityGpuWrite.h"
 #include "CSRoadNet.h"
 #include "Engine/StaticMesh.h"
 #include "Hash/xxhash.h"
@@ -42,15 +43,8 @@ FBox GroundPropBounds(const UCSCityGroundPropProfile& Profile)
 	// The override as given (its IsValid is whatever the details panel left it), else the mesh's box as it is now.
 	const FBox Box = Profile.bOverrideBounds ? FBox(Profile.Bounds.Min, Profile.Bounds.Max) : Profile.Mesh ? Profile.Mesh->GetBoundingBox() : FBox(ForceInit);
 	if (!Box.IsValid) return Box;
-	// Turned as the facade's and the ground's modules are (CSCityGround.cpp): a turn takes (x, y) to (-y, x).
-	FBox Out(ForceInit);
-	for (const FVector& Corner : { Box.Min, Box.Max, FVector(Box.Min.X, Box.Max.Y, Box.Min.Z), FVector(Box.Max.X, Box.Min.Y, Box.Max.Z) })
-	{
-		FVector P = Corner;
-		for (int32 Turn = 0; Turn < (Profile.QuarterTurns & 3); Turn++) P = FVector(-P.Y, P.X, P.Z);
-		Out += P;
-	}
-	return Out;
+	// Turned as the facade's and the ground's modules are.
+	return TurnedBox(Box, Profile.QuarterTurns);
 }
 
 float GroundPropScore(TConstArrayView<FGroundPropTerm> Terms, uint32 Zones, ECSCityPropZone Zone, const FGroundPropMeasures& Measures, uint32 Available)

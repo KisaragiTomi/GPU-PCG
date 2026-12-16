@@ -9,6 +9,7 @@
 
 #include "CSCityLayout.h"
 #include "CSCityLotsCoupledPin.h"
+#include "CSCityTestUtils.h"
 #include "CSRoadNetworkActor.h"
 #include "CSRoadSplineActor.h"
 #include "CSRoadTestUtils.h"
@@ -152,18 +153,11 @@ int32 CSCityLotsFreedLandTests_Kept(const TArray<CSCity::FLot>& Lots, const TArr
 	return Kept;
 }
 
-TSet<uint64> CSCityLotsFreedLandTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
-	return Out;
-}
-
 // The plots standing now, the street layer's (by id) and the interior layer's (its pieces as they came back).
 void CSCityLotsFreedLandTests_Split(const ACSRoadNetworkActor* Network, TArray<CSCity::FLot>& OutStreet, TArray<CSCity::FLot>& OutInterior)
 {
 	OutInterior = Network->InteriorLotsForTest(false);
-	const TSet<uint64> Interior = CSCityLotsFreedLandTests_Ids(OutInterior);
+	const TSet<uint64> Interior = CSCityTestUtils::Ids(OutInterior);
 	OutStreet = Network->LotsForTest().FilterByPredicate([&Interior](const CSCity::FLot& Lot) { return !Interior.Contains(Lot.Id); });
 }
 
@@ -286,7 +280,7 @@ bool FCSCityLotsFreedLandTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("moved: south plots cut by it (%d of %d)"), South.Num() - SouthKept, South.Num()), SouthKept < South.Num());
 	TestEqual(TEXT("moved: plots on the land the street left"), CSCityLotsFreedLandTests_InBand(*this, TEXT("moved"), Moved, Front), 0);
 	TestEqual(TEXT("moved: plots forward of their base fronts"), CSCityLotsFreedLandTests_Forward(*this, TEXT("moved"), Moved, Before), 0);
-	TestTrue(TEXT("moved: every plot one of the base's, by id"), CSCityLotsFreedLandTests_Ids(Before).Includes(CSCityLotsFreedLandTests_Ids(Moved)));
+	TestTrue(TEXT("moved: every plot one of the base's, by id"), CSCityTestUtils::Ids(Before).Includes(CSCityTestUtils::Ids(Moved)));
 	TestEqual(TEXT("moved: plots in the street's clearance"), CSCityLotsFreedLandTests_Into(*this, TEXT("moved"), Moved, -CSCityLotsFreedLandTests_Moved, Keep), 0);
 	TestEqual(TEXT("moved: the base not laid out again"), Network->LotBasesForTest(), Bases);
 
@@ -369,7 +363,7 @@ bool FCSCityLotsFreedLandReslotTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("settled: plots facing where it was"), Where, 0);
 	TestEqual(TEXT("settled: plots in the street's clearance"), CSCityLotsFreedLandTests_Into(*this, TEXT("settled"), Settled, -CSCityLotsFreedLandTests_Moved, Keep), 0);
 	// CityEditGpu wave 11 L: a plot's id is its slot's middle's, and every slot's middle moved with the street.
-	const TSet<uint64> BaseIds = CSCityLotsFreedLandTests_Ids(Before);
+	const TSet<uint64> BaseIds = CSCityTestUtils::Ids(Before);
 	const int32 Reused = Settled.FilterByPredicate([&BaseIds](const CSCity::FLot& Lot) { return BaseIds.Contains(Lot.Id); }).Num();
 	TestEqual(TEXT("settled: plots with a base plot's id"), Reused, 0);
 
@@ -420,7 +414,7 @@ bool FCSCityLotsFreedLandInteriorTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("built: interior plots (%d)"), InteriorBefore.Num()), InteriorBefore.Num() >= 40);
 	const TArray<CSCity::FLot> North = StreetBefore.FilterByPredicate([](const CSCity::FLot& Lot) { return Lot.Centre.Y > 0.0; });
 	TestTrue(FString::Printf(TEXT("built: street plots north of the street (%d)"), North.Num()), North.Num() >= 8);
-	const TSet<uint64> InteriorBase = CSCityLotsFreedLandTests_Ids(Network->InteriorLotsForTest(true));
+	const TSet<uint64> InteriorBase = CSCityTestUtils::Ids(Network->InteriorLotsForTest(true));
 	const int32 Bases = Network->LotBasesForTest();
 	const double Gap = double(Network->Lots.Gap) * 100.0;
 	const double Half = ACSRoadNetworkActor::RoadWidth(Network, TEXT("Small Road")) * 0.5;

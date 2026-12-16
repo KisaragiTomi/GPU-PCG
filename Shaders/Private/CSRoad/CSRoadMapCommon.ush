@@ -10,7 +10,9 @@
 //  3 + 3 K: curve K's control points (a.xyz b.x, b.yz c.xy, c.z d.xyz)
 //  48 (ROADMAP_DECK_ROW): x its deck's bottom below its surface, in the build's own space (CS2's metres, not cm): its edge composition's
 //     min(-0.35, m_HeightRange.min), bit for bit what the bridge piers take (CSRoadBridgePiers::Deck); y, z its spline's id (asuint: its
-//     low and high 32 bits; 0, 0 none); w reserved (0)
+//     low and high 32 bits; 0, 0 none); w how many even steps of its parameter the network's CPU samples its centre curve in (CityEditGpu
+//     wave 13 C13: CSRoadMapGpu.h's FRoadMapRoad::Steps, 1 .. 256, as a float; 0 none, a record written as it is), which the streets'
+//     layout reads (CSCityLotsLayout.usf's LayoutMapSteps)
 // Its curves, as the build's geometry has them (EdgeGeometry, EdgeNodeGeometry): 0 the centre; 1, 2 its start half's left and right edges;
 // 3, 4 its end half's; 5 .. 9 its share of the junction at its start: its left half's outer and inner curves, its right half's inner and outer
 // curves, the middle curve; 10 .. 14 the same at its end.

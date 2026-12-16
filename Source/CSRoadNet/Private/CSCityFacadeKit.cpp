@@ -346,3 +346,72 @@ void UCSCityFacadeKit::PostEditChangeProperty(FPropertyChangedEvent& PropertyCha
 	CSCity::PreloadKit(*this);
 }
 #endif
+
+namespace CSCity
+{
+namespace
+{
+// A name GetFacadeSlotNames gives a slot, or a part of one: an enumerator and that enumerator's own spelling, both written from the one
+// token by CSCITY_KIT_SLOT_NAME, so that they cannot part.
+template <typename EnumType>
+struct TCSCityKitSlotName
+{
+	EnumType Value;
+	const TCHAR* Name;
+};
+
+// Whether a table holds its enum's values from First on, each at its place: an enumerator moved, or one added or taken out before the
+// table's last, breaks it; one added after the last breaks the count checked below (CSCityFacadeShared.ush's numbers, which
+// CSCityFacade.cpp holds the enums to).
+template <typename EnumType, int32 Num>
+constexpr bool CSCityKitSlotNames_InOrder(const TCSCityKitSlotName<EnumType> (&Names)[Num], int32 First)
+{
+	for (int32 Index = 0; Index < Num; Index++) if (int32(Names[Index].Value) != First + Index) return false;
+	return true;
+}
+
+#define CSCITY_KIT_SLOT_NAME(Enum, Name) { Enum::Name, TEXT(#Name) }
+constexpr TCSCityKitSlotName<EFacadeSlot> CSCityKitSlotNames_Base[] = { CSCITY_KIT_SLOT_NAME(EFacadeSlot, Wall), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Window),
+	CSCITY_KIT_SLOT_NAME(EFacadeSlot, Door), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Corner), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Parapet), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Roof),
+	CSCITY_KIT_SLOT_NAME(EFacadeSlot, CornerInner), CSCITY_KIT_SLOT_NAME(EFacadeSlot, GroundWall), CSCITY_KIT_SLOT_NAME(EFacadeSlot, GroundWindow),
+	CSCITY_KIT_SLOT_NAME(EFacadeSlot, RoofCorner), CSCITY_KIT_SLOT_NAME(EFacadeSlot, ParapetCorner), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Soffit),
+	CSCITY_KIT_SLOT_NAME(EFacadeSlot, Column), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Plinth), CSCITY_KIT_SLOT_NAME(EFacadeSlot, PlinthCorner),
+	CSCITY_KIT_SLOT_NAME(EFacadeSlot, Platform), CSCITY_KIT_SLOT_NAME(EFacadeSlot, Stair) };
+// The corner styles after the kit's own (Auto, whose pieces are base slots).
+constexpr TCSCityKitSlotName<ECSCityCornerStyle> CSCityKitSlotNames_Styles[] = { CSCITY_KIT_SLOT_NAME(ECSCityCornerStyle, Square),
+	CSCITY_KIT_SLOT_NAME(ECSCityCornerStyle, Chamfer), CSCITY_KIT_SLOT_NAME(ECSCityCornerStyle, Round), CSCITY_KIT_SLOT_NAME(ECSCityCornerStyle, RoundLarge) };
+constexpr TCSCityKitSlotName<EFacadeCornerPiece> CSCityKitSlotNames_Pieces[] = { CSCITY_KIT_SLOT_NAME(EFacadeCornerPiece, Corner),
+	CSCITY_KIT_SLOT_NAME(EFacadeCornerPiece, Roof), CSCITY_KIT_SLOT_NAME(EFacadeCornerPiece, Parapet), CSCITY_KIT_SLOT_NAME(EFacadeCornerPiece, Plinth) };
+constexpr TCSCityKitSlotName<EFacadePipePiece> CSCityKitSlotNames_Pipes[] = { CSCITY_KIT_SLOT_NAME(EFacadePipePiece, Straight),
+	CSCITY_KIT_SLOT_NAME(EFacadePipePiece, Elbow), CSCITY_KIT_SLOT_NAME(EFacadePipePiece, Tee), CSCITY_KIT_SLOT_NAME(EFacadePipePiece, Bracket) };
+#undef CSCITY_KIT_SLOT_NAME
+
+// Each name at its enumerator's value, then the slots the tables name against CSCityFacade.h's four counts: FacadeBaseSlots (17),
+// FacadeSlots (37: four corner styles of four pieces and the pipes' four after the base slots), FacadeAttachSlots (16), FacadeAllSlots (53).
+static_assert(CSCityKitSlotNames_InOrder(CSCityKitSlotNames_Base, 0) && CSCityKitSlotNames_InOrder(CSCityKitSlotNames_Styles, 1)
+	&& CSCityKitSlotNames_InOrder(CSCityKitSlotNames_Pieces, 0) && CSCityKitSlotNames_InOrder(CSCityKitSlotNames_Pipes, 0), "each name at its enumerator's value");
+static_assert(int32(UE_ARRAY_COUNT(CSCityKitSlotNames_Base)) == FacadeBaseSlots, "a name for each of EFacadeSlot's slots");
+static_assert(int32(UE_ARRAY_COUNT(CSCityKitSlotNames_Styles)) == FacadeCornerStyles
+	&& FacadeBaseSlots + FacadeCornerStyles * int32(UE_ARRAY_COUNT(CSCityKitSlotNames_Pieces)) == FacadePipeSlot
+	&& FacadePipeSlot + int32(UE_ARRAY_COUNT(CSCityKitSlotNames_Pipes)) == FacadeSlots, "the corner styles' pieces, then the pipes', fill the modules' slots");
+static_assert(FacadeAttachSlots > 0 && FacadeSlots + FacadeAttachSlots == FacadeAllSlots, "the attachments' slots after the modules', to the last");
+
+// The names in slot order: EFacadeSlot's at their values, a corner style's pieces where FacadeCornerSlot puts them (named style first,
+// "SquareCorner"), the pipes' from FacadePipeSlot on ("PipeStraight"), the attachments' after the modules' ("Attachment0").
+TArray<FName> CSCityKitSlotNames_Make()
+{
+	TArray<FName> Names;
+	Names.SetNum(FacadeAllSlots);
+	for (const TCSCityKitSlotName<EFacadeSlot>& Slot : CSCityKitSlotNames_Base) Names[int32(Slot.Value)] = FName(Slot.Name);
+	for (const auto& Style : CSCityKitSlotNames_Styles) for (const auto& Piece : CSCityKitSlotNames_Pieces) Names[FacadeCornerSlot(Style.Value, Piece.Value)] = FName(*(FString(Style.Name) + Piece.Name));
+	for (const TCSCityKitSlotName<EFacadePipePiece>& Piece : CSCityKitSlotNames_Pipes) Names[FacadePipeSlot + int32(Piece.Value)] = FName(*(FString(TEXT("Pipe")) + Piece.Name));
+	for (int32 Attachment = 0; Attachment < FacadeAttachSlots; Attachment++) Names[FacadeSlots + Attachment] = FName(*FString::Printf(TEXT("Attachment%d"), Attachment));
+	return Names;
+}
+}
+}
+
+TArray<FName> UCSCityFacadeKit::GetFacadeSlotNames()
+{
+	return CSCity::CSCityKitSlotNames_Make();
+}

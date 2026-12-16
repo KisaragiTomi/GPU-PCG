@@ -13,12 +13,15 @@ NCPlacementShots.py takes the shots.
 Made when missing, or again with NCAIR_LEVEL=1.
 """
 import os
+import sys
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
+
 FOLDER = "/PCGPlugins/CSRoadNet/Houses/NCSimple"
 LEVEL = FOLDER + "/L_NCAirBlocks"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 ALWAYS = unreal.PropertyAccessChangeNotifyMode.ALWAYS
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 ASSETS = unreal.EditorAssetLibrary
@@ -49,23 +52,14 @@ def make_level():
             log("{} exists; NCAIR_LEVEL=1 makes it again".format(LEVEL))
             return
         ASSETS.delete_asset(LEVEL)
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
+    if not ue_levels.new_level(LEVEL):
         fail("could not create " + LEVEL)
         return
     for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-        elif isinstance(actor, unreal.DirectionalLight):
+        if isinstance(actor, unreal.DirectionalLight):
             # A low sun from the south-west, so that the blocks' undersides are in shade and their fronts lit.
             actor.set_actor_rotation(unreal.Rotator(0.0, -35.0, 30.0), False)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(LENGTH * 0.5, 3000.0, 0.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(LENGTH / 100.0 + 60.0, 160.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector(LENGTH * 0.5, 3000.0, 0.0), unreal.Vector(LENGTH / 100.0 + 60.0, 160.0, 1.0))
 
     concrete = unreal.load_asset(FOLDER + "/DA_NCSimple_Concrete")
     glass = unreal.load_asset(FOLDER + "/DA_NCSimple_Glass")

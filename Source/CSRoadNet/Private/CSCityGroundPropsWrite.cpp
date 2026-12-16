@@ -135,9 +135,8 @@ public:
 		SHADER_PARAMETER(uint32, PropFinal)
 	END_SHADER_PARAMETER_STRUCT()
 
-	// Rounds a write runs: the priorities settle nearly every candidate in a handful, the last drops what is left (as the facade
-	// attachments' FCSCityFacadeAttachResolveCS::Rounds).
-	static constexpr int32 Rounds = 8;
+	// Rounds a write runs, as the facade attachments' (CSCityGpuWrite.h).
+	static constexpr int32 Rounds = CSCity::GpuWriteResolveRounds;
 
 	CSCITYGROUNDPROPS_SHADER(FCSCityGroundPropResolveCS, 4)
 };
@@ -171,8 +170,8 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, PropOutCounter4)
 	END_SHADER_PARAMETER_STRUCT()
 
-	// The meshes one dispatch writes (more would be more UAVs than a shader may have).
-	static constexpr int32 SlotsPerPass = 5;
+	// The meshes one dispatch writes, as the facade's (CSCityGpuWrite.h).
+	static constexpr int32 SlotsPerPass = CSCity::GpuWriteSlotsPerPass;
 
 	CSCITYGROUNDPROPS_SHADER(FCSCityGroundPropWriteCS, 5)
 };
@@ -765,30 +764,13 @@ FGroundPropLayout LayoutGroundProps(const FGroundPropTable& Table, const FGround
 	ENQUEUE_RENDER_COMMAND(CSCityGroundPropsLayout)([Job, &CandF, &CandU, &States, &Rows](FRHICommandListImmediate& RHICmdList)
 	{
 		Job->RunCount(RHICmdList);
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		// Not done yet: the counts not back, or counted again for want of road rows' room (CityEditGpu C3): the GPU given it and waited for.
-		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
-		{
-			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
-		}
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		auto Read = [](FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)
-		{
-			if (!Readback || Bytes == 0) return false;
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-			const void* Data = Readback->Lock(Bytes);
-			if (!Data) return false;
-			FMemory::Memcpy(Into, Data, Bytes);
-			Readback->Unlock();
-			return true;
-		};
+		WaitUntilLanded(RHICmdList, *Job);
 		const uint32 NumCells = Job->Cells();
 		CandF.SetNumZeroed(int32(NumCells * CSCityGroundPropsWrite_CandF));
 		CandU.SetNumZeroed(int32(NumCells * CSCityGroundPropsWrite_CandU));
 		States.SetNumZeroed(int32(NumCells));
-		if (!Read(Job->CandReadback[0], uint32(CandF.Num() * sizeof(FVector4f)), CandF.GetData()) || !Read(Job->CandReadback[1], uint32(CandU.Num() * sizeof(FUintVector4)), CandU.GetData())
-			|| !Read(Job->CandReadback[2], uint32(States.Num() * sizeof(uint32)), States.GetData()))
+		if (!ReadBackWaited(Job->CandReadback[0], uint32(CandF.Num() * sizeof(FVector4f)), CandF.GetData()) || !ReadBackWaited(Job->CandReadback[1], uint32(CandU.Num() * sizeof(FUintVector4)), CandU.GetData())
+			|| !ReadBackWaited(Job->CandReadback[2], uint32(States.Num() * sizeof(uint32)), States.GetData()))
 		{
 			CandF.Reset();
 			CandU.Reset();
@@ -797,11 +779,11 @@ FGroundPropLayout LayoutGroundProps(const FGroundPropTable& Table, const FGround
 		for (int32 Prop = 0; Prop < Job->RowsReadback.Num(); Prop++)
 		{
 			uint32 Written = 0;
-			if (!Read(Job->WrittenReadback[Prop], sizeof(uint32), &Written)) continue;
+			if (!ReadBackWaited(Job->WrittenReadback[Prop], sizeof(uint32), &Written)) continue;
 			const uint32 Count = FMath::Min(Written, Job->Counts[Prop]);
 			TArray<FVector4f> All;
 			All.SetNumZeroed(int32(Job->Counts[Prop] * CS_GPU_INSTANCED_ROW_FLOAT4S));
-			if (!Read(Job->RowsReadback[Prop], uint32(All.Num() * sizeof(FVector4f)), All.GetData())) continue;
+			if (!ReadBackWaited(Job->RowsReadback[Prop], uint32(All.Num() * sizeof(FVector4f)), All.GetData())) continue;
 			All.SetNum(int32(Count * CS_GPU_INSTANCED_ROW_FLOAT4S));
 			Rows[Prop] = MoveTemp(All);
 		}

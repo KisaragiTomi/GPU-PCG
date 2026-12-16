@@ -219,17 +219,21 @@ struct FGroundRoad
 
 // What stands on a rectangle of ground: stairs are not cut into it, and the ground props keep their type's BuildingClearance from it.
 // CityEditGpu item 15: from its building's ground floor, where the network's pool has it (FGroundTile::LotShapes; CSCityLotShape.ush),
-// the rectangle standing for it where not.
+// the rectangle standing for it where not; a prop as tall as the room under its building's overhang, from the building's whole footprint.
 struct FGroundLot
 {
 	FVector2D Centre = FVector2D::ZeroVector;
 	FVector2D Front = FVector2D::UnitY();
 	double HalfWidth = 0.0;
 	double HalfDepth = 0.0;
+	// Its building's base (world z, FLot::Base): the room under an overhang is measured from it (CSCityLotShape.ush's LOT_SHAPE_OVERHANG).
+	// 0 for the city's reserved blocks, which have no ground floor in the pool.
+	double Base = 0.0;
 	// Its ground floor's place in the pool (INDEX_NONE: none, as for the city's reserved blocks). 64 bits: no padding, so the sets' sources
 	// compare byte for byte (CSCityGroundResident.cpp).
 	int64 Shape = INDEX_NONE;
 };
+static_assert(sizeof(FGroundLot) == 64, "FGroundLot has no padding: the ground's resident sets compare their sources byte for byte");
 FGroundLot GroundLot(const FLot& Lot);
 // How far past a plot's radius the ground tiles that take it reach (cm; GroundLotTiles, CSCityGroundResident.h): what a plot bears on lies
 // within it. 10 m: the retired planters' 3 m clearance and 7 m, as every kit had it (the user's ruling of 2026-11-30).

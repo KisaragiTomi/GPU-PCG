@@ -14,11 +14,15 @@ spline lined with buildings put together on the GPU from a facade kit.
 Refuses to overwrite the level; delete it first to make it again. Look at it with CityStreetShots.py.
 """
 import json
+import os
+import sys
 
 import unreal
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
+
 LEVEL = "/PCGPlugins/CSRoadNet/Streets/L_CityStreets"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 GROUND_MATERIAL = "/PCGPlugins/CSRoadNet/M_SplineRoadDemoGround"
 KIT = "/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Concrete"
 
@@ -82,22 +86,13 @@ def build():
     if not kit:
         fail("no kit at {} (run Scripts/NightCity/MakeNCSimpleModules.py)".format(KIT))
         return
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
-        fail("could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        fail("could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
     # Flat ground under everything, which the streets' buildings stand on (bOnGround traces it).
     lo_x, hi_x, lo_y, hi_y = -150.0, 330.0, -320.0, 5 * SPACING + 100.0
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector((lo_x + hi_x) * 50.0, (lo_y + hi_y) * 50.0, -25.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(hi_x - lo_x, hi_y - lo_y, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, ASSETS.load_asset(GROUND_MATERIAL) or unreal.load_asset("/Engine/BasicShapes/BasicShapeMaterial"))
+    ue_levels.ground_plane(unreal.Vector((lo_x + hi_x) * 50.0, (lo_y + hi_y) * 50.0, -25.0), unreal.Vector(hi_x - lo_x, hi_y - lo_y, 1.0),
+                           ASSETS.load_asset(GROUND_MATERIAL) or "/Engine/BasicShapes/BasicShapeMaterial")
 
     made = {}
     for i, (label, fabric) in enumerate(FABRICS):

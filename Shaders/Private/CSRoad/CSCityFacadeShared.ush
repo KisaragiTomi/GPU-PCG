@@ -1,0 +1,144 @@
+// The numbers CSCityFacade.usf shares with the C++ that drives it (CSCityFacade.h, CSCityFacade.cpp, CSCityFacadeAttach.cpp), in one
+// place: the shader includes this file, and so does C++, as "CSRoad/CSCityFacadeShared.ush" (ComputeShaderGenerator puts Shaders/Private
+// on its include path). Two copies drift apart with nothing failing to build: slot tables sized by one side and bound by the other
+// (FacadeSlotMin, FacadeSlotSize, AttachSlotRegions) lose the slots past the shorter or stop the editor when the pass binds them, and a
+// rule or a bitfield read otherwise than it is written puts a building's modules where the CPU's prediction of them (FacadeLeastSize,
+// the massing read back) does not.
+//
+// Only #define and comments: nothing that one of the two languages does not read. The values are the literals the shader always had
+// (17u, 5, 0.75), and the slots after the base ones are worked out from them, so the shader compiles to the code it did when it wrote
+// them out itself. C++ takes them through typed constants of its own and checks its enums against them (CSCityFacade.cpp). What C++
+// works out for the passes (FACADE_BANK_F, FACADE_BANK_STATS, FACADE_MASS_DROPPED, FACADE_GROUP_ROW) still comes through
+// CSCityFacade_Environment, and the loops' caps C++ has no use for stay in the shader.
+
+#pragma once
+
+// The base slots, in CSCity::EFacadeSlot's order, and how many there are (CSCity::FacadeBaseSlots).
+#define FACADE_WALL 0u
+#define FACADE_WINDOW 1u
+#define FACADE_DOOR 2u
+#define FACADE_CORNER 3u
+#define FACADE_PARAPET 4u
+#define FACADE_ROOF 5u
+#define FACADE_CORNER_INNER 6u
+#define FACADE_GROUND_WALL 7u
+#define FACADE_GROUND_WINDOW 8u
+#define FACADE_ROOF_CORNER 9u
+#define FACADE_PARAPET_CORNER 10u
+#define FACADE_SOFFIT 11u
+#define FACADE_COLUMN 12u
+#define FACADE_PLINTH 13u
+#define FACADE_PLINTH_CORNER 14u
+#define FACADE_PLATFORM 15u
+#define FACADE_STAIR 16u
+#define FACADE_STYLE_SLOTS 17u
+
+// The corner styles, as ECSCityCornerStyle numbers them: the kit's own (Auto), then Square, Chamfer, Round and RoundLarge, each of those
+// with four slots after the base slots (FacadeCornerSlot): its corner, roof, parapet and plinth pieces (CSCity::EFacadeCornerPiece).
+#define FACADE_STYLES 5
+#define PIECE_CORNER 0u
+#define PIECE_ROOF 1u
+#define PIECE_PARAPET 2u
+#define PIECE_PLINTH 3u
+
+// The plain corner, past the corner styles: no piece at all, the walls running to the corner (a building's outer corners made to take it
+// when its box has no room for the bays its corners' pieces take: CSCityFacade.usf's MassLeastGrid; CSCity::FacadePlainCorner).
+#define FACADE_CORNER_PLAIN FACADE_STYLES
+
+// The pipes' four pieces after the corner styles' slots (CSCity::FacadePipeSlot, EFacadePipePiece), the last of the slots
+// (CSCity::FacadeSlots).
+#define FACADE_PIPE (FACADE_STYLE_SLOTS + (FACADE_STYLES - 1) * 4u)
+#define FACADE_PIPE_ELBOW (FACADE_PIPE + 1u)
+#define FACADE_PIPE_TEE (FACADE_PIPE + 2u)
+#define FACADE_PIPE_BRACKET (FACADE_PIPE + 3u)
+#define FACADE_SLOTS (FACADE_PIPE + 4u)
+
+// The attachments (FFacadeAttachKit, CSCityFacadeAttach.cpp): the meshes they may be drawn with, a slot each after the modules'
+// (CSCity::FacadeAttachSlots; FacadeCounts has them after the slots, then the tries in all); a kit's pieces, no more than those meshes; a
+// piece's footprint samples a side (CSCityAttach_Samples: 2 to 16); its parts, each a mesh (PiecesU's .z and .w); and its rows in
+// AttachPiecesF: its footprint, depth and heights, then for each part its frame (3 rows) and its bounds.
+#define FACADE_ATTACH_SLOTS 16
+#define FACADE_MAX_PIECES 16u
+#define FACADE_MAX_SAMPLES 16u
+#define FACADE_MAX_PARTS 2u
+#define ATTACH_PIECE_F 11u
+
+// ECSCityMassShape, ECSCityMassStack, ECSCityMassOverhang (CSCityFacadeKit.h): what a building asks for, and what its massing is.
+#define SHAPE_AUTO 0u
+#define SHAPE_BOX 1u
+#define SHAPE_L 2u
+#define SHAPE_U 3u
+#define SHAPE_T 4u
+#define SHAPE_COURTYARD 5u
+#define STACK_AUTO 0u
+#define STACK_NONE 1u
+#define STACK_SETBACK 2u
+#define STACK_PODIUM 3u
+#define STACK_OVERHANG 4u
+#define OVERHANG_AUTO 0u
+#define OVERHANG_FRONT 1u
+#define OVERHANG_SIDES 2u
+#define OVERHANG_FRONT_SIDES 3u
+#define OVERHANG_ALL 4u
+
+// A building's bays across or deep at most: the prepare pass rounds its box to no more and walks no further (a loop's cap too, the 11-24
+// checklist), and nor does the CPU's prediction of the least box (FacadeLeastBays).
+#define FACADE_MAX_BAYS 64
+
+// The rules a building's box is given room by (CityEditGpu wave 12 W2, the user's rulings of 12-09 and 12-10; CSCityFacade.usf's MassEat,
+// MassLeastGrid and FacadeCornerSpan apply them), which the CPU predicts the box by too (FacadeCornerBays, FacadeLeastBays,
+// FacadeLeastSize):
+//  - FACADE_MIN_WALL: the fewest bays a straight wall keeps besides those its outer corners' pieces take at its ends;
+//  - MASS_EAT_FROM: the width, in cells, from which a corner's piece takes bays off each wall it ends (its width in cells, halves up);
+//  - MASS_EAT_SLACK: how far past a tie, relative, the prepare pass counts such a piece as taking a bay more (the safe way);
+//  - MASS_LEAST_BAY: the narrowest bays the box is given room with, relative to the kit's;
+//  - MASS_LEAST_STEPS: the most bay counts MassLeastGrid walks through along an axis looking for that room.
+#define FACADE_MIN_WALL 2
+#define MASS_EAT_FROM 0.75
+#define MASS_EAT_SLACK 1e-4
+#define MASS_LEAST_BAY 0.8
+#define MASS_LEAST_STEPS 16
+
+// A building's mass row 0, the first of the 4 FacadePrepareCS writes a building (the cell passes and CSCityFacade_Massing read them). In
+// .x: its grid's bays across from bit 0 and deep from MASS_GRID_Y_SHIFT, MASS_BAYS_MASK each; its shape and stacking (SHAPE_*, STACK_*),
+// MASS_KIND_MASK each; its tiers, MASS_TIERS_MASK; its front row, MASS_BAYS_MASK (under FACADE_MAX_BAYS, so it ends at bit 28); and from
+// MASS_CORNERS_SHIFT up the corner style it was made to take + 1 (0: none; FACADE_MASS_DROPPED: the building was dropped). In .z: the
+// faces its overhang stands out of (1 << side), MASS_FACES_MASK, then from MASS_DEPTH_SHIFT up how many bays it stands out.
+#define MASS_BAYS_MASK 127u
+#define MASS_GRID_Y_SHIFT 7
+#define MASS_SHAPE_SHIFT 14
+#define MASS_STACK_SHIFT 17
+#define MASS_KIND_MASK 7u
+#define MASS_TIERS_SHIFT 20
+#define MASS_TIERS_MASK 3u
+#define MASS_FRONT_SHIFT 22
+#define MASS_CORNERS_SHIFT 29
+#define MASS_FACES_MASK 15u
+#define MASS_DEPTH_SHIFT 4
+
+// What a building asks for: FacadeBuildingsU's .z, which CSCityFacade_Inputs packs and the passes read. Its shape, stacking and overhang
+// (SHAPE_*, STACK_*, OVERHANG_*), ASKED_KIND_MASK each; from ASKED_LOCKED_SHIFT whether its massing is locked to them (the field has no
+// say); its corner style (ECSCityCornerStyle, FACADE_STYLES of them), ASKED_STYLE_MASK; from ASKED_AIR_SHIFT whether it is an air block,
+// and for one the kit's storey its lowest floor is at (the kit's storeys: FacadeHeightBase), ASKED_STOREY_MASK.
+#define ASKED_SHAPE_SHIFT 0
+#define ASKED_STACK_SHIFT 4
+#define ASKED_OVERHANG_SHIFT 8
+#define ASKED_KIND_MASK 15u
+#define ASKED_LOCKED_SHIFT 12
+#define ASKED_STYLE_SHIFT 13
+#define ASKED_STYLE_MASK 7u
+#define ASKED_AIR_SHIFT 16
+#define ASKED_STOREY_SHIFT 17
+#define ASKED_STOREY_MASK 7u
+
+// Which of the slots the prepare pass's massing and box ask about a bank's kit has a mesh for: FacadeBanks row 4's .x, a bit each, which
+// CSCityFacade_BankRows packs and FacadeLoadBank reads (MHas).
+#define MASS_HAS_WALL 1u
+#define MASS_HAS_WINDOW 2u
+#define MASS_HAS_DOOR 4u
+#define MASS_HAS_GROUND_WALL 8u
+#define MASS_HAS_GROUND_WINDOW 16u
+#define MASS_HAS_PLATFORM 32u
+
+// The city's attribute field's cells (ACSCityFieldActor::CellCm), as the passes read the field.
+#define FACADE_FIELD_CELL 400.0

@@ -20,7 +20,7 @@
 #endif
 
 // CityEditGpu wave 12 D1: 1, the derive seats every piece it writes (LotsSeat; CSCityLotsGpu.cpp's FSeatDim, CSCity.LotsSeatInDerive). A
-// permutation, so that the 0 one stays the code it was (as CSCityAirLots.usf's AIR_ROAD_MAP).
+// permutation, so that the 0 one stays the code it was (as CSCityLotsLayout.usf's LAYOUT_ROAD_MAP).
 #ifndef LOTS_SEAT
 #define LOTS_SEAT 0
 #endif
@@ -524,7 +524,7 @@ float LotsMapPad(float G)
 // CityEditGpu P8: the roads over a plot's strip (its box BoxMin..BoxMax, its frame O, X, N, as the street pieces' loop takes them) from the
 // road map: every valid record (bridges and tunnels too) whose box grown by its prefab's reach meets the strip's, once (in the first of the
 // map's cells its box shares with the strip's grown by the widest reach); its centre curve as the map's chords (RoadMapChordPoint), each chord
-// a box as ForEachRoadStretch makes a stretch's (its corners in that order, LotsClearance.x along and across past the chord), summed into the
+// a box LotsClearance.x along and across past it (corners counter-clockwise from behind its start on the right, as hashed), summed into the
 // fingerprint and listed with half its setback (LotsClearance.y). Past LOTS_MAX_STRIP_CELLS cells a way, a bucket's
 // LOTS_MAX_BUCKET items or the items the grid holds, or a prefab past the table: too many to tell (bCut). The threads stride over the cells as
 // over the strip's; each chord's sum and box are the same in the base pass and every derive (one entry, the same map bits), so that a plot whose
@@ -1046,42 +1046,8 @@ uint LotsSite(float2 Centre, float2 N, float Width, float Depth, out float OutTo
 	return 2u;
 }
 
-// The storeys the building maps give a piece (CityEditGpu wave 8 L8; CSCityFieldBuildingMaps.h): of the 4 m cells whose middles lie in its Width
-// by Depth rectangle (Centre, its front N), the count painted there most often, the smaller of two as often (the user's choice, 2026-11-23); 0
-// where none is painted (the plot then keeps the height drawn for it). The rule is this function's alone. Thread 0's (GsStoreys is its).
-uint LotsPieceStoreys(float2 Centre, float2 N, float Width, float Depth)
-{
-	if (LotsBuildingOn == 0u || Width <= 0.0 || Depth <= 0.0) return 0u;
-	const float2 X = float2(N.y, -N.x);
-	const float2 Half = abs(X) * (0.5 * Width) + abs(N) * (0.5 * Depth);
-	const int2 First = LotsBuildingCellOf(Centre - Half);
-	const int2 Last = min(LotsBuildingCellOf(Centre + Half), First + int2(31, 31));
-	for (uint B = 0u; B < 256u; B++) GsStoreys[B] = 0u;
-	uint Painted = 0u;
-	[loop] for (int Y = First.y; Y <= Last.y; Y++)
-	{
-		[loop] for (int Cx = First.x; Cx <= Last.x; Cx++)
-		{
-			const float2 Middle = (float2(int2(Cx, Y) - LotsBuildingOriginCell) + 0.5) * LOTS_BUILDING_CELL;
-			const float2 D = Middle - Centre;
-			if (abs(dot(D, X)) > 0.5 * Width || abs(dot(D, N)) > 0.5 * Depth) continue;
-			const uint Storeys = LotsBuildingByte(LotsBuildingWord(int2(Cx, Y)), LOTS_MAP_STOREYS);
-			if (Storeys == 0u) continue;
-			GsStoreys[Storeys]++;
-			Painted++;
-		}
-	}
-	if (Painted == 0u) return 0u;
-	uint Best = 0u;
-	uint Most = 0u;
-	for (uint V = 1u; V < 256u; V++)
-	{
-		if (GsStoreys[V] <= Most) continue;
-		Most = GsStoreys[V];
-		Best = V;
-	}
-	return Best;
-}
+// The storeys the building maps give a piece (LotsPieceStoreys), the rule the city streets' scan shares (CSCityStreetLots.usf).
+#include "CSCityLotsStoreys.ush"
 
 #if LOTS_SEAT
 // CityEditGpu wave 12 D1 (CSCityLotsGpu.h, Seat): the ground's world z under a point (relative to the origin): the snapshot's terrain, or the

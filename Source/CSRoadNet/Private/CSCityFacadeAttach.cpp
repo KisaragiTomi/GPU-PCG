@@ -32,11 +32,16 @@ const FCSCityAttachmentAnchor* CSCityAttach_WallMount(const UCSCityAttachmentPro
 	return nullptr;
 }
 
-// Samples across a footprint this wide: one every 40 cm or so, ends included.
+// Samples across a footprint this wide: one every 40 cm or so, ends included, no more than the passes take (FACADE_MAX_SAMPLES).
 uint32 CSCityAttach_Samples(double Size)
 {
-	return uint32(FMath::Clamp(FMath::CeilToInt32(Size / 40.0) + 1, 2, 16));
+	return uint32(FMath::Clamp(FMath::CeilToInt32(Size / 40.0) + 1, 2, int32(FACADE_MAX_SAMPLES)));
 }
+
+// A piece's parts' meshes are its PiecesU row's .z and .w, and its rows in PiecesF are its footprint, depth and heights, then each part's
+// frame (3 rows) and bounds, as the passes read them (CSCityFacadeShared.ush).
+static_assert(FACADE_MAX_PARTS == 2u, "a piece's parts' meshes are PiecesU's .z and .w");
+static_assert(ATTACH_PIECE_F == 3u + 4u * FACADE_MAX_PARTS, "a piece's rows in PiecesF");
 }
 
 FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& Shape, TArray<FString>* Problems, bool bLoad)
@@ -61,9 +66,9 @@ FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& S
 			Problem(Name + TEXT(": no placement category"));
 			continue;
 		}
-		if (Out.PiecesU.Num() >= FacadeAttachSlots)
+		if (Out.PiecesU.Num() >= int32(FACADE_MAX_PIECES))
 		{
-			Problem(Name + TEXT(": more than 16 pieces"));
+			Problem(FString::Printf(TEXT("%s: more than %d pieces"), *Name, int32(FACADE_MAX_PIECES)));
 			continue;
 		}
 		// What goes on the wall: the piece itself, or its support with the piece plugged into one of its sockets.
@@ -92,13 +97,13 @@ FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& S
 			Problem(Name + (Mount ? TEXT(": its mesh does not load") : TEXT(": no wall mount, its own or its support's")));
 			continue;
 		}
-		TArray<TPair<UStaticMesh*, FTransform>, TInlineAllocator<2>> Parts;
+		TArray<TPair<UStaticMesh*, FTransform>, TInlineAllocator<FACADE_MAX_PARTS>> Parts;
 		Parts.Emplace(MountedMesh, FTransform::Identity);
 		if (Mounted != Piece) Parts.Emplace(PieceMesh, PieceInMounted);
 		// Each part's frame in the mount's (part, mounted piece, mount), its mesh's slot, and the box of them all there.
 		const FTransform ToMount = Mount->LocalFrame.Inverse();
 		FBox Box(ForceInit);
-		int32 Slots[2] = { 0, 0 };
+		int32 Slots[FACADE_MAX_PARTS] = {};
 		bool bRoom = true;
 		for (int32 Part = 0; Part < Parts.Num(); Part++)
 		{
@@ -112,7 +117,7 @@ FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& S
 		}
 		if (!bRoom)
 		{
-			Problem(Name + TEXT(": more than 16 meshes"));
+			Problem(FString::Printf(TEXT("%s: more than %d meshes"), *Name, FacadeAttachSlots));
 			continue;
 		}
 		const FString Key = CSCityAttach_Key(Piece->Placement.Category);
@@ -128,7 +133,7 @@ FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& S
 		Out.PiecesF.Add(FVector4f(float(Box.Min.Y), float(Box.Max.Y), float(Box.Min.Z), float(Box.Max.Z)));
 		Out.PiecesF.Add(FVector4f(float(Box.Min.X), float(Box.Max.X), Clearance, Attachment.Weight));
 		Out.PiecesF.Add(FVector4f(Placement.PreferredHeight, FMath::Max(Placement.HeightSpread, 0.0f), FMath::Max(Placement.MinHeight, 0.0f), FMath::Max(Placement.MaxHeight, 0.0f)));
-		for (int32 Part = 0; Part < 2; Part++)
+		for (int32 Part = 0; Part < int32(FACADE_MAX_PARTS); Part++)
 		{
 			if (Part >= Parts.Num())
 			{
@@ -154,7 +159,7 @@ FFacadeAttachKit AttachKit(const UCSCityFacadeKit& Kit, const FFacadeKitShape& S
 	{
 		Out.SlotRegions[Slot] = FUintVector4(uint32(Out.Regions.Num()), 0u, 0u, 0u);
 		UStaticMesh* Mesh = Shape.bHas[Slot] ? Kit.Module(Slot).Mesh.Get() : nullptr;
-		const UCSCityPlacementProfile* Profile = Mesh ? UCSCityPlacementLibrary::GetDefaultProfile(Mesh) : nullptr;
+		const UCSCityPlacementProfile* Profile = UCSCityPlacementLibrary::GetDefaultProfile(Mesh);
 		if (!Profile || Profile->State != ECSCityPlacementState::Ready) continue;
 		FString Error;
 		if (!Profile->ValidateData(Error))

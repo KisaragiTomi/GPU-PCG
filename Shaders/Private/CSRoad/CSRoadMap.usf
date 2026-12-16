@@ -63,7 +63,7 @@ void RoadMapClearCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 // ---------------------------------------------------------------------------------------------------------------------
 #if ROADMAP_PASS == 1
 
-StructuredBuffer<uint4> RoadMapWrites;         // 2 a road: (slot, entity, flags (ROADMAP_ALLEY, ROADMAP_PLOTS), prefab), (start node's slot, end node's, its spline's low and high 32 bits)
+StructuredBuffer<uint4> RoadMapWrites;         // 2 a road: (slot, entity, flags (ROADMAP_ALLEY, ROADMAP_PLOTS) | its centre curve's steps << 16, prefab), (start node's slot, end node's, its spline's low and high 32 bits)
 uint RoadMapNumWrites;
 // The build's space (metres, y up) to the map's (cm, z up): the rows of a 3 x 4 transform; and cm a metre across (for widths and lengths).
 float4 RoadMapToMapX;
@@ -167,9 +167,10 @@ void RoadMapWriteCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	RoadMapRoadsRW[Base + 1u] = float4(Lo.xy, Hi.xy);
 	RoadMapRoadsRW[Base + 2u] = float4(Lo.z, Hi.z, Data.m_Width * 0.5 * RoadMapWidthScale, Centre.m_Length * RoadMapWidthScale);
 	// Its deck's bottom as the bridge piers take it (CSRoadBridgePiers::Deck: FMath::Min(-0.35f, its composition's lowest height), the build's
-	// metres), in FMath::Min's own form ((A < B) ? A : B), so that it is the same bits; its spline's id beside it, as bits.
+	// metres), in FMath::Min's own form ((A < B) ? A : B), so that it is the same bits; its spline's id beside it, as bits; the steps the
+	// network's CPU samples its centre curve in (CityEditGpu wave 13 C13: CSRoadMapGpu.h's FRoadMapRoad::Steps), as a float.
 	precise const float DeckBottom = -0.35f < Data.m_HeightRange.min ? -0.35f : Data.m_HeightRange.min;
-	RoadMapRoadsRW[Base + ROADMAP_DECK_ROW] = float4(DeckBottom, asfloat(W1.z), asfloat(W1.w), 0.0);
+	RoadMapRoadsRW[Base + ROADMAP_DECK_ROW] = float4(DeckBottom, asfloat(W1.z), asfloat(W1.w), float(W0.z >> 16u));
 }
 
 #endif

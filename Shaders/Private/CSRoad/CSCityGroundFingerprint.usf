@@ -6,9 +6,9 @@
 // entry by its place in the slice, its record's constants and the column and row values the pack would move for this tile; the counts and the
 // ground's seed (the kit, the tile size, the terrace step) too. The props' fingerprint is the ground's and, within PropReach, the prop layers'
 // cells and the field's building styles, each plot's ground floor (CityEditGpu item 15: as the props read it, CSCityLotShape.ush; the ground
-// never reads it, nor its place in the pool), and the props' seed. Sums of terms, so that the threads' order never shows; a term is a chain of
-// mixes of what it reads, its place included where the order matters (not the plots': the passes only take the nearest). It also gives the
-// window's lowest and highest levels (the tile's bounds).
+// never reads it, nor its place in the pool) and, under an overhang, its building's base, and the props' seed. Sums of terms, so that the
+// threads' order never shows; a term is a chain of mixes of what it reads, its place included where the order matters (not the plots': the
+// passes only take the nearest). It also gives the window's lowest and highest levels (the tile's bounds).
 //
 // GpuDirtyCompactCS: any consumer's (CSCityGpuDirty.h): a thread a candidate compares each lane it compares with the table, stores the new
 // fingerprint and, where one changed, lists the candidate.
@@ -76,6 +76,7 @@ void GroundRoadHashCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 #define FP_SALT_STYLE 21u
 #define FP_SALT_SEED 22u                       // and 23, the props'
 #define FP_SALT_SHAPE 24u
+#define FP_SALT_LOT_BASE 27u                   // past CSCityGroundRoads.ush's, whose hashes join the ground's lanes
 
 StructuredBuffer<uint4> FpCandidates;          // a candidate: its key x, y (int), its slot, its flags
 StructuredBuffer<uint4> FpSlices;              // 2 a candidate: (plots first, count, edges first, count), (paths, 0, 0)
@@ -188,9 +189,10 @@ uint2 FpKind(uint Kind, StructuredBuffer<uint4> Data, StructuredBuffer<uint> Ent
 }
 
 // The plots' share (FpData0, a record each: its header, its constants, CSCityGroundResident.h): each into the ground's lanes as FpKind hashed
-// it before CityEditGpu item 15 (a record of 2, its first constant: the second, its ground floor's place in the pool, is no input of the
-// ground's, and a place given again never writes the ground again); and into the props', with that term, its ground floor as the props read
-// it (CSCityGroundQuery.ush's GroundLotWallDist: a row there not written, or none, as all zeros: the plot's rectangle).
+// it before CityEditGpu item 15 (a record of 2, its first constant: the second, its ground floor's place in the pool and its building's base,
+// is no input of the ground's, and a place given again never writes the ground again); and into the props', with that term, its ground floor
+// as the props read it (CSCityGroundQuery.ush's GroundLotWallDist: a row there not written, or none, as all zeros: the plot's rectangle) and,
+// where that has an overhang, its building's base, which the room under it is measured from (LotShapeAbove; read nowhere else).
 void FpLots(uint First, uint Count, int2 Key, uint Thread, inout uint2 Ground, inout uint2 Props)
 {
 	for (uint I = Thread; I < Count; I += FP_THREADS)
@@ -206,6 +208,7 @@ void FpLots(uint First, uint Count, int2 Key, uint Thread, inout uint2 Ground, i
 		uint4 Shape = Place > 0u && Place <= FpLotShapesSize ? FpLotShapes[Place - 1u] : uint4(0u, 0u, 0u, 0u);
 		if ((Shape.w & LOT_SHAPE_SET) == 0u) Shape = uint4(0u, 0u, 0u, 0u);
 		Props += FpMix4(FpMix(FpMix(FpStart(FP_SALT_SHAPE), H.x), H.y), Shape);
+		if ((Shape.w & LOT_SHAPE_OVERHANG) != 0u) Props += FpMix(FpMix(FpMix(FpStart(FP_SALT_LOT_BASE), H.x), H.y), FpData0[Record + 2u].y);
 	}
 }
 

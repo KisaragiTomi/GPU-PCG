@@ -4,35 +4,10 @@
 
 namespace
 {
-// A spline segment as a cubic Bezier, as the network reads it: Hermite tangents per unit of the segment parameter.
-struct FCSCityGarage_Curve
+// At least a segment's length (CSRoadSplineNetwork_Segment's curve): its control polygon's.
+double CSCityGarage_Length(const CSRoad::FCSRoadSplineNetwork_Curve& Curve)
 {
-	FVector3d A;
-	FVector3d B;
-	FVector3d C;
-	FVector3d D;
-
-	FVector3d At(double T) const
-	{
-		const double U = 1.0 - T;
-		return A * (U * U * U) + B * (3.0 * U * U * T) + C * (3.0 * U * T * T) + D * (T * T * T);
-	}
-	FVector3d Tangent(double T) const
-	{
-		const double U = 1.0 - T;
-		return (B - A) * (3.0 * U * U) + (C - B) * (6.0 * U * T) + (D - C) * (3.0 * T * T);
-	}
-	// At least the curve's length.
-	double Length() const { return FVector3d::Distance(A, B) + FVector3d::Distance(B, C) + FVector3d::Distance(C, D); }
-};
-
-FCSCityGarage_Curve CSCityGarage_Segment(const CSRoad::FSplineRoad& Road, int32 I)
-{
-	const int32 J = (I + 1) % Road.Points.Num();
-	const FVector3d& A = Road.Points[I];
-	const FVector3d& D = Road.Points[J];
-	if (Road.Linear.IsValidIndex(I) && Road.Linear[I]) return { A, FMath::Lerp(A, D, 1.0 / 3.0), FMath::Lerp(A, D, 2.0 / 3.0), D };
-	return { A, A + Road.Leave[I] / 3.0, D - Road.Arrive[J] / 3.0, D };
+	return FVector3d::Distance(Curve.A, Curve.B) + FVector3d::Distance(Curve.B, Curve.C) + FVector3d::Distance(Curve.C, Curve.D);
 }
 
 FVector2d CSCityGarage_Flat(const FVector3d& V)
@@ -87,7 +62,7 @@ bool CSCity::Driveway(const FGarage& Garage, const TArray<CSRoad::FSplineRoad>& 
 	constexpr double MinCosine = 0.5;
 	double Best = Garage.Reach;
 	const CSRoad::FSplineRoad* Target = nullptr;
-	FCSCityGarage_Curve Curve;
+	CSRoad::FCSRoadSplineNetwork_Curve Curve;
 	double At = 0.0;
 	double Step = 0.0;
 	for (const bool bSmall : { false, true })
@@ -99,15 +74,15 @@ bool CSCity::Driveway(const FGarage& Garage, const TArray<CSRoad::FSplineRoad>& 
 			if (Road.bAlley != bSmall || Count < 2 || Road.Arrive.Num() != Count || Road.Leave.Num() != Count || !Assets.HasRoad(Road.Prefab)) continue;
 			for (int32 I = 0; I < (Road.bClosed ? Count : Count - 1); I++)
 			{
-				const FCSCityGarage_Curve Segment = CSCityGarage_Segment(Road, I);
+				const CSRoad::FCSRoadSplineNetwork_Curve Segment = CSRoad::CSRoadSplineNetwork_Segment(Road, I);
 				// A Bezier lies within its control points' box: a box farther than the best so far holds nothing nearer.
 				FBox2d Box(ForceInit);
 				for (const FVector3d& Control : { Segment.A, Segment.B, Segment.C, Segment.D }) Box += CSCityGarage_Flat(Control);
 				if (Box.ComputeSquaredDistanceToPoint(Door) >= Best * Best) continue;
-				const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Segment.Length() * 4.0), 8, 4096);
+				const int32 Steps = FMath::Clamp(FMath::CeilToInt32(CSCityGarage_Length(Segment) * 4.0), 8, 4096);
 				for (int32 S = 0; S <= Steps; S++)
 				{
-					const FVector2d To = CSCityGarage_Flat(Segment.At(double(S) / Steps)) - Door;
+					const FVector2d To = CSCityGarage_Flat(Segment.Position(double(S) / Steps)) - Door;
 					const double Distance = To.Length();
 					if (Distance >= Best || Distance < UE_KINDA_SMALL_NUMBER || FVector2d::DotProduct(To / Distance, Garage.Facing) < MinCosine) continue;
 					Best = Distance;
@@ -133,11 +108,11 @@ bool CSCity::Driveway(const FGarage& Garage, const TArray<CSRoad::FSplineRoad>& 
 	{
 		const double Left = Low + (High - Low) / 3.0;
 		const double Right = High - (High - Low) / 3.0;
-		if ((CSCityGarage_Flat(Curve.At(Left)) - Door).SizeSquared() < (CSCityGarage_Flat(Curve.At(Right)) - Door).SizeSquared()) High = Right;
+		if ((CSCityGarage_Flat(Curve.Position(Left)) - Door).SizeSquared() < (CSCityGarage_Flat(Curve.Position(Right)) - Door).SizeSquared()) High = Right;
 		else Low = Left;
 	}
 	At = (Low + High) * 0.5;
-	const FVector3d Foot = Curve.At(At);
+	const FVector3d Foot = Curve.Position(At);
 	FVector2d Along = CSCityGarage_Flat(Curve.Tangent(At)).GetSafeNormal();
 	if (Along.IsNearlyZero()) Along = CSCityGarage_Flat(Curve.D - Curve.A).GetSafeNormal();
 	// The road's side the door is on.
@@ -171,11 +146,11 @@ bool CSCity::Driveway(const FGarage& Garage, const TArray<CSRoad::FSplineRoad>& 
 	Road.Linear = { false, false };
 	Road.Data.SetNum(2);
 	// Clear of the footprints: of its own (the way leaving it at the door), and by half its width of the others.
-	const FCSCityGarage_Curve Way = CSCityGarage_Segment(Road, 0);
-	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Way.Length() * 2.0), 8, 2048);
+	const CSRoad::FCSRoadSplineNetwork_Curve Way = CSRoad::CSRoadSplineNetwork_Segment(Road, 0);
+	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(CSCityGarage_Length(Way) * 2.0), 8, 2048);
 	for (int32 S = 1; S <= Steps; S++)
 	{
-		const FVector2d P = CSCityGarage_Flat(Way.At(double(S) / Steps));
+		const FVector2d P = CSCityGarage_Flat(Way.Position(double(S) / Steps));
 		for (int32 O = 0; O < Obstacles.Num(); O++)
 		{
 			const TArray<FVector2d>& Outline = Obstacles[O].Outline;

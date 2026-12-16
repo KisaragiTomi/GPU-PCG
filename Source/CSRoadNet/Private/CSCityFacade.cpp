@@ -33,12 +33,14 @@ const FCSCityFacadeModule& UCSCityFacadeKit::Module(int32 Slot) const
 		default: return Pipes.Straight;
 		}
 	}
-	if (Slot >= CSCity::FacadeBaseSlots)
+	// A corner style's piece; the kit's own (Auto) are its slots below.
+	ECSCityCornerStyle Style = ECSCityCornerStyle::Auto;
+	CSCity::EFacadeCornerPiece Piece = CSCity::EFacadeCornerPiece::Corner;
+	if (CSCity::FacadeCornerOfSlot(Slot, Style, Piece) && Style != ECSCityCornerStyle::Auto)
 	{
-		const int32 Index = Slot - CSCity::FacadeBaseSlots;
 		const FCSCityCornerSet* Sets[CSCity::FacadeCornerStyles] = { &SquareCorners, &ChamferCorners, &RoundCorners, &RoundLargeCorners };
-		const FCSCityCornerSet& Set = *Sets[FMath::Clamp(Index / 4, 0, CSCity::FacadeCornerStyles - 1)];
-		switch (CSCity::EFacadeCornerPiece(Index % 4))
+		const FCSCityCornerSet& Set = *Sets[int32(Style) - 1];
+		switch (Piece)
 		{
 		case CSCity::EFacadeCornerPiece::Roof: return Set.RoofCorner;
 		case CSCity::EFacadeCornerPiece::Parapet: return Set.ParapetCorner;
@@ -89,10 +91,53 @@ static_assert(uint32(FacadePlainCorner) + 1u < FacadeMassDropped && FacadeMassDr
 inline constexpr uint32 FacadeGroupRow = 4096;
 // The most banks a write has: its own kit, then a style kit each.
 inline constexpr int32 FacadeMaxBanks = 1 + ACSCityFieldActor::MaxBuildingStyle;
-// A building's bays across or deep at most (CSCityFacade.usf's FACADE_MAX_BAYS), and how far past a tie the prepare pass counts a corner
-// taking a bay more (MASS_EAT_SLACK): FacadeCornerBays and FacadeLeastBays as it has them.
-inline constexpr int32 FacadeMaxBays = 64;
-inline constexpr float FacadeEatSlack = 1e-4f;
+// The prepare pass's rules as FacadeCornerBays, FacadeLeastBays and FacadeLeastSize have them, in float as it has them
+// (CSCityFacadeShared.ush): a building's bays across or deep at most (FACADE_MAX_BAYS), how far past a tie it counts a corner taking a bay
+// more (MASS_EAT_SLACK), the bays a wall keeps besides what its corners take (FACADE_MIN_WALL), the share of a bay from which a corner's
+// piece takes one (MASS_EAT_FROM), the share of the kit's bay none may be under (MASS_LEAST_BAY), and the counts it tries along an axis
+// (MASS_LEAST_STEPS).
+inline constexpr int32 FacadeMaxBays = FACADE_MAX_BAYS;
+inline constexpr float FacadeEatSlack = float(MASS_EAT_SLACK);
+inline constexpr int32 FacadeMinWall = FACADE_MIN_WALL;
+inline constexpr float FacadeEatFrom = float(MASS_EAT_FROM);
+inline constexpr float FacadeLeastBay = float(MASS_LEAST_BAY);
+inline constexpr int32 FacadeLeastSteps = MASS_LEAST_STEPS;
+
+// What C++ has its own names for, numbered as the passes number it (CSCityFacadeShared.ush): the slots, a corner style's pieces and the
+// pipes' (CSCityFacade.h), the corner styles and the massing's shapes, stacks and overhangs (CSCityFacadeKit.h), and the field's cells.
+static_assert(uint32(EFacadeSlot::Wall) == FACADE_WALL && uint32(EFacadeSlot::Window) == FACADE_WINDOW && uint32(EFacadeSlot::Door) == FACADE_DOOR
+	&& uint32(EFacadeSlot::Corner) == FACADE_CORNER && uint32(EFacadeSlot::Parapet) == FACADE_PARAPET && uint32(EFacadeSlot::Roof) == FACADE_ROOF
+	&& uint32(EFacadeSlot::CornerInner) == FACADE_CORNER_INNER && uint32(EFacadeSlot::GroundWall) == FACADE_GROUND_WALL
+	&& uint32(EFacadeSlot::GroundWindow) == FACADE_GROUND_WINDOW && uint32(EFacadeSlot::RoofCorner) == FACADE_ROOF_CORNER
+	&& uint32(EFacadeSlot::ParapetCorner) == FACADE_PARAPET_CORNER && uint32(EFacadeSlot::Soffit) == FACADE_SOFFIT
+	&& uint32(EFacadeSlot::Column) == FACADE_COLUMN && uint32(EFacadeSlot::Plinth) == FACADE_PLINTH && uint32(EFacadeSlot::PlinthCorner) == FACADE_PLINTH_CORNER
+	&& uint32(EFacadeSlot::Platform) == FACADE_PLATFORM && uint32(EFacadeSlot::Stair) == FACADE_STAIR && uint32(EFacadeSlot::Stair) + 1u == FACADE_STYLE_SLOTS,
+	"the slots as the passes number them");
+static_assert(uint32(EFacadeCornerPiece::Corner) == PIECE_CORNER && uint32(EFacadeCornerPiece::Roof) == PIECE_ROOF
+	&& uint32(EFacadeCornerPiece::Parapet) == PIECE_PARAPET && uint32(EFacadeCornerPiece::Plinth) == PIECE_PLINTH, "a corner style's pieces as the passes number them");
+static_assert(uint32(EFacadePipePiece::Straight) == 0u && uint32(FacadePipeSlot) + uint32(EFacadePipePiece::Elbow) == FACADE_PIPE_ELBOW
+	&& uint32(FacadePipeSlot) + uint32(EFacadePipePiece::Tee) == FACADE_PIPE_TEE && uint32(FacadePipeSlot) + uint32(EFacadePipePiece::Bracket) == FACADE_PIPE_BRACKET,
+	"the pipes' pieces as the passes number them");
+static_assert(uint32(ECSCityCornerStyle::Auto) == 0u && uint32(ECSCityCornerStyle::RoundLarge) + 1u == uint32(FACADE_STYLES), "the corner styles, the kit's own first");
+static_assert(uint32(ECSCityMassShape::Auto) == SHAPE_AUTO && uint32(ECSCityMassShape::Box) == SHAPE_BOX && uint32(ECSCityMassShape::L) == SHAPE_L
+	&& uint32(ECSCityMassShape::U) == SHAPE_U && uint32(ECSCityMassShape::T) == SHAPE_T && uint32(ECSCityMassShape::Courtyard) == SHAPE_COURTYARD,
+	"the massing's shapes as the passes number them");
+static_assert(uint32(ECSCityMassStack::Auto) == STACK_AUTO && uint32(ECSCityMassStack::None) == STACK_NONE && uint32(ECSCityMassStack::Setback) == STACK_SETBACK
+	&& uint32(ECSCityMassStack::PodiumTower) == STACK_PODIUM && uint32(ECSCityMassStack::Overhang) == STACK_OVERHANG, "the massing's stacks as the passes number them");
+static_assert(uint32(ECSCityMassOverhang::Auto) == OVERHANG_AUTO && uint32(ECSCityMassOverhang::Front) == OVERHANG_FRONT
+	&& uint32(ECSCityMassOverhang::Sides) == OVERHANG_SIDES && uint32(ECSCityMassOverhang::FrontAndSides) == OVERHANG_FRONT_SIDES
+	&& uint32(ECSCityMassOverhang::AllRound) == OVERHANG_ALL, "the overhangs as the passes number them");
+static_assert(ACSCityFieldActor::CellCm == FACADE_FIELD_CELL, "the field's cells as the passes read the field");
+// The bitfields CSCityFacade_Inputs and CSCityFacade_BankRows pack as CSCityFacadeShared.ush lays them out (ASKED_*, MASS_HAS_*): every
+// value within its field, and no two fields on the same bits (masks sum to their OR only when no two share one).
+static_assert(uint32(ECSCityMassShape::Courtyard) <= ASKED_KIND_MASK && uint32(ECSCityMassStack::Overhang) <= ASKED_KIND_MASK
+	&& uint32(ECSCityMassOverhang::AllRound) <= ASKED_KIND_MASK && uint32(ECSCityCornerStyle::RoundLarge) <= ASKED_STYLE_MASK, "what a building asks for, each within its field");
+static_assert((ASKED_KIND_MASK << ASKED_SHAPE_SHIFT) + (ASKED_KIND_MASK << ASKED_STACK_SHIFT) + (ASKED_KIND_MASK << ASKED_OVERHANG_SHIFT) + (1u << ASKED_LOCKED_SHIFT)
+	+ (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) + (1u << ASKED_AIR_SHIFT) + (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT)
+	== ((ASKED_KIND_MASK << ASKED_SHAPE_SHIFT) | (ASKED_KIND_MASK << ASKED_STACK_SHIFT) | (ASKED_KIND_MASK << ASKED_OVERHANG_SHIFT) | (1u << ASKED_LOCKED_SHIFT)
+	| (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) | (1u << ASKED_AIR_SHIFT) | (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT)), "the asked word's fields on bits of their own");
+static_assert(MASS_HAS_WALL + MASS_HAS_WINDOW + MASS_HAS_DOOR + MASS_HAS_GROUND_WALL + MASS_HAS_GROUND_WINDOW + MASS_HAS_PLATFORM
+	== (MASS_HAS_WALL | MASS_HAS_WINDOW | MASS_HAS_DOOR | MASS_HAS_GROUND_WALL | MASS_HAS_GROUND_WINDOW | MASS_HAS_PLATFORM), "a bank's has bits, a bit each");
 }
 
 // What every pass of CSCityFacade.usf is compiled with: which pass it is, and the numbers it shares with this file.
@@ -250,8 +295,8 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeRunCursor)
 	END_SHADER_PARAMETER_STRUCT()
 
-	// The slots one dispatch writes (more would be more UAVs than a shader may have).
-	static constexpr int32 SlotsPerPass = 5;
+	// The slots one dispatch writes, as the ground props' (CSCityGpuWrite.h).
+	static constexpr int32 SlotsPerPass = CSCity::GpuWriteSlotsPerPass;
 
 	CSCITY_FACADE_SHADER(2)
 };
@@ -349,8 +394,8 @@ public:
 		SHADER_PARAMETER(float, AttachReach)
 	END_SHADER_PARAMETER_STRUCT()
 
-	// Rounds a write runs: random priorities settle nearly every candidate in a handful, the last drops what is left.
-	static constexpr int32 Rounds = 8;
+	// Rounds a write runs, as the ground props' (CSCityGpuWrite.h).
+	static constexpr int32 Rounds = CSCity::GpuWriteResolveRounds;
 
 	CSCITY_FACADE_SHADER(5)
 };
@@ -429,6 +474,26 @@ int32 FacadeCornerSlot(ECSCityCornerStyle Style, EFacadeCornerPiece Piece)
 		}
 	}
 	return FacadeBaseSlots + (int32(Style) - 1) * 4 + int32(Piece);
+}
+
+bool FacadeCornerOfSlot(int32 Slot, ECSCityCornerStyle& OutStyle, EFacadeCornerPiece& OutPiece)
+{
+	// A corner style's: its four slots after the base slots (FACADE_PIPE ends them).
+	if (Slot >= FacadeBaseSlots && Slot < FacadePipeSlot)
+	{
+		OutStyle = ECSCityCornerStyle(1 + (Slot - FacadeBaseSlots) / 4);
+		OutPiece = EFacadeCornerPiece((Slot - FacadeBaseSlots) % 4);
+		return true;
+	}
+	// The kit's own, wherever FacadeCornerSlot puts them.
+	for (const EFacadeCornerPiece Piece : { EFacadeCornerPiece::Corner, EFacadeCornerPiece::Roof, EFacadeCornerPiece::Parapet, EFacadeCornerPiece::Plinth })
+	{
+		if (Slot != FacadeCornerSlot(ECSCityCornerStyle::Auto, Piece)) continue;
+		OutStyle = ECSCityCornerStyle::Auto;
+		OutPiece = Piece;
+		return true;
+	}
+	return false;
 }
 
 FFieldBinding BindField(FRDGBuilder& GraphBuilder, const FFacadeFieldGpu* Field)
@@ -510,7 +575,7 @@ void LandSlot(AActor& Owner, USceneComponent* Parent, const FString& Name, bool 
 		Component = nullptr;
 		return;
 	}
-	if (!Component || !IsValid(Component))
+	if (!IsValid(Component))
 	{
 		// Made at build time, never saved or copied: not duplicated, and not exported with its owner to the text a copy and paste goes
 		// through (else the pasted owner gets one as its own, which is saved).
@@ -737,9 +802,11 @@ FBox CSCityFacade_StableBounds(const FBox& Needed, const FBox& Held)
 // style's, all but the roof's), the parapet and the plinth, which may stand out of the walls.
 bool CSCityFacade_ByOrigin(int32 Slot)
 {
-	if (Slot >= FacadeBaseSlots && Slot < FacadePipeSlot) return EFacadeCornerPiece((Slot - FacadeBaseSlots) % 4) != EFacadeCornerPiece::Roof;
+	ECSCityCornerStyle Style = ECSCityCornerStyle::Auto;
+	EFacadeCornerPiece Piece = EFacadeCornerPiece::Corner;
+	if (FacadeCornerOfSlot(Slot, Style, Piece)) return Piece != EFacadeCornerPiece::Roof;
 	const EFacadeSlot Kind = EFacadeSlot(Slot);
-	return Slot < FacadeBaseSlots && (Kind == EFacadeSlot::Corner || Kind == EFacadeSlot::ParapetCorner || Kind == EFacadeSlot::PlinthCorner || Kind == EFacadeSlot::Parapet || Kind == EFacadeSlot::Plinth);
+	return Slot < FacadeBaseSlots && (Kind == EFacadeSlot::Parapet || Kind == EFacadeSlot::Plinth);
 }
 
 // How far a corner piece reaches along the wall it starts and into the building: placed by its origin, what of its box lies past the
@@ -749,19 +816,6 @@ FVector2D CSCityFacade_CornerReach(const FFacadeKitShape& Shape, int32 Slot)
 	const FBox& Box = Shape.Bounds[Slot];
 	if (Shape.bPlacedByOrigin && CSCityFacade_ByOrigin(Slot)) return FVector2D(FMath::Max(Box.Max.X, 0.0), FMath::Max(-Box.Min.Y, 0.0));
 	return FVector2D(Box.GetSize().X, Box.GetSize().Y);
-}
-
-// A box turned by quarter turns about Z, counter-clockwise from above.
-FBox CSCityFacade_Turned(const FBox& Box, int32 Turns)
-{
-	FBox Out(ForceInit);
-	for (const FVector& Corner : { Box.Min, Box.Max, FVector(Box.Min.X, Box.Max.Y, Box.Min.Z), FVector(Box.Max.X, Box.Min.Y, Box.Max.Z) })
-	{
-		FVector P = Corner;
-		for (int32 T = 0; T < (Turns & 3); T++) P = FVector(-P.Y, P.X, P.Z);
-		Out += P;
-	}
-	return Out;
 }
 
 // What the passes take: the kit's numbers.
@@ -848,18 +902,35 @@ float CSCityFacade_CornerWidth(const FCSCityFacadeConstants& Constants, int32 St
 // What the prepare pass takes of a bank's kit (FacadeBankRows rows: CSCityFacade.usf's FacadeLoadBank), the same numbers the cell passes
 // get from the bank's constants: its bays, storeys and parapet; its footprint weights and stacking odds; its plinth's sink and how far its
 // modules stand out of the walls, its least storeys for a setback and an overhang's bays; which of the slots the massing and the box ask
-// about it has, and how wide its own corner piece is; how wide each corner style's is (CSCityFacade_CornerWidth, from its Constants).
+// about it has, how wide its own corner piece is, and how deep the deepest piece it hangs under a floor is (CityEditGpu item 15: what the
+// room under an overhang is short of its floor, CSCityLotShape.ush's LOT_SHAPE_OVERHANG); how wide each corner style's is
+// (CSCityFacade_CornerWidth, from its Constants).
 void CSCityFacade_BankRows(const FFacadeKitShape& Shape, const FCSCityFacadeConstants& Constants, TArray<FVector4f>& Out)
 {
-	const EFacadeSlot Asked[] = { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow, EFacadeSlot::Platform };
-	uint32 Has = 0;
-	for (int32 Bit = 0; Bit < int32(UE_ARRAY_COUNT(Asked)); Bit++) if (Shape.bHas[int32(Asked[Bit])]) Has |= 1u << Bit;
+	// Each slot asked about by its bit (CSCityFacadeShared.ush's MASS_HAS_*).
+	auto Bit = [&Shape](EFacadeSlot Slot, uint32 Value) { return Shape.bHas[int32(Slot)] ? Value : 0u; };
+	const uint32 Has = Bit(EFacadeSlot::Wall, MASS_HAS_WALL) | Bit(EFacadeSlot::Window, MASS_HAS_WINDOW) | Bit(EFacadeSlot::Door, MASS_HAS_DOOR)
+		| Bit(EFacadeSlot::GroundWall, MASS_HAS_GROUND_WALL) | Bit(EFacadeSlot::GroundWindow, MASS_HAS_GROUND_WINDOW) | Bit(EFacadeSlot::Platform, MASS_HAS_PLATFORM);
 	const double Expand = 200.0 + (Shape.Attach.IsOn() ? double(Shape.Attach.Reach) : 0.0);
+	// Under a floor standing out over the tier below hang its soffit tiles, else its roof tiles (CSCityFacade.usf's UnderSlot), and at an
+	// outer corner a corner style's roof piece (FacadeTiles), each from the floor by its own height: the deepest of those it has, 0 with none.
+	auto Hangs = [&Constants](int32 Slot) { return Constants.SlotSize[Slot].W > 0.5f; };
+	const int32 Under = Hangs(int32(EFacadeSlot::Soffit)) ? int32(EFacadeSlot::Soffit) : int32(EFacadeSlot::Roof);
+	float UnderDepth = 0.0f;
+	if (Hangs(Under))
+	{
+		UnderDepth = Constants.SlotSize[Under].Z;
+		for (int32 Style = 0; Style <= FacadeCornerStyles; Style++)
+		{
+			const int32 Slot = FacadeCornerSlot(ECSCityCornerStyle(Style), EFacadeCornerPiece::Roof);
+			if (Hangs(Slot)) UnderDepth = FMath::Max(UnderDepth, Constants.SlotSize[Slot].Z);
+		}
+	}
 	Out.Add(FVector4f(float(Shape.Bay), float(Shape.Storey), float(Shape.GroundHeight()), float(Shape.Parapet)));
 	Out.Add(FVector4f(Shape.ShapeWeights[0], Shape.ShapeWeights[1], Shape.ShapeWeights[2], Shape.ShapeWeights[3]));
 	Out.Add(FVector4f(Shape.ShapeWeights[4], Shape.SetbackChance, Shape.PodiumChance, Shape.OverhangChance));
 	Out.Add(FVector4f(float(Shape.PlinthSink), float(Expand), FMath::AsFloat(uint32(Shape.MinSetbackStoreys)), FMath::AsFloat(uint32(FMath::Max(Shape.OverhangBays, 1)))));
-	Out.Add(FVector4f(FMath::AsFloat(Has), CSCityFacade_CornerWidth(Constants, 0), 0.0f, 0.0f));
+	Out.Add(FVector4f(FMath::AsFloat(Has), CSCityFacade_CornerWidth(Constants, 0), UnderDepth, 0.0f));
 	Out.Add(FVector4f(CSCityFacade_CornerWidth(Constants, 1), CSCityFacade_CornerWidth(Constants, 2), CSCityFacade_CornerWidth(Constants, 3), CSCityFacade_CornerWidth(Constants, 4)));
 }
 
@@ -1698,22 +1769,22 @@ void FFacadeJob::Look(FRHICommandListImmediate& RHICmdList)
 	Job.State.store(1, std::memory_order_release);
 }
 
-// A building's massing from its 4 rows.
+// A building's massing from its 4 rows (row 0 as CSCityFacadeShared.ush lays it out).
 FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 {
 	FFacadeMassing Out;
-	Out.GridX = int32(Rows[0].X & 127u);
-	Out.GridY = int32((Rows[0].X >> 7) & 127u);
-	Out.Shape = ECSCityMassShape((Rows[0].X >> 14) & 7u);
-	Out.Stack = ECSCityMassStack((Rows[0].X >> 17) & 7u);
+	Out.GridX = int32(Rows[0].X & MASS_BAYS_MASK);
+	Out.GridY = int32((Rows[0].X >> MASS_GRID_Y_SHIFT) & MASS_BAYS_MASK);
+	Out.Shape = ECSCityMassShape((Rows[0].X >> MASS_SHAPE_SHIFT) & MASS_KIND_MASK);
+	Out.Stack = ECSCityMassStack((Rows[0].X >> MASS_STACK_SHIFT) & MASS_KIND_MASK);
 	// The style its corners were made to take, + 1 (CityEditGpu wave 12 W2: 0 none), or FacadeMassDropped: no tiers then.
-	const uint32 Corners = Rows[0].X >> 29;
+	const uint32 Corners = Rows[0].X >> MASS_CORNERS_SHIFT;
 	Out.bDropped = Corners == FacadeMassDropped;
 	Out.CornerFallback = Out.bDropped ? INDEX_NONE : int32(Corners) - 1;
-	const int32 Tiers = Out.bDropped ? 0 : int32((Rows[0].X >> 20) & 3u);
+	const int32 Tiers = Out.bDropped ? 0 : int32((Rows[0].X >> MASS_TIERS_SHIFT) & MASS_TIERS_MASK);
 	Out.Storeys = int32(Rows[0].Y);
-	Out.OverhangFaces = Rows[0].Z & 15u;
-	Out.OverhangDepth = int32(Rows[0].Z >> 4);
+	Out.OverhangFaces = Rows[0].Z & MASS_FACES_MASK;
+	Out.OverhangDepth = int32(Rows[0].Z >> MASS_DEPTH_SHIFT);
 	Out.Style = int32(Rows[1].Z);
 	auto In = [](uint32 Rect, int32 I, int32 J) { return I >= int32(Rect & 255u) && I < int32((Rect >> 8) & 255u) && J >= int32((Rect >> 16) & 255u) && J < int32(Rect >> 24); };
 	const uint32 Clips[3] = { Rows[2].X, Rows[2].Z, Rows[3].X };
@@ -1745,9 +1816,10 @@ void CSCityFacade_Inputs(TConstArrayView<FFacadeBuilding> Buildings, const FVect
 		Job.BuildingsF.Add(FVector4f(float(Base.X), float(Base.Y), float(Base.Z), float(Building.Drop)));
 		Job.BuildingsF.Add(FVector4f(float(Front.X), float(Front.Y), float(Building.DropX), float(Building.DropY)));
 		Job.BuildingsF.Add(FVector4f(float(Block.Width), float(Block.Depth), float(Building.FrontRoom), float(Building.DoorAt)));
-		// An air block: bit 16, and the storey it starts at in the 3 bits over it.
-		const uint32 Airborne = Building.bAirborne ? (1u << 16) | (uint32(FMath::Clamp(Building.AirStorey, 0, 7)) << 17) : 0u;
-		const uint32 Asked = uint32(Building.Shape) | (uint32(Building.Stack) << 4) | (uint32(Building.Overhang) << 8) | (Building.bLockMassing ? 1u << 12 : 0u) | (uint32(Building.CornerStyle) << 13) | Airborne;
+		// What it asks for, as CSCityFacadeShared.ush lays the word out (ASKED_*); an air block with the storey it starts at.
+		const uint32 Airborne = Building.bAirborne ? (1u << ASKED_AIR_SHIFT) | (uint32(FMath::Clamp(Building.AirStorey, 0, int32(ASKED_STOREY_MASK))) << ASKED_STOREY_SHIFT) : 0u;
+		const uint32 Asked = (uint32(Building.Shape) << ASKED_SHAPE_SHIFT) | (uint32(Building.Stack) << ASKED_STACK_SHIFT) | (uint32(Building.Overhang) << ASKED_OVERHANG_SHIFT)
+			| (Building.bLockMassing ? 1u << ASKED_LOCKED_SHIFT : 0u) | (uint32(Building.CornerStyle) << ASKED_STYLE_SHIFT) | Airborne;
 		Job.BuildingsU.Add(FUintVector4(Building.Seed, FMath::AsUInt(float(Block.Height)), Asked, 0u));
 	}
 }
@@ -1939,6 +2011,34 @@ void AddGpuWrite(const TSharedRef<FGpuWrite>& Write)
 	}));
 }
 
+void WaitUntilLanded(FRHICommandListImmediate& RHICmdList, FGpuWrite& Write)
+{
+	RHICmdList.SubmitAndBlockUntilGPUIdle();
+	// Not done yet: the counts not back, or counted again for want of room (CityEditGpu C3): the GPU given what Look added and waited for.
+	for (int32 Round = 0; Round < 1000 && Write.State.load() == 0; Round++)
+	{
+		Write.Look(RHICmdList);
+		if (Write.State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
+	}
+	RHICmdList.SubmitAndBlockUntilGPUIdle();
+}
+
+void WaitForReadback(FRHIGPUBufferReadback& Readback)
+{
+	for (int32 Round = 0; Round < 1000 && !Readback.IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
+}
+
+bool ReadBackWaited(FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)
+{
+	if (!Readback || Bytes == 0) return false;
+	WaitForReadback(*Readback);
+	const void* Data = Readback->Lock(Bytes);
+	if (!Data) return false;
+	FMemory::Memcpy(Into, Data, Bytes);
+	Readback->Unlock();
+	return true;
+}
+
 FFacadeKitShape KitShape(const UCSCityFacadeKit& Kit, bool bAttachments)
 {
 	FFacadeKitShape Shape;
@@ -1958,7 +2058,7 @@ FFacadeKitShape KitShape(const UCSCityFacadeKit& Kit, bool bAttachments)
 		Shape.bHas[Slot] = true;
 		// The pipes' pieces are placed by frames of their own: never turned.
 		Shape.Turns[Slot] = Slot >= FacadePipeSlot ? 0 : Module.QuarterTurns & 3;
-		Shape.Bounds[Slot] = CSCityFacade_Turned(Box, Shape.Turns[Slot]);
+		Shape.Bounds[Slot] = TurnedBox(Box, Shape.Turns[Slot]);
 	}
 	const FCSCityFacadePipes& Pipes = Kit.Pipes;
 	Shape.PipeChance = FMath::Clamp(Pipes.Chance, 0.0f, 1.0f);
@@ -2040,7 +2140,7 @@ float FacadeCornerWidth(const FFacadeKitShape& Shape, ECSCityCornerStyle Style)
 
 int32 FacadeCornerBays(float Corner, float Cell)
 {
-	if (Corner <= 0.0f || Corner * (1.0f + FacadeEatSlack) < 0.75f * Cell) return 0;
+	if (Corner <= 0.0f || Corner * (1.0f + FacadeEatSlack) < FacadeEatFrom * Cell) return 0;
 	const float Bays = FMath::FloorToFloat(Corner / Cell + (0.5f + FacadeEatSlack));
 	return FMath::IsFinite(Bays) ? int32(FMath::Clamp(Bays, 1.0f, float(FacadeMaxBays))) : 1;
 }
@@ -2055,11 +2155,11 @@ int32 FacadeLeastBays(const FFacadeKitShape& Shape, float Corner, float Length)
 	if ((float(N) + 0.5f) * Bay <= Length) N++;
 	if ((float(N) - 0.5f) * Bay > Length) N--;
 	N = FMath::Clamp(N, 1, FacadeMaxBays);
-	for (int32 Step = 0; Step < 16; Step++)
+	for (int32 Step = 0; Step < FacadeLeastSteps; Step++)
 	{
-		const int32 Least = 2 + 2 * FacadeCornerBays(Corner, Length / float(N));
+		const int32 Least = FacadeMinWall + 2 * FacadeCornerBays(Corner, Length / float(N));
 		if (N >= Least) return N;
-		if (Least > FacadeMaxBays || !(float(Least) * Bay * 0.8f <= Length)) return 0;
+		if (Least > FacadeMaxBays || !(float(Least) * Bay * FacadeLeastBay <= Length)) return 0;
 		N = Least;
 	}
 	return 0;
@@ -2071,19 +2171,19 @@ float FacadeLeastSize(const FFacadeKitShape& Shape, ECSCityCornerStyle Style)
 	float Corner = FacadeCornerWidth(Shape, Style);
 	if (Corner <= 0.0f) Corner = FacadeCornerWidth(Shape, ECSCityCornerStyle::Auto);
 	const float Bay = float(Shape.Bay);
-	auto Fits = [&Shape, Corner, Bay](float Length) { return 2.0f * Bay * 0.8f <= Length && FacadeLeastBays(Shape, Corner, Length) > 0; };
-	// From Most bays of 0.8 of the kit's up (two and twice what a corner takes off bays that narrow) every length fits: no count the walk
-	// comes to is past Most, so none has bays narrower than that or needs more. Under it whether a length fits changes only where the
-	// rounded count does, what a corner takes off a count's bays, or whether a count's bays are 0.8 of the kit's: each such length is
-	// looked at, and the middle of each run between two.
-	const int32 Most = 2 + 2 * FacadeCornerBays(Corner, Bay * 0.8f);
+	auto Fits = [&Shape, Corner, Bay](float Length) { return float(FacadeMinWall) * Bay * FacadeLeastBay <= Length && FacadeLeastBays(Shape, Corner, Length) > 0; };
+	// From Most bays of MASS_LEAST_BAY of the kit's up (FACADE_MIN_WALL and twice what a corner takes off bays that narrow) every length fits:
+	// no count the walk comes to is past Most, so none has bays narrower than that or needs more. Under it whether a length fits changes only
+	// where the rounded count does, what a corner takes off a count's bays, or whether a count's bays are MASS_LEAST_BAY of the kit's: each
+	// such length is looked at, and the middle of each run between two.
+	const int32 Most = FacadeMinWall + 2 * FacadeCornerBays(Corner, Bay * FacadeLeastBay);
 	TArray<float, TInlineAllocator<256>> Edges;
 	for (int32 N = 1; N <= Most + 1; N++)
 	{
 		Edges.Add((float(N) - 0.5f) * Bay);
-		Edges.Add(float(N) * Bay * 0.8f);
+		Edges.Add(float(N) * Bay * FacadeLeastBay);
 		if (Corner <= 0.0f) continue;
-		Edges.Add(float(N) * Corner * (1.0f + FacadeEatSlack) / 0.75f);
+		Edges.Add(float(N) * Corner * (1.0f + FacadeEatSlack) / FacadeEatFrom);
 		for (int32 Bays = 2; Bays <= Most / 2 + 2; Bays++) Edges.Add(float(N) * Corner / (float(Bays) - 0.5f - FacadeEatSlack));
 	}
 	Edges.Sort();
@@ -2147,20 +2247,9 @@ TArray<TSharedRef<const FFacadeKitTables>> CSCityFacade_SameKit(const FFacadeKit
 	return Banks;
 }
 
-// Waits for a readback to be ready (render thread), then copies Bytes of it Into.
-void CSCityFacade_ReadWaited(FRHIGPUBufferReadback* Readback, uint32 Bytes, void* Into)
-{
-	if (!Readback || Bytes == 0) return;
-	for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-	if (const void* Data = Readback->Lock(Bytes))
-	{
-		FMemory::Memcpy(Into, Data, Bytes);
-		Readback->Unlock();
-	}
-}
-
 // Runs the count graph and waits for what it reads back (each bank's counts, stats and the massing); with bModules, the modules graph too,
-// and waits for the rows and attachments of Job's ReadBank.
+// and waits for the rows and attachments of Job's ReadBank (ReadBackWaited; a copy that could not be read leaves what was there). Not
+// through Look and WaitUntilLanded: it waits for the counts alone, and runs the modules graph itself, only when asked, reading ReadBank's.
 void CSCityFacade_RunWaited(const TSharedRef<FFacadeJob>& Job, bool bModules)
 {
 	if (Job->NumBuildings() == 0) return;
@@ -2183,7 +2272,7 @@ void CSCityFacade_RunWaited(const TSharedRef<FFacadeJob>& Job, bool bModules)
 			if (!Job->RowsReadback[Slot]) continue;
 			const uint32 Rows = Job->LandCounts[Job->ReadBank * FacadeAllSlots + Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S;
 			Job->Rows[Slot].SetNumUninitialized(int32(Rows));
-			CSCityFacade_ReadWaited(Job->RowsReadback[Slot], Rows * sizeof(FVector4f), Job->Rows[Slot].GetData());
+			ReadBackWaited(Job->RowsReadback[Slot], Rows * sizeof(FVector4f), Job->Rows[Slot].GetData());
 		}
 		if (Job->AttachReadback[0])
 		{
@@ -2191,16 +2280,16 @@ void CSCityFacade_RunWaited(const TSharedRef<FFacadeJob>& Job, bool bModules)
 			Job->AttachCandF.SetNumZeroed(int32(Total * 3u));
 			Job->AttachCandU.SetNumZeroed(int32(Total));
 			Job->AttachState.SetNumZeroed(int32(Total));
-			CSCityFacade_ReadWaited(Job->AttachReadback[0], Total * 3u * uint32(sizeof(FVector4f)), Job->AttachCandF.GetData());
-			CSCityFacade_ReadWaited(Job->AttachReadback[1], Total * uint32(sizeof(FUintVector4)), Job->AttachCandU.GetData());
-			CSCityFacade_ReadWaited(Job->AttachReadback[2], Total * uint32(sizeof(uint32)), Job->AttachState.GetData());
+			ReadBackWaited(Job->AttachReadback[0], Total * 3u * uint32(sizeof(FVector4f)), Job->AttachCandF.GetData());
+			ReadBackWaited(Job->AttachReadback[1], Total * uint32(sizeof(FUintVector4)), Job->AttachCandU.GetData());
+			ReadBackWaited(Job->AttachReadback[2], Total * uint32(sizeof(uint32)), Job->AttachState.GetData());
 		}
 		// The instances written to each attachment mesh: their cursors.
 		if (Job->CursorReadback)
 		{
 			TArray<uint32> Cursors;
 			Cursors.SetNumZeroed(Job->NumBanks() * FacadeAllSlots);
-			CSCityFacade_ReadWaited(Job->CursorReadback, uint32(Cursors.Num()) * sizeof(uint32), Cursors.GetData());
+			ReadBackWaited(Job->CursorReadback, uint32(Cursors.Num()) * sizeof(uint32), Cursors.GetData());
 			for (int32 Slot = 0; Slot < FacadeAttachSlots; Slot++) Job->AttachWritten[Slot] = Cursors[Job->ReadBank * FacadeAllSlots + FacadeSlots + Slot];
 		}
 	});
@@ -2319,7 +2408,10 @@ FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bu
 
 FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits)
 {
-	return LayoutFacade(Kit, Building, Field, StyleBank, StyleKits).Massing;
+	// The count graph alone (MassFacades): the massing LayoutFacade reads back is the count graph's too, and the modules graph after it
+	// leaves it be. One building in, one massing out (none for one with no box).
+	const TArray<FFacadeMassing> Massing = MassFacades(Kit, TConstArrayView<FFacadeBuilding>(&Building, 1), Field, StyleBank, StyleKits);
+	return Massing.Num() > 0 ? Massing[0] : FFacadeMassing();
 }
 
 TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits)
@@ -2524,13 +2616,8 @@ TArray<FUintVector4> FFacadeShapePool::ReadForTest() const
 		AddEnqueueCopyPass(GraphBuilder, Back.Get(), GraphBuilder.RegisterExternalBuffer(Buffer, TEXT("CSCityFacade.Shapes")), Bytes);
 		GraphBuilder.Execute();
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		for (int32 Round = 0; Round < 1000 && !Back->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-		if (const void* Data = Back->Lock(Bytes))
-		{
-			Out.SetNumUninitialized(int32(Words));
-			FMemory::Memcpy(Out.GetData(), Data, Bytes);
-			Back->Unlock();
-		}
+		Out.SetNumUninitialized(int32(Words));
+		if (!ReadBackWaited(Back.Get(), Bytes, Out.GetData())) Out.Reset();
 	});
 	FlushRenderingCommands();
 	return Out;

@@ -1,4 +1,5 @@
 #include "CSCityAttachmentProfile.h"
+#include "CSCityProfileIdentity.h"
 
 namespace
 {
@@ -17,9 +18,7 @@ bool UCSCityAttachmentProfile::ValidateData(FString& Error) const
 {
 	Error.Reset();
 	auto Fail = [&Error](const TCHAR* Message) { Error = Message; return false; };
-	if (!ProfileId.IsValid() || SchemaVersion != 1 || DataRevision < 1) return Fail(TEXT("Invalid attachment profile identity or version."));
-	if (SourceMesh.IsNull() || SourceGeometryHash.Len() != 64) return Fail(TEXT("Source mesh and SHA-256 source fingerprint are required."));
-	for (TCHAR Ch : SourceGeometryHash) if (!FChar::IsHexDigit(Ch)) return Fail(TEXT("Source fingerprint must be hexadecimal."));
+	if (!CSCity::ValidateProfileIdentity(*this, TEXT("attachment profile"), Error)) return false;
 	if (State != ECSCityAttachmentState::PendingReview && State != ECSCityAttachmentState::Ready && State != ECSCityAttachmentState::Disabled) return Fail(TEXT("Unknown attachment profile state."));
 	if (State == ECSCityAttachmentState::Ready && Anchors.IsEmpty()) return Fail(TEXT("A ready profile needs at least one anchor."));
 	TSet<FGuid> Ids;

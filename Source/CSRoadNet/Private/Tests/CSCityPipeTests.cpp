@@ -5,19 +5,26 @@
 #include "CSCityAttachmentProfile.h"
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
-#include "UObject/Package.h"
+#include "CSCityTestUtils.h"
+#include "Engine/StaticMesh.h"
 
 namespace
 {
-// The pipes' four pieces as Scripts/NightCity/MakeNCPipes.py makes them (a pipe 100 across), on a kit's shape, with the odds given.
-void CSCityPipeTests_On(CSCity::FFacadeKitShape& Kit, float Chance, float Branch, float Full, float Base)
+// The pipes' four pieces on a kit's shape, with the odds given: the meshes Scripts/NightCity/MakeNCPipes.py makes (for a pipe 100
+// across), their boxes as a kit takes them (KitShape). False when a mesh is not there.
+bool CSCityPipeTests_On(CSCity::FFacadeKitShape& Kit, float Chance, float Branch, float Full, float Base)
 {
 	using CSCity::FacadePipeSlot;
-	for (int32 Piece = 0; Piece < 4; Piece++) Kit.bHas[FacadePipeSlot + Piece] = true;
-	Kit.Bounds[FacadePipeSlot + 0] = FBox(FVector(-50.0, -50.0, 0.0), FVector(50.0, 50.0, 100.0));
-	Kit.Bounds[FacadePipeSlot + 1] = FBox(FVector(-56.0, -56.0, 0.0), FVector(100.0, 56.0, 156.0));
-	Kit.Bounds[FacadePipeSlot + 2] = FBox(FVector(-56.0, -56.0, -60.0), FVector(60.0, 56.0, 60.0));
-	Kit.Bounds[FacadePipeSlot + 3] = FBox(FVector(-57.0, -80.0, -15.0), FVector(57.0, 57.0, 15.0));
+	// EFacadePipePiece's order.
+	const TCHAR* Names[4] = { TEXT("Straight"), TEXT("Elbow"), TEXT("Tee"), TEXT("Bracket") };
+	for (int32 Piece = 0; Piece < 4; Piece++)
+	{
+		const FString Path = FString::Printf(TEXT("/PCGPlugins/CSRoadNet/Props/Pipes/SM_NCPipe_%s.SM_NCPipe_%s"), Names[Piece], Names[Piece]);
+		const UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, *Path);
+		if (!Mesh) return false;
+		Kit.bHas[FacadePipeSlot + Piece] = true;
+		Kit.Bounds[FacadePipeSlot + Piece] = Mesh->GetBoundingBox();
+	}
 	Kit.PipeChance = Chance;
 	Kit.PipeBranchChance = Branch;
 	Kit.PipeFullHeightChance = Full;
@@ -28,27 +35,18 @@ void CSCityPipeTests_On(CSCity::FFacadeKitShape& Kit, float Chance, float Branch
 	Kit.PipeBranchHeight = 40.0;
 	Kit.PipeBranchBays = 2;
 	Kit.PipeBracketEvery = 200.0;
+	return true;
 }
 
-// A plain box's kit: walls and windows in whole columns, shop fronts and a door on the ground storey, a parapet.
+// A plain box's kit: walls and windows in whole columns, shop fronts and a door on the ground storey (4.5 m), a parapet.
 CSCity::FFacadeKitShape CSCityPipeTests_Kit()
 {
-	using CSCity::EFacadeSlot;
-	CSCity::FFacadeKitShape Kit;
-	for (int32 Slot = 0; Slot <= int32(EFacadeSlot::GroundWindow); Slot++) Kit.bHas[Slot] = true;
-	Kit.Bay = 300.0;
-	Kit.Storey = 400.0;
+	CSCity::FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	Kit.Ground = 450.0;
-	Kit.Parapet = 110.0;
 	Kit.WindowChance = 0.5;
 	Kit.SideWindowChance = 0.5;
 	Kit.BackWindowChance = 0.5;
 	Kit.GroundWindowChance = 0.5;
-	for (const EFacadeSlot Slot : { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow }) Kit.Bounds[int32(Slot)] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Parapet)] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 0.0, 110.0));
-	Kit.Bounds[int32(EFacadeSlot::Roof)] = FBox(FVector(0.0, 0.0, -20.0), FVector(300.0, 300.0, 0.0));
-	Kit.Bounds[int32(EFacadeSlot::CornerInner)] = FBox(FVector(0.0, 0.0, 0.0), FVector(100.0, 100.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Corner)] = FBox(FVector(0.0, -40.0, 0.0), FVector(40.0, 0.0, 400.0));
 	return Kit;
 }
 
@@ -101,23 +99,6 @@ bool CSCityPipeTests_Upright(const FBox& Box)
 	return Size.Z >= 100.0 && Size.Z > 2.0 * FMath::Max(Size.X, Size.Y);
 }
 
-// A Night City prop's profile (Scripts/NightCity/MakeNCSimpleAttachmentAssets.py) copied, its placement set here.
-UCSCityAttachmentProfile* CSCityPipeTests_Piece(const TCHAR* Name, FName Category, float Preferred, float Spread, float Lowest, UCSCityAttachmentProfile* Support = nullptr)
-{
-	const FString Path = FString::Printf(TEXT("/PCGPlugins/CSRoadNet/Props/Attachment/DA_Attachment_NCProp_%s.DA_Attachment_NCProp_%s"), Name, Name);
-	UCSCityAttachmentProfile* Source = LoadObject<UCSCityAttachmentProfile>(nullptr, *Path);
-	if (!Source) return nullptr;
-	UCSCityAttachmentProfile* Piece = DuplicateObject<UCSCityAttachmentProfile>(Source, GetTransientPackage());
-	Piece->Placement.Category = Category;
-	Piece->Placement.PreferredHeight = Preferred;
-	Piece->Placement.HeightSpread = Spread;
-	Piece->Placement.MinHeight = Lowest;
-	Piece->Placement.MaxHeight = 0.0f;
-	Piece->Placement.Clearance = 10.0f;
-	Piece->Placement.Support = Support;
-	return Piece;
-}
-
 // A kept attachment's box in the building's frame, as an axis-aligned box round it.
 FBox CSCityPipeTests_PlacedBox(const CSCity::FFacadeAttachmentPlaced& Placed)
 {
@@ -151,7 +132,7 @@ bool FCSCityPipesTest::RunTest(const FString& Parameters)
 	const double Top = Building.Block.Height;
 
 	TestEqual(TEXT("no pieces: no pipes"), CSCityPipeTests_Pieces(LayoutFacade(Kit, Building)), 0u);
-	CSCityPipeTests_On(Kit, 0.0f, 1.0f, 1.0f, 1.0f);
+	if (!TestTrue(TEXT("the pipes' meshes (MakeNCPipes.py)"), CSCityPipeTests_On(Kit, 0.0f, 1.0f, 1.0f, 1.0f))) return false;
 	TestEqual(TEXT("no odds: no pipes"), CSCityPipeTests_Pieces(LayoutFacade(Kit, Building)), 0u);
 	FFacadeKitShape NoTee = Kit;
 	CSCityPipeTests_On(NoTee, 1.0f, 1.0f, 1.0f, 1.0f);
@@ -293,23 +274,14 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityPipesAttachmentsTest, "PCGPlugins.CSRoad
 bool FCSCityPipesAttachmentsTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	UCSCityFacadeKit* Source = LoadObject<UCSCityFacadeKit>(nullptr, TEXT("/PCGPlugins/CSRoadNet/Houses/NCSimple/DA_NCSimple_Concrete.DA_NCSimple_Concrete"));
-	UCSCityAttachmentProfile* Bracket = CSCityPipeTests_Piece(TEXT("AC_Bracket_W88"), NAME_None, 0.0f, 0.0f, 0.0f);
-	UCSCityAttachmentProfile* Unit = CSCityPipeTests_Piece(TEXT("AC_D_W83"), TEXT("AirConditioner"), 0.0f, 0.0f, 250.0f, Bracket);
-	UCSCityAttachmentProfile* Board = CSCityPipeTests_Piece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
-	if (!TestTrue(TEXT("the Night City kit and props (MakeNCSimpleModules.py, MakeNCSimpleAttachmentAssets.py)"), Source && Bracket && Unit && Board)) return false;
-	UCSCityFacadeKit* Kit = DuplicateObject<UCSCityFacadeKit>(Source, GetTransientPackage());
-	Kit->Attachments.Reset();
-	for (const TPair<UCSCityAttachmentProfile*, float>& Entry : { TPair<UCSCityAttachmentProfile*, float>(Unit, 2.0f), TPair<UCSCityAttachmentProfile*, float>(Board, 1.0f) })
-	{
-		FCSCityFacadeAttachment& Attachment = Kit->Attachments.AddDefaulted_GetRef();
-		Attachment.Piece = Entry.Key;
-		Attachment.Weight = Entry.Value;
-	}
-	Kit->AttachmentDensity = 0.6f;
+	UCSCityAttachmentProfile* Bracket = CSCityTestUtils::NCPiece(TEXT("AC_Bracket_W88"), NAME_None, 0.0f, 0.0f, 0.0f);
+	UCSCityAttachmentProfile* Unit = CSCityTestUtils::NCPiece(TEXT("AC_D_W83"), TEXT("AirConditioner"), 0.0f, 0.0f, 250.0f, Bracket);
+	UCSCityAttachmentProfile* Board = CSCityTestUtils::NCPiece(TEXT("Sign_Board_W300"), TEXT("Sign"), 380.0f, 150.0f, 250.0f);
+	UCSCityFacadeKit* Kit = Bracket && Unit && Board ? CSCityTestUtils::NCKitWithAttachments(TEXT("DA_NCSimple_Concrete"), 0.6f, { { Unit, 2.0f }, { Board, 1.0f } }) : nullptr;
+	if (!TestTrue(TEXT("the Night City kit and props (MakeNCSimpleModules.py, MakeNCSimpleAttachmentAssets.py)"), Kit != nullptr)) return false;
 	Kit->Pipes = FCSCityFacadePipes();
 	FFacadeKitShape Shape = KitShape(*Kit);
-	CSCityPipeTests_On(Shape, 1.0f, 1.0f, 1.0f, 1.0f);
+	if (!TestTrue(TEXT("the pipes' meshes (MakeNCPipes.py)"), CSCityPipeTests_On(Shape, 1.0f, 1.0f, 1.0f, 1.0f))) return false;
 
 	FFacadeBuilding Building;
 	Building.Block.Width = 1800.0;
@@ -355,7 +327,7 @@ bool FCSCityPipesCoverTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
 	FFacadeKitShape Kit = CSCityPipeTests_Kit();
-	CSCityPipeTests_On(Kit, 1.0f, 1.0f, 1.0f, 1.0f);
+	if (!TestTrue(TEXT("the pipes' meshes (MakeNCPipes.py)"), CSCityPipeTests_On(Kit, 1.0f, 1.0f, 1.0f, 1.0f))) return false;
 	FFacadeBuilding Low;
 	Low.Block.Front = FVector2D(0.0, 1.0);
 	Low.Block.Width = 1800.0;

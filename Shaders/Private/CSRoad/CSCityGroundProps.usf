@@ -8,7 +8,8 @@
 // cell it is in; the density and the dirt of the four cells round it, each with the set's defaults where unset, interpolated, the dirt then
 // made a tag), tries the odds (density x the type's AttemptsPerM2 x the cell's square metres), picks a prop by weight from the (type, dirt)
 // bucket, scores it (PropScore, the twin of CSCity::GroundPropScore; v1: KerbDist is the ground's RoadDist, WallDist the distance to the
-// nearest building's ground floor (PropPlotDist: CityEditGpu item 15, CSCityGroundQuery.ush's GroundLotWallDist), Dirt the
+// nearest building's ground floor (PropPlotDist: CityEditGpu item 15, CSCityGroundQuery.ush's GroundLotWallDist), or to its whole footprint
+// for a prop as tall as the room under the building's overhang (its top: the ground there, ZOffset and its height), Dirt the
 // interpolated dirt, the zone Forecourt) and stays at the odds times the score, if the ground is free for the prop's footprint: on the map,
 // its reach off the levels' edges, off the roads and the buildings by its type's clearances and its reach, off the paths by its reach. It turns
 // as its Facing says. Run as GROUND_PROPS_PASS_COUNT it only counts: each prop's candidates in the tile (the room its buffers need), the
@@ -299,18 +300,19 @@ uint PropKey(int2 Cell)
 }
 
 // How far a point is from the nearest building's ground floor (negative in it; CityEditGpu item 15: the plot's rectangle where the network has
-// none), and the way to it, by its distance's slope.
-float PropPlotDist(float2 P)
+// none), and the way to it, by its distance's slope. Top: the top of the prop that keeps off them (world z); as high as the room under a
+// building's overhang, it keeps off that building's whole footprint (GroundLotWallDist).
+float PropPlotDist(float2 P, float Top)
 {
 	float Best = 1e9;
-	for (uint L = 0u; L < GroundNumLots; L++) Best = min(Best, GroundLotWallDist(L, P));
+	for (uint L = 0u; L < GroundNumLots; L++) Best = min(Best, GroundLotWallDist(L, P, Top));
 	return Best;
 }
 
-float2 PropToWall(float2 P)
+float2 PropToWall(float2 P, float Top)
 {
 	const float H = 5.0;
-	const float2 Slope = float2(PropPlotDist(P + float2(H, 0.0)) - PropPlotDist(P - float2(H, 0.0)), PropPlotDist(P + float2(0.0, H)) - PropPlotDist(P - float2(0.0, H)));
+	const float2 Slope = float2(PropPlotDist(P + float2(H, 0.0), Top) - PropPlotDist(P - float2(H, 0.0), Top), PropPlotDist(P + float2(0.0, H), Top) - PropPlotDist(P - float2(0.0, H), Top));
 	const float Length = length(Slope);
 	float2 Out = float2(0.0, -1.0);
 	if (Length > 1e-4) Out = -Slope / Length;
@@ -341,8 +343,8 @@ struct FPropCandidate
 
 // Which way a prop turns (its yaw: its +Y, its front once its QuarterTurns are applied, is (-sin, cos)), as its Facing says: its back to
 // the kerb, to the wall (a plot's edge), to whichever of the two is nearer, its X along that edge, its front either way, or any way; then
-// up to YawJitter either way.
-float PropYaw(uint Prop, uint Key, float2 Local, float2 ToKerb, float Kerb, float Wall)
+// up to YawJitter either way. Top: its top, as PropPlotDist takes it (the wall it turns to is the one Wall measures).
+float PropYaw(uint Prop, uint Key, float2 Local, float2 ToKerb, float Kerb, float Wall, float Top)
 {
 	const uint Facing = (PropTableU[Prop].x >> 4) & 15u;
 	const float Jitter = PropTableF[Prop * PROP_ROWS + 3u].x;
@@ -352,7 +354,7 @@ float PropYaw(uint Prop, uint Key, float2 Local, float2 ToKerb, float Kerb, floa
 	{
 		const bool bKerb = Facing == PROP_FACING_KERB || (Facing != PROP_FACING_WALL && Kerb <= Wall);
 		float2 ToEdge = ToKerb;
-		if (!bKerb) ToEdge = PropToWall(Local);
+		if (!bKerb) ToEdge = PropToWall(Local, Top);
 		float2 Front = -ToEdge;
 		if (Facing == PROP_FACING_ALONG && GroundUnit(Key ^ 0x27D4EB2Fu) < 0.5) Front = ToEdge;
 		Yaw = atan2(-Front.x, Front.y);
@@ -395,8 +397,11 @@ FPropCandidate PropCandidateAt(uint Index)
 	// The ground there: its measures and the prop's score of them; kept at the odds times the score.
 	const FGroundPoint G = GroundAt(C.Local, false);
 	C.Kerb = G.RoadDist;
-	// CityEditGpu item 15: the buildings' ground floors, not their plots' rectangles (GroundAt's PlotDist, which the ground's stairs keep to).
-	C.Wall = PropPlotDist(C.Local);
+	// CityEditGpu item 15: the buildings' ground floors, not their plots' rectangles (GroundAt's PlotDist, which the ground's stairs keep to);
+	// a prop whose top reaches the room under a building's overhang keeps off that building's whole footprint (the user's ruling of
+	// 2026-12-15). Its top as the write pass stands it: its bottom on the ground plus ZOffset, then its height.
+	const float Top = G.Height + PropTableF[C.Prop * PROP_ROWS + 2u].y + PropTableF[C.Prop * PROP_ROWS + 1u].z;
+	C.Wall = PropPlotDist(C.Local, Top);
 	C.Height = G.Height;
 	C.Score = PropScore(C.Prop, C.Kerb, C.Wall, C.Dirt);
 	if (!(Try < Odds * C.Score)) return C;
@@ -405,7 +410,7 @@ FPropCandidate PropCandidateAt(uint Index)
 	const float4 Clear = PropTypeClear[min(C.Type, PROP_TAGS - 1u)];
 	if (!G.bGround || G.TerraceEdge < Reach || G.RoadDist < Clear.y + Reach || C.Wall < Clear.x + Reach) return C;
 	if (GroundNumPaths > 0u && GroundPathDist(C.Local) < Reach) return C;
-	C.Yaw = PropYaw(C.Prop, C.Key, C.Local, G.ToRoad, C.Kerb, C.Wall);
+	C.Yaw = PropYaw(C.Prop, C.Key, C.Local, G.ToRoad, C.Kerb, C.Wall, Top);
 	C.Priority = GroundHash(C.Key ^ 0x2C1B3C6Du);
 	C.bLive = true;
 	return C;

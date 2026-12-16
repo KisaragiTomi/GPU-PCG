@@ -4,6 +4,7 @@
 
 #include "CSCityFacade.h"
 #include "CSCityFacadeKit.h"
+#include "CSCityTestUtils.h"
 #include <cmath>
 
 // No wall under two bays besides what its corners take (CityEditGpu wave 12 W and W2, the user's rulings of 12-09 and 12-10; CSCityFacade.usf's
@@ -14,14 +15,12 @@
 // kit's; else the grid as rounded, two bays at least across and deep, and every outer corner of it a style that takes none (the kit's square
 // corner, its own, else none at all). That grid and the massing on it are worked out here as the shader has them (FacadeWallTests_Grid,
 // FacadeWallTests_Massing), and every building the GPU drew is checked against them. A building W2 leaves alone (round 1's grid, no corner
-// taking a bay, no size drawn again) keeps round 1's massing (package W's, worked out by the same port by its rules) bit for bit.
+// taking a bay, no size drawn again) keeps round 1's massing (package W's, worked out by the same port by its rules) bit for bit. The port
+// has the rules on its own, not the numbers they go by: FACADE_MIN_WALL, FACADE_MAX_BAYS and MASS_LEAST_BAY are the shader's own
+// (CSCityFacadeShared.ush, through CSCityFacade.h), so that the walls are checked against whatever those are.
 
 namespace
 {
-// CSCityFacade.usf's FACADE_MIN_WALL and FACADE_MAX_BAYS.
-constexpr int32 FacadeWallTests_MinWall = 2;
-constexpr int32 FacadeWallTests_MaxBays = 64;
-
 // The draw as CSCityFacade.usf has it (FacadeHash, FacadeDraw, FacadeDrawRange and FacadePrepareCS's massing), with no field and one kit.
 // Each float product and sum is rounded on its own, as the shader's are; where the driver fusing a multiply with the add after it (as it
 // may, precise or not) would floor or pick otherwise, the draw is marked too close to call.
@@ -150,7 +149,7 @@ FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, 
 	// The style the corners take with no field: the one asked for where the kit has a piece for it, else its own.
 	const int32 Asked = int32(Building.CornerStyle);
 	const int32 Usual = Asked <= FacadeCornerStyles && Corner(Asked) > 0.0f ? Asked : 0;
-	const float Two = FacadeWallTests_Mul(FacadeWallTests_Mul(2.0f, Bay), 0.8f);
+	const float Two = FacadeWallTests_Mul(FacadeWallTests_Mul(float(FACADE_MIN_WALL), Bay), float(MASS_LEAST_BAY));
 	Out.bNarrow = !(Two <= Width) || !(Two <= Depth);
 	// The fewest bays from the count rounded up whose walls keep theirs, across then deep; else the grid as rounded, two bays at least, and
 	// where its corners take more than that leaves, a style that takes none on its narrower cells, or where they take a whole side, none:
@@ -165,8 +164,8 @@ FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, 
 	}
 	else
 	{
-		Out.NX = FMath::Max(FacadeWallTests_Round(Width, Bay, 1, FacadeWallTests_MaxBays), FacadeWallTests_MinWall);
-		Out.NY = FMath::Max(FacadeWallTests_Round(Depth, Bay, 1, FacadeWallTests_MaxBays), FacadeWallTests_MinWall);
+		Out.NX = FMath::Max(FacadeWallTests_Round(Width, Bay, 1, FACADE_MAX_BAYS), FACADE_MIN_WALL);
+		Out.NY = FMath::Max(FacadeWallTests_Round(Depth, Bay, 1, FACADE_MAX_BAYS), FACADE_MIN_WALL);
 		const float CellX = Width / float(Out.NX);
 		const float CellY = Depth / float(Out.NY);
 		const int32 EndsX = 2 * FacadeCornerBays(Corner(Usual), CellX);
@@ -176,7 +175,7 @@ FFacadeWallTestsGrid FacadeWallTests_GridAt(const CSCity::FFacadeKitShape& Kit, 
 			Out.bDropped = true;
 			return Out;
 		}
-		if (FacadeWallTests_MinWall + EndsX > Out.NX || FacadeWallTests_MinWall + EndsY > Out.NY)
+		if (FACADE_MIN_WALL + EndsX > Out.NX || FACADE_MIN_WALL + EndsY > Out.NY)
 		{
 			const float Cell = FMath::Min(CellX, CellY);
 			const int32 Square = int32(ECSCityCornerStyle::Square);
@@ -211,7 +210,7 @@ struct FFacadeWallTestsRules
 // drawn among has one that leaves each wall its bays. Round 1's: an L 4 x 4, a U or a T 6 x 4, a courtyard a court of two inside its ring.
 void FacadeWallTests_Room(int32 NX, int32 NY, const FFacadeWallTestsRules& Rules, bool (&Room)[6])
 {
-	constexpr int32 W = FacadeWallTests_MinWall;
+	constexpr int32 W = FACADE_MIN_WALL;
 	const int32 OuterX = W + 2 * Rules.EatX;
 	const int32 HalfX = W + Rules.EatX;
 	const int32 OuterY = W + 2 * Rules.EatY;
@@ -288,7 +287,7 @@ struct FFacadeWallTestsDraw
 };
 
 // The walls of a tier short of their bays (At: whether it has cell I, J, none off the grid): on each of the four sides, every run of its
-// cells along a row or a column with no cell of the tier past them that way, against FacadeWallTests_MinWall and what the outer corners at
+// cells along a row or a column with no cell of the tier past them that way, against FACADE_MIN_WALL and what the outer corners at
 // the run's two ends take (EatX off a wall along X, EatY along Y; an inner corner none: CSCityFacade.usf's MassEnd). How many fall short.
 template <typename FAt>
 int32 FacadeWallTests_Short(int32 GridX, int32 GridY, int32 EatX, int32 EatY, const FAt& At)
@@ -329,7 +328,7 @@ int32 FacadeWallTests_Short(int32 GridX, int32 GridY, int32 EatX, int32 EatY, co
 				}
 				if (Run > 0)
 				{
-					int32 Least = FacadeWallTests_MinWall;
+					int32 Least = FACADE_MIN_WALL;
 					for (const int32 V : { Step - Run, Step }) Least += (bRows ? Outer(V, Edge) : Outer(Edge, V)) ? Eat : 0;
 					Short += Run < Least ? 1 : 0;
 				}
@@ -366,7 +365,7 @@ FFacadeWallTestsDraw FacadeWallTests_Massing(const CSCity::FFacadeKitShape& Kit,
 	};
 	auto Rect = [](int32 I0, int32 I1, int32 J0, int32 J1) { return FFacadeWallTestsRect{ I0, I1, J0, J1 }; };
 	// What the walls between two outer corners (Outer) and between an outer and an inner one (Half) need along X and along Y.
-	constexpr int32 W = FacadeWallTests_MinWall;
+	constexpr int32 W = FACADE_MIN_WALL;
 	const int32 OuterX = W + 2 * Rules.EatX;
 	const int32 HalfX = W + Rules.EatX;
 	const int32 OuterY = W + 2 * Rules.EatY;
@@ -560,24 +559,6 @@ bool FacadeWallTests_AllBut(const CSCity::FFacadeMassing& Massing, int32 Tier, s
 	return true;
 }
 
-// A box kit as CSCityTests.cpp's: 3 m bays, 4 m storeys, a parapet, 40 cm corners (which take no bays). No pipes or attachments: their
-// passes look through every building of a write.
-CSCity::FFacadeKitShape FacadeWallTests_Kit()
-{
-	using CSCity::EFacadeSlot;
-	CSCity::FFacadeKitShape Kit;
-	for (int32 Slot = 0; Slot <= int32(EFacadeSlot::GroundWindow); Slot++) Kit.bHas[Slot] = true;
-	Kit.Bay = 300.0;
-	Kit.Storey = 400.0;
-	Kit.Parapet = 110.0;
-	for (const EFacadeSlot Slot : { EFacadeSlot::Wall, EFacadeSlot::Window, EFacadeSlot::Door, EFacadeSlot::GroundWall, EFacadeSlot::GroundWindow }) Kit.Bounds[int32(Slot)] = FBox(FVector(0.0, -50.0, 0.0), FVector(300.0, 0.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Parapet)] = FBox(FVector(0.0, -40.0, 0.0), FVector(300.0, 0.0, 110.0));
-	Kit.Bounds[int32(EFacadeSlot::Roof)] = FBox(FVector(0.0, 0.0, -20.0), FVector(300.0, 300.0, 0.0));
-	Kit.Bounds[int32(EFacadeSlot::CornerInner)] = FBox(FVector(0.0, 0.0, 0.0), FVector(100.0, 100.0, 400.0));
-	Kit.Bounds[int32(EFacadeSlot::Corner)] = FBox(FVector(0.0, -40.0, 0.0), FVector(40.0, 0.0, 400.0));
-	return Kit;
-}
-
 // The kit's odds: even for every shape, every stacking likely, overhangs Bays deep.
 void FacadeWallTests_EvenOdds(CSCity::FFacadeKitShape& Kit, int32 Bays, int32 MinSetbackStoreys)
 {
@@ -589,17 +570,8 @@ void FacadeWallTests_EvenOdds(CSCity::FFacadeKitShape& Kit, int32 Bays, int32 Mi
 	Kit.OverhangBays = Bays;
 }
 
-// A corner piece Size wide along both walls (a round one, as CSCityTests.cpp's CSCityTests_SetCorner has it): the kit's own (Auto) or a
-// corner style's.
-void FacadeWallTests_SetCorner(CSCity::FFacadeKitShape& Kit, ECSCityCornerStyle Style, double Size)
-{
-	const int32 Slot = CSCity::FacadeCornerSlot(Style, CSCity::EFacadeCornerPiece::Corner);
-	Kit.bHas[Slot] = true;
-	Kit.Bounds[Slot] = FBox(FVector(0.0, -Size, 0.0), FVector(Size, 0.0, 400.0));
-}
-
-// Building Index of a batch: a box Width by Depth and S storeys of FacadeWallTests_Kit's, 60 m from the one before in rows of 128 (nothing
-// of one reaches another), its front +Y.
+// Building Index of a batch: a box Width by Depth and S storeys of the box kit's (CSCityTestUtils::BoxKit), 60 m from the one before in
+// rows of 128 (nothing of one reaches another), its front +Y.
 CSCity::FFacadeBuilding FacadeWallTests_Box(int32 Index, double Width, double Depth, int32 S, uint32 Seed, ECSCityMassShape Shape, ECSCityMassStack Stack,
 	ECSCityMassOverhang Overhang = ECSCityMassOverhang::Auto)
 {
@@ -616,7 +588,7 @@ CSCity::FFacadeBuilding FacadeWallTests_Box(int32 Index, double Width, double De
 	return Building;
 }
 
-// The same, NX by NY whole bays of FacadeWallTests_Kit's.
+// The same, NX by NY whole bays of the box kit's.
 CSCity::FFacadeBuilding FacadeWallTests_Building(int32 Index, int32 NX, int32 NY, int32 S, uint32 Seed, ECSCityMassShape Shape, ECSCityMassStack Stack,
 	ECSCityMassOverhang Overhang = ECSCityMassOverhang::Auto)
 {
@@ -716,7 +688,7 @@ FFacadeWallTestsTally FacadeWallTests_Check(FAutomationTestBase& Test, const FSt
 		{
 			const double Narrowest = FMath::Min(Building.Block.Width / M.GridX, Building.Block.Depth / M.GridY) / Kit.Bay;
 			Tally.Narrowest = FMath::Min(Tally.Narrowest, Narrowest);
-			if (Narrowest < 0.8 - 1e-4)
+			if (Narrowest < MASS_LEAST_BAY - 1e-4)
 			{
 				Thin++;
 				Tell(TEXT("bays under 0.8 of the kit's"), Index, G);
@@ -746,8 +718,8 @@ FFacadeWallTestsTally FacadeWallTests_Check(FAutomationTestBase& Test, const FSt
 
 		// As W2 draws it, and as round 1 did on the grid it rounded.
 		const FFacadeWallTestsDraw After = FacadeWallTests_Massing(Kit, Building, G.NX, G.NY, S, Now);
-		const int32 RX = FacadeWallTests_Round(float(Building.Block.Width), Bay, 1, FacadeWallTests_MaxBays);
-		const int32 RY = FacadeWallTests_Round(float(Building.Block.Depth), Bay, 1, FacadeWallTests_MaxBays);
+		const int32 RX = FacadeWallTests_Round(float(Building.Block.Width), Bay, 1, FACADE_MAX_BAYS);
+		const int32 RY = FacadeWallTests_Round(float(Building.Block.Depth), Bay, 1, FACADE_MAX_BAYS);
 		const FFacadeWallTestsDraw Round1 = FacadeWallTests_Massing(Kit, Building, RX, RY, S, Before);
 		if (After.bAmbiguous || Round1.bAmbiguous)
 		{
@@ -794,7 +766,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeWallForcedTest, "PCGPlugins.CSRoad
 bool FCSCityFacadeWallForcedTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	const FFacadeKitShape Kit = FacadeWallTests_Kit();
+	const FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	struct FStacking
 	{
 		ECSCityMassStack Stack;
@@ -831,7 +803,7 @@ bool FCSCityFacadeWallAutoTest::RunTest(const FString& Parameters)
 	const int32 Storeys[] = { 2, 4, 6, 9, 14, 24 };
 	for (const int32 Bays : { 1, 2 })
 	{
-		FFacadeKitShape Kit = FacadeWallTests_Kit();
+		FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 		FacadeWallTests_EvenOdds(Kit, Bays, Bays == 1 ? 4 : 2);
 		TArray<FFacadeBuilding> Buildings;
 		for (int32 NX = 1; NX <= 16; NX++) for (int32 NY = 1; NY <= 12; NY++) for (const int32 S : Storeys) for (int32 Seed = 0; Seed < 4; Seed++)
@@ -856,7 +828,7 @@ bool FCSCityFacadeWallAutoTest::RunTest(const FString& Parameters)
 
 	// The kit class's own odds, on plots of 3 to 8 bays by 2 to 7 and 2 to 8 storeys.
 	const UCSCityFacadeKit* Defaults = GetDefault<UCSCityFacadeKit>();
-	FFacadeKitShape City = FacadeWallTests_Kit();
+	FFacadeKitShape City = CSCityTestUtils::BoxKit();
 	const float Weights[5] = { Defaults->BoxWeight, Defaults->LWeight, Defaults->UWeight, Defaults->TWeight, Defaults->CourtyardWeight };
 	for (int32 K = 0; K < 5; K++) City.ShapeWeights[K] = FMath::Max(Weights[K], 0.0f);
 	City.SetbackChance = FMath::Clamp(Defaults->SetbackChance, 0.0f, 1.0f);
@@ -871,7 +843,7 @@ bool FCSCityFacadeWallAutoTest::RunTest(const FString& Parameters)
 	return true;
 }
 
-// Small grids, each with what it must come to whatever its seed (eight of them a case), FacadeWallTests_Kit's corners taking no bays: an L
+// Small grids, each with what it must come to whatever its seed (eight of them a case), the box kit's corners taking no bays: an L
 // needs 4 x 4 bays and cuts 2 x 2 there; a U 6 x 3 (W2: its front part a bay deep at least), its notch 2 x 2; a T 6 x 4, its corners 2 x 2;
 // a courtyard 4 x 4 with a court of 2 x 2, and on 8 x 8 a ring two deep round 4 x 4; an overhang whose base would be a bay deep or across
 // stands flush; a box a bay across or deep is given two (MassLeastGrid): an L asked of it a box, a setback along it kept, an overhang at
@@ -882,7 +854,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeWallSmallTest, "PCGPlugins.CSRoadN
 bool FCSCityFacadeWallSmallTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	const FFacadeKitShape Kit = FacadeWallTests_Kit();
+	const FFacadeKitShape Kit = CSCityTestUtils::BoxKit();
 	constexpr int32 Seeds = 8;
 	TArray<FFacadeBuilding> Buildings;
 	auto Add = [&Buildings](int32 NX, int32 NY, int32 S, ECSCityMassShape Shape, ECSCityMassStack Stack = ECSCityMassStack::None, ECSCityMassOverhang Overhang = ECSCityMassOverhang::Auto)
@@ -961,17 +933,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityFacadeWallCornersTest, "PCGPlugins.CSRoa
 bool FCSCityFacadeWallCornersTest::RunTest(const FString& Parameters)
 {
 	using namespace CSCity;
-	FFacadeKitShape Round = FacadeWallTests_Kit();
+	FFacadeKitShape Round = CSCityTestUtils::BoxKit();
 	FacadeWallTests_EvenOdds(Round, 1, 2);
-	FacadeWallTests_SetCorner(Round, ECSCityCornerStyle::Auto, 300.0);
+	CSCityTestUtils::SetCorner(Round, 300.0);
 	FFacadeKitShape Large = Round;
-	FacadeWallTests_SetCorner(Large, ECSCityCornerStyle::Auto, 600.0);
+	CSCityTestUtils::SetCorner(Large, 600.0);
 	FFacadeKitShape Square = Large;
-	FacadeWallTests_SetCorner(Square, ECSCityCornerStyle::Square, 40.0);
-	FFacadeKitShape Styles = FacadeWallTests_Kit();
+	CSCityTestUtils::SetCorner(Square, 40.0, ECSCityCornerStyle::Square);
+	FFacadeKitShape Styles = CSCityTestUtils::BoxKit();
 	FacadeWallTests_EvenOdds(Styles, 1, 2);
-	FacadeWallTests_SetCorner(Styles, ECSCityCornerStyle::Round, 300.0);
-	FacadeWallTests_SetCorner(Styles, ECSCityCornerStyle::RoundLarge, 600.0);
+	CSCityTestUtils::SetCorner(Styles, 300.0, ECSCityCornerStyle::Round);
+	CSCityTestUtils::SetCorner(Styles, 600.0, ECSCityCornerStyle::RoundLarge);
 	struct FCornerKit
 	{
 		const TCHAR* Name;
@@ -1042,7 +1014,7 @@ bool FCSCityFacadeWallCornersTest::RunTest(const FString& Parameters)
 	const FVector2D Sizes[] = { FVector2D(300.0, 1200.0), FVector2D(470.0, 900.0), FVector2D(490.0, 900.0), FVector2D(1200.0, 1200.0), FVector2D(2000.0, 450.0) };
 	for (const FVector2D& Size : Sizes) Narrow.Add(FacadeWallTests_Box(Narrow.Num(), Size.X, Size.Y, 3, FacadeWallTests_Hash(uint32(Narrow.Num()) + 0x61C88647u), Box, ECSCityMassStack::None));
 	TArray<FFacadeMassing> Given;
-	const TArray<FFacadeBankResult> Results = FacadeBanksForTest({ FacadeWallTests_Kit() }, Narrow, nullptr, &Given);
+	const TArray<FFacadeBankResult> Results = FacadeBanksForTest({ CSCityTestUtils::BoxKit() }, Narrow, nullptr, &Given);
 	if (TestEqual(TEXT("narrow: one bank"), Results.Num(), 1))
 	{
 		TestEqual(TEXT("narrow: the boxes too narrow for two bays counted"), Results[0].Narrow, 3);

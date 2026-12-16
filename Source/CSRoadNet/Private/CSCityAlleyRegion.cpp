@@ -84,9 +84,7 @@ void ACSCityAlleyRegion::Generate()
 	// (CSRoadSplineNetwork), so that moving one away gives the alleys back.
 	const double Height = GetActorLocation().Z;
 	const double Reach = ACSRoadNetworkActor::RoadWidth(Network, AlleyPrefab) * 0.5 + double(Network->SplineSettings.AlleyClearance) * 100.0;
-	FBox2D Area(ForceInit);
-	for (const FVector2D& Corner : Region) Area += Corner;
-	Area = Area.ExpandBy(10000.0);
+	const FBox2D Area = FBox2D(Region).ExpandBy(10000.0);
 	TArray<CSCity::FRoadLine> SmallRoads;
 	for (const ACSRoadSplineActor* Road : TActorRange<ACSRoadSplineActor>(World))
 	{

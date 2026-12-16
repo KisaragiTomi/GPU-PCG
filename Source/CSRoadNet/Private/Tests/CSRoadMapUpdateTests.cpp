@@ -1047,7 +1047,9 @@ bool FCSRoadMapQueryLimitsTest::RunTest(const FString& Parameters)
 
 // The deck's bottom in every road's record (RoadMapDeckRow; the bridge piers read it): built in tiles and whole, each road's is its own edge
 // composition's FMath::Min(-0.35f, m_HeightRange.min), bit for bit as CSRoadBridgePiers::Deck takes it from a build's composition; the row's
-// y, z its spline's id (CityEditGpu P8 step 3: the spec the graph built the road from, FRoadSpec::Spline; the three splines' three), w zero.
+// y, z its spline's id (CityEditGpu P8 step 3: the spec the graph built the road from, FRoadSpec::Spline; the three splines' three), w the steps
+// the city streets' layouts sample its centre curve in (CityEditGpu wave 13 C13: CSRoadNetworkActor_SampleSteps of the graph's curve, about 2 m
+// apart along its control polygon in the build's metres, 1 to 256).
 // A crossing of a medium and a small road and a road with a stretch 10 m up (elevated: twice CS2's elevation limit of 4 m on both sides,
 // CSRoadComposition.cpp), each record matched to the road of the whole network's graph with its centre curve. A synthetic road keeps the
 // bottom and the spline it is given.
@@ -1126,8 +1128,12 @@ bool FCSRoadMapDeckTest::RunTest(const FString& Parameters)
 			Groups.Add(Group);
 			const FVector4f& Row = Mirror.Roads[int32(Slot * RoadMapRoadStride + RoadMapDeckRow)];
 			Bottoms.Add(CSRoadMapUpdateTests_Bits(Row.X));
+			const Bezier4x3& MatchCurve = Graph.CurveData[Match->Entity].m_Bezier;
+			const FVector3d P[4] = { FVector3d(MatchCurve.a.x, MatchCurve.a.y, MatchCurve.a.z), FVector3d(MatchCurve.b.x, MatchCurve.b.y, MatchCurve.b.z),
+				FVector3d(MatchCurve.c.x, MatchCurve.c.y, MatchCurve.c.z), FVector3d(MatchCurve.d.x, MatchCurve.d.y, MatchCurve.d.z) };
+			const int32 Steps = FMath::Clamp(FMath::CeilToInt32((FVector3d::Distance(P[0], P[1]) + FVector3d::Distance(P[1], P[2]) + FVector3d::Distance(P[2], P[3])) / 2.0), 1, 256);
 			const bool bSame = CSRoadMapUpdateTests_Bits(Row.X) == CSRoadMapUpdateTests_Bits(Expected) && Group != 0u && Mirror.RoadGroup(Slot) == Group
-				&& CSRoadMapUpdateTests_Bits(Row.W) == 0u && CSRoadMapUpdateTests_Bits(Mirror.RoadDeckBottom(Slot)) == CSRoadMapUpdateTests_Bits(Expected);
+				&& CSRoadMapUpdateTests_Bits(Row.W) == CSRoadMapUpdateTests_Bits(float(Steps)) && CSRoadMapUpdateTests_Bits(Mirror.RoadDeckBottom(Slot)) == CSRoadMapUpdateTests_Bits(Expected);
 			if (!bSame && Differ++ < 4) AddError(FString::Printf(TEXT("%s: slot %u: its deck's row (%.6f, %08x, %08x, %08x), its composition's bottom %.6f m, its spline %016llx"), *Case, Slot, Row.X,
 				CSRoadMapUpdateTests_Bits(Row.Y), CSRoadMapUpdateTests_Bits(Row.Z), CSRoadMapUpdateTests_Bits(Row.W), Expected, Group));
 		}

@@ -235,18 +235,6 @@ const FCSCityFacadeModule& CSCityGround_Module(const UCSCityGroundKit& Kit, int3
 	return EGroundSlot(Slot) == EGroundSlot::Path ? Kit.Path : Kit.Stair;
 }
 
-FBox CSCityGround_Turned(const FBox& Box, int32 Turns)
-{
-	FBox Out(ForceInit);
-	for (const FVector& Corner : { Box.Min, Box.Max, FVector(Box.Min.X, Box.Max.Y, Box.Min.Z), FVector(Box.Max.X, Box.Min.Y, Box.Max.Z) })
-	{
-		FVector P = Corner;
-		for (int32 T = 0; T < (Turns & 3); T++) P = FVector(-P.Y, P.X, P.Z);
-		Out += P;
-	}
-	return Out;
-}
-
 // Whether a segment passes through a box: a long diagonal edge's bounds take in tiles it comes nowhere near.
 bool CSCityGround_SegmentInBox(const FVector2D& A, const FVector2D& B, const FBox2D& Box)
 {
@@ -708,7 +696,7 @@ FGroundKitShape GroundKitShape(const UCSCityGroundKit& Kit)
 		if (!Box.IsValid) continue;
 		Shape.bHas[Slot] = true;
 		Shape.Turns[Slot] = Module.QuarterTurns & 3;
-		Shape.Bounds[Slot] = CSCityGround_Turned(Box, Shape.Turns[Slot]);
+		Shape.Bounds[Slot] = TurnedBox(Box, Shape.Turns[Slot]);
 	}
 	Shape.Reach = FMath::Max(double(Kit.Reach), 0.0) * 100.0;
 	Shape.StairRise = FMath::Max(double(Kit.StairRise), 1.0);
@@ -744,6 +732,7 @@ FGroundLot GroundLot(const FLot& Lot)
 	Out.Front = Lot.Front;
 	Out.HalfWidth = Lot.Width * 0.5;
 	Out.HalfDepth = Lot.Depth * 0.5;
+	Out.Base = Lot.Base;
 	return Out;
 }
 
@@ -1023,47 +1012,18 @@ FGroundLayout LayoutGround(const FGroundKitShape& Kit, const FGroundTile& Tile)
 	ENQUEUE_RENDER_COMMAND(CSCityGroundLayout)([Job](FRHICommandListImmediate& RHICmdList)
 	{
 		Job->RunCount(RHICmdList);
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		// Not done yet: the counts not back, or counted again for want of road rows' room (CityEditGpu C3): the GPU given it and waited for.
-		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
-		{
-			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
-		}
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		WaitUntilLanded(RHICmdList, *Job);
+		// What could not be read is left empty (the edges' count 0).
 		for (int32 Slot = 0; Slot < GroundSlots; Slot++)
 		{
-			FRHIGPUBufferReadback* Readback = Job->RowsReadback[Slot];
-			if (!Readback) continue;
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
 			const uint32 Rows = Job->Counts[Slot] * CS_GPU_INSTANCED_ROW_FLOAT4S;
-			if (const void* Data = Readback->Lock(Rows * sizeof(FVector4f)))
-			{
-				Job->Rows[Slot].SetNumUninitialized(int32(Rows));
-				FMemory::Memcpy(Job->Rows[Slot].GetData(), Data, Rows * sizeof(FVector4f));
-				Readback->Unlock();
-			}
+			Job->Rows[Slot].SetNumUninitialized(int32(Rows));
+			if (!ReadBackWaited(Job->RowsReadback[Slot], Rows * sizeof(FVector4f), Job->Rows[Slot].GetData())) Job->Rows[Slot].Reset();
 		}
-		if (FRHIGPUBufferReadback* Readback = Job->EdgesReadback)
-		{
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-			const uint32 Rows = Job->NumEdgePieces() * CSCityGround_EdgeFloat4s;
-			if (const void* Data = Readback->Lock(Rows * sizeof(FVector4f)))
-			{
-				Job->EdgeRows.SetNumUninitialized(int32(Rows));
-				FMemory::Memcpy(Job->EdgeRows.GetData(), Data, Rows * sizeof(FVector4f));
-				Readback->Unlock();
-			}
-		}
-		if (FRHIGPUBufferReadback* Readback = Job->EdgeCounterReadback)
-		{
-			for (int32 Round = 0; Round < 1000 && !Readback->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-			if (const void* Data = Readback->Lock(2 * sizeof(uint32)))
-			{
-				FMemory::Memcpy(Job->EdgeWritten, Data, 2 * sizeof(uint32));
-				Readback->Unlock();
-			}
-		}
+		const uint32 EdgeRows = Job->NumEdgePieces() * CSCityGround_EdgeFloat4s;
+		Job->EdgeRows.SetNumUninitialized(int32(EdgeRows));
+		if (!ReadBackWaited(Job->EdgesReadback, EdgeRows * sizeof(FVector4f), Job->EdgeRows.GetData())) Job->EdgeRows.Reset();
+		ReadBackWaited(Job->EdgeCounterReadback, 2 * sizeof(uint32), Job->EdgeWritten);
 	});
 	FlushRenderingCommands();
 	for (int32 Slot = 0; Slot < GroundSlots; Slot++)
@@ -1122,14 +1082,8 @@ FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile)
 	ENQUEUE_RENDER_COMMAND(CSCityGroundMeshForTest)([Job, &Out](FRHICommandListImmediate& RHICmdList)
 	{
 		Job->RunCount(RHICmdList);
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
 		// As LayoutGround: a count run again for want of road rows' room is given to the GPU and waited for.
-		for (int32 Round = 0; Round < 1000 && Job->State.load() == 0; Round++)
-		{
-			Job->Look(RHICmdList);
-			if (Job->State.load() == 0) RHICmdList.SubmitAndBlockUntilGPUIdle();
-		}
-		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		WaitUntilLanded(RHICmdList, *Job);
 		if (Job->State.load() != 1 || !Job->Edges || !Job->EdgeCounter) return;
 		const uint32 Walls = Job->Walls();
 		const uint32 Surfaces = Job->Surfaces();
@@ -1166,13 +1120,9 @@ FGroundMeshData MeshGround(const FGroundKitShape& Kit, const FGroundTile& Tile)
 		AddEnqueueCopyPass(GraphBuilder, &CountersBack, Targets.Counters, 2u * sizeof(uint32));
 		GraphBuilder.Execute();
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		for (FRHIGPUBufferReadback* Back : { &PositionsBack, &TangentsBack, &IndicesBack, &MaterialsBack, &CountersBack }) for (int32 Round = 0; Round < 1000 && !Back->IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
+		for (FRHIGPUBufferReadback* Back : { &PositionsBack, &TangentsBack, &IndicesBack, &MaterialsBack, &CountersBack }) WaitForReadback(*Back);
 		uint32 Counts[2] = {};
-		if (const void* Data = CountersBack.Lock(2u * sizeof(uint32)))
-		{
-			FMemory::Memcpy(Counts, Data, 2u * sizeof(uint32));
-			CountersBack.Unlock();
-		}
+		ReadBackWaited(&CountersBack, 2u * sizeof(uint32), Counts);
 		const uint32 NumVertices = FMath::Min(Counts[0], Vertices);
 		const uint32 NumIndices = FMath::Min(Counts[1], Indices) / 3u * 3u;
 		if (const float* Data = static_cast<const float*>(PositionsBack.Lock(Vertices * 3u * sizeof(float))))
@@ -1230,13 +1180,8 @@ TArray<double> GroundHeights(const FGroundKitShape& Kit, const FGroundTile& Tile
 		AddEnqueueCopyPass(GraphBuilder, &Readback, Buffer, sizeof(float) * Query.Num());
 		GraphBuilder.Execute();
 		RHICmdList.SubmitAndBlockUntilGPUIdle();
-		for (int32 Round = 0; Round < 1000 && !Readback.IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
-		if (const void* Data = Readback.Lock(sizeof(float) * Query.Num()))
-		{
-			Heights.SetNumUninitialized(Query.Num());
-			FMemory::Memcpy(Heights.GetData(), Data, sizeof(float) * Query.Num());
-			Readback.Unlock();
-		}
+		Heights.SetNumUninitialized(Query.Num());
+		if (!ReadBackWaited(&Readback, sizeof(float) * Query.Num(), Heights.GetData())) Heights.Reset();
 	});
 	FlushRenderingCommands();
 	for (const float Height : Heights) Out.Add(double(Height));

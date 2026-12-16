@@ -10,8 +10,8 @@
 //    its constants, float4s), then the values of its columns and rows of tiles, a uint4 each: the x (y) of its points relative to the middle
 //    of each column (row) of tiles it reaches, worked out in double and rounded to float on the CPU exactly as CSCityGround_Inputs rounds
 //    them for a tile. The pass only moves those bits, so a tile's rows are bit for bit what the CPU's gathering packed (City.GroundResident).
-//    Rows an element packs into, constants it keeps: plots 2, 1 (front, half width, half depth); edges 3, 2 (the ways before and after it; the
-//    tops either side); paths 2, 1 (half width).
+//    Rows an element packs into, constants it keeps: plots 2, 2 (front, half width, half depth; CityEditGpu item 15: its ground floor's place
+//    in the pool and its building's base); edges 3, 2 (the ways before and after it; the tops either side); paths 2, 1 (half width).
 //  - The index is by ground tile (GroundTileCm squares of the world, 32 m cells times a power of two; made again when that size changes):
 //    each tile's entries are the elements the CPU's gathering took for it, in its order, by its own tests in double: an outline edge whose
 //    segment passes through the tile's box and GroundTileMargin round it (CSCityGround_SegmentInBox); a piece of path whose box and half

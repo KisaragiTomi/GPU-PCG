@@ -12,12 +12,17 @@ a special building rewrites only the tiles around it, and the alleys are never l
 Same flat ground as L_SplineRoadDemo. Refuses to overwrite the level; delete it first to make it
 again.
 """
+import os
+import sys
+
 import unreal
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import ue_levels
 
 LEVEL = "/PCGPlugins/CSRoadNet/L_CityDemo"
 FOLDER = "/PCGPlugins/CSRoadNet"
 GROUND_MATERIAL = FOLDER + "/M_SplineRoadDemoGround"
-TEMPLATE = "/Engine/Maps/Templates/Template_Default"
 NEVER = unreal.PropertyAccessChangeNotifyMode.NEVER
 KEEP = unreal.AttachmentRule.KEEP_WORLD
 
@@ -51,22 +56,12 @@ def build():
     if ASSETS.does_asset_exist(LEVEL):
         unreal.log_error("CS2CITYDEMO {} exists; delete it to make it again".format(LEVEL))
         return
-    if not LEVELS.new_level_from_template(LEVEL, TEMPLATE):
-        unreal.log_error("CS2CITYDEMO could not create {} from {}".format(LEVEL, TEMPLATE))
+    if not ue_levels.new_level(LEVEL):
+        unreal.log_error("CS2CITYDEMO could not create {} from {}".format(LEVEL, ue_levels.TEMPLATE))
         return
 
     # The template's floor is 10 m wide.
-    for actor in ACTORS.get_all_level_actors():
-        component = actor.get_component_by_class(unreal.StaticMeshComponent) if isinstance(actor, unreal.StaticMeshActor) else None
-        mesh = component.get_editor_property("static_mesh") if component else None
-        if mesh and mesh.get_name() == "SM_Template_Map_Floor":
-            ACTORS.destroy_actor(actor)
-    ground = ACTORS.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector(0.0, 0.0, -25.0))
-    ground.set_actor_label("Ground")
-    ground.set_actor_scale3d(unreal.Vector(4000.0, 4000.0, 1.0))
-    component = ground.get_component_by_class(unreal.StaticMeshComponent)
-    component.set_editor_property("static_mesh", unreal.load_asset("/Engine/BasicShapes/Plane"))
-    component.set_material(0, ground_material())
+    ue_levels.ground_plane(unreal.Vector(0.0, 0.0, -25.0), unreal.Vector(4000.0, 4000.0, 1.0), ground_material())
 
     network = ACTORS.spawn_actor_from_class(unreal.load_class(None, "/Script/CSRoadNet.CSRoadNetworkActor"), unreal.Vector(0.0, 0.0, 0.0))
     network.set_actor_label("CS2 City")

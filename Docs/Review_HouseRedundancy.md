@@ -17,11 +17,26 @@
   - C27（`LayoutAfter`）；
   - C02（路网那份签名没了，不再重复）；
   - C23（那行已改写）。
+- **12-15 复核（按 c7f7e3e）：** 9 条已随之后的提交消掉，已删：
+  - A19、A22、C06、C12、C28：019ecb7（第八轮：shader 类统一用宏，B6 一次写入带全部 bank，C7 立面按页写入）；
+  - A24：a713f38（C2 悬空体量上 GPU）；
+  - C08、C29：3eaeb38（楼带的楼块上 GPU）；
+  - B18：aef031c（按用户 12-07 的答复删掉 `&& bFacade`）。
+- **12-15 第十三轮：** A10、A23、C30、E26 做完，已删；A25、E27 做了一半。
+- **12-16 第十三轮：**
+  - G12：B05、B01 做完，已删；A03 做了大半，剩下两处随 G3 做完；
+  - G7：C18、C24、E01、E02、E05、E07、E10、E11、E14 做完，已删。E05 按定好的做法只给新测试用，老测试不回改；
+  - G3：B06–B11、B13、B14、B22、B23、B25 做完。A03 剩下的两处（`MASS_HAS_*` 对 `CSCityFacade_BankRows` 的位序、`FacadeBuildingsU` 的位段）也收进了 `CSCityFacadeShared.ush`，C++ 用 `static_assert` 核对。这几条连同 A03 整条已删；
+  - G45：A04、A05、A06、A14、A15 做完，已删；
+  - A25 剩下那处（`CSCityFacade.cpp` 建组件前的判空）主会话做完，已删；
+  - G8（脚本去重）：E21、E22、E24、E27、E28 做完，已删。槽名改由 C++ 给出（`UCSCityFacadeKit::GetFacadeSlotNames`），截图脚本数全部槽。E19、E25 只剩 Palmsland 那部分，改动在工程 `Saved/CityEditGpu_Wave13/H/G8/patches/g8_4_palmsland_held.patch`（只在本机），等能测 Palmsland 再换进；
+  - C13（楼带的道路输入改读路图）做完，已删：楼带和批量楼共用一份路表（`CSRoadNetworkActor_FillRoadTables`），路网在路图写完时排楼带；`UpdateStreets` 每轮的取线、采样和 `FollowedWidth` 那份 `RoadWidth()` 副本一起删了；高架和隧道照旧挡楼块。规则在 `CSRoadNetworkActor.h` 的 `PlotRoads`、`RoadMapReadyForStreets` 两处注释和 `CSCityStreetActor.h` 开头。
+- **12-16 定不做：** B21（区域的件权重和改由 C++ 预算），已删。它要多开一张 SRV，运行时省得很少，权重取整可能翻，方向也和「逻辑尽量放 GPU」相反。
 - 改动要点都在源码注释里。表里标 🟡 的条目只做了一部分，并写明剩下什么。
 
-**Tiny Glade 房子、墙、楼梯不在范围内**（用户 11-18：不需要管）。删掉之前的全文备份在工程 `Saved/DeletedDocs_20261118/Docs__Review_HouseRedundancy.md`。
+**Tiny Glade 房子、墙、楼梯不在范围内**（用户 11-18：不需要管）。11-18 删掉之前的全文备份（原在工程 `Saved/DeletedDocs_20261118/`）已经不在了；之后删掉的条目用 git 历史找，12-15 删之前的全文是 `git show c7f7e3e:Docs/Review_HouseRedundancy.md`。
 
-行号取自 11-16 的快照，之后漂移很多，动手前请按函数名重新定位。
+位置 12-15 按 c7f7e3e 重新核过，表里写函数名；带行号的逐条位置在工程 `Saved/CityEditGpu_Wave13/H/audit.md`（只在本机）。动手前请按函数名重新定位。
 
 ## 做法：精简时顺便迁移（用户，2026-11-18）
 
@@ -34,37 +49,18 @@
 - **GPU 上已有的重复：** 在着色器或 GPU 写入层里合并。
 - **天生在 CPU 上的：** actor 的生命周期和通知、资产校验、测试与脚本，照常去重。
 
-当前状态与分工（11-22，CEG 里也已标注）：
-
-| 步骤 | 状态 / 归属 |
-| --- | --- |
-| C1 批量楼块布局上 GPU | 计划会话 11-20 已做 |
-| 楼带的楼块布局 | 还在 CPU，未排 |
-| B6 楼数据只传一次、包围盒原子累计 | 归「重构」会话：包围盒那块随 §6.11（密度、大小、高度、朝向四张图）一起做 |
-| C2 悬空体量上 GPU | 11-23 已做（路图会话，用户让接着做；未提交） |
-| C7 每个槽一个组件 | 房屋会话，同上 |
-| B5 全局 buffer | 计划会话 |
-
-各步骤与条目的对应见 3.1。
+11-22 列的几步迁移（CEG 的 C1 批量楼块、楼带的楼块、B5、B6、C2、C7）和 12-16 的楼带道路输入（C13）都已落地，随之消掉的条目已删，要迁 GPU 的已经没有了。
 
 ## 结论摘要
 
-- 剩 58 条，按去向分：
+- 剩 9 条，按去向分：
 
   | 去向 | 条数 | 条目 |
   | --- | --- | --- |
-  | 精简时一起迁到 GPU | 10 | A22、A24；C06、C08、C12、C13、C15、C16、C28、C29 |
-  | GPU 上去重（着色器、GPU 写入层） | 18 | A03、A04、A19；B01、B05–B11、B13、B14、B21–B25 |
-  | 留在 CPU，照常去重 | 29 | A05、A06、A10、A14、A15、A23、A25；C11、C17、C18、C24–C26、C30；E 组 15 条 |
-  | 需要你拍板 | 1 | B18 |
+  | GPU 上去重（着色器） | 2 | B24；C16 的 GPU 那半 |
+  | 留在 CPU，照常去重 | 8 | C11、C15、C16 的 CPU 那半、C17、C25、C26；E 组 2 条（都是脚本，各剩 Palmsland 那部分） |
 
-- **先做的：**
-  - A03：常量由 C++ 下发。它是所有 GPU 工作的前提，要赶在槽从 37 加到 42 之前做。
-  - B18：`DoorI` 的本意要你确认。
-- **楼带是剩下最大的一块 CPU 逻辑：** 楼块布局、`SiteLot`、`HashBox` 判脏、每轮重排都还在 CPU 上。楼带的楼块上了 GPU，就能一起消掉 C08、C29、C16（布局部分）和 C13 的楼带那一半。不过这一步在 CEG 里还没排。
-- **GPU 侧最值得做的：**
-  - B01：pass 3 每个 try 都重算一遍管道；
-  - B05：相邻调用点各内联一份大函数。
+  C16 拆成两半分别计，所以两行加起来是 10。
 
 ## 一、方法与口径
 
@@ -75,50 +71,34 @@
    | 合并掉的 | 并入 |
    | --- | --- |
    | A08 | C16 |
-   | A09 | C18 |
-   | A17 | B07–B09 |
    | A18 | B24 |
-   | B15 | A03 |
+
+4. 12-15 按 c7f7e3e 逐条复核：已不存在的删掉，只成立一部分的改写成剩下的那部分。
 
 ## 二、要先处理的（P0）
 
-| # | 位置 | 问题 | 后果 | 条目 | 进度 |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `CSCityFacade.h` 的槽常量对 `CSCityFacade.usf` 开头的 `#define` | 槽数、风格数等常量在 C++ 和着色器两边各抄一份 | 加槽时 C++ 先改大会被静默截断。改成由 C++ 用 `SetDefine` 下发，是后续 GPU 工作的前提 | A03 | |
-| 2 | `CSCityFacade.usf` 的 `DoorI` | `&& bFacade` 恒为真 | 如果本意是「有墙才放门」，这就是缺陷。**需要你确认本意** | B18 | |
+暂无。
 
 ## 三、迁移与去重对照
 
 ### 3.1 精简时一起迁到 GPU
 
-| 步骤 | 一起消掉的条目 | 删掉的 CPU 代码 | 由谁做 |
-| --- | --- | --- | --- |
-| 楼带的楼块上 GPU（C1 扩到楼带，CEG 未排） | C08、C29、C16（布局部分）、C13（楼带那一半） | 楼带的槽位反查表、对 `LayoutLots` 的重复早退、splitmix64 与折线行走的 CPU 副本、楼带自己取曲线算半宽的那份道路准备、楼带的 `HashBox` 签名 | 未排 |
-| B5 台地边、小路、路外缘、楼块进全局 buffer 和格索引 | C13（批量楼那一半）、C15 | 三种口径的保留地收集 | 计划会话 |
-| B6 楼数据只传一次，包围盒在计数 pass 里原子累计 | A22、C28 | 每个 bank 的包围盒循环（按 `Block.Height` 算，高度图上了 GPU 之后会不准）；`WriteBuildingTile` 里重算 tile 尺寸和风格 kit | 「重构」会话 |
-| C2 悬空体量上 GPU | A24、C16（悬空体量部分） | `CSCityAir_*` 的 CPU 工具；`AirLotId` 的导出 | 11-23 已做 |
-| C7 每个路网每个槽一个组件，以及 4.2 分块网格 | C06、C12 | 手抄的楼 dirty tile 退役逻辑（`FCSCityRetiredTile` / `OldBuildingTiles`）；手放楼、楼带、路网的楼 dirty tile 三套立面输出 | 房屋会话 |
+已全部做完：最后一步（楼带的道路输入改读路图，C13）12-16 进插件。
 
 ### 3.2 GPU 上去重
 
-- **着色器 `CSCityFacade.usf`：**
-  - 性能项：B01（pass 3 的管道只算一次）、B05（相邻调用点改成小 `[loop]`）、B06、B13、B21；
-  - 结构项：B07–B11、B14、B22–B25。
-  - 「重构」会话这一轮要改这个文件（§6.11），我这边做着色器去重时先和它对一下。
-- **GPU 写入层：**
-  - A03：常量下发；
-  - A04：立面和地面附属物的写入管线搬进 `CSCityGpuWrite.h`；
-  - A19：shader 类的样板改用宏。
+- **城市着色器：** B24，lowbias32 哈希合一，价值低。
+- **楼块着色器：** C16 的 GPU 那半，两份 64 位整数运算并进 `CSCityLotsCommon.ush`。
 
 ### 3.3 留在 CPU 的
 
-- **立面 C++：** A05、A06、A10、A14、A15、A23、A25。
 - **楼宇与路网：**
-  - C11：身份哈希，楼块 ID 要用它；
+  - C11：身份哈希，楼带的 `Anchor.Group` 要和路网的 `FSplineRoad::Id` 一致；
+  - C15：保留地收集的三种口径，写进注释；
+  - C16 的 CPU 那半：splitmix64 三份；
   - C17：样条采样，给 GPU 准备输入；
-  - C18：车库的 Hermite → Bezier；
-  - C24–C26、C30。
-- **测试与脚本：** E 组 15 条。
+  - C25、C26。
+- **测试与脚本：** E 组 2 条，都在脚本里，各剩 Palmsland 那部分。
 
 ## 四、逐组明细
 
@@ -126,102 +106,58 @@
 
 | 写法 | 意思 |
 | --- | --- |
-| **迁移：xx** | 做这条时，把 3.1 表里那一步一起搬上 GPU |
 | **GPU 去重** | 在着色器或 GPU 写入层里合并 |
 | **CPU** | 照常去重 |
 
-### 4.1 立面 C++（12 条）
+### 4.1 立面 C++（1 条）
 
 | ID | 类别 | 位置 | 问题与证据 | 去向与做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A03 | 漂移风险 | `CSCityFacade.h` 的槽常量对 `CSCityFacade.usf` 开头；`CSCityGpuWrite.h` 的 `MaxGpuWriteSlots` | 见 P0 第 1 条 | **GPU 去重**：用 `SetDefine` 下发，再加 `static_assert` | high | |
-| A04 | duplicate | `CSCityFacade.cpp` 的 `BindSlots` 对 `CSCityGroundPropsWrite.cpp` 的同名段 | 立面和地面附属物的三段写入管线逐行同构 | **GPU 去重**：搬进 `CSCityGpuWrite.h` | high | |
-| A05 | duplicate（测试回读） | `CSCityFacade.cpp` 的 `LayoutFacade`；`CSCityGround.cpp` 多处；`CSCityGroundPropsWrite.cpp` 的读回 | 阻塞等待 + 轮询有 4 份，等就绪 + 拷贝至少 8 份；两个 `Read` 已经分叉 | **CPU**：共享 `RunUntilLanded` 和返回 bool 的 `ReadBack` | high | |
-| A06 | duplicate | 盒子按四分之一圈转（立面、地面、附属物集三处） | 写了三份 | **CPU**：放进公共头 | high | |
-| A10 | stale | `CSCityAttachmentProfile.h` 开头 | 注释说别的楼按整盒避让，实际已按体量 | **CPU**：改注释 | high | |
-| A14 | duplicate | `CSCityFacade.cpp` 的槽号逆映射（`CSCityFacade_ByOrigin` 等） | 正映射 11-18 起已用 `FacadeCornerSlot`，逆映射仍是内联的 | **CPU**：加一个逆映射函数 | medium | 🟡 部分 |
-| A15 | alias（仅测试） | `CSCityFacade.h` 的 `MassFacade` | 只是转发，而且每次都把全部 GPU 实例数据回读一遍 | **CPU**：测试直接用 `LayoutFacade(...).Massing` | high | |
-| A19 | duplicate | `CSCityFacade.cpp` 的 Mass / Count / Modules shader 类与宏 `CSCITY_FACADE_ATTACH_SHADER` | 三个类的样板是手写的，宏没用上 | **GPU 去重**：把宏改成通用版 | high | |
-| A22 | redundant-logic | `CSCityFacade.cpp` 的 `WriteFacade` 包围盒循环 | 每个 bank 都重做一遍输入准备；按 `Block.Height` 算，高度图上了 GPU 之后会不准 | **迁移：B6**（「重构」会话） | medium | |
-| A23 | duplicate | `CSCityAttachmentProfile.cpp` 对 `CSCityPlacementProfile.cpp` 的 `ValidateData` 开头 | 身份、版本、SHA-256 校验写了两份 | **CPU**：提一个小函数 | medium | |
-| A24 | stale（多余导出） | `CSCityAirLots.h` 的 `AirLotId` | 只在 cpp 里用 | **迁移：C2**，随悬空体量上 GPU 一起消失 | high | 11-23 随 C2 删了 |
-| A25 | null-unnecessary | `CSCityFacade.cpp` 的组件判空；`CSCityFacadeAttach.cpp` 的 `GetDefaultProfile` 判空 | 两处多余判空 | **CPU** | high | |
 
-### 4.2 立面着色器（16 条，GPU 去重）
+### 4.2 立面着色器（1 条，GPU 去重）
 
-范围是 `Shaders/Private/CSRoad/CSCityFacade.usf`。「重构」会话这一轮要改它（§6.11），开工前先对一下。下表的 DXIL 大小是 11-18 版的：
+范围是 `Shaders/Private/CSRoad/CSCityFacade.usf`。下表是 12-16 G3 换进后离线编的 DXIL 大小：引擎自带的 dxc（`-T cs_6_6 -HV 2021`），`Platform.ush` 打桩。绝对值和引擎实编的不同，只用来比改前改后。
 
-| pass | 大小 |
+| 入口 | DXIL |
 | --- | --- |
-| pass 1 | 129,692 B |
-| pass 2 | 251,380 B |
-| pass 3 | 79,232 B |
+| `FacadePrepareCS`（pass 0） | 35,072 B |
+| `FacadeCellCS` 计数（pass 1） | 106,304 B |
+| `FacadeCellCS` 模块（pass 2） | 193,868 B |
+| `FacadeAttachCS` 计数（pass 1） | 24,036 B |
+| `FacadeAttachCS`（pass 3） | 63,572 B |
+| `FacadeAttachResolveCS` | 8,704 B |
+| `FacadeAttachWriteCS` | 9,652 B |
+
+编辑器第一次用到这些管线时驱动现编（w13f 探针，RTX 5070）：模块 4.3 s、计数 1.8 s、Attach 0.9 s。
 
 | ID | 类别 | 位置 | 问题与证据 | 做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
-| B01 | redundant-logic（性能） | `AttachTry` → `FacadePipesHit`、`FacadePipesHitCorner`；`FacadePipesOf` | pass 3 每个 try 都重算整面墙的管道，`FacadePipesOf` 在 pass 3 里内联了 3 份 | 在 `FacadeAttachCS` 的 (Tier, Side) 层算一次，再往下传 | high | |
-| B05 | redundant-logic（DXIL） | `FacadeTiles` ×2、`FacadeEmitStrip` ×2、`FacadeEmitColumn` ×2、`FacadeEmitPlinth` ×3 | 相邻调用点各内联一份大函数 | 照 `FacadeParapetSpan` 的写法改成小 `[loop]`，估计 pass 2 少 15–25 KB | medium | |
-| B06 | redundant-logic | 同一面墙的 `FacadeWallOf` / `FacadeSpanBack` | 角格最多要算 5–7 次 | 发出角件之后跳过；或每侧缓存一次 | high | |
-| B07 | duplicate | 墙格 Point/Scale、角件摆放、层号反算 | 平移公式 11-18 已合并成 `FacadeHeldAt`，但墙格和角件的摆放仍在三处各推一遍 | 加 `FacadeWallModule(...)`、`FacadeStoreyAt(Z)` | high | 🟡 部分 |
-| B08 | duplicate | 槽 → 本轮下标；`FacadeEmit` 对 `FacadePipeEmit` | 5 路槽选择、侧面 → 楼的旋转各写了多份 | 加 `FacadeLocalOf(Slot)` 和一个共用的写帧函数 | high | |
-| B09 | duplicate | 楼行解码、mass 解码、空中楼层底 | 位域解码 3 份，mass 解码 2 份，楼层底公式 4 份 | 拆开 `FacadeOtherOf`，加 `FacadeStoreyBaseOf` | high | |
-| B10 | duplicate | `FacadeInCornerSquare` 对 `FacadeInCornerSquareOf` | 两个嵌套循环只差角格的判断；`Corners < 0` 已在 11-18 删掉 | 合成一个，用常量模式参数区分 | high | 🟡 部分 |
-| B11 | duplicate | `FacadeVertexAlong/Out`、`FacadeDropOnSide`、`FacadeSidePoint`、`FacadeEndVertex` | 都是 `FacadeBuildingToSide` 作用在顶点坐标上 | 合成 `FacadeVertexOnSide(Side, V)` | high | |
-| B13 | redundant-logic | `FacadeOthersHoldBox` | 9 次查询只有 5 个不同的点 | 每个 xy 只取一次 span | high | |
-| B14 | duplicate | `FacadeColumnTraits` 对 `FacadeDoorColumn` | 门所在列的 clamp 写了两遍 | 抽出 `FacadeDoorIn(W)` | high | |
-| B18 | 疑似缺陷 | `DoorI` | 见 P0 第 2 条 | 用户 12-07 不记得本意，删掉 `&& bFacade` | high | 12-07 已删 |
-| B21 | redundant-logic | `AttachRegionWeight` | 每层、每个模块、每个区域都把全部件遍历一遍求权重和，可结果只取决于区域类别 | 随 kit 表（`FindKitTables`）在 C++ 里预先算好 | high（价值低） | |
-| B22 | duplicate | `FacadeRowOf` 对 `FacadeColumnRow`；`FacadeJointAlong` 对 `FacadeCellSpan` | 同一个走格循环，只换了判断条件 | 合并 | medium | |
-| B23 | duplicate | 两个入口的开头 | 「线程 → 楼 → 格」的开头和 `Key` 公式各写一份 | 加 `FacadeCellKey` | high | |
-| B24 | duplicate | `FacadeHash` 对 `CSCityGroundQuery.ush` 对 `PCGMathCommon.ush` | 同一个 lowbias32 在 `Shaders/` 下有 5 份。A18 并入本条 | 放进共享 .ush。管道哈希改成只算一次会改变抽样结果，改完要看图 | high（价值低） | |
-| B25 | duplicate | `max(FacadeSlotSize[Slot].xyz, 1e-3)` 等 | 小表达式散落各处 | 加 `FacadeSlotBox(Slot)` 之类的 helper | high（价值低） | |
+| B24 | duplicate | `FacadeHash` 对 `CSCityGroundQuery.ush` 对 `PCGMathCommon.ush` | 同一个 lowbias32 在 `Shaders/` 下有 8 份（`CSRoad/` 下 7 份，另有 `PCGMathCommon.ush`）；两个指纹着色器的合并函数也相同。A18 并入本条 | 放进城市共享 .ush。纯合并不改结果，只有改哈希的输入才会改变抽样结果 | high（价值低） | |
 
-### 4.3 城市楼宇、楼块与路网集成（15 条）
+### 4.3 城市楼宇、楼块与路网集成（6 条）
 
 | ID | 类别 | 位置 | 问题与证据 | 去向与做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
-| C06 | duplicate | `CSRoadNetworkActor` 的 `FCSCityRetiredTile` / `OldBuildingTiles` | `UCSTiledMeshSet` 的手抄版 | **迁移：C7 + 4.2** | medium | |
-| C08 | redundant-logic | `CSCityStreetActor.cpp` 的槽位反查表（`CSCity::LotId` 反建） | `FLot` 不带槽位和左右 | **迁移：楼带的楼块上 GPU**，由 GPU 布局直接输出槽位 | high | |
 | C11 | duplicate（耦合） | 身份哈希 4 份 | 楼带的 `Anchor.Group` 必须和网络的 `FSplineRoad::Id` 一致 | **CPU**：共用一个 `SplineId` | high | |
-| C12 | duplicate（已分叉） | 手放楼、楼带、网络 tile 三处的立面输出 | 三套组件和回查逻辑，「已写」的判据也有三种 | **迁移：C7**，三处共用一套按槽位的组件集 | medium | |
-| C13 | duplicate（已分叉） | `UpdateStreets` 对批量楼的道路输入 | 批量楼的道路输入 11-20 起按改动表增量缓存（A11）；楼带仍每轮自己取曲线、算半宽，`FollowedWidth` 是 `RoadWidth()` 的内联副本 | **迁移：楼带的楼块上 GPU + B5**，两边读同一份常驻输入 | medium | |
-| C15 | duplicate（已分叉） | 保留地收集：网络（手放楼 + 名下楼带）、楼带（手放楼 + 之前的楼带）、小巷（关卡 ∩ 区域） | 三种口径 | **迁移：B5**，保留地进全局 buffer；口径的差别写进注释 | medium | |
-| C16 | duplicate | `CSCityAirLots.cpp` 对 `CSCityLayout.cpp` 等 | splitmix64、外包盒、折线行走、回落规则、xxHash 混合各写了多份。A08 并入本条 | **迁移：C2 + 楼带的楼块上 GPU**，CPU 副本随之消失，GPU 上放进共享 .ush | high | 悬空体量部分 11-23 随 C2 删了，GPU 上的哈希与属性场格子放进 `CSCityLotsCommon.ush`；布局部分等楼带的楼块上 GPU |
+| C15 | duplicate（已分叉） | 保留地收集：网络（手放楼 + 名下楼带）、楼带（手放楼 + 之前的楼带）、小巷（关卡 ∩ 区域） | 三种口径，各自又加上了场里手放楼的保留区 | **CPU**：B5 已落地，收集 actor 只能在 CPU 上做；口径的差别写进注释 | medium | |
+| C16 | duplicate | splitmix64：GPU 上 `CSCityLotsInterior.usf` 的 `Interior*64` 对 `CSCityLotsLayout.usf` 的 `Layout*64`；CPU 上 `CSCityLayout.cpp`、`CSCityLotsInterior.cpp`、`CSCityLotsLayoutGpu.cpp` 各一份 | GPU 两份除了前缀逐行相同；CPU 三份。A08 并入本条 | 拆两半：**GPU 去重**，并进两个文件都已 include 的 `CSCityLotsCommon.ush`，DXIL 应逐字节不变；**CPU**，共用一份 | high | 🟡 部分：悬空体量那份 11-23 随 C2 删了，GPU 上的哈希与属性场格子已放进 `CSCityLotsCommon.ush`；其余几样随 CPU 楼块布局删掉已经没有了 |
 | C17 | duplicate | 楼带、小巷、小路的样条采样 | 「每约 2 m 取一点」写了三份 | **CPU**：共用一个 `SampleSpline` | high | |
-| C18 | duplicate | `CSCityGarage.cpp`、`CSRoadNetworkActor.cpp`、`CSRoadSplineNetwork.cpp` | Hermite → Bezier 写了三份。A09 并入本条 | **CPU**：导出 `CSRoadSplineNetwork_Segment` | high | |
-| C24 | duplicate | 手写的外包盒循环 | 等价于 `FBox2D(const TArray<FVector2D>&)` | **CPU** | high | |
-| C25 | duplicate | 「空 Kit 时取 `Default()`」三份；层高钳了三次 | — | **CPU**：`UCSCityFacadeKit::Resolve`、`StoreyCm` | medium | |
-| C26 | duplicate | 手放楼对楼带 | 体量覆盖字段的映射写了两份 | **CPU**：抽一个内联 helper | medium | |
-| C28 | redundant-logic | `WriteBuildingTile` | 每个 tile 都重算 `BuildingTileCm()` 和风格 kit | **迁移：B6**（「重构」会话） | high | |
-| C29 | redundant-logic | `CSCityStreetActor.cpp` 调 `LayoutLots` 处 | 三元判断和 `LayoutLots` 自己的早退重复 | **迁移：楼带的楼块上 GPU** | high | |
-| C30 | stale | `CSRoadNetworkActor.h` 的计数注释；`CSCityLayout.h` 开头 | `FieldChanged` 的注释已在 11-18 补上，其余没补 | **CPU**：补全注释 | medium | 🟡 部分 |
+| C25 | duplicate | 「空 Kit 时取 `Default()`」9 处（楼带占 5 处）；层高钳到 ≥100 cm 5 处 | — | **CPU**：`UCSCityFacadeKit::Resolve`、`StoreyCm` | medium | |
+| C26 | duplicate | 手放楼、楼带、场的手动楼（`CSCityManualLots.cpp`、`CSCityManualFacades.cpp`） | 体量覆盖字段的映射在 4 个文件里各写一遍，`bLockMassing = Stack != Auto` 有 3 份 | **CPU**：抽一个内联 helper | medium | |
 
-### 4.4 测试与脚本（15 条，CPU）
+### 4.4 测试与脚本（2 条，CPU）
 
 | ID | 类别 | 位置 | 问题 | 做法 | 置信度 | 进度 |
 | --- | --- | --- | --- | --- | --- | --- |
-| E01 | duplicate | 三份盒子楼 kit | 两两相似度 0.88–0.94 | 新建 `CSCityTestUtils.h`，提供 `BoxKit(...)` | high | |
-| E02 | duplicate | `CSCityPipeTests.cpp` 对 `CSCityFacadeAttachTests.cpp` | 读附属物 DA 的函数逐字相同 | 提供 `NCPiece()`、`NCKitWithAttachments(...)` | high | |
-| E05 | duplicate | 建网的开场 9 处、楼带设置 3 份 | — | `RequireLibrary`、`NewNetwork`、`SpawnStreet` | high | |
-| E07 | duplicate | `CSCityGarageTests.cpp` | 抄了产线的 `ToUnreal` 和 Bezier 采样 | 导出一个 inline 的 `CSRoad::ToUnreal` | high | |
-| E10 | 漂移风险 | `CSCityStreetTests.cpp` | 手工按 `I * 5` 解析 GPU 实例数据 | 加 `InstanceRows()` | high | |
-| E11 | 漂移风险 | `CSCityPipeTests.cpp` | 管件包围盒照抄脚本 | 改读真实的 `SM_NCPipe_*` | medium | |
-| E14 | duplicate（零碎） | 两份 `Sorted` 等六组 | — | 并入 `CSCityTestUtils.h` | medium | |
-| E19 | duplicate | NightCity / CS2Road 的 `*Shots.py` | SceneCapture 截图流程整套复制 | 抽出 `ue_shots.py` | high | |
-| E21 | duplicate | `nc_facevariety.py` 对 `nc_links.py` | 160 行逐字节相同 | 抽出 `nc_data.py` | high | |
-| E22 | 漂移风险 | 6 份 `SLOTS` | 手抄的槽名，用 `zip` 配对会静默截断 | C++ 用 UFUNCTION 暴露槽名表 | high | |
-| E24 | duplicate | 建网格的脚本 | `quad`、`box`、材质、Nanite 设置各写了多份 | 抽出 `ue_mesh_build.py` | high | |
-| E25 | duplicate | 建关卡的脚本 | 去地板 21 处，`new_level` 内联了 3 份 | 抽出 `ue_levels.py` | high | |
-| E26 | dead-code | `AddBlocksSteepStreet.py`（未入库） | 生成器已经包含这条路 | 确认关卡里已有之后删除 | medium | |
-| E27 | 漂移风险 | 截图机位对生成器常量 | 手抄的常量已经漂移（注释写 100 m，实际是 130 m） | 机位从关卡里按 label 读 | medium | |
-| E28 | duplicate | Charter Hill 线对 NCSimple 线 | 两条线两两相似度 0.98–0.99 | 合成参数化版本，或者归档 | medium | |
+| E19 | duplicate | NightCity / CS2Road 的 `*Shots.py` | SceneCapture 截图流程整套复制 | 抽出 `ue_shots.py` | high | 🟡 部分：NightCity、CS2Road 的 11 个截图脚本已改用 `Scripts/ue_shots.py`（E28 的截图部分在内）；剩 Palmsland 的 `PalmslandTestShots.py`、`RoadNetworkShots.py`、`SplineNetworkShots.py`，改动在 g8_4 |
+| E25 | duplicate | 建关卡的脚本 | 去模板地板 23 处，`make_level` / `new_level` 写了 9 份 | 抽出 `ue_levels.py` | high | 🟡 部分：15 个生成器已改用 `Scripts/ue_levels.py`；剩 `MakePalmslandSplines.py`，改动在 g8_4 |
 
 ## 五、看起来冗余但应保留
 
 **立面：**
 
 - mass 行里的填充分量。
-- 各 pass 各自重算管道：换来 pass 之间不需要缓冲。只有 pass 3 里每个 try 都重算才是浪费（B01）。
+- 各 pass 各自重算管道：换来 pass 之间不需要缓冲。
 - 计数和模块两个 pass 共用 `FacadeCellCS`。
 - `FacadeSpanBack` 是有意的廉价写法。
 - SM5 不能动态索引 UAV，所以要 5 套 `FacadeRows*`。
@@ -252,22 +188,20 @@
 
 - 测试体之间最高 0.81 的相似度属于不同分支。
 - 只给测试用的入口是按设计保留的。
+- 老测试各自建路网的开场（53 个文件 83 处）不回改；共用的开场在 `Tests/CSCityTestUtils.h`，只给新测试用。
+- `CSCityFacadeWallTests.cpp` 自己按规则把着色器的体量算法移植一遍，是有意的独立验证；规则用到的数取着色器的宏（`CSCityFacadeShared.ush`）。
+
+**脚本：**
+
+- `MakeFacadeKit.py` 的 `SLOTS`：建套件时要填的属性列表，顺序本来就和槽号不同，也不和组件数组按位置配对。
+- 另外 5 个用 SceneCapture 的脚本（`CheckGroundTerracesTest`、`NCRoadCover`、`NCRoadProbe`、`RoadTierMiniCheck`、`ValidateTrafficBridge`）是检查脚本，不是拍图脚本，不走 `ue_shots`。
+- `MakeLaneSnapDemo.py` 在编辑器的 Python 控制台里跑，没有 `__file__`，找不到公共模块。
+- `ImportPlacementBatch.py`、`MakeGroundTerracesTest.py` 属于 Codex 那条线，不改用公共模块：前者会存那 24 个源模型（用户定过不动），后者建的是工程级测试内容。
+- `MakeNCSimpleAttachmentAssets.py` 的接触预览网格是三角形、不开 Nanite，不走 `ue_mesh_build`。
+- 材质脚本各自的 `wire`、各脚本的小向量函数：只有一两行，用法各不相同。
 
 ## 六、建议的处理顺序
 
-1. **先做：** A03 常量下发；B18 等你确认。
-2. **楼宇的精简，连同迁移一起做：**
-   - C2 悬空体量（消掉 A24、C16 的悬空体量部分）：11-23 已做；
-   - C7 每个槽一个组件（消掉 C06、C12）；
-   - 这两项归我，开工前先和「重构」会话对文件；
-   - B6 归「重构」会话（消掉 A22、C28）；
-   - B5 随计划会话（消掉 C15、C13 的批量楼那一半）。
-3. **楼带的楼块上 GPU：** 消掉 C08、C29、C16 的布局部分、C13 的楼带那一半，以及楼带的 CPU 判脏。CEG 里还没排；楼带读那几张图也等这一步。
-4. **GPU 上去重：**
-   - 改着色器时顺带做 B01、B05（性能），再做 B06–B14、B21–B25；
-   - GPU 写入层：A04、A19；
-   - 照老规矩：先在副本上改，DXC 离线编过，比较 DXIL 大小，再看图。
-5. **CPU 上的零碎：** 3.3 列的那些。
-6. **测试与脚本：**
-   - 测试共享头：E01、E02、E05、E14；
-   - 脚本公共模块：E19、E24、E25。
+1. **城市着色器：** B24 的哈希合一价值低，先不做。
+2. **楼宇与路网 CPU：** C11、C15（只写注释）、C16、C17、C25、C26。这几条落在楼带文件或楼块布局着色器里，等用户答了楼带读楼图那一问再做。
+3. **脚本公共模块：** 只剩 E19、E25 的 Palmsland 那部分（g8_4），等能测 Palmsland 再换进。

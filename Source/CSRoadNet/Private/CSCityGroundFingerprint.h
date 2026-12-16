@@ -14,7 +14,9 @@
 //    (the prop set's table). So a tile whose ground changes has its props written too. CityEditGpu item 15 (2026-12-14): and each plot's
 //    ground floor as the props read it (LotShapes; CSCityLotShape.ush), with that plot's term: a building tile written again with its plots
 //    as they were but standing otherwise (another style or corner style painted under it) writes the props round it again, not the ground.
-//    The ground's lane hashes the plots as before (its records of 2): a plot's ground floor, and its place in the pool, are no input of the
+//    Where that ground floor has an overhang, its building's base (FGroundLot::Base) too: the room under it is measured from there, so a
+//    building raised or lowered as it stands writes the props round it again (the props read the base nowhere else). The ground's lane
+//    hashes the plots as before (its records of 2): a plot's ground floor, its place in the pool and its building's base are no input of the
 //    ground's passes.
 //  - The payload is the window's lowest and highest levels (TerraceNone: no cell), which the tile's bounds take (GroundTerraceRange), and the
 //    road rows' flags (CSCity::GroundRoadFlag).

@@ -27,6 +27,7 @@
 #include "CSCityLotsGpu.h"
 #include "CSCityLotsInterior.h"
 #include "CSCityManualLot.h"
+#include "CSCityTestUtils.h"
 #include "CSMeshWrite.h"
 #include "CSRoadMapGpu.h"
 #include "CSRoadNetworkActor.h"
@@ -407,24 +408,12 @@ bool CSCityLotsProjectTests_SameLot(const CSCity::FLot& A, const CSCity::FLot& B
 		&& Field(TEXT("drop"), A.Drop == B.Drop && A.DropX == B.DropX && A.DropY == B.DropY);
 }
 
-// A copy of Lots in a fixed order, whatever order they were read in: by id, then by middle.
-TArray<CSCity::FLot> CSCityLotsProjectTests_Sorted(TArray<CSCity::FLot> Lots)
-{
-	Lots.Sort([](const CSCity::FLot& A, const CSCity::FLot& B)
-	{
-		if (A.Id != B.Id) return A.Id < B.Id;
-		if (A.Centre.X != B.Centre.X) return A.Centre.X < B.Centre.X;
-		return A.Centre.Y < B.Centre.Y;
-	});
-	return Lots;
-}
-
 // Two sets of plots (each by id) the same bit for bit; the first difference in OutWhy.
 bool CSCityLotsProjectTests_Same(const TArray<CSCity::FLot>& InA, const TArray<CSCity::FLot>& InB, FString& OutWhy)
 {
 	OutWhy.Reset();
-	const TArray<CSCity::FLot> A = CSCityLotsProjectTests_Sorted(InA);
-	const TArray<CSCity::FLot> B = CSCityLotsProjectTests_Sorted(InB);
+	const TArray<CSCity::FLot> A = CSCityTestUtils::Sorted(InA);
+	const TArray<CSCity::FLot> B = CSCityTestUtils::Sorted(InB);
 	if (A.Num() != B.Num())
 	{
 		OutWhy = FString::Printf(TEXT("%d plots against %d"), A.Num(), B.Num());
@@ -447,13 +436,6 @@ int32 CSCityLotsProjectTests_Kept(const TArray<CSCity::FLot>& Lots, const TArray
 		else if (OutWhy.IsEmpty()) OutWhy = Now ? One : FString::Printf(TEXT("plot %llx gone"), Lot.Id);
 	}
 	return Kept;
-}
-
-TSet<uint64> CSCityLotsProjectTests_Ids(const TArray<CSCity::FLot>& Lots)
-{
-	TSet<uint64> Out;
-	for (const CSCity::FLot& Lot : Lots) Out.Add(Lot.Id);
-	return Out;
 }
 
 // What differs (empty: nothing) between plot Id as it stands among Lots and a piece with corners Expected (in any order), its rectangle's
@@ -1128,7 +1110,7 @@ bool FCSCityLotsProjectNoStreetTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("%s: the base's rows past the interior layer's"), What), Gpu->NumRows() - Gpu->NumInteriorRows(), 0);
 		TestEqual(FString::Printf(TEXT("%s: anchors in the street layer's table"), What), Gpu->NumStreetAnchors(), 0);
 		TestEqual(FString::Printf(TEXT("%s: the base's plots past the interior layer's"), What), Network->BaseLotsForTest().Num() - Network->InteriorLotsForTest(true).Num(), 0);
-		const TSet<uint64> Pieces = CSCityLotsProjectTests_Ids(Network->InteriorLotsForTest(false));
+		const TSet<uint64> Pieces = CSCityTestUtils::Ids(Network->InteriorLotsForTest(false));
 		int32 Others = 0;
 		for (const CSCity::FLot& Lot : Network->LotsForTest()) Others += Pieces.Contains(Lot.Id) ? 0 : 1;
 		TestEqual(FString::Printf(TEXT("%s: plots standing not the interior layer's"), What), Others, 0);

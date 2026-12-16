@@ -83,8 +83,7 @@ IMPLEMENT_GLOBAL_SHADER(FCSCityManualGatherCS, "/Plugin/PCGPlugins/Shaders/Priva
 
 FBox2D FCSCityManualLot::ReservedBox() const
 {
-	FBox2D Box(ForceInit);
-	for (const FVector2D& Corner : Corners) Box += Corner;
+	const FBox2D Box(Corners);
 	return Box.bIsValid ? Box.ExpandBy(FMath::Max(Setback, 0.0)) : Box;
 }
 
