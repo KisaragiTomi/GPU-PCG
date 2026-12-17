@@ -126,6 +126,9 @@ struct FLot
 	double Drop = 0.0;
 	double DropX = 0.0;
 	double DropY = 0.0;
+	// CityBitmapLayout_Plan.md step 1 (CSCityLotCells.h): its drawn shape in its network's pool on the GPU, a base plot's, or the cut shape
+	// the derive wrote for a piece; 0: none (its rectangle built whole).
+	uint32 Cells = 0;
 };
 
 // Whether a plot is left empty: Vacancy of them are, drawn from its id.

@@ -564,6 +564,11 @@ public:
 	// Tests: the base as the GPU holds it, read back (waits for the GPU): the plots of its first RowsToRead rows (all of them by default), by id
 	// (with OutRows, CityEditGpu wave 12 D3: each one's row, a plot of an id two rows have in row order).
 	TArray<FLot> ReadBaseForTest(int32 RowsToRead = MAX_int32, TArray<int32>* OutRows = nullptr) const;
+	// CityBitmapLayout_Plan.md step 1. Tests: the drawn shapes' pool (CSCityLotCells.h) replaced by Words (none: no pool), and each of PlotRows'
+	// base rows given the shape at Refs' (0: none), on the GPU (waits for it; a derive after reads them); the pool as the GPU holds it, read
+	// back (waits for the GPU), with the cut shapes the derives wrote.
+	void AttachCellsForTest(TArray<uint32>&& Words, TConstArrayView<int32> PlotRows, TConstArrayView<uint32> Refs);
+	TArray<uint32> ReadCellsForTest() const;
 	// Tests (CityEditGpu wave 12 D3): the interior layer as its layout takes it (CSCityLotsInterior.h: its facing layer's tiles, its anchors'
 	// room; null: none).
 	const FInteriorLayout* InteriorForTest() const { return InteriorInputs ? InteriorInputs->Interior.Get() : nullptr; }

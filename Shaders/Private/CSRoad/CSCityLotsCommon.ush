@@ -18,6 +18,7 @@
 #define LOTS_SALT_ID 6u
 #define LOTS_SALT_AIR 7u
 #define LOTS_SALT_CUT 8u
+#define LOTS_SALT_CELLS 9u
 
 // A cell's coordinates of P / Cell (floor), as floats first.
 int2 LotsCellCoords(float2 P, float Cell)

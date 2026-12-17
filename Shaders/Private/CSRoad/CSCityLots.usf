@@ -11,6 +11,7 @@
 //  5 LotsTilePrintCS: a thread group a candidate building tile: its fingerprints (the pieces in it; the field's facade cells round them).
 //  6 LotsStreetCountCS, 7 LotsStreetFillCS (CityEditGpu wave 9 L8): the street layer's pieces as they now stand, each grown by a Gap, binned
 //    into a hashed grid of their own (the offsets by LotsGridScanCS) for the interior layer's rows, which they cut.
+//  8 LotsCellsAttachCS (tests; CityBitmapLayout_Plan.md step 1): base rows given drawn shapes (CSCityLotCells.ush).
 // Sums, maxima and minima only, so that the order the atomics list things in never shows.
 
 #include "/Engine/Public/Platform.ush"
@@ -74,6 +75,11 @@
 #define LOTS_PIECE_CUT 4u
 #define LOTS_PIECE_BACK 8u
 #define LOTS_PIECE_OVERFLOW 16u
+// CityBitmapLayout_Plan.md step 1: a piece's seventh row's z holds its corners' count (4 at most) and above them its cut shape's reference in
+// the drawn shapes' pool (CSCityLotCells.ush; 0: none). Every reader masks the count (CSCityAirLots.usf, CSCityLotHandles.usf,
+// CSCityLotHints.usf; CSCityLotsGpu.cpp's CSCityLots_Piece).
+#define LOTS_PIECE_CORNERS 0xFu
+#define LOTS_PIECE_CELLS_SHIFT 4u
 // An obstacle's kind (CityEditGpu wave 8 L8, CSCityLotsGpu.h): a road; a reserved plot of a street (in the base); one of a building placed by
 // hand (never in the base, never faced). A reserved row's kind is its head's y (CSCity::ELotsReserved).
 #define LOTS_KIND_ROAD 0u
@@ -236,7 +242,7 @@ bool LotsStreetPiece(uint E, out float2 P[4], out uint Count, out float2 Min, ou
 	const uint Row = (LotsStreetFirst + E) * LOTS_PIECE_STRIDE;
 	const uint4 R0 = LotsDerivedIn[Row];
 	const uint4 R1 = LotsDerivedIn[Row + 1u];
-	Count = min(LotsDerivedIn[Row + 6u].z, 4u);
+	Count = min(LotsDerivedIn[Row + 6u].z & LOTS_PIECE_CORNERS, 4u);
 	P[0] = asfloat(R0.xy);
 	P[1] = asfloat(R0.zw);
 	P[2] = asfloat(R1.xy);
@@ -410,6 +416,14 @@ RWStructuredBuffer<uint4> LotsProjectRW;
 StructuredBuffer<uint4> LotsProjectIn;
 float4 LotsProject;
 #endif
+// CityBitmapLayout_Plan.md step 1 (CSCityLotCells.h): the drawn shapes' pool, which a base row names in its second row's w (LotsCellsOn 0, none
+// bound: every row as ever), and its words. A shaped row's pieces are its cells cut to their rectangles (LotsCellsCut), each written into a
+// slot of the row's entry (LotsCellsWrite).
+RWStructuredBuffer<uint> LotsCellsRW;
+uint LotsCellsOn;
+uint LotsCellsWords;
+#define LOT_CELLS_WORD(I) LotsCellsRW[I]
+#include "CSCityLotCells.ush"
 
 groupshared float2 GsV[LOTS_MAX_OBSTACLES * LOTS_MAX_VERTS];
 groupshared uint GsN[LOTS_MAX_OBSTACLES];
@@ -437,6 +451,16 @@ groupshared float GsBackLim[LOTS_COLUMNS];
 groupshared uint GsBackOpen[LOTS_COLUMNS];
 // Thread 0's count of each storey painted under a piece (LotsPieceStoreys).
 groupshared uint GsStoreys[256];
+// CityBitmapLayout_Plan.md step 1: a shaped row's cells as bits, a row of its grid two words (x: columns 0-31, y: 32-63): those drawn (every
+// thread a row), those a piece keeps (thread 0's, LotsCellsCut) and thread 0's scratch.
+groupshared uint2 GsCellsDrawn[LOT_CELLS_MAX_SIDE];
+groupshared uint2 GsCellsKept[LOT_CELLS_MAX_SIDE];
+groupshared uint2 GsCellsTemp[LOT_CELLS_MAX_SIDE];
+// Thread 0's: whether the row has a drawn shape (a whole entry with a slot for each piece), its grid, and the box (first and last row, first
+// and last column) of the cells LotsCellsCut last kept.
+static bool LotsShaped;
+static FLotCellsGrid LotsGrid;
+static uint4 LotsKeptBox;
 #if LOTS_SEAT
 // CityEditGpu wave 12 D1: each road obstacle's road map slot; the ground road each column's front faces (lo's; behind its cut, lo2's),
 // ROADMAP_NONE where none does (no road, or a bridge or a tunnel).
@@ -1046,6 +1070,342 @@ uint LotsSite(float2 Centre, float2 N, float Width, float Depth, out float OutTo
 	return 2u;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// CityBitmapLayout_Plan.md step 1: a shaped row's pieces on its cells (CSCityLotCells.h has the rules).
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A grid row's bits shifted K columns down (towards column 0) or up, K 0 to 63; the bits of its first N columns; the bit of column C; whether
+// column C's is set; the lowest set.
+uint2 LotsBitsDown(uint2 V, uint K)
+{
+	if (K == 0u) return V;
+	if (K >= 32u) return uint2(V.y >> (K - 32u), 0u);
+	return uint2((V.x >> K) | (V.y << (32u - K)), V.y >> K);
+}
+
+uint2 LotsBitsUp(uint2 V, uint K)
+{
+	if (K == 0u) return V;
+	if (K >= 32u) return uint2(0u, V.x << (K - 32u));
+	return uint2(V.x << K, (V.y << K) | (V.x >> (32u - K)));
+}
+
+uint2 LotsBitsFirst(uint N)
+{
+	if (N >= 64u) return uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+	if (N >= 32u) return uint2(0xFFFFFFFFu, N == 32u ? 0u : 0xFFFFFFFFu >> (64u - N));
+	return uint2(N == 0u ? 0u : 0xFFFFFFFFu >> (32u - N), 0u);
+}
+
+uint2 LotsBitOf(uint C)
+{
+	return C < 32u ? uint2(1u << C, 0u) : uint2(0u, 1u << (C - 32u));
+}
+
+bool LotsBitAt(uint2 V, uint C)
+{
+	return C < 32u ? ((V.x >> C) & 1u) != 0u : C < 64u && ((V.y >> (C - 32u)) & 1u) != 0u;
+}
+
+uint LotsBitsLowest(uint2 V)
+{
+	return V.x != 0u ? firstbitlow(V.x) : 32u + firstbitlow(V.y);
+}
+
+// Row Row of grid G's cells drawn (storeys above 0) as bits.
+uint2 LotsCellsRowBits(FLotCellsGrid G, uint Row)
+{
+	uint2 Bits = uint2(0u, 0u);
+	for (uint Word = 0u; Word < G.RowWords; Word++)
+	{
+		const uint V = LotCellsWordOf(G, Word * 4u, Row);
+		uint Four = 0u;
+		for (uint B = 0u; B < 4u; B++) if (((V >> (B * 8u)) & 0xFFu) != 0u) Four |= 1u << B;
+		const uint At = Word * 4u;
+		if (At < 32u) Bits.x |= Four << At;
+		else Bits.y |= Four << (At - 32u);
+	}
+	return Bits & LotsBitsFirst(G.Columns);
+}
+
+// The cells of the row's shape (LotsGrid, GsCellsDrawn) a piece over the rectangle SL..SR across and TF..TB back of the frame (O, X, N) keeps,
+// into GsCellsKept: those whose middles lie in it, opened by a square of the least plot (the larger of the least width and depth, in whole
+// cells: what is narrower goes, the user's ruling of 2026-12-16); the rectangle shrunk to the cells kept (no side further out than it was);
+// their box in LotsKeptBox. False: none kept.
+bool LotsCellsCut(float2 O, float2 X, float2 N, inout float SL, inout float SR, inout float TF, inout float TB)
+{
+	const FLotCellsGrid G = LotsGrid;
+	// A cell's middle across (S) and back (T) of the frame, linear in its column and row; the cells the rectangle's corners reach, one more
+	// each way, are those looked at.
+	const float2 First = LotCellsPoint(G, float2(0.5, 0.5)) - O;
+	const float S0 = dot(First, X);
+	const float T0 = -dot(First, N);
+	const float SU = dot(G.U, X) * G.Cell;
+	const float SV = dot(G.V, X) * G.Cell;
+	const float TU = -dot(G.U, N) * G.Cell;
+	const float TV = -dot(G.V, N) * G.Cell;
+	float2 Lo = float2(LOTS_NONE, LOTS_NONE);
+	float2 Hi = float2(-LOTS_NONE, -LOTS_NONE);
+	for (uint K0 = 0u; K0 < 4u; K0++)
+	{
+		const float2 P = LotCellsLocal(G, O + X * ((K0 & 1u) != 0u ? SR : SL) - N * ((K0 & 2u) != 0u ? TB : TF));
+		Lo = min(Lo, P);
+		Hi = max(Hi, P);
+	}
+	const float2 Last = float2(float(G.Columns) - 1.0, float(G.Rows) - 1.0);
+	const int2 From = int2(clamp(floor(Lo) - 1.0, float2(0.0, 0.0), Last));
+	const int2 To = int2(clamp(ceil(Hi) + 1.0, float2(0.0, 0.0), Last));
+	for (uint Row = 0u; Row < G.Rows; Row++)
+	{
+		uint2 Bits = uint2(0u, 0u);
+		const uint2 Drawn = GsCellsDrawn[Row];
+		if (int(Row) >= From.y && int(Row) <= To.y && any(Drawn != 0u))
+		{
+			for (int Column = From.x; Column <= To.x; Column++)
+			{
+				if (!LotsBitAt(Drawn, uint(Column))) continue;
+				const float S = S0 + SU * float(Column) + SV * float(Row);
+				const float T = T0 + TU * float(Column) + TV * float(Row);
+				if (S < SL || S > SR || T < TF || T > TB) continue;
+				Bits |= LotsBitOf(uint(Column));
+			}
+		}
+		GsCellsKept[Row] = Bits;
+	}
+	// The opening: erode along the rows (bit C: cells C to C + K - 1 kept), then down the columns (rows R to R + K - 1), then grow back.
+	const uint K = uint(clamp(ceil(max(LotsSizes.x, LotsSizes.y) / G.Cell - 0.01), 1.0, float(LOT_CELLS_MAX_SIDE)));
+	for (uint R1 = 0u; R1 < G.Rows; R1++)
+	{
+		const uint2 V = GsCellsKept[R1];
+		uint2 E = V;
+		for (uint J = 1u; J < K && any(E != 0u); J++) E &= LotsBitsDown(V, J);
+		GsCellsTemp[R1] = E;
+	}
+	for (uint R2 = 0u; R2 < G.Rows; R2++)
+	{
+		uint2 E = R2 + K <= G.Rows ? GsCellsTemp[R2] : uint2(0u, 0u);
+		for (uint J = 1u; J < K && any(E != 0u); J++) E &= GsCellsTemp[R2 + J];
+		GsCellsKept[R2] = E;
+	}
+	for (uint R3 = 0u; R3 < G.Rows; R3++)
+	{
+		uint2 D = uint2(0u, 0u);
+		for (uint J = 0u; J < K && J <= R3; J++) D |= GsCellsKept[R3 - J];
+		GsCellsTemp[R3] = D;
+	}
+	uint4 Box = uint4(LOT_CELLS_MAX_SIDE, 0u, 0u, 0u);
+	uint2 Any = uint2(0u, 0u);
+	for (uint R4 = 0u; R4 < G.Rows; R4++)
+	{
+		const uint2 V = GsCellsTemp[R4];
+		uint2 D = V;
+		for (uint J = 1u; J < K && any(V != 0u); J++) D |= LotsBitsUp(V, J);
+		D &= LotsBitsFirst(G.Columns);
+		GsCellsKept[R4] = D;
+		if (all(D == 0u)) continue;
+		Box.x = min(Box.x, R4);
+		Box.y = R4;
+		Any |= D;
+	}
+	if (all(Any == 0u)) return false;
+	Box.z = LotsBitsLowest(Any);
+	Box.w = Any.y != 0u ? 32u + firstbithigh(Any.y) : firstbithigh(Any.x);
+	LotsKeptBox = Box;
+	// The rectangle shrunk to the kept cells' box.
+	float SMin = LOTS_NONE;
+	float SMax = -LOTS_NONE;
+	float TMin = LOTS_NONE;
+	float TMax = -LOTS_NONE;
+	for (uint K1 = 0u; K1 < 4u; K1++)
+	{
+		const float2 Q = LotCellsPoint(G, float2(float((K1 & 1u) != 0u ? Box.w + 1u : Box.z), float((K1 & 2u) != 0u ? Box.y + 1u : Box.x))) - O;
+		const float S = dot(Q, X);
+		const float T = -dot(Q, N);
+		SMin = min(SMin, S);
+		SMax = max(SMax, S);
+		TMin = min(TMin, T);
+		TMax = max(TMax, T);
+	}
+	SL = max(SL, SMin);
+	SR = min(SR, SMax);
+	TF = max(TF, TMin);
+	TB = min(TB, TMax);
+	return SL < SR && TF < TB;
+}
+
+// Whether segment AB (the grid's terms: G's columns and rows from its corner) comes within Reach (the same terms) of the kept cells (GsCellsKept,
+// their box Box): an end in one, or one of their sides (between a kept cell and one not) nearer than Reach.
+bool LotsCellsNearPath(FLotCellsGrid G, float2 A, float2 B, float Reach, uint4 Box)
+{
+	for (uint E = 0u; E < 2u; E++)
+	{
+		const float2 P = E == 0u ? A : B;
+		if (P.x >= 0.0 && P.y >= 0.0 && P.x < float(G.Columns) && P.y < float(G.Rows) && LotsBitAt(GsCellsKept[uint(P.y)], uint(P.x))) return true;
+	}
+	// The grid's lines the segment's box grown by Reach covers, within the kept cells' box.
+	const float2 BoxLo = float2(float(Box.z), float(Box.x));
+	const float2 BoxHi = float2(float(Box.w + 1u), float(Box.y + 1u));
+	const uint2 Lo = uint2(clamp(floor(min(A, B) - Reach), BoxLo, BoxHi));
+	const uint2 Hi = uint2(clamp(ceil(max(A, B) + Reach), BoxLo, BoxHi));
+	// Along the rows: on line Y (between rows Y - 1 and Y), from column C to C + 1.
+	const uint2 Span = LotsBitsFirst(Hi.x) & ~LotsBitsFirst(Lo.x);
+	for (uint Y = Lo.y; Y <= Hi.y; Y++)
+	{
+		const uint2 Above = Y >= 1u ? GsCellsKept[Y - 1u] : uint2(0u, 0u);
+		const uint2 Below = Y < G.Rows ? GsCellsKept[Y] : uint2(0u, 0u);
+		uint2 Sides = (Above ^ Below) & Span;
+		[loop] for (uint Step = 0u; Step < 64u && any(Sides != 0u); Step++)
+		{
+			const uint C = LotsBitsLowest(Sides);
+			Sides &= ~LotsBitOf(C);
+			if (LotsSegmentGap(A, B, float2(float(C), float(Y)), float2(float(C + 1u), float(Y))) < Reach) return true;
+		}
+	}
+	// Across the rows: in row R, on line C (between columns C - 1 and C); line 64 past a 64-wide grid's last column.
+	const uint2 Lines = LotsBitsFirst(Hi.x + 1u) & ~LotsBitsFirst(Lo.x);
+	for (uint R = Lo.y; R < Hi.y; R++)
+	{
+		const uint2 Cells = GsCellsKept[R];
+		uint2 Sides = (Cells ^ LotsBitsUp(Cells, 1u)) & Lines;
+		[loop] for (uint Step = 0u; Step < 64u && any(Sides != 0u); Step++)
+		{
+			const uint C = LotsBitsLowest(Sides);
+			Sides &= ~LotsBitOf(C);
+			if (LotsSegmentGap(A, B, float2(float(C), float(R)), float2(float(C), float(R + 1u))) < Reach) return true;
+		}
+		if (Hi.x >= 64u && (Cells.y >> 31u) != 0u && LotsSegmentGap(A, B, float2(64.0, float(R)), float2(64.0, float(R + 1u))) < Reach) return true;
+	}
+	return false;
+}
+
+// A terrace read at point P of grid G (its terms): counted (Read), and On those on one, the first's level First; bMixed where two differ.
+void LotsCellsTerraceRead(FLotCellsGrid G, float2 P, inout uint Read, inout uint On, inout int First, inout bool bMixed)
+{
+	const int Level = LotsTerraceAt(LotCellsPoint(G, P));
+	Read++;
+	if (Level == LOTS_TERRACE_NONE) return;
+	if (On > 0u && Level != First) bMixed = true;
+	First = Level;
+	On++;
+}
+
+// The terrace reads at point (V, Y) of grid G, a corner of the kept cells (Above: the row before line Y, Below: the row after): In (the grid's
+// terms) in from its walls inside each kept cell of the four round it, or of three the one across from the cell not kept.
+void LotsCellsCornerReads(FLotCellsGrid G, uint V, uint Y, uint2 Above, uint2 Below, float In, inout uint Read, inout uint On, inout int First, inout bool bMixed)
+{
+	const bool bUL = V >= 1u && LotsBitAt(Above, V - 1u);
+	const bool bUR = LotsBitAt(Above, V);
+	const bool bDL = V >= 1u && LotsBitAt(Below, V - 1u);
+	const bool bDR = LotsBitAt(Below, V);
+	const float2 P = float2(float(V), float(Y));
+	if (uint(bUL) + uint(bUR) + uint(bDL) + uint(bDR) == 3u)
+	{
+		// Left two kept: the one not kept is on the right, the one across from it on the left; the same up and down.
+		const float2 Away = float2(bUL && bDL ? -1.0 : 1.0, bUL && bUR ? -1.0 : 1.0);
+		LotsCellsTerraceRead(G, P + Away * In, Read, On, First, bMixed);
+		return;
+	}
+	if (bUL) LotsCellsTerraceRead(G, P + float2(-In, -In), Read, On, First, bMixed);
+	if (bUR) LotsCellsTerraceRead(G, P + float2(In, -In), Read, On, First, bMixed);
+	if (bDL) LotsCellsTerraceRead(G, P + float2(-In, In), Read, On, First, bMixed);
+	if (bDR) LotsCellsTerraceRead(G, P + float2(In, In), Read, On, First, bMixed);
+}
+
+// The site rule (LotsSite's) of a shaped piece, on the cells it keeps (GsCellsKept, LotsKeptBox), not its rectangle: 0 not built (a path over a
+// cell or within its half width and LotsSizes2.z of one; a terrace's side through them: their corners, each read LotsSizes2.w in from its
+// walls, and the middle of their box where a cell is, not all on the ground nor all on one terrace), 1 the ground, 2 wholly on a terrace
+// (OutTop).
+uint LotsCellsSite(out float OutTop)
+{
+	OutTop = 0.0;
+	const FLotCellsGrid G = LotsGrid;
+	const uint4 Box = LotsKeptBox;
+	float2 Min = float2(LOTS_NONE, LOTS_NONE);
+	float2 Max = float2(-LOTS_NONE, -LOTS_NONE);
+	for (uint K = 0u; K < 4u; K++)
+	{
+		const float2 P = LotCellsPoint(G, float2(float((K & 1u) != 0u ? Box.w + 1u : Box.z), float((K & 2u) != 0u ? Box.y + 1u : Box.x)));
+		Min = min(Min, P);
+		Max = max(Max, P);
+	}
+	const uint NumPaths = min(LotsNumPaths, LOTS_MAX_PATHS);
+	[loop] for (uint I = 0u; I < NumPaths; I++)
+	{
+		const uint4 R0 = LotsPaths[I * LOTS_PATH_STRIDE];
+		const float2 A = asfloat(R0.xy);
+		const float2 B = asfloat(R0.zw);
+		const float Reach = asfloat(LotsPaths[I * LOTS_PATH_STRIDE + 1u].x) + LotsSizes2.z;
+		if (any(max(A, B) + Reach < Min) || any(min(A, B) - Reach > Max)) continue;
+		if (LotsCellsNearPath(G, LotCellsLocal(G, A), LotCellsLocal(G, B), Reach / G.Cell, Box)) return 0u;
+	}
+	if (LotsTerraceOn == 0u) return 1u;
+	// The cells' corners: a point of the grid where a side along the rows meets one across them (one cell of the four round it kept, three, or
+	// two corner to corner); each read in the kept cell at that corner (of three: the one across from the cell not kept).
+	const float In = LotsSizes2.w / G.Cell;
+	uint Read = 0u;
+	uint On = 0u;
+	int First = 0;
+	bool bMixed = false;
+	[loop] for (uint Y = Box.x; Y <= Box.y + 1u && !bMixed; Y++)
+	{
+		const uint2 Above = Y >= 1u ? GsCellsKept[Y - 1u] : uint2(0u, 0u);
+		const uint2 Below = Y < G.Rows ? GsCellsKept[Y] : uint2(0u, 0u);
+		const uint2 Along = Above ^ Below;
+		const uint2 Across = (Above ^ LotsBitsUp(Above, 1u)) | (Below ^ LotsBitsUp(Below, 1u));
+		uint2 Corners = Across & (Along | LotsBitsUp(Along, 1u));
+		[loop] for (uint Step = 0u; Step < 64u && any(Corners != 0u) && !bMixed; Step++)
+		{
+			const uint V = LotsBitsLowest(Corners);
+			Corners &= ~LotsBitOf(V);
+			LotsCellsCornerReads(G, V, Y, Above, Below, In, Read, On, First, bMixed);
+		}
+		// Point 64, past a 64 wide grid's last column (no bit holds it): a corner where one of the two cells before it is kept.
+		if (!bMixed && G.Columns == 64u && ((Above.y ^ Below.y) >> 31u) != 0u) LotsCellsCornerReads(G, 64u, Y, Above, Below, In, Read, On, First, bMixed);
+	}
+	const uint2 Mid = uint2((Box.z + Box.w + 1u) / 2u, (Box.x + Box.y + 1u) / 2u);
+	if (!bMixed && LotsBitAt(GsCellsKept[Mid.y], Mid.x)) LotsCellsTerraceRead(G, float2(Mid) + 0.5, Read, On, First, bMixed);
+	if (bMixed) return 0u;
+	if (On == 0u) return 1u;
+	if (On < Read) return 0u;
+	OutTop = float(First) * LotsTerraceStep;
+	return 2u;
+}
+
+// Piece Piece of a shaped row: the cells it keeps (GsCellsKept) into its slot of the row's entry (the entry's header but for its slots, then
+// its hash; the cells it does not keep 0), and the most storeys among them (OutStoreys). The slot's reference, which its seventh row names.
+uint LotsCellsWrite(uint Piece, out uint OutStoreys)
+{
+	const FLotCellsGrid G = LotsGrid;
+	const uint Slot = G.Ref + (Piece + 1u) * LotCellsEntryWords(G.Columns, G.Rows);
+	uint2 H = LotsStart(LOTS_SALT_CELLS);
+	for (uint W = 0u; W < 6u; W++)
+	{
+		const uint V = LotsCellsRW[G.Ref + W];
+		LotsCellsRW[Slot + W] = V;
+		H = LotsMix(H, V);
+	}
+	LotsCellsRW[Slot + 6u] = 0u;
+	uint Most = 0u;
+	for (uint R = 0u; R < G.Rows; R++)
+	{
+		const uint2 Kept = GsCellsKept[R];
+		for (uint W2 = 0u; W2 < G.RowWords; W2++)
+		{
+			const uint Four = (W2 < 8u ? Kept.x >> (W2 * 4u) : Kept.y >> ((W2 - 8u) * 4u)) & 0xFu;
+			uint Mask = 0u;
+			for (uint B = 0u; B < 4u; B++) if ((Four & (1u << B)) != 0u) Mask |= 0xFFu << (B * 8u);
+			const uint At = LOT_CELLS_HEADER + R * G.RowWords + W2;
+			const uint V = Four == 0u ? 0u : LotsCellsRW[G.Ref + At] & Mask;
+			LotsCellsRW[Slot + At] = V;
+			H = LotsMix(H, V);
+			for (uint B2 = 0u; B2 < 4u; B2++) Most = max(Most, (V >> (B2 * 8u)) & 0xFFu);
+		}
+	}
+	LotsCellsRW[Slot + 7u] = H.x;
+	OutStoreys = Most;
+	return Slot;
+}
+
 // The storeys the building maps give a piece (LotsPieceStoreys), the rule the city streets' scan shares (CSCityStreetLots.usf).
 #include "CSCityLotsStoreys.ush"
 
@@ -1217,7 +1577,7 @@ int2 LotsTileOf(float2 P)
 // Heights: its base, its height, the road's at its -X and +X ends; Room: how far its front stands from the road's edge, the ground's drop under
 // its middle; Drops: the drop's slope along X and along its front.
 void LotsWritePiece(uint L, uint C, uint Piece, float2 C0, float2 C1, float2 C2, float2 C3, uint NumCorners, float2 Centre, float2 Front, float Width, float Depth,
-	float4 Heights, float2 Room, float2 Drops, uint2 Id, uint Flags)
+	float4 Heights, float2 Room, float2 Drops, uint2 Id, uint Flags, uint Cells = 0u)
 {
 	uint4 Rows[7];
 	if (NumCorners == 0u)
@@ -1233,7 +1593,7 @@ void LotsWritePiece(uint L, uint C, uint Piece, float2 C0, float2 C1, float2 C2,
 		Rows[3] = uint4(asuint(Width), asuint(Depth), asuint(Heights.x), asuint(Heights.y));
 		Rows[4] = uint4(asuint(Heights.z), asuint(Heights.w), asuint(Room.x), asuint(Room.y));
 		Rows[5] = uint4(asuint(Drops), Id);
-		Rows[6] = uint4(asuint(Tile), NumCorners, Flags);
+		Rows[6] = uint4(asuint(Tile), NumCorners | (Cells << LOTS_PIECE_CELLS_SHIFT), Flags);
 	}
 	const uint DerivedRow = (L * LOTS_PIECES + Piece) * LOTS_PIECE_STRIDE;
 	const uint OutRow = ((LotsOutBase + C) * LOTS_PIECES + Piece) * LOTS_PIECE_STRIDE;
@@ -1248,6 +1608,78 @@ void LotsWriteNone(uint L, uint C, uint Piece)
 {
 	LotsWritePiece(L, C, Piece, float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), 0u, float2(0.0, 0.0), float2(0.0, 0.0), 0.0, 0.0,
 		float4(0.0, 0.0, 0.0, 0.0), float2(0.0, 0.0), float2(0.0, 0.0), uint2(0u, 0u), 0u);
+}
+
+// CityBitmapLayout_Plan.md step 1: a shaped row's piece written as its rectangle (its corners the rectangle's), its kept cells into its slot
+// (LotsCellsWrite), which it names, and its height the most storeys among them (the kit's storey each).
+void LotsWriteShaped(uint L, uint C, uint Piece, float2 Centre, float2 Front, float Width, float Depth, float4 Heights, float2 Room, float2 Drops, uint2 Id, uint Flags)
+{
+	uint Storeys;
+	const uint Cells = LotsCellsWrite(Piece, Storeys);
+	if (Storeys > 0u) Heights.y = float(Storeys) * LotsStoreyHeight;
+	const float2 HX = float2(Front.y, -Front.x) * (Width * 0.5);
+	const float2 HY = Front * (Depth * 0.5);
+	LotsWritePiece(L, C, Piece, Centre - HX - HY, Centre + HX - HY, Centre + HX + HY, Centre - HX + HY, 4u, Centre, Front, Width, Depth, Heights, Room, Drops, Id, Flags,
+		Cells);
+}
+
+// CityBitmapLayout_Plan.md step 1: a shaped row's piece Piece over the rectangle SL..SR across and TF..TB back (the frame: O, X, N), facing N,
+// as LotsDeriveCS writes its pieces but projected ones: its cells cut to it (LotsCellsCut) and sited (LotsCellsSite); its front's heights the
+// base front's (Base.zw, at its -X and +X ends) where its own ends are, its drop the base plot's (BaseDrops: drop, along X, along N) where it
+// now stands; a street piece attached to its roads (columns K0..K1's fronts', bBack: behind a cut) and seated on them, but as laid out
+// (bAsLaid: too many obstacles to tell); Room its front room. Written (LotsWriteShaped), or none.
+void LotsDeriveShaped(uint L, uint C, uint Piece, float SL, float SR, float TF, float TB, float2 O, float2 X, float2 N, float HalfW, float W, float4 Base,
+	float3 BaseDrops, float2 BaseCentre, float Room, uint K0, uint K1, bool bBack, bool bStreet, bool bAsLaid, bool bPlinth, uint2 Id, uint Flags)
+{
+	float Top = 0.0;
+	// Apart, so that no rule of && (whether it stops at the first false) has the cut run on a rectangle of none or its sides read after it.
+	bool bKept = SL < SR && TF < TB;
+	if (bKept) bKept = LotsCellsCut(O, X, N, SL, SR, TF, TB);
+	const uint Site = bKept ? LotsCellsSite(Top) : 0u;
+	if (Site == 0u)
+	{
+		LotsWriteNone(L, C, Piece);
+		return;
+	}
+	const float Width = SR - SL;
+	const float Depth = TB - TF;
+	const float2 Centre = O + X * (0.5 * (SL + SR)) - N * (TF + 0.5 * Depth);
+	float2 Corners[4];
+	Corners[0] = O + X * SL - N * TB;
+	Corners[1] = O + X * SR - N * TB;
+	Corners[2] = O + X * SR - N * TF;
+	Corners[3] = O + X * SL - N * TF;
+	float4 Heights = float4(Base.x, Base.y, lerp(Base.z, Base.w, (SL + HalfW) / max(W, 1.0)), lerp(Base.z, Base.w, (SR + HalfW) / max(W, 1.0)));
+	const float2 Moved = Centre - BaseCentre;
+	float Drop = BaseDrops.x + BaseDrops.y * dot(Moved, X) + BaseDrops.z * dot(Moved, N);
+	float2 Drops = BaseDrops.yz;
+#if LOTS_DECOUPLED
+	if (bStreet && !bAsLaid && !LotsAttached(Corners[3], Corners[2], LotsAttachEnds(K0, K1, bBack), Site, Top))
+	{
+		LotsWriteNone(L, C, Piece);
+		return;
+	}
+#endif
+#if LOTS_SEAT
+	if (Site == 1u && !bAsLaid && !LotsSeat(Corners, 4u, Centre, N, Width, Depth, Corners[3], Corners[2], LotsSeatEnds(K0, K1, bBack), bPlinth, Heights, Drop, Drops))
+	{
+		LotsWriteNone(L, C, Piece);
+		return;
+	}
+#endif
+	if (Site == 2u)
+	{
+		Heights.x = bPlinth ? Top : Top - 50.0;
+		Heights.z = Top;
+		Heights.w = Top;
+		if (bPlinth)
+		{
+			Drop = 0.0;
+			Drops = float2(0.0, 0.0);
+		}
+		Flags |= LOTS_PIECE_TERRACE;
+	}
+	LotsWriteShaped(L, C, Piece, Centre, N, Width, Depth, Heights, float2(Room, Drop), Drops, Id, Flags);
 }
 
 #if LOTS_PROJECT
@@ -1856,6 +2288,96 @@ FLotsBuilt LotsNotBuilt(float2 N)
 	return Out;
 }
 
+// CityBitmapLayout_Plan.md step 1: LotsBuild for a shaped row's piece: its rectangle (the one inscribed in Q, as LotsBuild's) cut to its cells and
+// shrunk to them (LotsCellsCut); facing as LotsBuild has it face; sited on its cells (LotsCellsSite), not its rectangle or Q's corners; seated
+// with its rectangle's corners for Q's; its height left to its cells (LotsWriteShaped: the building maps' storeys are not read).
+FLotsBuilt LotsBuildShaped(float2 Q[4], uint On, uint4 Who, float2 O, float2 X, float2 N, float HalfW, float W, float4 Base, float4 BaseDrops, float2 BaseCentre,
+	bool bPlinth)
+{
+	FLotsBuilt Out = LotsNotBuilt(N);
+	float SL = max(Q[0].x, Q[3].x);
+	float SR = min(Q[1].x, Q[2].x);
+	float TF = max(Q[2].y, Q[3].y);
+	float TB = min(Q[0].y, Q[1].y);
+	if (SL >= SR || TF >= TB) return Out;
+	if (!LotsCellsCut(O, X, N, SL, SR, TF, TB)) return Out;
+	const float Across = SR - SL;
+	const float Deep = TB - TF;
+	uint Facing = 4u;
+	float Width = Across;
+	float Depth = Deep;
+	for (uint E = 0u; E < 4u; E++)
+	{
+		if (Facing < 4u || (On & (1u << E)) == 0u) continue;
+		if (!LotsFrontRoad(Who[E] & 0xFFFFu) || !LotsFrontRoad(Who[E] >> 16u)) continue;
+		const float Wide = E >= 2u ? Deep : Across;
+		const float Far = E >= 2u ? Across : Deep;
+		if (Wide < LotsSizes.x - 0.01 || Far < LotsSizes.y - 0.01) continue;
+		Facing = E;
+		Width = Wide;
+		Depth = Far;
+	}
+	if (Width < LotsSizes.x - 0.01 || Depth < LotsSizes.y - 0.01) return Out;
+	const float2 Centre = O + X * (0.5 * (SL + SR)) - N * (TF + 0.5 * Deep);
+	float2 Front = N;
+	if (Facing == 1u) Front = -N;
+	else if (Facing == 2u) Front = -X;
+	else if (Facing == 3u) Front = X;
+	float Top = 0.0;
+	const uint Site = LotsCellsSite(Top);
+	if (Site == 0u) return Out;
+	// Its rectangle's corners in Q's roles: back-left, back-right, front-right, front-left.
+	float2 Corners[4];
+	Corners[0] = LotsWorld(float2(SL, TB), O, X, N);
+	Corners[1] = LotsWorld(float2(SR, TB), O, X, N);
+	Corners[2] = LotsWorld(float2(SR, TF), O, X, N);
+	Corners[3] = LotsWorld(float2(SL, TF), O, X, N);
+	float4 Heights = float4(Base.x, Base.y, lerp(Base.z, Base.w, (SL + HalfW) / max(W, 1.0)), lerp(Base.z, Base.w, (SR + HalfW) / max(W, 1.0)));
+	const float2 Moved = Centre - BaseCentre;
+	float Drop = BaseDrops.x + BaseDrops.y * dot(Moved, X) + BaseDrops.z * dot(Moved, N);
+	const float2 Slope = X * BaseDrops.y + N * BaseDrops.z;
+	float2 Drops = float2(dot(Slope, float2(Front.y, -Front.x)), dot(Slope, Front));
+	float Room = BaseDrops.w;
+	uint2 Ends = uint2(3u, 2u);
+	uint2 Roads = uint2(ROADMAP_NONE, ROADMAP_NONE);
+	if (Facing < 4u)
+	{
+		if (Facing == 1u) Ends = uint2(1u, 0u);
+		else if (Facing == 2u) Ends = uint2(0u, 3u);
+		else if (Facing == 3u) Ends = uint2(2u, 1u);
+		const uint WhoA = Who[Facing] & 0xFFFFu;
+		const uint WhoB = Who[Facing] >> 16u;
+		const uint Start = LotsEdgeOf(Facing).x;
+		Roads = uint2(LotsSeatRoadOf(Ends.x == Start ? WhoA : WhoB), LotsSeatRoadOf(Ends.y == Start ? WhoA : WhoB));
+		Room = 2.0 * max(GsE[WhoA], GsE[WhoB]);
+	}
+	if (Site == 1u && !LotsSeat(Corners, 4u, Centre, Front, Width, Depth, Corners[Ends.x], Corners[Ends.y], Roads, bPlinth, Heights, Drop, Drops)) return Out;
+	if (Site == 2u)
+	{
+		Heights.x = bPlinth ? Top : Top - 50.0;
+		Heights.z = Top;
+		Heights.w = Top;
+		if (bPlinth)
+		{
+			Drop = 0.0;
+			Drops = float2(0.0, 0.0);
+		}
+	}
+	Out.bOk = true;
+	Out.Facing = Facing;
+	Out.Centre = Centre;
+	Out.Front = Front;
+	Out.Width = Width;
+	Out.Depth = Depth;
+	Out.Site = Site;
+	Out.Top = Top;
+	Out.Heights = Heights;
+	Out.Drops = Drops;
+	Out.Drop = Drop;
+	Out.Room = Room;
+	return Out;
+}
+
 // Shape Q (the frame; On: its edges on setback lines, Who: their corners' obstacles) as a piece: valid (LotsShapeValid); its rectangle the one
 // inscribed in it on the frame's axes (across from the latter of its left corners to the former of its right ones, back from the deeper of its
 // front corners to the shallower of its back ones); facing the first edge on a street's setback lines (LotsFrontRoad at both corners; front,
@@ -1869,6 +2391,8 @@ FLotsBuilt LotsBuild(float2 Q[4], uint On, uint4 Who, float2 O, float2 X, float2
 {
 	FLotsBuilt Out = LotsNotBuilt(N);
 	if (!LotsShapeValid(Q)) return Out;
+	// CityBitmapLayout_Plan.md step 1: a shaped row's piece is its cells.
+	if (LotsShaped) return LotsBuildShaped(Q, On, Who, O, X, N, HalfW, W, Base, BaseDrops, BaseCentre, bPlinth);
 	const float SL = max(Q[0].x, Q[3].x);
 	const float SR = min(Q[1].x, Q[2].x);
 	const float TF = max(Q[2].y, Q[3].y);
@@ -2017,6 +2541,8 @@ FLotsStage LotsStage1(uint Piece, float HalfW, float W, float BackA, float BackB
 		Out.Built = Built;
 	}
 	if (!Out.bOk) return Out;
+	// CityBitmapLayout_Plan.md step 1: a shaped piece is cut, never pushed (the user's ruling of 2026-12-16).
+	if (LotsShaped) return Out;
 	float2 From[4] = Out.Q;
 	[loop] for (uint E2 = 0u; E2 < 4u; E2++)
 	{
@@ -2306,6 +2832,11 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	if (!bOverflow) bColumns = true;
 #endif
 	if (bColumns && Thread < LOTS_COLUMNS) LotsColumn(Thread, W, BackA, BackB, Reach);
+	// CityBitmapLayout_Plan.md step 1: a row with a drawn shape (B1.w, CSCityLotCells.ush) works its pieces out on its cells: its grid, and the
+	// cells drawn as bits (GsCellsDrawn), a row of the grid a thread.
+	LotsShaped = false;
+	if (LotsCellsOn != 0u && LotsBaseMode != 2u && LotCellsGridOf(B1.w, LotsCellsWords, LotsGrid)) LotsShaped = LotsGrid.Slots >= LOTS_PIECES;
+	if (LotsShaped && Thread < LotsGrid.Rows) GsCellsDrawn[Thread] = LotsCellsRowBits(LotsGrid, Thread);
 	GroupMemoryBarrierWithGroupSync();
 	if (Thread != 0u) return;
 
@@ -2448,6 +2979,19 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			return;
 		}
 #endif
+		// CityBitmapLayout_Plan.md step 1: a shaped row's base plot is its cells in its rectangle (LotsDeriveShaped).
+		if (LotsShaped)
+		{
+			const float2 Rel = BaseCentre - O;
+			const float SM = dot(Rel, X);
+			const float TM = -dot(Rel, N);
+			LotsDeriveShaped(L, C, 0u, SM - 0.5 * asfloat(B7.z), SM + 0.5 * asfloat(B7.z), TM - 0.5 * asfloat(B7.w), TM + 0.5 * asfloat(B7.w), O, X, N, HalfW, W,
+				float4(BaseZ, Height, FHS, FHE), float3(Drop, DropX, DropY), BaseCentre, FrontRoom, 0u, LOTS_COLUMNS - 1u, false, !bInterior, bOverflow, bPlinth, Id,
+				LOTS_PIECE_BASE | (bOverflow ? LOTS_PIECE_OVERFLOW : 0u));
+			LotsWriteNone(L, C, 1u);
+			LotsWriteNone(L, C, 2u);
+			return;
+		}
 		// The base plot as it is, sited.
 		float2 Front = N;
 		const float Width = asfloat(B7.z);
@@ -2653,6 +3197,12 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		Flags |= On * LOTS_PIECE_ON | Pushed * LOTS_PIECE_PUSHED | (Level << LOTS_PIECE_LEVEL_SHIFT) | (bCrowded ? LOTS_PIECE_CROWDED : 0u);
 		uint2 PieceId = Id;
 		if (Piece > 0u) PieceId = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_ID), Id.x), Id.y), Piece);
+		// CityBitmapLayout_Plan.md step 1: a shaped piece is its rectangle and its cells (LotsBuildShaped kept them).
+		if (LotsShaped)
+		{
+			LotsWriteShaped(L, C, Piece, Built.Centre, Built.Front, Built.Width, Built.Depth, Built.Heights, float2(Built.Room, Built.Drop), Built.Drops, PieceId, Flags);
+			continue;
+		}
 		LotsWritePiece(L, C, Piece, LotsWorld(Q[0], O, X, N), LotsWorld(Q[1], O, X, N), LotsWorld(Q[2], O, X, N), LotsWorld(Q[3], O, X, N), 4u, Built.Centre, Built.Front,
 			Built.Width, Built.Depth, Built.Heights, float2(Built.Room, Built.Drop), Built.Drops, PieceId, Flags);
 	}
@@ -2662,6 +3212,26 @@ void LotsDeriveCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 		if (!bChosen[Piece])
 		{
 			LotsWriteNone(L, C, Piece);
+			continue;
+		}
+		// CityBitmapLayout_Plan.md step 1: a shaped row's piece is its cells in its rectangle (LotsDeriveShaped).
+		if (LotsShaped)
+		{
+			const FLotsFit ShapedFit = Chosen[Piece];
+			const float ShapedS0 = LotsEdge(ShapedFit.K0, W);
+			const float ShapedS1 = LotsEdge(ShapedFit.K1 + 1u, W);
+			float ShapedRoom = FrontRoom;
+			if (Piece == 2u)
+			{
+				float ShapedExtra = 0.0;
+				for (uint ShapedCol = ShapedFit.K0; ShapedCol <= ShapedFit.K1; ShapedCol++) ShapedExtra = max(ShapedExtra, GsELo2[ShapedCol]);
+				ShapedRoom = 2.0 * ShapedExtra;
+			}
+			uint2 ShapedId = Id;
+			if (Piece > 0u) ShapedId = LotsMix(LotsMix(LotsMix(LotsStart(LOTS_SALT_ID), Id.x), Id.y), Piece);
+			LotsDeriveShaped(L, C, Piece, ShapedS0, ShapedS1, ShapedFit.F, min(ShapedFit.A + ShapedFit.B * ShapedS0, ShapedFit.A + ShapedFit.B * ShapedS1), O, X, N,
+				HalfW, W, float4(BaseZ, Height, FHS, FHE), float3(Drop, DropX, DropY), BaseCentre, ShapedRoom, ShapedFit.K0, ShapedFit.K1, Piece == 2u, !bInterior,
+				false, bPlinth, ShapedId, LOTS_PIECE_CUT | (Piece == 2u ? LOTS_PIECE_BACK : 0u));
 			continue;
 		}
 		const FLotsFit Fit = Chosen[Piece];
@@ -2754,6 +3324,8 @@ uint LotsGroupsX;
 uint4 LotsSeeds;                               // the lots' lanes, the field's
 RWStructuredBuffer<uint> LotsPrints;           // G3's fingerprints: the lots' two words, the field's (the air blocks' terms already in them)
 RWStructuredBuffer<uint4> LotsPayloads;        // G3's payloads: the pieces in the tile, 0, 0, 0
+StructuredBuffer<uint> LotsCellsIn;            // CityBitmapLayout_Plan.md step 1: the drawn shapes' pool (CSCityLotCells.ush), its words (0: none)
+uint LotsCellsWords;
 
 groupshared uint GsLanes[4];
 groupshared uint GsPieces;
@@ -2790,9 +3362,13 @@ void LotsTilePrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 			{
 				const uint Row = (LotsOrder[Range.x + I / LOTS_PIECES] * LOTS_PIECES + I % LOTS_PIECES) * LOTS_PIECE_STRIDE;
 				const uint4 R6 = LotsDerivedIn[Row + 6u];
-				if (R6.z == 0u || asint(R6.x) != Key.x || asint(R6.y) != Key.y) continue;
+				if ((R6.z & LOTS_PIECE_CORNERS) == 0u || asint(R6.x) != Key.x || asint(R6.y) != Key.y) continue;
 				uint2 H = LotsStart(LOTS_SALT_PIECE);
 				for (uint R = 0u; R < LOTS_PIECE_STRIDE; R++) H = LotsMix4(H, LotsDerivedIn[Row + R]);
+				// CityBitmapLayout_Plan.md step 1: a shaped piece's cut shape too (its hash, CSCityLotCells.ush's eighth word: a cell changed
+				// changes it).
+				const uint Cells = R6.z >> LOTS_PIECE_CELLS_SHIFT;
+				if (Cells != 0u && Cells < LotsCellsWords && LotsCellsWords - Cells >= 8u) H = LotsMix(H, LotsCellsIn[Cells + 7u]);
 				Lots += H;
 				Pieces++;
 				// The facade cells it may read: its corners' box and a cell round it (what HashBox took).
@@ -2802,7 +3378,7 @@ void LotsTilePrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 				float2 Max = max(asfloat(R0.xy), asfloat(R0.zw));
 				Min = min(Min, asfloat(R1.xy));
 				Max = max(Max, asfloat(R1.xy));
-				if (R6.z > 3u)
+				if ((R6.z & LOTS_PIECE_CORNERS) > 3u)
 				{
 					Min = min(Min, asfloat(R1.zw));
 					Max = max(Max, asfloat(R1.zw));
@@ -2829,6 +3405,29 @@ void LotsTilePrintCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	LotsPrints[C * 4u + 2u] = FieldPrint.x;
 	LotsPrints[C * 4u + 3u] = FieldPrint.y;
 	LotsPayloads[C] = uint4(GsPieces, 0u, 0u, 0u);
+}
+
+#endif
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 8: tests (CityBitmapLayout_Plan.md step 1; FLotsGpu::AttachCellsForTest): base rows given drawn shapes, a thread a row.
+// ---------------------------------------------------------------------------------------------------------------------
+#if LOTS_PASS == 8
+
+RWStructuredBuffer<uint4> LotsBaseRW;
+StructuredBuffer<uint> LotsCellsRefs;          // a row's: its row, its shape's reference (CSCityLotCells.ush; 0: none)
+uint LotsNumCellsRefs;
+uint LotsNumRows;
+
+[numthreads(64, 1, 1)]
+void LotsCellsAttachCS(uint3 Id : SV_DispatchThreadID)
+{
+	if (Id.x >= LotsNumCellsRefs) return;
+	const uint Row = LotsCellsRefs[Id.x * 2u];
+	if (Row >= LotsNumRows) return;
+	uint4 B1 = LotsBaseRW[Row * LOTS_BASE_STRIDE + 1u];
+	B1.w = LotsCellsRefs[Id.x * 2u + 1u];
+	LotsBaseRW[Row * LOTS_BASE_STRIDE + 1u] = B1;
 }
 
 #endif

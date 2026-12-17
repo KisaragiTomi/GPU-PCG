@@ -95,6 +95,7 @@ namespace CSCity
 {
 struct FAirLot;
 struct FLot;
+struct FLotPiece;
 struct FLotState;
 class FFacadeGpu;
 // CityEditGpu A5
@@ -1571,6 +1572,14 @@ public:
 	// CityEditGpu C2. Tests: every air block in the building tiles (as written, by id); those the last scan with air blocks listed.
 	TArray<CSCity::FAirLot> AirLotsForTest() const;
 	int32 AirListedForTest() const;
+	// CityBitmapLayout_Plan.md step 1. Tests: every row's pieces as the derives last gave them back (its row, in the rows' order; a row's in
+	// their order; City.LotCells compares a row's before and after).
+	TArray<TPair<int32, CSCity::FLotPiece>> LotPiecesForTest() const;
+	// CityBitmapLayout_Plan.md step 1. Tests: the plots' drawn shapes (CSCityLotCells.h): the pool replaced by Words and base rows PlotRows
+	// given the shapes at Refs (CSCity::FLotsGpu::AttachCellsForTest; a derive after reads them); the pool as the GPU holds it (read back:
+	// waits for the GPU). Nothing, and none, with no plots on the GPU.
+	void AttachLotCellsForTest(TArray<uint32>&& Words, TConstArrayView<int32> PlotRows, TConstArrayView<uint32> Refs);
+	TArray<uint32> LotCellsForTest() const;
 private:
 
 	// The batch buildings along the roads as built (Roads, the network's space). The plots face the segments of Splines. CityEditGpu wave 4 L:

@@ -1,0 +1,104 @@
+// A batch plot's drawn shape (CityBitmapLayout_Plan.md, step 1; CSCityLotCells.h has it in words): a grid of square cells in the plot's own
+// frame, each holding the storeys drawn there (0: none), kept in its network's pool, a uint buffer. A base row names its shape in its second
+// row's w (CSCityLotsLayout.usf's LayoutBaseRows, LOTS_BASE_STRIDE; 0: none, every cell of its rectangle built as ever), a piece the cut shape
+// the derive wrote for it in its seventh row's z, above its corners' count (CSCityLots.usf's LOTS_PIECE_CORNERS, LOTS_PIECE_CELLS_SHIFT).
+// An entry at word Ref (the pool's first LOT_CELLS_HEADER words are no entry's):
+//   Ref + 0     its columns | its rows << 16 (1 to LOT_CELLS_MAX_SIDE each)
+//   Ref + 1     a cell's side (cm; a float's bits)
+//   Ref + 2, 3  its corner (cm, relative to the network's origin): the outer corner of column 0 and row 0
+//   Ref + 4, 5  the unit axis its columns run along (U); its rows run along V, U turned a quarter counter-clockwise
+//   Ref + 6     the slots after it, each as long as it: a base row's shape LOTS_PIECES of them (its pieces' cut shapes, which the derive
+//               writes); a piece's 0
+//   Ref + 7     a hash of the rest (the tiles' fingerprints take a piece's: CSCityLots.usf's LotsTilePrintCS)
+//   Ref + 8 on  its cells, a byte each, LotCellsRowWords(columns) words a row, row 0 first, column 0 in a word's lowest byte
+// An includer defines LOT_CELLS_WORD(I), the pool's word I, before including this.
+#pragma once
+
+#ifndef LOT_CELLS_WORD
+#error "CSCityLotCells.ush: define LOT_CELLS_WORD(I), the pool's word I, before including it"
+#endif
+
+// CSCity::LotCellsHeaderWords, LotCellsMaxSide.
+#define LOT_CELLS_HEADER 8u
+#define LOT_CELLS_MAX_SIDE 64u
+
+// The words a row of Columns cells takes.
+uint LotCellsRowWords(uint Columns)
+{
+	return (Columns + 3u) >> 2u;
+}
+
+// An entry's words, its header's and its cells' (a slot after it is as long).
+uint LotCellsEntryWords(uint Columns, uint Rows)
+{
+	return LOT_CELLS_HEADER + Rows * LotCellsRowWords(Columns);
+}
+
+// An entry as its header has it.
+struct FLotCellsGrid
+{
+	uint Ref;
+	uint Columns;
+	uint Rows;
+	uint RowWords;
+	uint Slots;
+	float Cell;
+	float2 Corner;
+	float2 U;
+	float2 V;
+};
+
+// Entry Ref of a pool Words long: false for none (0) and for one that is not whole (a side of no cell or past LOT_CELLS_MAX_SIDE, a cell of no
+// size, the entry and its slots past the pool's end).
+bool LotCellsGridOf(uint Ref, uint Words, out FLotCellsGrid G)
+{
+	G.Ref = Ref;
+	G.Columns = 0u;
+	G.Rows = 0u;
+	G.RowWords = 0u;
+	G.Slots = 0u;
+	G.Cell = 0.0;
+	G.Corner = float2(0.0, 0.0);
+	G.U = float2(1.0, 0.0);
+	G.V = float2(0.0, 1.0);
+	if (Ref < LOT_CELLS_HEADER || Ref > Words || Words - Ref < LOT_CELLS_HEADER) return false;
+	const uint Size = LOT_CELLS_WORD(Ref);
+	G.Columns = Size & 0xFFFFu;
+	G.Rows = Size >> 16u;
+	if (G.Columns == 0u || G.Rows == 0u || G.Columns > LOT_CELLS_MAX_SIDE || G.Rows > LOT_CELLS_MAX_SIDE) return false;
+	G.RowWords = LotCellsRowWords(G.Columns);
+	G.Slots = LOT_CELLS_WORD(Ref + 6u);
+	if (G.Slots > 8u || (Words - Ref) / LotCellsEntryWords(G.Columns, G.Rows) < G.Slots + 1u) return false;
+	G.Cell = asfloat(LOT_CELLS_WORD(Ref + 1u));
+	if (!(G.Cell > 0.0)) return false;
+	G.Corner = asfloat(uint2(LOT_CELLS_WORD(Ref + 2u), LOT_CELLS_WORD(Ref + 3u)));
+	G.U = asfloat(uint2(LOT_CELLS_WORD(Ref + 4u), LOT_CELLS_WORD(Ref + 5u)));
+	G.V = float2(-G.U.y, G.U.x);
+	return true;
+}
+
+// The word of entry G's row Row holding column Column's cell (and three others).
+uint LotCellsWordOf(FLotCellsGrid G, uint Column, uint Row)
+{
+	return LOT_CELLS_WORD(G.Ref + LOT_CELLS_HEADER + Row * G.RowWords + (Column >> 2u));
+}
+
+// The storeys drawn in cell (Column, Row) of entry G (0: none, or off the grid).
+uint LotCellsAt(FLotCellsGrid G, int Column, int Row)
+{
+	if (Column < 0 || Row < 0 || uint(Column) >= G.Columns || uint(Row) >= G.Rows) return 0u;
+	return (LotCellsWordOf(G, uint(Column), uint(Row)) >> ((uint(Column) & 3u) * 8u)) & 0xFFu;
+}
+
+// A point (cm, relative to the network's origin) in entry G's cells' terms: columns along U and rows along V from its corner.
+float2 LotCellsLocal(FLotCellsGrid G, float2 P)
+{
+	const float2 D = P - G.Corner;
+	return float2(dot(D, G.U), dot(D, G.V)) / G.Cell;
+}
+
+// A point of entry G's grid (columns, rows from its corner; whole numbers are its cells' corners) relative to the network's origin.
+float2 LotCellsPoint(FLotCellsGrid G, float2 Local)
+{
+	return G.Corner + (G.U * Local.x + G.V * Local.y) * G.Cell;
+}

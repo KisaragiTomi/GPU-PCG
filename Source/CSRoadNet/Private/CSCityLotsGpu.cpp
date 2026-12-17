@@ -135,6 +135,10 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, LotsProjectRW)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, LotsProjectIn)
 		SHADER_PARAMETER(FVector4f, LotsProject)
+		// CityBitmapLayout_Plan.md step 1 (CSCityLotCells.h): the drawn shapes' pool (a stand-in with LotsCellsOn 0), its words.
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LotsCellsRW)
+		SHADER_PARAMETER(uint32, LotsCellsOn)
+		SHADER_PARAMETER(uint32, LotsCellsWords)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -177,6 +181,10 @@ public:
 		SHADER_PARAMETER(FUintVector4, LotsSeeds)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, LotsPrints)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, LotsPayloads)
+		// CityBitmapLayout_Plan.md step 1: the drawn shapes' pool, whose cut shapes' hashes a shaped piece's fingerprint takes (a stand-in with
+		// LotsCellsWords 0).
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsCellsIn)
+		SHADER_PARAMETER(uint32, LotsCellsWords)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
@@ -187,6 +195,29 @@ public:
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(FCSCityLotsTilePrintCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsTilePrintCS", SF_Compute);
+
+// CityBitmapLayout_Plan.md step 1. Tests (FLotsGpu::AttachCellsForTest): base rows given the drawn shapes a pool holds, a thread a row.
+class FCSCityLotsCellsAttachCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FCSCityLotsCellsAttachCS);
+	SHADER_USE_PARAMETER_STRUCT(FCSCityLotsCellsAttachCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, LotsBaseRW)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, LotsCellsRefs)
+		SHADER_PARAMETER(uint32, LotsNumCellsRefs)
+		SHADER_PARAMETER(uint32, LotsNumRows)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters) { return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5); }
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("LOTS_PASS"), 8);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FCSCityLotsCellsAttachCS, "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLots.usf", "LotsCellsAttachCS", SF_Compute);
 
 class FCSCityLotsStreetCountCS : public FGlobalShader
 {
@@ -397,7 +428,8 @@ FRDGBufferSRVRef CSCityLots_NoClearance(FRDGBuilder& GraphBuilder)
 // A piece as the shader writes it (LOTS_PIECE_STRIDE rows, CSCityLots.usf's LotsWritePiece), back in the world.
 bool CSCityLots_Piece(const uint32* Row, const FVector2D& Origin, FLotPiece& Out)
 {
-	const uint32 Corners = Row[26];
+	// Its seventh row's z: its corners' count, its cut shape above them (CSCityLots.usf's LOTS_PIECE_CORNERS, LOTS_PIECE_CELLS_SHIFT).
+	const uint32 Corners = Row[26] & 0xFu;
 	if (Corners == 0u) return false;
 	auto F = [Row](int32 Word) { return CSCityLots_Float(Row[Word]); };
 	FLot& Lot = Out.Lot;
@@ -418,6 +450,7 @@ bool CSCityLots_Piece(const uint32* Row, const FVector2D& Origin, FLotPiece& Out
 	Lot.Id = uint64(Row[22]) | (uint64(Row[23]) << 32);
 	Out.Tile = FIntPoint(int32(Row[24]), int32(Row[25]));
 	Out.Flags = Row[27];
+	Lot.Cells = Row[26] >> 4;
 	return true;
 }
 
@@ -533,6 +566,10 @@ public:
 	uint32 NumLots = 0;
 	uint32 InteriorRows = 0;
 	FIntVector4 IndexRect = FIntVector4(0, 0, 0, 0);
+	// CityBitmapLayout_Plan.md step 1 (CSCityLotCells.h): the drawn shapes' pool, its words (none: no row has a shape). The derives write their
+	// pieces' cut shapes into it.
+	TRefCountPtr<FRDGPooledBuffer> Cells;
+	uint32 CellsWords = 0;
 };
 
 namespace
@@ -566,6 +603,10 @@ struct FCSCityLots_Obstacles
 	// CityEditGpu_Plan.md item 17, whether its pushes keep off the cells with nothing painted (CSCity.LotsBasePaintedOnly: LotsProject.z 1).
 	bool bProject = false;
 	bool bPaintedOnly = false;
+	// CityBitmapLayout_Plan.md step 1 (CSCityLotCells.h): the drawn shapes' pool as a derive's graph has it registered (FLotsGpuData::Cells; set
+	// on the render thread as a job runs, none in a pass of Mode 2 or with no pool: a stand-in, LotsCellsOn 0), its words.
+	FRDGBufferRef Cells = nullptr;
+	uint32 CellsWords = 0;
 };
 
 // Rows to derive as a list made on the GPU (a relayout's changed rows): at most Capacity of them, their count Counts[CountAt].
@@ -795,6 +836,11 @@ void CSCityLots_AddDerivePass(FRDGBuilder& GraphBuilder, const CSRoad::FRoadMapG
 		for (const FVector4f& One : Clearance) if (One.W == 0.0f) ReachMax = FMath::Max(ReachMax, One.X + One.Y);
 		Params->LotsRoadReachMax = ReachMax;
 	}
+	// CityBitmapLayout_Plan.md step 1: the drawn shapes (a pass of Mode 2 writes no piece: none), a stand-in where there are none.
+	const bool bCells = In.Cells && In.CellsWords > 0u && Mode != 2u;
+	Params->LotsCellsRW = GraphBuilder.CreateUAV(bCells ? In.Cells : GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1u), TEXT("CSCityLots.NoCells")));
+	Params->LotsCellsOn = bCells ? 1u : 0u;
+	Params->LotsCellsWords = bCells ? In.CellsWords : 0u;
 	FCSCityLotsDeriveCS::FPermutationDomain Permutation;
 	Permutation.Set<FCSCityLotsDeriveCS::FSeatDim>(bSeat);
 	Permutation.Set<FCSCityLotsDeriveCS::FDecoupledDim>(bDecoupled);
@@ -863,6 +909,9 @@ public:
 		const FRDGBufferRef Base = Registered(D.Base, TEXT("CSCityLots.Base"));
 		const FRDGBufferRef Aux = Registered(D.Aux, TEXT("CSCityLots.Aux"));
 		const FRDGBufferRef Derived = Registered(D.Derived, TEXT("CSCityLots.Derived"));
+		// CityBitmapLayout_Plan.md step 1: the drawn shapes, which the pieces' cut shapes are written into.
+		Obstacles.Cells = Registered(D.Cells, TEXT("CSCityLots.Cells"));
+		Obstacles.CellsWords = Obstacles.Cells ? D.CellsWords : 0u;
 
 		// The plots asked for, derived again; their pieces into the current set and the list read back. The street layer's rows first, as ever;
 		// then the interior layer's (CityEditGpu wave 9 L8), which the street layer's pieces cut as this derive leaves them (binned between the
@@ -1985,6 +2034,71 @@ TArray<FLot> FLotsGpu::ReadBaseForTest(int32 RowsToRead, TArray<int32>* OutRows)
 	return Sorted;
 }
 
+void FLotsGpu::AttachCellsForTest(TArray<uint32>&& Words, TConstArrayView<int32> PlotRows, TConstArrayView<uint32> Refs)
+{
+	TArray<uint32> Pairs;
+	for (int32 I = 0; I < FMath::Min(PlotRows.Num(), Refs.Num()); I++)
+	{
+		if (PlotRows[I] < 0) continue;
+		Pairs.Add(uint32(PlotRows[I]));
+		Pairs.Add(Refs[I]);
+	}
+	const TSharedRef<FLotsGpuData> Held = Data;
+	ENQUEUE_RENDER_COMMAND(CSCityLotsAttachCellsForTest)([Held, Words = MoveTemp(Words), Pairs = MoveTemp(Pairs)](FRHICommandListImmediate& RHICmdList)
+	{
+		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityLots.AttachCellsForTest"));
+		Held->Cells.SafeRelease();
+		Held->CellsWords = 0;
+		if (Words.Num() > 0)
+		{
+			FRDGBufferDesc PoolDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Words.Num()));
+			PoolDesc.Usage |= EBufferUsageFlags::SourceCopy;
+			const FRDGBufferRef Pool = GraphBuilder.CreateBuffer(PoolDesc, TEXT("CSCityLots.Cells"));
+			GraphBuilder.QueueBufferUpload(Pool, Words.GetData(), Words.Num() * sizeof(uint32));
+			GraphBuilder.QueueBufferExtraction(Pool, &Held->Cells);
+			Held->CellsWords = uint32(Words.Num());
+		}
+		const uint32 Count = uint32(Pairs.Num() / 2);
+		if (Count > 0 && Held->Base.IsValid())
+		{
+			FCSCityLotsCellsAttachCS::FParameters* Params = GraphBuilder.AllocParameters<FCSCityLotsCellsAttachCS::FParameters>();
+			Params->LotsBaseRW = GraphBuilder.CreateUAV(GraphBuilder.RegisterExternalBuffer(Held->Base, TEXT("CSCityLots.Base")));
+			Params->LotsCellsRefs = CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, Pairs, TEXT("CSCityLots.CellsRefs"), false, true).SRV;
+			Params->LotsNumCellsRefs = Count;
+			Params->LotsNumRows = uint32(Held->Base->GetSize() / (CSCityLots_BaseStride * sizeof(FUintVector4)));
+			TShaderMapRef<FCSCityLotsCellsAttachCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.CellsAttach (%u rows)", Count), Shader, Params, FIntVector(FMath::DivideAndRoundUp(Count, 64u), 1, 1));
+		}
+		GraphBuilder.Execute();
+	});
+	FlushRenderingCommands();
+}
+
+TArray<uint32> FLotsGpu::ReadCellsForTest() const
+{
+	TArray<uint32> Words;
+	const TSharedRef<FLotsGpuData> Held = Data;
+	ENQUEUE_RENDER_COMMAND(CSCityLotsReadCellsForTest)([Held, &Words](FRHICommandListImmediate& RHICmdList)
+	{
+		if (!Held->Cells.IsValid() || Held->CellsWords == 0) return;
+		const uint32 Bytes = Held->CellsWords * sizeof(uint32);
+		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityLots.ReadCellsForTest"));
+		FRHIGPUBufferReadback Back(TEXT("CSCityLots.CellsReadback"));
+		AddEnqueueCopyPass(GraphBuilder, &Back, GraphBuilder.RegisterExternalBuffer(Held->Cells), Bytes);
+		GraphBuilder.Execute();
+		RHICmdList.SubmitAndBlockUntilGPUIdle();
+		for (int32 Round = 0; Round < 1000 && !Back.IsReady(); Round++) FPlatformProcess::Sleep(0.001f);
+		if (const void* Read = Back.Lock(Bytes))
+		{
+			Words.SetNumUninitialized(int32(Held->CellsWords));
+			FMemory::Memcpy(Words.GetData(), Read, Bytes);
+			Back.Unlock();
+		}
+	});
+	FlushRenderingCommands();
+	return Words;
+}
+
 void AddLotsPrintPass(FRDGBuilder& GraphBuilder, const FLotsPrintInputs& In, TConstArrayView<FGpuDirtyCandidate> Candidates, const FGpuDirtyPassBuffers& Buffers)
 {
 	const int32 Count = Candidates.Num();
@@ -2017,6 +2131,10 @@ void AddLotsPrintPass(FRDGBuilder& GraphBuilder, const FLotsPrintInputs& In, TCo
 	Params->LotsSeeds = FUintVector4(uint32(In.LotsSeed), uint32(In.LotsSeed >> 32), uint32(In.FieldSeed), uint32(In.FieldSeed >> 32));
 	Params->LotsPrints = Buffers.Fingerprints;
 	Params->LotsPayloads = Buffers.Payloads;
+	// CityBitmapLayout_Plan.md step 1: the cut shapes the shaped pieces name.
+	const bool bCells = D.Cells.IsValid() && D.CellsWords > 0u;
+	Params->LotsCellsIn = bCells ? GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(D.Cells, TEXT("CSCityLots.Cells"))) : CSCityLots_None1(GraphBuilder, TEXT("CSCityLots.NoCells"));
+	Params->LotsCellsWords = bCells ? D.CellsWords : 0u;
 	TShaderMapRef<FCSCityLotsTilePrintCS> Shader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityLots.TilePrint (%d tiles)", Count), Shader, Params, FIntVector(GroupsX, FMath::DivideAndRoundUp(Count, GroupsX), 1));
 }

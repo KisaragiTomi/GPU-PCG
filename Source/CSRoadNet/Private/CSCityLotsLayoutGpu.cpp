@@ -1357,6 +1357,8 @@ bool LotFromBaseRow(const uint32* Words, const FVector2D& Origin, FLot& Out)
 	Out.Centre = FVector2D(F(28), F(29)) + Origin;
 	Out.Width = F(30);
 	Out.Depth = F(31);
+	// CityBitmapLayout_Plan.md step 1: its drawn shape (its second row's w; CSCityLotCells.h).
+	Out.Cells = Words[7];
 	return true;
 }
 

@@ -96,7 +96,8 @@ void LotHintsWriteCS(uint3 GroupId : SV_GroupID, uint Thread : SV_GroupIndex)
 	if (Piece >= HintNumPieces) return;
 	const uint Row = Piece * HINT_PIECE_STRIDE;
 	const uint4 R6 = HintDerived[Row + 6u];
-	const uint Corners = R6.z;
+	// Its corners (CSCityLots.usf's LOTS_PIECE_CORNERS: a cut shape's reference above them).
+	const uint Corners = R6.z & 0xFu;
 	if (Corners < 3u)
 	{
 		if (HintStage != 0u) HintKeys[Piece] = HINT_NO_KEY;

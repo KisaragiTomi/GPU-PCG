@@ -96,7 +96,7 @@ void HandleIndexPiecesCS(uint3 Group : SV_GroupID, uint Thread : SV_GroupIndex)
 	if (Piece >= HandleNumItems) return;
 	const uint At = Piece * HANDLE_PIECE_STRIDE;
 	// No corners: no plot there (a row with fewer pieces, or one the site rule left out).
-	if (HandlePieces[At + 6u].z == 0u) return;
+	if ((HandlePieces[At + 6u].z & 0xFu) == 0u) return;
 	const float4 R2 = asfloat(HandlePieces[At + 2u]);
 	const float4 R3 = asfloat(HandlePieces[At + 3u]);
 	const uint4 R5 = HandlePieces[At + 5u];

@@ -5488,6 +5488,24 @@ TArray<CSCity::FLot> ACSRoadNetworkActor::InteriorLotsForTest(bool bBase) const
 	return Out;
 }
 
+TArray<TPair<int32, CSCity::FLotPiece>> ACSRoadNetworkActor::LotPiecesForTest() const
+{
+	TArray<TPair<int32, CSCity::FLotPiece>> Out;
+	if (!LotsGpu) return Out;
+	for (int32 Row = 0; Row < LotsGpu->Current.Num(); Row++) for (const CSCity::FLotPiece& Piece : LotsGpu->Current[Row]) Out.Emplace(Row, Piece);
+	return Out;
+}
+
+void ACSRoadNetworkActor::AttachLotCellsForTest(TArray<uint32>&& Words, TConstArrayView<int32> PlotRows, TConstArrayView<uint32> Refs)
+{
+	if (LotsGpu && LotsGpu->Plots) LotsGpu->Plots->AttachCellsForTest(MoveTemp(Words), PlotRows, Refs);
+}
+
+TArray<uint32> ACSRoadNetworkActor::LotCellsForTest() const
+{
+	return LotsGpu && LotsGpu->Plots ? LotsGpu->Plots->ReadCellsForTest() : TArray<uint32>();
+}
+
 TArray<CSCity::FAirLot> ACSRoadNetworkActor::AirLotsForTest() const
 {
 	TArray<CSCity::FAirLot> Out;

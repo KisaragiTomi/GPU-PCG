@@ -103,7 +103,8 @@ bool AirItemBox(uint Item, out float2 Min, out float2 Max)
 	if (Item < AirNumPieceItems)
 	{
 		const uint Row = Item * AIR_PIECE_STRIDE;
-		const uint Count = AirPieces[Row + 6u].z;
+		// Its corners (CSCityLots.usf's LOTS_PIECE_CORNERS: a cut shape's reference above them).
+		const uint Count = AirPieces[Row + 6u].z & 0xFu;
 		if (Count < 3u) return false;
 		const uint4 R0 = AirPieces[Row];
 		const uint4 R1 = AirPieces[Row + 1u];
@@ -480,7 +481,7 @@ bool AirHitsObstacle(float2 Open[AIR_MAX_VERTS])
 				if (Item < AirNumPieceItems)
 				{
 					const uint Row = Item * AIR_PIECE_STRIDE;
-					Count = min(AirPieces[Row + 6u].z, 4u);
+					Count = min(AirPieces[Row + 6u].z & 0xFu, 4u);
 					const uint4 R0 = AirPieces[Row];
 					const uint4 R1 = AirPieces[Row + 1u];
 					P[0] = asfloat(R0.xy);
