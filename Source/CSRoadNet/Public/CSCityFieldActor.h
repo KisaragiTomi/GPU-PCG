@@ -177,6 +177,10 @@
 // undo: the road networks' plot passes and the city streets' scans (storeys and no-build alone, CityEditGpu wave 13 S) read their copy
 // (GpuBuildingMaps). A stroke or a box tells what stands there once (Changed), as the 4 m field's channels do.
 //
+// The building bitmap (CityBitmapLayout_Plan.md step 3; CSCityFieldBuildingBitmap.h has the rules and the bytes): a building's footprint and
+// storeys a 1 m cell, a byte a cell in pages of their own (BitmapPages; on the GPU a pool of their own), painted, boxed, read back, saved and
+// undone as the other layers are. Nothing reads it yet, so a stroke or a box on it tells nothing that stands there: only the map is drawn again.
+//
 // Ground props (CSCityGroundProps.h) have three layers of their own: a type, a density and a dirt a cell, floats, -1 unset, kept in
 // pages of their own (PropPages; on the GPU their own pool), not in the field's, so that a prop stroke changes neither the field's pages
 // nor GpuField and tells only the road networks (PropsChanged), never the buildings or the streets. PropField (CSCityFieldProps.h) is theirs. The brush
@@ -227,6 +231,8 @@ class FTerraceCutTable;
 // CityEditGpu wave 8 L8
 class FBuildingMapsGpu;
 class FBuildingMapsResident;
+// CityBitmapLayout step 3
+class FBuildingBitmapResident;
 // CityEditGpu wave 9 T8
 struct FTerraceCutRunInfo;
 struct FTerraceCutBound;
@@ -280,6 +286,9 @@ enum class ECSCityFieldChannel : uint8
 	BuildingStoreys,
 	/** Which way the batch buildings' fronts face where two roads would have the same ground (a corner, between two roads). */
 	BuildingFacing,
+	/** A building's footprint and storeys a 1 m cell, drawn as it should stand (Shift: no-build). Nothing reads it yet: the batch buildings are
+	 *  laid out from the maps above until the lots are made of it (CityBitmapLayout_Plan.md step 4). */
+	BuildingBitmap,
 };
 
 USTRUCT()
@@ -310,6 +319,18 @@ struct FCSCityBuildingPage
 	/** Row by row. */
 	UPROPERTY()
 	TArray<uint32> Cells;
+};
+
+/** 64 m of the building bitmap (CityBitmapLayout step 3, CSCityFieldBuildingBitmap.h): 64 x 64 cells of 1 m, a byte a cell (0 nothing, 1..254
+ *  storeys, 255 no-build). */
+USTRUCT()
+struct FCSCityBitmapPage
+{
+	GENERATED_BODY()
+
+	/** Row by row. */
+	UPROPERTY()
+	TArray<uint8> Cells;
 };
 
 /** 64 m of terraces: 128 x 128 cells of 0.5 m. */
@@ -426,6 +447,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "-1", ClampMax = "360", Units = "deg", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingFacing", EditConditionHides))
 	float BrushBuildingFacing = 0.0f;
 
+	/** The storeys drawn on the building bitmap, 1..254 (Shift paints no-build); 0 takes it off. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0", ClampMax = "254", EditCondition = "BrushChannel == ECSCityFieldChannel::BuildingBitmap", EditConditionHides))
+	int32 BrushBuildingBitmap = 12;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "City Field", meta = (ClampMin = "0.5", Units = "m"))
 	float BrushRadius = 12.0f;
 
@@ -448,6 +473,10 @@ public:
 	/** Pages of the building maps, 64 m square. */
 	UPROPERTY(VisibleAnywhere, Category = "City Field|Buildings")
 	int32 NumBuildingPages = 0;
+
+	/** Pages of the building bitmap, 64 m square. */
+	UPROPERTY(VisibleAnywhere, Category = "City Field|Buildings")
+	int32 NumBitmapPages = 0;
 
 	/** Paint in the viewport with the channel chosen; Esc to leave. Painting Unset, Auto or a height of 0 takes it off again. */
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "City Field")
@@ -570,6 +599,14 @@ public:
 	/** Which way the batch buildings' fronts face over them (degrees of yaw); below 0 takes it off. */
 	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
 	void SetBuildingFacingInBox(FVector2D Min, FVector2D Max, float Degrees);
+
+	/** The building bitmap over the 1 m cells of a world box (cm, x and y): 1..254 storeys; below 0 no-build; 0 takes it off. */
+	UFUNCTION(BlueprintCallable, Category = "City Field|Buildings")
+	void SetBuildingBitmapInBox(FVector2D Min, FVector2D Max, int32 Storeys);
+
+	/** The building bitmap at the 1 m cell under a point: its storeys, 0 nothing, -1 no-build. */
+	UFUNCTION(BlueprintPure, Category = "City Field|Buildings")
+	int32 BuildingBitmapAt(FVector2D World) const;
 
 	/** The prop type painted at the cell under a point (-1: none). */
 	UFUNCTION(BlueprintPure, Category = "City Field|Ground Props")
@@ -780,6 +817,9 @@ public:
 	// now, without waiting for anything.
 	const CSCity::FBuildingMapsResident* BuildingResidentForTest() const { return BuildingGpu.Get(); }
 	uint32 BuildingCellForTest(int32 CellX, int32 CellY) const;
+	// Tests (CityBitmapLayout step 3): the building bitmap's pool on the GPU, synced with the CPU's copy (caught up first) and read back (it waits
+	// for the GPU), each page's bytes.
+	TMap<FIntPoint, TArray<uint8>> BitmapOnGpuForTest() const;
 
 	// CityLotEdit (2026-11-27; CSCityManualLot.h, CSCityManualLots.h, CSCityManualFacades.h): the manual buildings, a table the GPU holds and this
 	// field owns, and their components (the user's rulings: 「数据权威在gpu」, 「让属性场actor拥有手动楼 组件」).
@@ -871,6 +911,10 @@ private:
 	// CityEditGpu wave 8 L8: the four building maps (CSCityFieldBuildingMaps.h).
 	UPROPERTY()
 	TMap<FIntPoint, FCSCityBuildingPage> BuildingPages;
+
+	// CityBitmapLayout step 3: the building bitmap (CSCityFieldBuildingBitmap.h).
+	UPROPERTY()
+	TMap<FIntPoint, FCSCityBitmapPage> BitmapPages;
 
 	uint32 Revision = 1;
 	FBox2D StrokeBox = FBox2D(ForceInit);
@@ -1024,6 +1068,22 @@ private:
 	void BuildingPagesReloaded();
 	double BrushBuildingValue(uint8 Layer) const;
 
+	// CityBitmapLayout step 3, CSCityFieldBuildingBitmap.cpp: the building bitmap's pool on the GPU, made when first asked for; a box's cells set to
+	// Value (CSCity::BuildingBitmapByte's); a dab of the brush (false for the field's other channels); a box's cells taken off; all of it gone; the
+	// pages emptied dropped; a readback landed in the CPU's copy; the map's tiles and colours of it (false for the other channels); a load or an
+	// undo put the pages back. None tells what stands there (Changed): nothing reads the bitmap yet.
+	mutable TSharedPtr<CSCity::FBuildingBitmapResident> BitmapGpu;
+	CSCity::FBuildingBitmapResident& BitmapResident() const;
+	void FillBuildingBitmap(const FBox2D& Box, double Value);
+	bool PaintBuildingBitmapDab(const FVector2D& World);
+	void EraseBuildingBitmapBox(const FBox2D& Box);
+	void ClearBuildingBitmap();
+	void DropEmptyBitmapPages();
+	void LandBitmapReadback(const CSCity::FPageReadback& Readback);
+	bool BuildBuildingBitmapMap(TArray<FMapTile>& Out, const TSet<FIntPoint>* Skip = nullptr) const;
+	bool BuildingBitmapPalette(TArray<uint32>& Out) const;
+	void BitmapPagesReloaded();
+
 	// CityEditGpu G4: the box tools, a pass a layer on the GPU (at the top of this file): the cells of a box in the 4 m field's Layer (the bits
 	// of Mask set to Value's), or a terrace level in the cells whose middles lie in it.
 	void Fill(const FBox2D& Box, uint8 Mask, uint8 Value);
@@ -1073,7 +1133,7 @@ private:
 	// before each frame that draws it, and the material its edges are drawn in, loaded when the field registers in an editor
 	// (NonTransactional: a transaction carries Transient properties, and undoing one that took the field before it was loaded would put it
 	// back to null).
-	TSet<FIntPoint> MapPreviewPages[4];
+	TSet<FIntPoint> MapPreviewPages[5];
 	bool bMapPreviewDirty = false;
 	bool bMapPreviewDrawn = false;
 	TSharedPtr<CSCity::FMapPreviewGpu> MapPreviewGpu;

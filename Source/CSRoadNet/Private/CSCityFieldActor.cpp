@@ -4,6 +4,7 @@
 #include "CoreGlobals.h"
 #include "CSCityBuildingActor.h"
 #include "CSCityFacade.h"
+#include "CSCityFieldBuildingBitmap.h"
 #include "CSCityFieldBuildingMaps.h"
 #include "CSCityFieldGpu.h"
 #include "CSCityFieldProps.h"
@@ -407,9 +408,11 @@ FColor CSCityField_Color(ECSCityFieldChannel Channel, uint8 Cell, int8 Height, u
 		if (Height > 0) return FColor(uint8(FMath::Min(120 + int32(Height) * 6, 255)), 90, 40, Alpha);
 		if (Height < 0) return FColor(40, 90, uint8(FMath::Min(120 - int32(Height) * 6, 255)), Alpha);
 		break;
-	// The prop layers' colours are their own (CSCityFieldProps.cpp), and so are the building maps' (CSCityFieldBuildingMaps.cpp).
+	// The prop layers' colours are their own (CSCityFieldProps.cpp), and so are the building maps' (CSCityFieldBuildingMaps.cpp) and the
+	// building bitmap's (CSCityFieldBuildingBitmap.cpp).
 	case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt:
 	case ECSCityFieldChannel::BuildingDensity: case ECSCityFieldChannel::BuildingSize: case ECSCityFieldChannel::BuildingStoreys: case ECSCityFieldChannel::BuildingFacing:
+	case ECSCityFieldChannel::BuildingBitmap:
 	case ECSCityFieldChannel::Terrace:
 		break;
 	}
@@ -988,6 +991,7 @@ CSCity::FPagePool* ACSCityFieldActor::PoolOf(CSCity::EPageKind Kind) const
 	case CSCity::EPageKind::Terrace: return &TerraceResident().Pool;
 	case CSCity::EPageKind::Props: return &PropResident().Pool;
 	case CSCity::EPageKind::Building: return &BuildingResident().Pool;
+	case CSCity::EPageKind::Bitmap: return &BitmapResident().Pool;
 	default: return &FieldResident().Pool;
 	}
 }
@@ -1008,10 +1012,11 @@ bool ACSCityFieldActor::WriteBox(CSCity::EPageKind Kind, const CSCity::FPageDab&
 	const TArray<FIntPoint> Written = Pool.EndStroke();
 	if (Written.Num() > 0)
 	{
+		// The building bitmap has no copy for passes to publish again (nothing reads it yet: CSCityFieldBuildingBitmap.h).
 		if (Kind == CSCity::EPageKind::Terrace) TerraceResident().Restroked(Written);
 		else if (Kind == CSCity::EPageKind::Props) PropResident().Republish();
 		else if (Kind == CSCity::EPageKind::Building) BuildingResident().Republish();
-		else FieldResident().Republish();
+		else if (Kind == CSCity::EPageKind::Field) FieldResident().Republish();
 	}
 	if (!bWrote) return false;
 	// The transaction it is in counts it as a change while its cells are on their way; once they are back, the box is done (FinishStroke).
@@ -2183,6 +2188,7 @@ CSCity::EPageKind ACSCityFieldActor::MapKind() const
 	case ECSCityFieldChannel::Terrace: return CSCity::EPageKind::Terrace;
 	case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt: return CSCity::EPageKind::Props;
 	case ECSCityFieldChannel::BuildingDensity: case ECSCityFieldChannel::BuildingSize: case ECSCityFieldChannel::BuildingStoreys: case ECSCityFieldChannel::BuildingFacing: return CSCity::EPageKind::Building;
+	case ECSCityFieldChannel::BuildingBitmap: return CSCity::EPageKind::Bitmap;
 	default: return CSCity::EPageKind::Field;
 	}
 }
@@ -2213,6 +2219,7 @@ TArray<FIntPoint> ACSCityFieldActor::MapPreviewPagesForTest() const
 
 void ACSCityFieldActor::AddMapPreview(CSCity::EPageKind Kind, const TArray<FIntPoint>& Reached)
 {
+	static_assert(UE_ARRAY_COUNT(MapPreviewPages) == CSCity::NumPageKinds, "a set of preview pages a pool");
 	if (Reached.Num() == 0) return;
 	// Made now, so that the map's proxy made again below draws them (UCSCityFieldMapComponent::CreateSceneProxy).
 	if (!MapPreviewGpu) MapPreviewGpu = MakeShared<CSCity::FMapPreviewGpu>();
@@ -2263,6 +2270,14 @@ void ACSCityFieldActor::MapPreviewPalette(CSCity::EPageKind Kind, CSCity::FMapPr
 		// CityEditGpu wave 8 L8: a building map's byte's colour, the byte its place in a cell's word.
 		TArray<uint32> Colors;
 		BuildingMapPalette(Colors, Draw.Layer);
+		for (const uint32 Color : Colors) ByValue.Add(FColor(Color));
+	}
+	else if (Kind == CSCity::EPageKind::Bitmap)
+	{
+		// CityBitmapLayout step 3: a byte's colour, the bitmap's one layer.
+		TArray<uint32> Colors;
+		BuildingBitmapPalette(Colors);
+		Draw.Layer = 0;
 		for (const uint32 Color : Colors) ByValue.Add(FColor(Color));
 	}
 	else if (Kind == CSCity::EPageKind::Field)
@@ -2321,9 +2336,10 @@ void ACSCityFieldActor::UpdateMapPreview()
 	}
 	MapPreviewPalette(Kind, Draw);
 	// The meshes grow on the render thread, the draw after it using them: nothing here waits for it (CSCityFieldGpu.h). The terraces ask for
-	// edges only (no fills: MapSets).
+	// edges only (no fills: MapSets); a building bitmap page, of 1 m cells, for more fills than a page of 4 m cells.
 	const uint32 Count = uint32(Draw.Pages.Num());
-	CSCity::GrowMapPreview(Gpu, bTerrace ? 0u : Count * CSCity::MapPreviewFieldQuads, bTerrace ? Count * CSCity::MapPreviewTerraceQuads : 0u);
+	const uint32 FillsPerPage = Kind == CSCity::EPageKind::Bitmap ? CSCity::MapPreviewBitmapQuads : CSCity::MapPreviewFieldQuads;
+	CSCity::GrowMapPreview(Gpu, bTerrace ? 0u : Count * FillsPerPage, bTerrace ? Count * CSCity::MapPreviewTerraceQuads : 0u);
 	CSCity::DrawMapPreview(Gpu, Pool, Draw);
 	bMapPreviewDrawn = Count > 0;
 	if (!bAny && !bMapPreviewDrawn) StopMapPreviewHook();
@@ -2368,6 +2384,7 @@ void ACSCityFieldActor::PaintBox()
 	case ECSCityFieldChannel::BuildingSize: SetBuildingSizeInBox(Box.Min, Box.Max, BrushBuildingSize); break;
 	case ECSCityFieldChannel::BuildingStoreys: SetBuildingStoreysInBox(Box.Min, Box.Max, BrushBuildingStoreys); break;
 	case ECSCityFieldChannel::BuildingFacing: SetBuildingFacingInBox(Box.Min, Box.Max, BrushBuildingFacing); break;
+	case ECSCityFieldChannel::BuildingBitmap: SetBuildingBitmapInBox(Box.Min, Box.Max, BrushBuildingBitmap); break;
 	case ECSCityFieldChannel::Terrace:
 	{
 		// The box's top is the ground under the brush actor plus the levels.
@@ -2384,13 +2401,14 @@ void ACSCityFieldActor::EraseBox()
 {
 	const FBox2D Box = BrushBox();
 	// CityEditGpu A4: every layer off, then whatever stands there told once, round all they changed; the props on their own path
-	// (PropsChanged), as ever.
+	// (PropsChanged), as ever; the building bitmap tells nothing (nothing reads it yet).
 	bHoldChanged = true;
 	HeldBox = FBox2D(ForceInit);
 	Fill(Box, 0xFF, 0);
 	FillHeights(Box, 0);
 	FillStyles(Box, 0);
 	EraseBuildingBox(Box);
+	EraseBuildingBitmapBox(Box);
 	ErasePropBox(Box);
 	ClearTerraceInBox(Box.Min, Box.Max);
 	bHoldChanged = false;
@@ -2409,6 +2427,7 @@ void ACSCityFieldActor::ClearField()
 	NumTerracePages = 0;
 	TerracePagesReplaced();
 	ClearBuildingMaps();
+	ClearBuildingBitmap();
 	ClearProps();
 	TerraceRevision++;
 	if (Box.bIsValid) Changed(Box);
@@ -2418,8 +2437,10 @@ void ACSCityFieldActor::ClearField()
 void ACSCityFieldActor::PaintDab(FVector2D World)
 {
 	if (PaintPropDab(World)) return;
-	// CityEditGpu wave 8 L8: the building maps (CSCityFieldBuildingMaps.cpp).
+	// CityEditGpu wave 8 L8: the building maps (CSCityFieldBuildingMaps.cpp); CityBitmapLayout step 3: the building bitmap
+	// (CSCityFieldBuildingBitmap.cpp).
 	if (PaintBuildingDab(World)) return;
+	if (PaintBuildingBitmapDab(World)) return;
 	const double Radius = FMath::Max(double(BrushRadius), 0.5) * 100.0;
 	const FBox2D Box(World - FVector2D(Radius), World + FVector2D(Radius));
 	// CityEditGpu G1, G4: one pass over the pages the dab reaches, on the GPU (CSCityFieldBrush.usf), by the rule the CPU's loop had: a cell
@@ -2458,9 +2479,11 @@ void ACSCityFieldActor::PaintDab(FVector2D World)
 		// The heights and the building styles are layers of their own, a byte a cell (CSCityFieldGpu.h).
 		case ECSCityFieldChannel::Elevation: Dab.Layer = 2; Dab.Mask = 0xFFu; Dab.Value = uint8(int8(FMath::Clamp(FMath::RoundToInt32(BrushElevation * 100.0f / CSCityField_HeightStep), -127, 127))); break;
 		case ECSCityFieldChannel::BuildingStyle: Dab.Layer = 1; Dab.Mask = 0xFFu; Dab.Value = uint8(FMath::Clamp(BrushStyle, 0, MaxBuildingStyle)); break;
-		// The terraces above; the prop layers and the building maps are painted by their own dabs (PaintPropDab, PaintBuildingDab).
+		// The terraces above; the prop layers, the building maps and the building bitmap are painted by their own dabs (PaintPropDab,
+		// PaintBuildingDab, PaintBuildingBitmapDab).
 		case ECSCityFieldChannel::Terrace: case ECSCityFieldChannel::PropType: case ECSCityFieldChannel::PropDensity: case ECSCityFieldChannel::PropDirt: return;
 		case ECSCityFieldChannel::BuildingDensity: case ECSCityFieldChannel::BuildingSize: case ECSCityFieldChannel::BuildingStoreys: case ECSCityFieldChannel::BuildingFacing: return;
+		case ECSCityFieldChannel::BuildingBitmap: return;
 		}
 		BeginGpuStroke(CSCity::EPageKind::Field);
 		bWrote = FieldResident().Pool.Dab(Dab, nullptr, &Reached);
@@ -2529,6 +2552,14 @@ void ACSCityFieldActor::BeginGpuStroke(CSCity::EPageKind Kind)
 		Resident.Sync(BuildingPages);
 		return;
 	}
+	case CSCity::EPageKind::Bitmap:
+	{
+		CSCity::FBuildingBitmapResident& Resident = BitmapResident();
+		if (Resident.Pool.IsStroke()) return;
+		if (Resident.HasCpuChanges()) EnsureCpuCopy();
+		Resident.Sync(BitmapPages);
+		return;
+	}
 	default:
 	{
 		CSCity::FFieldResident& Resident = FieldResident();
@@ -2567,6 +2598,7 @@ void ACSCityFieldActor::EndGpuStrokes(bool bReadBack)
 		End(BuildingGpu->Pool, CSCity::EPageKind::Building);
 		BuildingGpu->Republish();
 	}
+	if (BitmapGpu && BitmapGpu->Pool.IsStroke()) End(BitmapGpu->Pool, CSCity::EPageKind::Bitmap);
 }
 
 void ACSCityFieldActor::PeekGpuStrokes()
@@ -2581,6 +2613,7 @@ void ACSCityFieldActor::PeekGpuStrokes()
 	if (FieldGpu) Peek(FieldGpu->Pool, CSCity::EPageKind::Field);
 	if (PropGpu) Peek(PropGpu->Pool, CSCity::EPageKind::Props);
 	if (BuildingGpu) Peek(BuildingGpu->Pool, CSCity::EPageKind::Building);
+	if (BitmapGpu) Peek(BitmapGpu->Pool, CSCity::EPageKind::Bitmap);
 }
 
 void ACSCityFieldActor::DropGpuStroke()
@@ -2679,6 +2712,11 @@ void ACSCityFieldActor::LandReadback(const CSCity::FPageReadback& Readback)
 		LandBuildingReadback(Readback);
 		return;
 	}
+	if (Readback.Kind == CSCity::EPageKind::Bitmap)
+	{
+		LandBitmapReadback(Readback);
+		return;
+	}
 	const bool bTerrace = Readback.Kind == CSCity::EPageKind::Terrace;
 	const int32 Words = Readback.Words;
 	for (int32 I = 0; I < Readback.Pages.Num(); I++)
@@ -2735,6 +2773,7 @@ void ACSCityFieldActor::FinishStroke()
 	DropEmptyPages();
 	DropEmptyPropPages();
 	DropEmptyBuildingPages();
+	DropEmptyBitmapPages();
 	RedrawMap();
 }
 
@@ -2757,8 +2796,10 @@ uint8 ACSCityFieldActor::FieldByteForTest(int32 CellX, int32 CellY, int32 Layer)
 int32 ACSCityFieldActor::GpuBytes() const
 {
 	EnsureCpuCopy();
-	// CityEditGpu wave 8 L8: the building maps' pool too, a word a cell (CSCityFieldBuildingMaps.h).
-	const int64 Buildings = BuildingGpu ? int64(BuildingGpu->Pool.Capacity) * CSCity::BuildingPageWords * int64(sizeof(uint32)) : 0;
+	// CityEditGpu wave 8 L8: the building maps' pool too, a word a cell (CSCityFieldBuildingMaps.h); CityBitmapLayout step 3: and the building
+	// bitmap's, a byte a cell (CSCityFieldBuildingBitmap.h).
+	const int64 Bitmap = BitmapGpu ? int64(BitmapGpu->Pool.Capacity) * CSCity::BitmapPageBytes : 0;
+	const int64 Buildings = (BuildingGpu ? int64(BuildingGpu->Pool.Capacity) * CSCity::BuildingPageWords * int64(sizeof(uint32)) : 0) + Bitmap;
 	if (Pages.Num() == 0) return int32(FMath::Min<int64>(Buildings, MAX_int32));
 	FIntPoint Min(MAX_int32, MAX_int32);
 	FIntPoint Max(MIN_int32, MIN_int32);
@@ -2784,6 +2825,7 @@ TArray<ACSCityFieldActor::FMapTile> ACSCityFieldActor::BuildMap(const TSet<FIntP
 	TArray<FMapTile> Out;
 	if (BuildPropMap(Out, Skip)) return Out;
 	if (BuildBuildingMap(Out, Skip)) return Out;
+	if (BuildBuildingBitmapMap(Out, Skip)) return Out;
 	// The terraces have no tiles: the ground draws their levels, the map their lines (MapSets).
 	if (BrushChannel == ECSCityFieldChannel::Terrace) return Out;
 	for (const TPair<FIntPoint, FCSCityFieldPage>& Pair : Pages)
@@ -2939,8 +2981,9 @@ void ACSCityFieldActor::PostRegisterAllComponents()
 	// CityEditGpu A1, A2: the pages may not be those the copy on the GPU and the map were made of.
 	TerracePagesReplaced();
 	PropsReloaded();
-	// CityEditGpu wave 8 L8: and the building maps'.
+	// CityEditGpu wave 8 L8: and the building maps'; CityBitmapLayout step 3: and the building bitmap's (nothing reads it: not in the box below).
 	BuildingPagesReloaded();
+	BitmapPagesReloaded();
 	// CityLotEdit: the manual buildings' table on the GPU and their facades, made the first time (registered again, they stand as they are).
 	NumManualLots = ManualLots.Num();
 	const bool bManualNew = !ManualGpu;
@@ -3060,8 +3103,10 @@ void ACSCityFieldActor::PostEditUndo()
 	TerraceRevision++;
 	TerracePagesReplaced();
 	PropsReloaded();
-	// CityEditGpu wave 8 L8: and the building maps' (what the plots read of them changed with the undo: the box below reaches them all).
+	// CityEditGpu wave 8 L8: and the building maps' (what the plots read of them changed with the undo: the box below reaches them all);
+	// CityBitmapLayout step 3: and the building bitmap's.
 	BuildingPagesReloaded();
+	BitmapPagesReloaded();
 	// CityLotEdit: the manual buildings' table on the GPU and their facades, from the CPU's copy the undo put back (the box below reaches them).
 	ManualLotsReloaded();
 	const FBox2D Box = PaintedBox();

@@ -1,6 +1,6 @@
 # 楼高位图转楼块：楼块支持异形
 
-2026-12-16 起草。UE 里第 1 步（楼块带形状）12-16 晚已做，规则在 `Source/CSRoadNet/Private/CSCityLotCells.h` 和 `CSCityLots.usf` 的注释里；第 2 步（按形状出立面体量）12-17 已做，规则在 `CSCityFacade.usf` 的 `FacadeDrawnPrepare`、`CSCityLotShape.ush` 和 `CSCityGroundQuery.ush` 的 `GroundLotDrawnDist` 的注释里。下面只留没做的。原型在 `D:\MyProject\BuildingLayout`（Godot 4.6）：过滤在 `component_filter.gd`；§4.2～§4.5 和开间模拟 12-16 已在原型里做了，在 `lot_builder.gd`，右侧“楼块”“开间体量”两个视图看结果，用法和测得的数写在它的 `README.md`。用户的要求：
+2026-12-16 起草。UE 里第 1 步（楼块带形状）12-16 晚已做，规则在 `Source/CSRoadNet/Private/CSCityLotCells.h` 和 `CSCityLots.usf` 的注释里；第 2 步（按形状出立面体量）12-17 已做，规则在 `CSCityFacade.usf` 的 `FacadeDrawnPrepare`、`CSCityLotShape.ush` 和 `CSCityGroundQuery.ush` 的 `GroundLotDrawnDist` 的注释里；第 3 步（新加 1 m 楼高位图：笔刷、框选、地图显示、存盘撤销）12-17 已做，规则在 `CSCityFieldBuildingBitmap.h` 的注释里，还没有谁读它。下面只留没做的。原型在 `D:\MyProject\BuildingLayout`（Godot 4.6）：过滤在 `component_filter.gd`；§4.2～§4.5 和开间模拟 12-16 已在原型里做了，在 `lot_builder.gd`，右侧“楼块”“开间体量”两个视图看结果，用法和测得的数写在它的 `README.md`。用户的要求：
 
 - 「修改尺寸阈值适配当前项目，如果楼分不开就分不开，我已经决定去掉了密度和大小图层，因为我认为密度大小分布完全可以靠位图表现。如果你觉得随机生成的楼有好几百米那么长可以切一下。我认为长度40 50m都是正常的。」
 - 「我记得那个方案中过小的绘制会被平均或者被剔除掉，没有的话做一下。」
@@ -117,9 +117,7 @@ GPU 上：正交那步用可分离的滑动最小值、最大值；旋转那步�
 
 ## 5. 位图
 
-- UE 里的层数层改成 1 m 一格，每格 1 字节：0 是空地，1～254 是层数，255 是不建（§2 第 5 条）。
-  - 按 256 m 楼 dirty tile 分块存，没画的块不分配。
-  - 笔刷直接写 GPU 上的块；存盘、撤销用异步回读的副本，与现在的楼属性一样。
+- 1 m 位图第 3 步已加（0 空地，1～254 层数，255 不建）。第 4 步起由它代替 4 m 的层数层，那一层连同密度、大小删掉。
 - 朝向层留着，仍是 4 m 一格，只用来定正面。
 - 底稿只在位图非 0 处出楼块，`PaintedOnly`（`CSCityLotsGpu.h` 开头）不用再单独判断。
 - 推退线不越过未画的格（`LotsQuadNotBuilt`），改成读位图的 0。所以画的楼不会被拉过没画的地去贴路，压进退线的部分照旧被切回。
@@ -134,13 +132,15 @@ GPU 上：正交那步用可分离的滑动最小值、最大值；旋转那步�
 | 推楼块不越过不建格 | `LotsQuadNotBuilt`（`CSCityLots.usf`） | 读位图的 0 和 255 |
 | 沿街楼带不建 | `StreetNoBuild`（`CSCityStreetLots.usf:368`） | 读位图的 255（§2 第 5 条） |
 | 大小定分槽、最小宽、`MinFill` | `LayoutSizeAt`（`CSCityLotsLayout.usf:621`）及调用处；`SizeCap`（`CSRoadNetworkActor.h:224`） | 删 |
-| 笔刷、显示、存盘 | `CSCityFieldBuildingMaps.*`、`CSCityFieldActor.*`、`CSCityFieldBrush.usf`、`CSCityFieldMap.usf` | 删两层，层数改 1 m |
+| 笔刷、显示、存盘 | `CSCityFieldBuildingMaps.*`、`CSCityFieldActor.*`、`CSCityFieldBrush.usf`、`CSCityFieldMap.usf` | 删密度、大小和 4 m 层数三层（1 m 位图已加） |
 | 测试 | `CSCityBuildingMapsTests`、`CSCityLotsAttributeMapsTests`、`CSCityLotsBrushLocalityTests`、`CSCityLotsFacingFieldTests`、`CSCityGroundEnclosedTests`、`CSCityStreetMapsTests` | 跟着改 |
 
 ## 6. 分步
 
-3. 数据：1 m 层数层、笔刷、存盘撤销、旧关卡转换；删密度、大小（§5 表）。
-4. GPU 转换：过滤、连通片、朝向、取形状、切长段、写行，接上现有的重排（Reslot）。
+4. GPU 转换与切换：
+   - 过滤、连通片、朝向、取形状、切长段、写行，接上现有的重排（Reslot）；底稿改读位图。
+   - 旧关卡转换：按旧规则排一次，把楼块连层数画进位图。要在旧规则删掉之前做完；Palmsland 不动，怎么转到时再定。
+   - 删密度、大小和 4 m 层数（§5 表），连同朝向层排线、分槽、让位这几遍。
 5. 测试：
    - 没有形状的楼块逐位照旧，现有测试全过；
    - 位图楼块与原型逐块对照；

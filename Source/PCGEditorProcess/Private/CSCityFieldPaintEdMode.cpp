@@ -46,17 +46,20 @@ void FCSCityFieldPaintEdMode::SamplePendingPoints()
 		// A terrace stroke takes its top from the ground where it starts, and keeps it however far it goes.
 		if (Target->BrushChannel == ECSCityFieldChannel::Terrace) Target->BeginTerraceStroke(GetBrushLocation());
 	}
-	if (!bNoBuildStroke || Target->BrushChannel != ECSCityFieldChannel::BuildingDensity)
+	// No-build is a value below 0 (CSCityFieldBuildingMaps.h: the density map's; CSCityFieldBuildingBitmap.h: the building bitmap's), which the
+	// brush's own (0 up in its details) never is: the dab takes it for itself, the brush's value as it was after (never in the stroke's undo).
+	int32* Value = nullptr;
+	if (bNoBuildStroke && Target->BrushChannel == ECSCityFieldChannel::BuildingDensity) Value = &Target->BrushBuildingDensity;
+	if (bNoBuildStroke && Target->BrushChannel == ECSCityFieldChannel::BuildingBitmap) Value = &Target->BrushBuildingBitmap;
+	if (!Value)
 	{
 		Target->PaintDab(FVector2D(GetBrushLocation()));
 		return;
 	}
-	// No-build is a density below 0 (CSCityFieldBuildingMaps.h), which the brush's own density (0 to 100 in its details) never is: the dab
-	// takes it for itself, the brush's density as it was after (never in the stroke's undo).
-	const int32 Density = Target->BrushBuildingDensity;
-	Target->BrushBuildingDensity = -1;
+	const int32 Was = *Value;
+	*Value = -1;
 	Target->PaintDab(FVector2D(GetBrushLocation()));
-	Target->BrushBuildingDensity = Density;
+	*Value = Was;
 }
 
 bool FCSCityFieldPaintEdMode::InputKey(FEditorViewportClient* ViewportClient, FViewport* Viewport, FKey Key, EInputEvent Event)

@@ -40,6 +40,6 @@ private:
 
 	TWeakObjectPtr<ACSCityFieldActor> TargetActor;
 	bool bInTransaction = false;
-	// Shift was held as this stroke started: a density stroke paints no-build.
+	// Shift was held as this stroke started: a density stroke, or a building bitmap one, paints no-build.
 	bool bNoBuildStroke = false;
 };

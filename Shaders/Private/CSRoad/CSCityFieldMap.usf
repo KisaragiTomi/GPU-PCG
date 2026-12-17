@@ -24,6 +24,8 @@
 #define MAP_PROPS 2u
 // CityEditGpu wave 8 L8: the four building maps, a word a cell, MapLayer the byte of it the map shows.
 #define MAP_BUILDING 3u
+// CityBitmapLayout step 3: the building bitmap, a byte a 1 m cell, four to a word as the 4 m field's.
+#define MAP_BITMAP 4u
 // A terrace page all one level (CSCity::TerraceUniformEntry).
 #define MAP_UNIFORM 0x80000000u
 // A page's flags: the pages beyond its right (+X) and upper (+Y) sides are the preview's too.
@@ -78,7 +80,8 @@ uint MapSideOf()
 	return clamp(MapSide, 1u, MAP_MAX_SIDE);
 }
 
-// A cell's value through a view: its byte, its level's 16 bits, its prop layer's float's bits, or its building map's byte.
+// A cell's value through a view: its byte (the 4 m field's, the building bitmap's), its level's 16 bits, its prop layer's float's bits, or its
+// building map's byte.
 uint MapValue(uint View, uint Cell)
 {
 	if (View == 0u) return MapEmpty;
@@ -86,7 +89,7 @@ uint MapValue(uint View, uint Cell)
 	if (MapKind == MAP_PROPS) return asuint(MapPropCells[(View - 1u) * MapSide * MapSide + Cell][MapLayer]);
 	if (MapKind == MAP_BUILDING) return (MapPool[(View - 1u) * MapWords + Cell] >> (MapLayer * 8u)) & 255u;
 	const uint Base = (View - 1u) * MapWords;
-	if (MapKind == MAP_FIELD) return (MapPool[Base + (Cell >> 2)] >> ((Cell & 3u) * 8u)) & 255u;
+	if (MapKind == MAP_FIELD || MapKind == MAP_BITMAP) return (MapPool[Base + (Cell >> 2)] >> ((Cell & 3u) * 8u)) & 255u;
 	return (MapPool[Base + (Cell >> 1)] >> ((Cell & 1u) * 16u)) & 0xFFFFu;
 }
 
@@ -99,7 +102,7 @@ int MapLevel(uint Value)
 // A cell's colour as the CPU's map has it: its place in MapPalette, or MAP_NO_SLOT (a terrace's always: the map has no fill for them).
 uint MapSlot(uint Value)
 {
-	if (MapKind == MAP_FIELD || MapKind == MAP_BUILDING) return MapSlotOf[Value & 255u];
+	if (MapKind == MAP_FIELD || MapKind == MAP_BUILDING || MapKind == MAP_BITMAP) return MapSlotOf[Value & 255u];
 	if (MapKind == MAP_TERRACE) return MAP_NO_SLOT;
 	const float V = asfloat(Value);
 	if (!(V >= 0.0)) return MAP_NO_SLOT;

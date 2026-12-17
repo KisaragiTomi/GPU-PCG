@@ -1,7 +1,8 @@
 // The city field's layers kept on the GPU, a 64 m page at a time in slots of a pool (CityEditGpu A1, G1, G4; CityEditGpu_Plan.md 3.4):
 // the terraces' 0.5 m cells (CSCityTerraceGpu.h), the 4 m field's three byte layers (FFieldResident: its cells, building styles and heights),
-// the ground props' three floats a cell, kept as a float4 (FPropResident, CSCityFieldProps.h), and (CityEditGpu wave 8 L8) the four building
-// maps, a 32-bit word a cell (FBuildingMapsResident, CSCityFieldBuildingMaps.h). The brush and the box tools write them
+// the ground props' three floats a cell, kept as a float4 (FPropResident, CSCityFieldProps.h), (CityEditGpu wave 8 L8) the four building
+// maps, a 32-bit word a cell (FBuildingMapsResident, CSCityFieldBuildingMaps.h), and (CityBitmapLayout step 3) the building bitmap, a byte a
+// 1 m cell (FBuildingBitmapResident, CSCityFieldBuildingBitmap.h). The brush and the box tools write them
 // there (CSCityFieldBrush.usf); the CPU's copy, ACSCityFieldActor's pages, follows by readback and serves saving, undo and the readers that
 // are still on the CPU.
 //
@@ -30,9 +31,10 @@
 // everything before, so that a stroke's pages showed a tinted square the map then never had); the edges over everything, as the map's
 // lines, in M_CityFieldMap (the debug mesh material without it). The terraces have edges and no fills (the user, 2026-12-07: the map draws
 // no fill for them, the ground's mesh drawing their levels; ACSCityFieldActor::MapSets): their palette is empty, and DrawMapPreview decides
-// the fills and the edges each on its own. Numbers: a terrace page may take 1024 edges, a 4 m, props or building map page 256 fills; the
-// meshes have room for 16384 quads each at first, at most 2^17 (more are dropped from the preview, never from the pages); an edge is 15 cm
-// wide, 10 cm over the higher level's top.
+// the fills and the edges each on its own. Numbers: a terrace page may take 1024 edges, a 4 m, props or building map page 256 fills, a
+// building bitmap page 2048 (half the runs its 4096 cells could make: a drawn building's rows are a run or two each); the meshes have room
+// for 16384 quads each at first, at most 2^17 (more are dropped from the preview, never from the pages); an edge is 15 cm wide, 10 cm over
+// the higher level's top.
 //
 // Nothing on a stroke's way waits for the render thread (CityEditGpu G4, 11-19: a stroke whose preview grew flushed 4 to 5 times, one of
 // them 411 ms on the editor's first stroke, behind a compute pipeline made cold): the meshes grow on the render thread, the draws enqueued
@@ -56,14 +58,16 @@ namespace CSCity
 class FFacadeFieldGpu;
 
 // The pools, which a readback and the map's preview tell apart (CityEditGpu wave 8 L8: the four building maps', a word a cell,
-// CSCityFieldBuildingMaps.h).
+// CSCityFieldBuildingMaps.h; CityBitmapLayout step 3: the building bitmap's, a byte a 1 m cell, CSCityFieldBuildingBitmap.h).
 enum class EPageKind : uint8
 {
 	Field,
 	Terrace,
 	Props,
 	Building,
+	Bitmap,
 };
+inline constexpr int32 NumPageKinds = 5;
 
 // A pool's buffers, a layer each (render thread, once the command that makes them has run).
 class FPagePoolBuffers
@@ -268,10 +272,10 @@ public:
 };
 
 // What the preview draws: the pool's kind and the layer it colours (the 4 m field: 0 cells, 1 building styles, 2 heights; the props: 0
-// type, 1 density, 2 dirt; the building maps: the byte of a cell's word, CSCityFieldBuildingMaps.h), the colours the map draws its tiles in
-// (each a draw of the fills) and each value's place among them (a 4 m byte's, or a building map's; a prop layer's sixteen tags or eleven
-// tenths; MapNoSlot: not drawn; none at all for the terraces, which have no fills), the pages, the fills' height (the map's), the terraces'
-// step and the edges' width (cm).
+// type, 1 density, 2 dirt; the building maps: the byte of a cell's word, CSCityFieldBuildingMaps.h; the building bitmap: 0, its one byte
+// layer), the colours the map draws its tiles in (each a draw of the fills) and each value's place among them (a 4 m byte's, a building
+// map's or the building bitmap's; a prop layer's sixteen tags or eleven tenths; MapNoSlot: not drawn; none at all for the terraces, which
+// have no fills), the pages, the fills' height (the map's), the terraces' step and the edges' width (cm).
 struct FMapPreviewDraw
 {
 	EPageKind Kind = EPageKind::Field;
@@ -290,6 +294,7 @@ inline constexpr uint32 MapNoSlot = 0xFFFFFFFFu;
 // colours a mesh draws at most (a 4 m byte's 256).
 inline constexpr uint32 MapPreviewTerraceQuads = 1024;
 inline constexpr uint32 MapPreviewFieldQuads = 256;
+inline constexpr uint32 MapPreviewBitmapQuads = 2048;
 inline constexpr uint32 MapPreviewFirstQuads = 16384;
 inline constexpr uint32 MapPreviewMostQuads = 1u << 17;
 inline constexpr uint32 MapPreviewMostColors = 256;

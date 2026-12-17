@@ -45,6 +45,10 @@ bool BuildingMapOf(ECSCityFieldChannel Channel, EBuildingMap& OutMap);
 // below 0, a facing below 0: 0, taken off), and back.
 uint8 BuildingMapByte(EBuildingMap Map, double Value);
 double BuildingMapValue(EBuildingMap Map, uint8 Byte);
+// What a map's byte looks like on the map: density green (sparse) to red (dense), no-build dark grey, size pale to deep blue (6 to 64 m),
+// storeys yellow to purple (1 to 40), facing a hue round the wheel; nothing painted (0), nothing drawn. The building bitmap's storeys and
+// no-build are drawn in the same (CSCityFieldBuildingBitmap.cpp).
+FColor BuildingMapColor(EBuildingMap Map, uint8 Byte);
 
 // A copy (as FPropFieldGpu, CSCityFieldProps.h): made on the game thread with its box, its buffers set on the render thread by its upload.
 class FBuildingMapsGpu

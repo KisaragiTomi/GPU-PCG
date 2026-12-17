@@ -924,8 +924,9 @@ void DrawMapPreview(const TSharedRef<FMapPreviewGpu>& Gpu, const FPagePool& Pool
 	// CityEditGpu wave 8 L8: the building maps' layer is the byte of a cell's word (their pool has one layer).
 	const int32 Layer = Draw.Kind == EPageKind::Field ? FMath::Clamp(Draw.Layer, 0, Pool.Config.Layers - 1) : Draw.Kind == EPageKind::Props ? FMath::Clamp(Draw.Layer, 0, 2)
 		: Draw.Kind == EPageKind::Building ? FMath::Clamp(Draw.Layer, 0, 3) : 0;
-	// A cell's value where there is no page, as the shader reads one: a byte, sixteen bits, a float's.
-	const uint32 Empty = Draw.Kind == EPageKind::Terrace ? (Pool.Config.Empty & 0xFFFFu) : Draw.Kind == EPageKind::Field ? (Pool.Config.Empty & 0xFFu) : Pool.Config.Empty;
+	// A cell's value where there is no page, as the shader reads one: a byte (the 4 m field's, the building bitmap's), sixteen bits, a float's.
+	const bool bBytes = Draw.Kind == EPageKind::Field || Draw.Kind == EPageKind::Bitmap;
+	const uint32 Empty = Draw.Kind == EPageKind::Terrace ? (Pool.Config.Empty & 0xFFFFu) : bBytes ? (Pool.Config.Empty & 0xFFu) : Pool.Config.Empty;
 	// The tangents every vertex has, packed as FDynamicMeshBuilder::AddVertex packs those the map's proxy gives it for its tiles.
 	const FVector3f AxisX(1.0f, 0.0f, 0.0f);
 	const FVector3f AxisY(0.0f, 1.0f, 0.0f);

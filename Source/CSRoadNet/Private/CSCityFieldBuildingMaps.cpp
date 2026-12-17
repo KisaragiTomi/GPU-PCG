@@ -49,14 +49,15 @@ uint32 CSCityFieldBuildingMaps_Mask(CSCity::EBuildingMap Map)
 {
 	return 0xFFu << (8u * uint32(Map));
 }
+}
 
-// What each map's bytes look like on the map: density green (sparse) to red (dense), no-build dark grey, size pale to deep blue (6 to 64 m),
-// storeys yellow to purple (1 to 40), facing a hue round the wheel; nothing painted, nothing drawn.
-FColor CSCityFieldBuildingMaps_Color(CSCity::EBuildingMap Map, uint8 Byte)
+namespace CSCity
+{
+FColor BuildingMapColor(EBuildingMap Map, uint8 Byte)
 {
 	const uint8 Alpha = 110;
 	if (Byte == 0) return FColor(0, 0, 0, 0);
-	if (Map == CSCity::EBuildingMap::Density && Byte == CSCity::BuildingNoBuild) return FColor(60, 60, 60, Alpha);
+	if (Map == EBuildingMap::Density && Byte == BuildingNoBuild) return FColor(60, 60, 60, Alpha);
 	auto Ramp = [Alpha](const FColor& From, const FColor& To, double T)
 	{
 		const double A = FMath::Clamp(T, 0.0, 1.0);
@@ -65,10 +66,10 @@ FColor CSCityFieldBuildingMaps_Color(CSCity::EBuildingMap Map, uint8 Byte)
 	};
 	switch (Map)
 	{
-	case CSCity::EBuildingMap::Density: return Ramp(FColor(40, 200, 90), FColor(220, 60, 40), (double(Byte) - 1.0) / 99.0);
-	case CSCity::EBuildingMap::Size: return Ramp(FColor(150, 210, 255), FColor(20, 40, 160), (double(Byte) - 6.0) / 58.0);
-	case CSCity::EBuildingMap::Storeys: return Ramp(FColor(250, 220, 60), FColor(120, 30, 160), (double(Byte) - 1.0) / 39.0);
-	case CSCity::EBuildingMap::Facing:
+	case EBuildingMap::Density: return Ramp(FColor(40, 200, 90), FColor(220, 60, 40), (double(Byte) - 1.0) / 99.0);
+	case EBuildingMap::Size: return Ramp(FColor(150, 210, 255), FColor(20, 40, 160), (double(Byte) - 6.0) / 58.0);
+	case EBuildingMap::Storeys: return Ramp(FColor(250, 220, 60), FColor(120, 30, 160), (double(Byte) - 1.0) / 39.0);
+	case EBuildingMap::Facing:
 	{
 		FColor Out = FLinearColor::MakeFromHSV8(uint8(Byte - 1), 220, 240).ToFColor(true);
 		Out.A = Alpha;
@@ -77,10 +78,7 @@ FColor CSCityFieldBuildingMaps_Color(CSCity::EBuildingMap Map, uint8 Byte)
 	}
 	return FColor(0, 0, 0, 0);
 }
-}
 
-namespace CSCity
-{
 bool BuildingMapOf(ECSCityFieldChannel Channel, EBuildingMap& OutMap)
 {
 	switch (Channel)
@@ -442,7 +440,7 @@ bool ACSCityFieldActor::BuildBuildingMap(TArray<FMapTile>& Out, const TSet<FIntP
 		const TArray<uint32>& Cells = Pair.Value.Cells;
 		if (Cells.Num() < CSCity::BuildingPageWords) continue;
 		const FVector2D Origin(Pair.Key.X * CSCityFieldBuildingMaps_PageCm, Pair.Key.Y * CSCityFieldBuildingMaps_PageCm);
-		auto ColorAt = [&Cells, Which, Shift](int32 Cell) { return CSCityFieldBuildingMaps_Color(Which, uint8((Cells[Cell] >> Shift) & 0xFFu)); };
+		auto ColorAt = [&Cells, Which, Shift](int32 Cell) { return CSCity::BuildingMapColor(Which, uint8((Cells[Cell] >> Shift) & 0xFFu)); };
 		for (int32 Y = 0; Y < CSCity::BuildingPageCells; Y++)
 		{
 			// Each row's cells of one colour, as one tile.
@@ -472,7 +470,7 @@ bool ACSCityFieldActor::BuildingMapPalette(TArray<uint32>& Out, int32& OutLayer)
 	if (!CSCity::BuildingMapOf(BrushChannel, Which)) return false;
 	OutLayer = int32(Which);
 	Out.SetNumZeroed(256);
-	for (int32 Byte = 0; Byte < 256; Byte++) Out[Byte] = CSCityFieldBuildingMaps_Color(Which, uint8(Byte)).DWColor();
+	for (int32 Byte = 0; Byte < 256; Byte++) Out[Byte] = CSCity::BuildingMapColor(Which, uint8(Byte)).DWColor();
 	return true;
 }
 
