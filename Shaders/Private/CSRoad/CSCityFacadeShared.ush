@@ -70,6 +70,10 @@
 #define SHAPE_U 3u
 #define SHAPE_T 4u
 #define SHAPE_COURTYARD 5u
+// A building drawn on the city's height bitmap (CityBitmapLayout_Plan.md step 2): a batch plot whose piece has a drawn shape (FLot::Cells, CSCityLotCells.h),
+// whose massing follows the heights drawn on its bays instead of the kit's footprints and stackings (CSCityFacade.usf's FacadeDrawnPrepare). Never
+// asked for: what a massing came to (its mass rows, FFacadeMassing::Shape); the shape asked of a drawn building is not read.
+#define SHAPE_DRAWN 6u
 #define STACK_AUTO 0u
 #define STACK_NONE 1u
 #define STACK_SETBACK 2u
@@ -130,6 +134,10 @@
 #define ASKED_AIR_SHIFT 16
 #define ASKED_STOREY_SHIFT 17
 #define ASKED_STOREY_MASK 7u
+// A drawn building (SHAPE_DRAWN): its index among the write's drawn buildings + 1, from ASKED_DRAWN_SHIFT up (0: none, a building as ever):
+// which region of the write's mass cells its bays are (FACADE_DRAWN_WORDS each), and where its ground floor's masks go in the pool.
+#define ASKED_DRAWN_SHIFT 20
+#define ASKED_DRAWN_MASK 4095u
 
 // Which of the slots the prepare pass's massing and box ask about a bank's kit has a mesh for: FacadeBanks row 4's .x, a bit each, which
 // CSCityFacade_BankRows packs and FacadeLoadBank reads (MHas).
@@ -139,6 +147,15 @@
 #define MASS_HAS_GROUND_WALL 8u
 #define MASS_HAS_GROUND_WINDOW 16u
 #define MASS_HAS_PLATFORM 32u
+
+// A drawn building's massing (SHAPE_DRAWN, CityBitmapLayout_Plan.md step 2): a byte a bay of its grid, the tiers standing on the bay a bit each
+// (tier T: bit T), FACADE_MAX_BAYS bays a row of the grid, four bays a word, FACADE_DRAWN_WORDS words a drawn building in the write's mass cells
+// (FacadePrepareCS writes them, FacadeAt reads them). At most FACADE_MAX_TIERS tiers (a kit's massing has 3 at most): the heights drawn on its
+// bays, FACADE_DRAWN_LEVELS of them at most (the nearest merged), each a tier of the bays as high or higher, and the base an overhang the field
+// paints stands out of.
+#define FACADE_MAX_TIERS 8
+#define FACADE_DRAWN_LEVELS 7
+#define FACADE_DRAWN_WORDS 1024u
 
 // The city's attribute field's cells (ACSCityFieldActor::CellCm), as the passes read the field.
 #define FACADE_FIELD_CELL 400.0

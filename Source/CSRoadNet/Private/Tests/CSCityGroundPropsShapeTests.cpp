@@ -33,9 +33,13 @@
 
 namespace
 {
-// As CSCityLotShape.ush: a ground floor written, and one of a building dropped as too narrow.
+// As CSCityLotShape.ush: a ground floor written, and one of a building dropped as too narrow; a drawn building's (CityBitmapLayout_Plan.md step
+// 2: its .z), its masks' rows and the most bays a side they hold.
 constexpr uint32 GroundPropsShapeTests_Set = 1u << 16;
 constexpr uint32 GroundPropsShapeTests_Dropped = 1u << 17;
+constexpr uint32 GroundPropsShapeTests_DrawnZ = 0xFFFFFFFFu;
+constexpr uint32 GroundPropsShapeTests_MaskRows = 64u;
+constexpr int32 GroundPropsShapeTests_MaskSide = 64;
 
 // As CSCityFacade.usf's FacadeRect: a building's grid's columns I0 to I1 (past the last) and rows J0 to J1.
 uint32 GroundPropsShapeTests_Cells(uint32 I0, uint32 I1, uint32 J0, uint32 J1)
@@ -72,6 +76,39 @@ void GroundPropsShapeTests_Rect(uint32 Rect, const FVector2D& Half, const FVecto
 	if (J1 >= uint32(Grid.Y)) Hi.Y = 1e9;
 }
 
+// Bay (I, J)'s bit in plane Plane (0: the lowest tier's bays, 1: every tier's) of a drawn ground floor's masks from row Place, as
+// CSCityLotShape.ush's LotShapeMaskBit lays them out: a bit a bay, 64 a row of the grid, two rows of the grid a row of the pool.
+bool GroundPropsShapeTests_DrawnAt(TConstArrayView<FUintVector4> Shapes, uint32 Place, uint32 Plane, int32 I, int32 J)
+{
+	const uint32 Bit = uint32(J) * uint32(GroundPropsShapeTests_MaskSide) + uint32(I);
+	const FUintVector4& Row = Shapes[int32(Place + Plane * (GroundPropsShapeTests_MaskRows / 2u) + (Bit >> 7))];
+	const uint32 Words[4] = { Row.X, Row.Y, Row.Z, Row.W };
+	return ((Words[(Bit >> 5) & 3u] >> (Bit & 31u)) & 1u) != 0u;
+}
+
+// A drawn ground floor's masks as the facade's prepare pass writes them: Bays' bays of a Columns by Rows grid, the lowest tier's and every
+// tier's alike (one tier).
+TArray<FUintVector4> GroundPropsShapeTests_Masks(int32 Columns, int32 Rows, TFunctionRef<bool(int32, int32)> Bays)
+{
+	TArray<FUintVector4> Masks;
+	Masks.SetNumZeroed(int32(GroundPropsShapeTests_MaskRows));
+	for (int32 J = 0; J < Rows; J++)
+	{
+		for (int32 I = 0; I < Columns; I++)
+		{
+			if (!Bays(I, J)) continue;
+			const uint32 Bit = uint32(J) * uint32(GroundPropsShapeTests_MaskSide) + uint32(I);
+			for (uint32 Plane = 0; Plane < 2u; Plane++)
+			{
+				FUintVector4& Row = Masks[int32(Plane * (GroundPropsShapeTests_MaskRows / 2u) + (Bit >> 7))];
+				uint32* Words[4] = { &Row.X, &Row.Y, &Row.Z, &Row.W };
+				*Words[(Bit >> 5) & 3u] |= 1u << (Bit & 31u);
+			}
+		}
+	}
+	return Masks;
+}
+
 // A point in a plot's frame, as CSCityGroundQuery.ush's GroundLotDist takes it: along the plot's X (its front turned clockwise) and its front,
 // from its middle.
 FVector2D GroundPropsShapeTests_Local(const CSCity::FGroundLot& Lot, const FVector2D& P)
@@ -87,14 +124,48 @@ bool GroundPropsShapeTests_OnPlot(const CSCity::FGroundLot& Lot, const FVector2D
 	return FMath::Abs(Local.X) < Lot.HalfWidth && FMath::Abs(Local.Y) < Lot.HalfDepth;
 }
 
+// How far Local (in a plot's frame, Half its half sizes) is from a drawn building's ground floor (its lowest tier's bays; Shapes the pool read
+// back), as CSCityGroundQuery.ush's GroundLotDrawnDist: exact over the bays two round the point's each way, past them no more than the
+// rectangle round its bays or two bays, inside no deeper than they reach; its rectangle alone where its masks lie past the pool's end.
+double GroundPropsShapeTests_DrawnDist(const FVector2D& Local, const FVector2D& Half, const FUintVector4& Shape, TConstArrayView<FUintVector4> Shapes)
+{
+	const FIntPoint Grid(int32(Shape.W & 255u), int32((Shape.W >> 8) & 255u));
+	if ((Shape.W & GroundPropsShapeTests_Dropped) != 0u || Shape.X == 0u || Grid.X == 0 || Grid.Y == 0) return 1e9;
+	const FVector2D Cell(2.0 * Half.X / Grid.X, 2.0 * Half.Y / Grid.Y);
+	FVector2D Lo;
+	FVector2D Hi;
+	GroundPropsShapeTests_Rect(Shape.X, Half, Cell, false, Grid, Lo, Hi);
+	const double Box = GroundPropsShapeTests_BoxDist(Local, Lo, Hi);
+	const double Reach = 2.0 * FMath::Min(Cell.X, Cell.Y);
+	const uint32 Size = uint32(Shapes.Num());
+	if (Box > Reach || Shape.Y > Size || Size - Shape.Y < GroundPropsShapeTests_MaskRows || Grid.X > GroundPropsShapeTests_MaskSide || Grid.Y > GroundPropsShapeTests_MaskSide) return Box;
+	const FIntPoint At(FMath::FloorToInt32((Local.X + Half.X) / Cell.X), FMath::FloorToInt32((Local.Y + Half.Y) / Cell.Y));
+	double Out = 1e9;
+	double In = Reach;
+	for (int32 DJ = -2; DJ <= 2; DJ++)
+	{
+		for (int32 DI = -2; DI <= 2; DI++)
+		{
+			const FIntPoint Bay = At + FIntPoint(DI, DJ);
+			const FVector2D BayLo = -Half + FVector2D(Bay.X * Cell.X, Bay.Y * Cell.Y);
+			const double D = GroundPropsShapeTests_BoxDist(Local, BayLo, BayLo + Cell);
+			if (Bay.X >= 0 && Bay.Y >= 0 && Bay.X < Grid.X && Bay.Y < Grid.Y && GroundPropsShapeTests_DrawnAt(Shapes, Shape.Y, 0u, Bay.X, Bay.Y)) Out = FMath::Min(Out, D);
+			else In = FMath::Min(In, D);
+		}
+	}
+	if (Out > 0.0) return FMath::Min(Out, FMath::Max(Box, Reach));
+	return -FMath::Max(In, 0.0);
+}
+
 // How far a point is from what stands on a plot, as CSCityGroundQuery.ush's GroundLotWallDist: its ground floor where Shapes (the pool read
-// back) has one written at the plot's place, else its rectangle; 1e9 for a building dropped.
+// back) has one written at the plot's place (a drawn one's: GroundPropsShapeTests_DrawnDist), else its rectangle; 1e9 for a building dropped.
 double GroundPropsShapeTests_WallDist(const CSCity::FGroundLot& Lot, TConstArrayView<FUintVector4> Shapes, const FVector2D& P)
 {
 	const FVector2D Local = GroundPropsShapeTests_Local(Lot, P);
 	const FVector2D Half(Lot.HalfWidth, Lot.HalfDepth);
 	if (Lot.Shape < 0 || Lot.Shape >= Shapes.Num() || (Shapes[int32(Lot.Shape)].W & GroundPropsShapeTests_Set) == 0u) return GroundPropsShapeTests_BoxDist(Local, -Half, Half);
 	const FUintVector4& Shape = Shapes[int32(Lot.Shape)];
+	if (Shape.Z == GroundPropsShapeTests_DrawnZ) return GroundPropsShapeTests_DrawnDist(Local, Half, Shape, Shapes);
 	const FIntPoint Grid(int32(Shape.W & 255u), int32((Shape.W >> 8) & 255u));
 	if ((Shape.W & GroundPropsShapeTests_Dropped) != 0u || Shape.X == 0u || Grid.X == 0 || Grid.Y == 0) return 1e9;
 	const FVector2D Cell(2.0 * Half.X / Grid.X, 2.0 * Half.Y / Grid.Y);
@@ -151,10 +222,12 @@ constexpr double GroundPropsShapeTests_HalfSide = 30.0;
 
 // The ground props' placement (CSCityGroundPropsWrite.h) over plots whose ground floors are put in the pool by hand: an L (a notch out of its
 // front right), a building dropped, a box, a plot with no place in the pool, a narrower and shallower base (an overhang's), a courtyard, a
-// place never written, a U with a corner cut. Every candidate tried in the tile has, as its distance to what stands, the CPU's of the ground
-// floors (the rectangle where there is none), and no prop stands over a ground floor. Props stand in the notch (only there of the L), on the
-// dropped building's plot, round the narrower base, in the courtyard (only there) and in the U's notch and cut; none on the box, on the plot
-// with no place, nor on the place never written. Without the pool every plot is its rectangle: no prop on any.
+// place never written, a U with a corner cut, a drawn courtyard (CityBitmapLayout_Plan.md step 2: its ground floor's masks after the others, a
+// bit a bay) with its front right corner not drawn. Every candidate tried in the tile has, as its distance to what stands, the CPU's of the
+// ground floors (the rectangle where there is none), and no prop stands over a ground floor. Props stand in the notch (only there of the L), on
+// the dropped building's plot, round the narrower base, in the courtyard (only there), in the U's notch and cut and in the drawn one's court and
+// corner (only there); none on the box, on the plot with no place, nor on the place never written. Without the pool every plot is its
+// rectangle: no prop on any.
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCSCityGroundPropsLotShapeTest, "PCGPlugins.CSRoadNet.City.GroundPropsLotShape",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter | EAutomationTestFlags::NonNullRHI)
 
@@ -213,8 +286,9 @@ bool FCSCityGroundPropsLotShapeTest::RunTest(const FString& Parameters)
 		{ TEXT("the courtyard"), FVector2D(4500.0, 5000.0), FVector2D(1250.0), 4 },
 		{ TEXT("the place never written"), FVector2D(7500.0, 5000.0), FVector2D(1000.0), 5 },
 		{ TEXT("the U"), FVector2D(10500.0, 5000.0), FVector2D(1500.0, 1000.0), 6 },
+		{ TEXT("the drawn courtyard"), FVector2D(11000.0, 1500.0), FVector2D(900.0), 7 },
 	};
-	const TArray<FUintVector4> Rows = {
+	TArray<FUintVector4> Rows = {
 		// The L: its front right quarter cut out (open to the right and the front).
 		GroundPropsShapeTests_Shape(GroundPropsShapeTests_Cells(0, 4, 0, 4), GroundPropsShapeTests_Cells(2, 4, 2, 4), 0u, 4, 4),
 		GroundPropsShapeTests_Shape(0u, 0u, 0u, 4, 4, true),
@@ -227,6 +301,11 @@ bool FCSCityGroundPropsLotShapeTest::RunTest(const FString& Parameters)
 		// 6 x 4: the middle two columns of the front half out (open to the front), and the back left cell.
 		GroundPropsShapeTests_Shape(GroundPropsShapeTests_Cells(0, 6, 0, 4), GroundPropsShapeTests_Cells(2, 4, 2, 4), GroundPropsShapeTests_Cells(0, 1, 0, 1), 6, 4),
 	};
+	// The drawn courtyard: 8 x 8 bays (225 cm), all but a court of the middle 4 x 4 and the front right 2 x 2 (open to the right and the front);
+	// the rectangle round them, its masks after the ground floors.
+	const uint32 MaskPlace = uint32(Rows.Num()) + 1u;
+	Rows.Add(FUintVector4(GroundPropsShapeTests_Cells(0, 8, 0, 8), MaskPlace, GroundPropsShapeTests_DrawnZ, 8u | (8u << 8) | GroundPropsShapeTests_Set));
+	Rows.Append(GroundPropsShapeTests_Masks(8, 8, [](int32 I, int32 J) { return !(I >= 2 && I < 6 && J >= 2 && J < 6) && !(I >= 6 && J >= 6); }));
 	for (const FPlot& Plot : Plots)
 	{
 		CSCity::FGroundLot& Lot = Tile.Lots.AddDefaulted_GetRef();
@@ -308,14 +387,15 @@ bool FCSCityGroundPropsLotShapeTest::RunTest(const FString& Parameters)
 		int32 Elsewhere = 0;
 		int32 Ignored = 0;
 		TFunction<bool(const FVector2D&)> Where = Anywhere;
-		// The L's notch, the courtyard (from -750 to 750 each way).
+		// The L's notch, the courtyard (from -750 to 750 each way), the drawn one's court (from -450 to 450) and front right corner.
 		if (Index == 0) Where = [](const FVector2D& L) { return L.X > 0.0 && L.Y > 0.0; };
 		if (Index == 5) Where = [](const FVector2D& L) { return FMath::Abs(L.X) < 750.0 && FMath::Abs(L.Y) < 750.0; };
+		if (Index == 8) Where = [](const FVector2D& L) { return (FMath::Abs(L.X) < 450.0 && FMath::Abs(L.Y) < 450.0) || (L.X > 450.0 && L.Y > 450.0); };
 		const int32 WithCount = On(Lot, KeptWith, Where, Elsewhere);
 		const int32 WithoutCount = On(Lot, KeptWithout, Anywhere, Ignored);
 		AddInfo(FString::Printf(TEXT("%s: %d props on it with the pool, %d without"), Plot.Name, WithCount, WithoutCount));
 		TestEqual(FString::Printf(TEXT("%s: without the pool, a rectangle no prop stands on"), Plot.Name), WithoutCount, 0);
-		const bool bRoom = Index == 0 || Index == 1 || Index == 4 || Index == 5 || Index == 7;
+		const bool bRoom = Index == 0 || Index == 1 || Index == 4 || Index == 5 || Index == 7 || Index == 8;
 		if (bRoom) TestTrue(FString::Printf(TEXT("%s: props where its ground floor leaves room (%d)"), Plot.Name, WithCount), WithCount > 0);
 		else TestEqual(FString::Printf(TEXT("%s: no prop on it"), Plot.Name), WithCount, 0);
 		TestEqual(FString::Printf(TEXT("%s: only where it leaves room"), Plot.Name), Elsewhere, 0);

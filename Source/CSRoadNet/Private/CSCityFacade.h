@@ -361,9 +361,27 @@ struct FFacadeBuilding
 	// storeys of one height all the way, no door, ground storey, plinth or platform, and soffits all over its underside.
 	bool bAirborne = false;
 	int32 AirStorey = 1;
+	// CityBitmapLayout_Plan.md step 2: its plot's drawn shape in its network's pool (FLot::Cells, CSCityLotCells.h; 0: none). A write with the
+	// pool (FFacadeCellsIn) makes its massing what is drawn there (CSCityFacade.usf's FacadeDrawnPrepare: no L, U, T or courtyard, no setback,
+	// podium or tower; the field's overhangs and corner styles as ever); without it, it is put together as ever.
+	uint32 Cells = 0;
 };
-// A plot's building: its box, its seed (from its id) and the ground under it.
+// A plot's building: its box, its seed (from its id), the ground under it and its drawn shape.
 FFacadeBuilding LotBuilding(const FLot& Lot);
+
+// CityBitmapLayout_Plan.md step 2: where a write's drawn buildings' shapes are (FFacadeBuilding::Cells: their network's pool, CSCityLotCells.h).
+// Get, on the render thread: the pool and how many words it has (false: none, every building put together as ever). Origin: what the shapes'
+// corners are relative to (world cm); Storey: the storey their storeys are drawn in (cm), which each bank's kit rounds to its own.
+struct FFacadeCellsIn
+{
+	TFunction<bool(TRefCountPtr<FRDGPooledBuffer>&, uint32&)> Get;
+	FVector2D Origin = FVector2D::ZeroVector;
+	double Storey = 400.0;
+
+	bool IsOn() const { return bool(Get); }
+};
+// Tests: a source of the shapes Words (a pool laid out as CSCityLotCells.h has it, its corners relative to Origin), up on the GPU now.
+FFacadeCellsIn FacadeCellsForTest(TArray<uint32>&& Words, const FVector2D& Origin, double Storey);
 // The massing set by hand on a building (a building actor's, a street plot's override, a lot's look in the field), into an
 // FFacadeBuilding or an FCSCityManualLot: Auto leaves a part to the kit's draws, and a stacking set by hand is one the field leaves
 // as it is (bLockMassing).
@@ -478,13 +496,13 @@ struct FFacadeLayout
 // that voted for another bank's style comes to nothing here. Others: buildings written alongside it (what its pipes and attachments
 // keep out of); their modules are in the counts and boxes too, in Building's frame, and the massing is Building's.
 FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0, int32 StyleKits = 0,
-	TConstArrayView<FFacadeBuilding> Others = {});
+	TConstArrayView<FFacadeBuilding> Others = {}, const FFacadeCellsIn& Cells = FFacadeCellsIn());
 // Building's massing as LayoutFacade has it alone, from the count graph only (MassFacades of the one building): no modules written.
 FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0, int32 StyleKits = 0);
 // Each building's massing as one bank of a write draws it (Buildings' order; none for a building with no box), waiting for the GPU: what a
 // write no longer reads back (CityEditGpu A7), for whoever asks (ACSCityStreetActor::DescribeMassing).
 TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field = nullptr, int32 StyleBank = 0,
-	int32 StyleKits = 0);
+	int32 StyleKits = 0, const FFacadeCellsIn& Cells = FFacadeCellsIn());
 
 // What came back of one bank of a write (CityEditGpu B6): its buildings, their bays (the threads it ran), the buildings left out of it (past
 // the most bays a bank runs, CSCityFacade.usf's FACADE_MAX_THREADS: none in any real write), the box its modules may fill (the write's frame;
@@ -580,13 +598,26 @@ private:
 	uint32 Words = 0;
 };
 
+// The rows a drawn building's ground floor's masks take (CSCityLotShape.ush's LOT_SHAPE_MASK_ROWS): its lowest tier's bays and every tier's, a
+// bit a bay of its grid (64 a side at most).
+inline constexpr uint32 FacadeShapeMaskRows = 64;
+
 // Where a write's prepare pass puts the ground floors of its first Count buildings, in their order: Pool, from First on (no pool: nowhere).
+// CityBitmapLayout_Plan.md step 2: then the masks of the first Drawn drawn ones among them (FFacadeBuilding::Cells, those the write takes in
+// their order), FacadeShapeMaskRows each, from First + Count on; one past them has its rectangle alone.
 struct FFacadeShapesOut
 {
 	TSharedPtr<FFacadeShapePool, ESPMode::ThreadSafe> Pool;
 	uint32 First = 0;
 	uint32 Count = 0;
+	uint32 Drawn = 0;
+
+	// The rows they take in the pool from First on.
+	uint32 Rows() const { return Count + Drawn * FacadeShapeMaskRows; }
 };
+// Tests (CityBitmapLayout_Plan.md step 2): the ground floors a write of Buildings with Kit writes into Shapes (the prepare pass alone, as a
+// building tile of an unloaded page has it), waiting for the GPU.
+void FacadeShapesForTest(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const FFacadeShapesOut& Shapes, const FFacadeCellsIn& Cells);
 
 // Whether a write takes a building in: a box with no width, depth or height it leaves out, so the buildings it puts together (and their
 // ground floors) are those it takes, in their order.
@@ -598,17 +629,18 @@ inline bool FacadeTakes(const FBlock& Block) { return Block.Width > 0.0 && Block
 // drawn; a later write of the key supersedes one still on its way. The field is the one in the owner's world. Origin: one key, what the
 // rows are relative to (world, unturned); several, the page's. OnMassing: each building's massing once landed, in Buildings' order.
 // Shapes (CityEditGpu item 15): where the ground floors of the first buildings it takes go (a network's plots), written by its prepare pass.
+// Cells (CityBitmapLayout_Plan.md step 2): where its drawn buildings' shapes are (none: every building put together as ever).
 //
 // Each building votes on the GPU for the building style most of the cells along its walls have (ties to the lower number; an unset cell,
 // or a style past Banks, counts for 0, the write's own kit, so a building only touching a painted patch stays it), and is put together from
 // that bank's kit alone (one job for every bank, CityEditGpu B6).
 void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings,
-	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr, const FFacadeShapesOut& Shapes = FFacadeShapesOut());
+	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing = nullptr, const FFacadeShapesOut& Shapes = FFacadeShapesOut(), const FFacadeCellsIn& Cells = FFacadeCellsIn());
 // CityEditGpu item 15: only the prepare pass of such a write in World, for the ground floors it writes into Shapes: a network's building tile
 // that is not drawn (its page unloaded) still has its plots' ground floors for the ground props. Nothing comes back or lands.
 // Origin: what such a write's rows would be relative to (its page's, for a page of many keys), so that both draw the same ground floors.
 void WriteFacadeShapes(const UWorld* World, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings,
-	const FFacadeShapesOut& Shapes);
+	const FFacadeShapesOut& Shapes, const FFacadeCellsIn& Cells = FFacadeCellsIn());
 // Key's rows taken out: a write of it on its way comes to nothing. One key, or the page's last: every component destroyed at once. Else
 // the other keys' runs close up on the GPU (no wait), and what the families come to lands as a write's does.
 void RemoveFacadeKey(FFacadePage& Page, const FIntPoint& Key);

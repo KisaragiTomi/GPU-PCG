@@ -300,6 +300,12 @@ struct ACSRoadNetworkActor::FLotsGpuState
 	uint64 WriteSeed = 0;
 	// CityEditGpu wave 8 L8: the kit's storey the plots' heights were derived with (the building maps' storeys times it).
 	double StoreyHeight = 0.0;
+	// CityBitmapLayout_Plan.md step 2: where a write of the plots' buildings finds their drawn shapes (FLot::Cells): the plots' pool, in the
+	// storey their heights were derived with (none: no plots, every building put together as ever).
+	CSCity::FFacadeCellsIn Cells() const
+	{
+		return Plots ? Plots->CellsSource(StoreyHeight > 0.0 ? StoreyHeight : Issue.StoreyHeight) : CSCity::FFacadeCellsIn();
+	}
 	// CityEditGpu wave 12 D1: whether the plots were derived seated (CSCity.LotsSeatInDerive as the last build had it); the road map's serial
 	// the last seated derive started at (its change log since then: StartLotsWork).
 	bool bSeated = false;
@@ -5564,7 +5570,7 @@ void ACSRoadNetworkActor::WriteBuildingTile(const FIntPoint& Key, FCSCityBuildin
 		// The kits' tables as the build found them (CityEditGpu A5); none, the tile's runs go. CityEditGpu item 15: its plots' ground floors
 		// with them (its plots come first in Buildings).
 		const CSCity::FFacadeShapesOut Shapes = HoldBuildingShapes(Tile, TileLots, Kits.Num() > 0);
-		if (Kits.Num() > 0) CSCity::WriteFacade(*Held, Key, FVector::ZeroVector, Kits, Buildings, nullptr, Shapes);
+		if (Kits.Num() > 0) CSCity::WriteFacade(*Held, Key, FVector::ZeroVector, Kits, Buildings, nullptr, Shapes, LotsGpu ? LotsGpu->Cells() : CSCity::FFacadeCellsIn());
 		else CSCity::RemoveFacadeKey(*Held, Key);
 		if (bHadInstances) SyncPageCompanions(PageKey);
 		// Nothing drawn and nothing on its way: the page goes.
@@ -5785,14 +5791,18 @@ FVector ACSRoadNetworkActor::BuildingPageOrigin(const FIntPoint& PageKey, double
 //  - A tile written makes the ground look again round its plots (GroundLotReach past them: AddGroundChange): the props' fingerprint hashes
 //    each plot's ground floor (CSCityGroundFingerprint.h), so only where one stands otherwise (a style or corner style painted under it) are
 //    the props written again; the ground's fingerprint never takes them in, so its mesh is not.
+//  - CityBitmapLayout_Plan.md step 2: a drawn plot's ground floor has masks besides (CSCityFacade.h's FacadeShapeMaskRows rows), after the
+//    tile's ground floors in its room, the drawn plots' in their order.
 CSCity::FFacadeShapesOut ACSRoadNetworkActor::HoldBuildingShapes(FCSCityBuildingTile& Tile, const TArray<const CSCity::FLot*>& TileLots, bool bModules)
 {
 	uint32 Count = 0;
+	uint32 Drawn = 0;
 	FBox2D Round(ForceInit);
 	for (const CSCity::FLot* Lot : TileLots)
 	{
 		if (!bModules || !CSCity::FacadeTakes(CSCity::LotBlock(*Lot))) continue;
 		Count++;
+		if (Lot->Cells != 0u) Drawn++;
 		const FVector2D Front = Lot->Front.GetSafeNormal();
 		const FVector2D Half(0.5 * Lot->Width, 0.5 * Lot->Depth);
 		const FVector2D Extent(Half.X * FMath::Abs(Front.Y) + Half.Y * FMath::Abs(Front.X), Half.X * FMath::Abs(Front.X) + Half.Y * FMath::Abs(Front.Y));
@@ -5803,8 +5813,9 @@ CSCity::FFacadeShapesOut ACSRoadNetworkActor::HoldBuildingShapes(FCSCityBuilding
 		FreeBuildingShapes(Tile);
 		return CSCity::FFacadeShapesOut();
 	}
-	const uint32 Room = FMath::RoundUpToPowerOfTwo(FMath::Max(Count, 16u));
-	if (Tile.ShapeRoom < Count || Tile.ShapeRoom > Room * 4u)
+	const uint32 Need = Count + Drawn * CSCity::FacadeShapeMaskRows;
+	const uint32 Room = FMath::RoundUpToPowerOfTwo(FMath::Max(Need, 16u));
+	if (Tile.ShapeRoom < Need || Tile.ShapeRoom > Room * 4u)
 	{
 		FreeBuildingShapes(Tile);
 		const int32 Size = int32(FMath::FloorLog2(Room));
@@ -5825,6 +5836,7 @@ CSCity::FFacadeShapesOut ACSRoadNetworkActor::HoldBuildingShapes(FCSCityBuilding
 	Out.Pool = BuildingShapes;
 	Out.First = Tile.ShapeFirst;
 	Out.Count = Count;
+	Out.Drawn = Drawn;
 	return Out;
 }
 
@@ -5865,7 +5877,8 @@ void ACSRoadNetworkActor::WriteBuildingTileShapes(const FIntPoint& Key, FCSCityB
 	Buildings.Reserve(TileLots.Num());
 	for (const CSCity::FLot* Lot : TileLots) Buildings.Add(CSCity::LotBuilding(*Lot));
 	const double TileCm = BuildingTilesCm > 0.0 ? BuildingTilesCm : BuildingTileCm();
-	CSCity::WriteFacadeShapes(GetWorld(), BuildingPageOrigin(CSRoadNetworkActor_PageOf(Key, FMath::Max(BuildingPageTilesInUse, 1)), TileCm), Kits, Buildings, Shapes);
+	CSCity::WriteFacadeShapes(GetWorld(), BuildingPageOrigin(CSRoadNetworkActor_PageOf(Key, FMath::Max(BuildingPageTilesInUse, 1)), TileCm), Kits, Buildings, Shapes,
+		LotsGpu ? LotsGpu->Cells() : CSCity::FFacadeCellsIn());
 }
 
 void ACSRoadNetworkActor::GroundLotsOf(const FIntPoint& Key, TConstArrayView<CSCity::FLot> TileLots, TArray<CSCity::FGroundLot>& Out) const

@@ -127,6 +127,7 @@ const TCHAR* CSCityStreet_ShapeName(ECSCityMassShape Shape)
 	case ECSCityMassShape::U: return TEXT("U");
 	case ECSCityMassShape::T: return TEXT("T");
 	case ECSCityMassShape::Courtyard: return TEXT("courtyard");
+	case ECSCityMassShape::Drawn: return TEXT("drawn");
 	default: return TEXT("box");
 	}
 }

@@ -102,6 +102,11 @@ inline constexpr int32 FacadeMinWall = FACADE_MIN_WALL;
 inline constexpr float FacadeEatFrom = float(MASS_EAT_FROM);
 inline constexpr float FacadeLeastBay = float(MASS_LEAST_BAY);
 inline constexpr int32 FacadeLeastSteps = MASS_LEAST_STEPS;
+// CityBitmapLayout_Plan.md step 2: a drawn building's words in a write's mass cells (CSCityFacadeShared.ush's FACADE_DRAWN_WORDS, a byte a bay
+// of the largest grid), and the most drawn buildings a write tells apart (each one's index + 1 in its asked word, ASKED_DRAWN_MASK at most).
+inline constexpr uint32 FacadeDrawnWords = FACADE_DRAWN_WORDS;
+inline constexpr uint32 FacadeMaxDrawn = ASKED_DRAWN_MASK;
+static_assert(FacadeDrawnWords * 4u == uint32(FACADE_MAX_BAYS) * uint32(FACADE_MAX_BAYS), "a byte a bay of the largest grid");
 
 // What C++ has its own names for, numbered as the passes number it (CSCityFacadeShared.ush): the slots, a corner style's pieces and the
 // pipes' (CSCityFacade.h), the corner styles and the massing's shapes, stacks and overhangs (CSCityFacadeKit.h), and the field's cells.
@@ -120,8 +125,8 @@ static_assert(uint32(EFacadePipePiece::Straight) == 0u && uint32(FacadePipeSlot)
 	"the pipes' pieces as the passes number them");
 static_assert(uint32(ECSCityCornerStyle::Auto) == 0u && uint32(ECSCityCornerStyle::RoundLarge) + 1u == uint32(FACADE_STYLES), "the corner styles, the kit's own first");
 static_assert(uint32(ECSCityMassShape::Auto) == SHAPE_AUTO && uint32(ECSCityMassShape::Box) == SHAPE_BOX && uint32(ECSCityMassShape::L) == SHAPE_L
-	&& uint32(ECSCityMassShape::U) == SHAPE_U && uint32(ECSCityMassShape::T) == SHAPE_T && uint32(ECSCityMassShape::Courtyard) == SHAPE_COURTYARD,
-	"the massing's shapes as the passes number them");
+	&& uint32(ECSCityMassShape::U) == SHAPE_U && uint32(ECSCityMassShape::T) == SHAPE_T && uint32(ECSCityMassShape::Courtyard) == SHAPE_COURTYARD
+	&& uint32(ECSCityMassShape::Drawn) == SHAPE_DRAWN && SHAPE_DRAWN <= MASS_KIND_MASK, "the massing's shapes as the passes number them");
 static_assert(uint32(ECSCityMassStack::Auto) == STACK_AUTO && uint32(ECSCityMassStack::None) == STACK_NONE && uint32(ECSCityMassStack::Setback) == STACK_SETBACK
 	&& uint32(ECSCityMassStack::PodiumTower) == STACK_PODIUM && uint32(ECSCityMassStack::Overhang) == STACK_OVERHANG, "the massing's stacks as the passes number them");
 static_assert(uint32(ECSCityMassOverhang::Auto) == OVERHANG_AUTO && uint32(ECSCityMassOverhang::Front) == OVERHANG_FRONT
@@ -133,9 +138,10 @@ static_assert(ACSCityFieldActor::CellCm == FACADE_FIELD_CELL, "the field's cells
 static_assert(uint32(ECSCityMassShape::Courtyard) <= ASKED_KIND_MASK && uint32(ECSCityMassStack::Overhang) <= ASKED_KIND_MASK
 	&& uint32(ECSCityMassOverhang::AllRound) <= ASKED_KIND_MASK && uint32(ECSCityCornerStyle::RoundLarge) <= ASKED_STYLE_MASK, "what a building asks for, each within its field");
 static_assert((ASKED_KIND_MASK << ASKED_SHAPE_SHIFT) + (ASKED_KIND_MASK << ASKED_STACK_SHIFT) + (ASKED_KIND_MASK << ASKED_OVERHANG_SHIFT) + (1u << ASKED_LOCKED_SHIFT)
-	+ (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) + (1u << ASKED_AIR_SHIFT) + (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT)
+	+ (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) + (1u << ASKED_AIR_SHIFT) + (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT) + (ASKED_DRAWN_MASK << ASKED_DRAWN_SHIFT)
 	== ((ASKED_KIND_MASK << ASKED_SHAPE_SHIFT) | (ASKED_KIND_MASK << ASKED_STACK_SHIFT) | (ASKED_KIND_MASK << ASKED_OVERHANG_SHIFT) | (1u << ASKED_LOCKED_SHIFT)
-	| (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) | (1u << ASKED_AIR_SHIFT) | (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT)), "the asked word's fields on bits of their own");
+	| (ASKED_STYLE_MASK << ASKED_STYLE_SHIFT) | (1u << ASKED_AIR_SHIFT) | (ASKED_STOREY_MASK << ASKED_STOREY_SHIFT) | (ASKED_DRAWN_MASK << ASKED_DRAWN_SHIFT)),
+	"the asked word's fields on bits of their own");
 static_assert(MASS_HAS_WALL + MASS_HAS_WINDOW + MASS_HAS_DOOR + MASS_HAS_GROUND_WALL + MASS_HAS_GROUND_WINDOW + MASS_HAS_PLATFORM
 	== (MASS_HAS_WALL | MASS_HAS_WINDOW | MASS_HAS_DOOR | MASS_HAS_GROUND_WALL | MASS_HAS_GROUND_WINDOW | MASS_HAS_PLATFORM), "a bank's has bits, a bit each");
 }
@@ -148,6 +154,7 @@ static void CSCityFacade_Environment(FShaderCompilerEnvironment& OutEnvironment,
 	OutEnvironment.SetDefine(TEXT("FACADE_BANK_STATS"), CSCity::FacadeBankStatWords);
 	OutEnvironment.SetDefine(TEXT("FACADE_MASS_DROPPED"), CSCity::FacadeMassDropped);
 	OutEnvironment.SetDefine(TEXT("FACADE_GROUP_ROW"), CSCity::FacadeGroupRow);
+	OutEnvironment.SetDefine(TEXT("FACADE_SHAPE_MASK_ROWS"), CSCity::FacadeShapeMaskRows);
 }
 
 // A global shader of CSCityFacade.usf: its FACADE_PASS.
@@ -160,10 +167,12 @@ static void CSCityFacade_Environment(FShaderCompilerEnvironment& OutEnvironment,
 	}
 
 // What every pass reads: the buildings, the field, and the numbers of the bank it puts together (the prepare and scan passes are every
-// bank's: they read the banks' own table, FacadeBanks).
+// bank's: they read the banks' own table, FacadeBanks). The passes after the prepare pass read the drawn buildings' bays it wrote too
+// (FacadeMassCells; none in the prepare pass, which writes them).
 BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeCommon, )
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, FacadeBuildingsF)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint4>, FacadeBuildingsU)
+	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeMassCells)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeFieldTable)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeFieldPages)
 	SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeFieldStyles)
@@ -210,7 +219,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FCSCityFacadeBankLists, )
 END_SHADER_PARAMETER_STRUCT()
 
 // Every building once a write: its bank (the style its walls vote for), its grid rounded to that kit's, its massing, and its box merged
-// into its bank's.
+// into its bank's. CityBitmapLayout_Plan.md step 2: a drawn building's massing from its shape (FacadeCells), its bays into the mass cells.
 class FCSCityFacadePrepareCS : public FGlobalShader
 {
 public:
@@ -225,6 +234,12 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint4>, FacadeShapesOut)
 		SHADER_PARAMETER(uint32, FacadeShapesFirst)
 		SHADER_PARAMETER(uint32, FacadeShapesCount)
+		SHADER_PARAMETER(uint32, FacadeShapesDrawn)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, FacadeMassCellsOut)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, FacadeCells)
+		SHADER_PARAMETER(uint32, FacadeCellsWords)
+		SHADER_PARAMETER(FVector2f, FacadeCellsOffset)
+		SHADER_PARAMETER(float, FacadeDrawnStorey)
 	END_SHADER_PARAMETER_STRUCT()
 
 	CSCITY_FACADE_SHADER(0)
@@ -969,6 +984,10 @@ struct FFacadeJob : public FGpuWrite
 	bool bReadMass = false;
 	// CityEditGpu item 15: where its prepare pass writes the ground floors of its first buildings (no pool: nowhere).
 	FFacadeShapesOut Shapes;
+	// CityBitmapLayout_Plan.md step 2: where its drawn buildings' shapes are, and how many of its buildings are drawn (CSCityFacade_Inputs: each
+	// one's index among them + 1 in its asked word, its shape in its BuildingsU's w).
+	FFacadeCellsIn CellsIn;
+	uint32 NumDrawn = 0;
 	// Tests: the bank whose modules and attachments are read back (INDEX_NONE: none).
 	int32 ReadBank = INDEX_NONE;
 
@@ -990,18 +1009,22 @@ struct FFacadeJob : public FGpuWrite
 	TRefCountPtr<FRDGPooledBuffer> BuildingsFBuffer;
 	TRefCountPtr<FRDGPooledBuffer> BuildingsUBuffer;
 	TRefCountPtr<FRDGPooledBuffer> MassBuffer;
+	TRefCountPtr<FRDGPooledBuffer> MassCellsBuffer;
 	TRefCountPtr<FRDGPooledBuffer> BankList;
 	TRefCountPtr<FRDGPooledBuffer> BankFirst;
 	TRefCountPtr<FRDGPooledBuffer> BankStats;
 	TRefCountPtr<FRDGPooledBuffer> AttachOffsets;
 	TArray<FCSCityFacadeAttachBuffers> AttachBuffers;
 	// What came back: each bank's (FacadeAllSlots modules and attachment meshes' candidates at most, its buildings, threads, box), the
-	// tries in all, the massing (bReadMass), and the counts each bank's components land with (an attachment mesh's 0 unless they ran).
+	// tries in all, the massing (bReadMass; the drawn buildings' bays with it), and the counts each bank's components land with (an attachment
+	// mesh's 0 unless they ran).
 	FRHIGPUBufferReadback* CountsReadback = nullptr;
 	FRHIGPUBufferReadback* MassReadback = nullptr;
+	FRHIGPUBufferReadback* MassCellsReadback = nullptr;
 	TArray<FFacadeBankResult> Results;
 	uint32 AttachTotal = 0;
 	TArray<FUintVector4> Mass;
+	TArray<uint32> MassCells;
 	TArray<uint32> LandCounts;
 	// The page it writes into (CityEditGpu C7): its key there, the family of each bank's slot (INDEX_NONE: none, several keys and no mesh),
 	// and the page's rows on the render thread; what the modules graph left each family it touched.
@@ -1034,10 +1057,11 @@ struct FFacadeJob : public FGpuWrite
 		TArray<FRHIGPUBufferReadback*> Readbacks;
 		if (CountsReadback) Readbacks.Add(CountsReadback);
 		if (MassReadback) Readbacks.Add(MassReadback);
+		if (MassCellsReadback) Readbacks.Add(MassCellsReadback);
 		if (CursorReadback) Readbacks.Add(CursorReadback);
 		for (FRHIGPUBufferReadback* Readback : RowsReadback) if (Readback) Readbacks.Add(Readback);
 		for (FRHIGPUBufferReadback* Readback : AttachReadback) if (Readback) Readbacks.Add(Readback);
-		TArray<TRefCountPtr<FRDGPooledBuffer>> Buffers = { MoveTemp(BuildingsFBuffer), MoveTemp(BuildingsUBuffer), MoveTemp(MassBuffer), MoveTemp(BankList), MoveTemp(BankFirst), MoveTemp(BankStats), MoveTemp(AttachOffsets) };
+		TArray<TRefCountPtr<FRDGPooledBuffer>> Buffers = { MoveTemp(BuildingsFBuffer), MoveTemp(BuildingsUBuffer), MoveTemp(MassBuffer), MoveTemp(MassCellsBuffer), MoveTemp(BankList), MoveTemp(BankFirst), MoveTemp(BankStats), MoveTemp(AttachOffsets) };
 		for (FCSCityFacadeAttachBuffers& Bank : AttachBuffers) for (TRefCountPtr<FRDGPooledBuffer>* Buffer : { &Bank.PiecesF, &Bank.PiecesU, &Bank.Tris, &Bank.Regions }) Buffers.Add(MoveTemp(*Buffer));
 		Buffers.RemoveAll([](const TRefCountPtr<FRDGPooledBuffer>& Buffer) { return !Buffer.IsValid(); });
 		if (Readbacks.Num() == 0 && Buffers.Num() == 0) return;
@@ -1056,13 +1080,22 @@ struct FCSCityFacadeInputs
 	FRDGBufferSRVRef BuildingsF = nullptr;
 	FRDGBufferSRVRef BuildingsU = nullptr;
 	FFieldBinding Field;
+	// CityBitmapLayout_Plan.md step 2: the drawn buildings' bays, once the prepare pass has written them.
+	FRDGBufferSRVRef MassCells = nullptr;
 };
+
+// The words of a write's mass cells: FacadeDrawnWords a drawn building (one, never read, with none).
+uint32 CSCityFacade_MassCellsWords(const FFacadeJob& Job)
+{
+	return Job.NumDrawn > 0u ? Job.NumDrawn * FacadeDrawnWords : 1u;
+}
 
 // What every pass reads, as Bank's passes read it: the buildings, the field and that bank's kit's numbers.
 void CSCityFacade_Common(const FFacadeJob& Job, const FCSCityFacadeInputs& In, int32 Bank, FCSCityFacadeCommon& Out)
 {
 	Out.FacadeBuildingsF = In.BuildingsF;
 	Out.FacadeBuildingsU = In.BuildingsU;
+	Out.FacadeMassCells = In.MassCells;
 	Out.FacadeFieldTable = In.Field.Table;
 	Out.FacadeFieldPages = In.Field.Pages;
 	Out.FacadeFieldStyles = In.Field.Styles;
@@ -1121,21 +1154,37 @@ void CSCityFacade_AttachTables(FRDGBuilder& GraphBuilder, const FFacadeAttachKit
 std::atomic<int64> GCSCityFacade_Prepares { 0 };
 
 // The prepare pass: every building's bank, grid, massing and box into Mass and Stats, and (CityEditGpu item 15) the ground floors Job.Shapes
-// asks for into its pool (grown to hold them first).
-void CSCityFacade_AddPrepare(FRDGBuilder& GraphBuilder, const FFacadeJob& Job, const FCSCityFacadeInputs& In, FRDGBufferSRVRef BankRows, FRDGBufferRef Mass, FRDGBufferRef Stats)
+// asks for into its pool (grown to hold them first). CityBitmapLayout_Plan.md step 2: a drawn building's bays into MassCells, from its shape
+// in Job.CellsIn's pool (none there: every building put together as ever), and its ground floor's masks after the ground floors.
+void CSCityFacade_AddPrepare(FRDGBuilder& GraphBuilder, const FFacadeJob& Job, const FCSCityFacadeInputs& In, FRDGBufferSRVRef BankRows, FRDGBufferRef Mass, FRDGBufferRef Stats,
+	FRDGBufferRef MassCells)
 {
 	const uint32 Buildings = uint32(Job.NumBuildings());
 	FCSCityFacadePrepareCS::FParameters* Prepare = GraphBuilder.AllocParameters<FCSCityFacadePrepareCS::FParameters>();
 	CSCityFacade_Common(Job, In, 0, Prepare->Common);
+	Prepare->Common.FacadeMassCells = nullptr;
 	Prepare->FacadeBanks = BankRows;
 	Prepare->FacadeMassOut = GraphBuilder.CreateUAV(Mass);
 	Prepare->FacadeBankStatsRW = GraphBuilder.CreateUAV(Stats);
 	const uint32 Shapes = Job.Shapes.Pool ? FMath::Min(Job.Shapes.Count, Buildings) : 0u;
-	const FRDGBufferRef ShapesOut = Shapes > 0u ? Job.Shapes.Pool->Ensure(GraphBuilder, Job.Shapes.First + Shapes)
+	const uint32 Drawn = Shapes > 0u ? FMath::Min(Job.Shapes.Drawn, Job.NumDrawn) : 0u;
+	const FRDGBufferRef ShapesOut = Shapes > 0u ? Job.Shapes.Pool->Ensure(GraphBuilder, Job.Shapes.First + Shapes + Drawn * FacadeShapeMaskRows)
 		: GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), 1), TEXT("CSCityFacade.NoShapes"));
 	Prepare->FacadeShapesOut = GraphBuilder.CreateUAV(ShapesOut);
 	Prepare->FacadeShapesFirst = Job.Shapes.First;
 	Prepare->FacadeShapesCount = Shapes;
+	Prepare->FacadeShapesDrawn = Drawn;
+	Prepare->FacadeMassCellsOut = GraphBuilder.CreateUAV(MassCells);
+	TRefCountPtr<FRDGPooledBuffer> Cells;
+	uint32 CellsWords = 0u;
+	const bool bCells = Job.NumDrawn > 0u && Job.CellsIn.IsOn() && Job.CellsIn.Get(Cells, CellsWords) && Cells.IsValid() && CellsWords > 0u;
+	static const TArray<uint32> NoCells = { 0u };
+	Prepare->FacadeCells = bCells ? GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Cells, TEXT("CSCityFacade.Cells")))
+		: CSHelper::CreateUploadedStructuredBuffer<uint32>(GraphBuilder, NoCells, TEXT("CSCityFacade.NoCells"), false, true).SRV;
+	Prepare->FacadeCellsWords = bCells ? CellsWords : 0u;
+	// What a point relative to the write's origin is relative to the shapes' (in double: both may lie far from the world's).
+	Prepare->FacadeCellsOffset = FVector2f(FVector2D(Job.Origin) - Job.CellsIn.Origin);
+	Prepare->FacadeDrawnStorey = float(Job.CellsIn.Storey);
 	TShaderMapRef<FCSCityFacadePrepareCS> PrepareShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
 	FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CSCityFacade.Prepare"), PrepareShader, Prepare, CSCityFacade_Groups(Buildings));
 }
@@ -1149,12 +1198,13 @@ void CSCityFacade_RunShapes(FRHICommandListImmediate& RHICmdList, const FFacadeJ
 	const FRDGBufferSRVRef BankRows = CSHelper::CreateUploadedStructuredBuffer<FVector4f>(GraphBuilder, Job.BankRows, TEXT("CSCityFacade.Banks"), false, true).SRV;
 	const FRDGBufferRef Mass = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), uint32(Job.NumBuildings()) * 4u), TEXT("CSCityFacade.Mass"));
 	const FRDGBufferRef Stats = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Job.NumBanks()) * FacadeBankStatWords), TEXT("CSCityFacade.BankStats"));
+	const FRDGBufferRef MassCells = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityFacade_MassCellsWords(Job)), TEXT("CSCityFacade.MassCells"));
 	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Stats), 0u);
 	FCSCityFacadeInputs In;
 	In.BuildingsF = GraphBuilder.CreateSRV(BuildingsF);
 	In.BuildingsU = GraphBuilder.CreateSRV(BuildingsU);
 	In.Field = BindField(GraphBuilder, Job.Field.Get());
-	CSCityFacade_AddPrepare(GraphBuilder, Job, In, BankRows, Mass, Stats);
+	CSCityFacade_AddPrepare(GraphBuilder, Job, In, BankRows, Mass, Stats, MassCells);
 	GraphBuilder.Execute();
 }
 
@@ -1174,6 +1224,9 @@ void CSCityFacade_RunCount(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job
 	FRDGBufferDesc MassDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(FUintVector4), Buildings * 4u);
 	MassDesc.Usage |= EBufferUsageFlags::SourceCopy;
 	const FRDGBufferRef Mass = GraphBuilder.CreateBuffer(MassDesc, TEXT("CSCityFacade.Mass"));
+	FRDGBufferDesc MassCellsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), CSCityFacade_MassCellsWords(Job));
+	MassCellsDesc.Usage |= EBufferUsageFlags::SourceCopy;
+	const FRDGBufferRef MassCells = GraphBuilder.CreateBuffer(MassCellsDesc, TEXT("CSCityFacade.MassCells"));
 	FRDGBufferDesc StatsDesc = FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), Banks * FacadeBankStatWords);
 	StatsDesc.Usage |= EBufferUsageFlags::SourceCopy;
 	const FRDGBufferRef Stats = GraphBuilder.CreateBuffer(StatsDesc, TEXT("CSCityFacade.BankStats"));
@@ -1186,8 +1239,9 @@ void CSCityFacade_RunCount(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job
 	In.BuildingsU = GraphBuilder.CreateSRV(BuildingsU);
 	In.Field = BindField(GraphBuilder, Job.Field.Get());
 
-	// Every building's bank, grid, massing and box (and the ground floors asked for).
-	CSCityFacade_AddPrepare(GraphBuilder, Job, In, BankRows, Mass, Stats);
+	// Every building's bank, grid, massing and box (and the ground floors asked for); the passes after it read the drawn buildings' bays.
+	CSCityFacade_AddPrepare(GraphBuilder, Job, In, BankRows, Mass, Stats, MassCells);
+	In.MassCells = GraphBuilder.CreateSRV(MassCells);
 
 	// Each bank's buildings listed, with the thread each one's first bay is, and its dispatch.
 	FCSCityFacadeBankScanCS::FParameters* Scan = GraphBuilder.AllocParameters<FCSCityFacadeBankScanCS::FParameters>();
@@ -1278,10 +1332,16 @@ void CSCityFacade_RunCount(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job
 	{
 		Job.MassReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.MassReadback"));
 		AddEnqueueCopyPass(GraphBuilder, Job.MassReadback, Mass, sizeof(FUintVector4) * 4u * Buildings);
+		if (Job.NumDrawn > 0u)
+		{
+			Job.MassCellsReadback = new FRHIGPUBufferReadback(TEXT("CSCityFacade.MassCellsReadback"));
+			AddEnqueueCopyPass(GraphBuilder, Job.MassCellsReadback, MassCells, Job.NumDrawn * FacadeDrawnWords * sizeof(uint32));
+		}
 	}
 	GraphBuilder.QueueBufferExtraction(BuildingsF, &Job.BuildingsFBuffer, ERHIAccess::SRVMask);
 	GraphBuilder.QueueBufferExtraction(BuildingsU, &Job.BuildingsUBuffer, ERHIAccess::SRVMask);
 	GraphBuilder.QueueBufferExtraction(Mass, &Job.MassBuffer, ERHIAccess::SRVMask);
+	GraphBuilder.QueueBufferExtraction(MassCells, &Job.MassCellsBuffer, ERHIAccess::SRVMask);
 	GraphBuilder.QueueBufferExtraction(List, &Job.BankList, ERHIAccess::SRVMask);
 	GraphBuilder.QueueBufferExtraction(First, &Job.BankFirst, ERHIAccess::SRVMask);
 	GraphBuilder.QueueBufferExtraction(Stats, &Job.BankStats, ERHIAccess::SRVMask);
@@ -1292,7 +1352,8 @@ void CSCityFacade_RunCount(FRHICommandListImmediate& RHICmdList, FFacadeJob& Job
 // could not be read.
 bool CSCityFacade_ParseCounts(FFacadeJob& Job)
 {
-	if (!Job.CountsReadback || !Job.CountsReadback->IsReady() || (Job.MassReadback && !Job.MassReadback->IsReady())) return false;
+	if (!Job.CountsReadback || !Job.CountsReadback->IsReady() || (Job.MassReadback && !Job.MassReadback->IsReady())
+		|| (Job.MassCellsReadback && !Job.MassCellsReadback->IsReady())) return false;
 	const int32 Banks = Job.NumBanks();
 	const uint32 CountWords = uint32(Banks) * uint32(FacadeAllSlots + 1);
 	const uint32 Words = CountWords + uint32(Banks) * uint32(FacadeBankStatWords);
@@ -1331,6 +1392,16 @@ bool CSCityFacade_ParseCounts(FFacadeJob& Job)
 			Job.Mass.SetNumUninitialized(Job.NumBuildings() * 4);
 			FMemory::Memcpy(Job.Mass.GetData(), MassBack, Bytes);
 			Job.MassReadback->Unlock();
+		}
+	}
+	if (Job.MassCellsReadback)
+	{
+		const uint32 Bytes = Job.NumDrawn * FacadeDrawnWords * sizeof(uint32);
+		if (const void* CellsBack = Job.MassCellsReadback->Lock(Bytes))
+		{
+			Job.MassCells.SetNumUninitialized(int32(Job.NumDrawn * FacadeDrawnWords));
+			FMemory::Memcpy(Job.MassCells.GetData(), CellsBack, Bytes);
+			Job.MassCellsReadback->Unlock();
 		}
 	}
 	return true;
@@ -1439,7 +1510,7 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 	FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.Modules"));
 	constexpr int32 PerPass = FCSCityFacadeModulesCS::SlotsPerPass;
 	const bool bAttach = Job.AttachTotal > 0 && Job.AttachOffsets.IsValid();
-	const bool bInputs = Job.MassBuffer.IsValid() && Job.Results.Num() == Banks;
+	const bool bInputs = Job.MassBuffer.IsValid() && Job.MassCellsBuffer.IsValid() && Job.Results.Num() == Banks;
 	// What each of a bank's slots gets: its count (an attachment mesh's only if its bank's attachments ran).
 	TArray<bool> bBankAttach;
 	bBankAttach.SetNumZeroed(Banks);
@@ -1590,6 +1661,7 @@ void CSCityFacade_RunModules(FRHICommandListImmediate& RHICmdList, FFacadeJob& J
 		In.BuildingsU = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BuildingsUBuffer, TEXT("CSCityFacade.BuildingsU")));
 		In.Field = BindField(GraphBuilder, Job.Field.Get());
 		MassSRV = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.MassBuffer, TEXT("CSCityFacade.Mass")));
+		In.MassCells = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.MassCellsBuffer, TEXT("CSCityFacade.MassCells")));
 		Lists.FacadeBankList = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankList, TEXT("CSCityFacade.BankList")));
 		Lists.FacadeBankFirst = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankFirst, TEXT("CSCityFacade.BankFirst")));
 		Lists.FacadeBankStats = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(Job.BankStats, TEXT("CSCityFacade.BankStats")));
@@ -1769,8 +1841,9 @@ void FFacadeJob::Look(FRHICommandListImmediate& RHICmdList)
 	Job.State.store(1, std::memory_order_release);
 }
 
-// A building's massing from its 4 rows (row 0 as CSCityFacadeShared.ush lays it out).
-FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
+// A building's massing from its 4 rows (row 0 as CSCityFacadeShared.ush lays it out); a drawn one's bays from MassCells (the write's, read
+// back; none: its tiers stand on no bay).
+FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows, TConstArrayView<uint32> MassCells)
 {
 	FFacadeMassing Out;
 	Out.GridX = int32(Rows[0].X & MASS_BAYS_MASK);
@@ -1786,6 +1859,25 @@ FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 	Out.OverhangFaces = Rows[0].Z & MASS_FACES_MASK;
 	Out.OverhangDepth = int32(Rows[0].Z >> MASS_DEPTH_SHIFT);
 	Out.Style = int32(Rows[1].Z);
+	if (Out.Shape == ECSCityMassShape::Drawn)
+	{
+		// CityBitmapLayout_Plan.md step 2: its tiers' tops a byte each in row 2's x and y (the lowest first; a tier runs from the top of the one
+		// below to its own), how many in its z; its bays a byte each in its region of the mass cells (row 1's x), a bit a tier standing on it.
+		const int32 Drawn = Out.bDropped ? 0 : FMath::Min(int32(Rows[2].Z), int32(FACADE_MAX_TIERS));
+		const uint64 Tops = uint64(Rows[2].X) | (uint64(Rows[2].Y) << 32);
+		const uint64 Region = uint64(Rows[1].X) * FacadeDrawnWords;
+		const bool bBays = Region + FacadeDrawnWords <= uint64(MassCells.Num());
+		for (int32 T = 0; T < Drawn; T++)
+		{
+			FFacadeTier& Tier = Out.Tiers.AddDefaulted_GetRef();
+			Tier.First = T > 0 ? int32((Tops >> ((T - 1) * 8)) & 255u) : 0;
+			Tier.End = int32((Tops >> (T * 8)) & 255u);
+			Tier.Cells.SetNumZeroed(Out.GridX * Out.GridY);
+			if (!bBays) continue;
+			for (int32 J = 0; J < Out.GridY; J++) for (int32 I = 0; I < Out.GridX; I++) Tier.Cells[J * Out.GridX + I] = uint8((MassCells[int32(Region) + J * (FacadeMaxBays / 4) + I / 4] >> ((I & 3) * 8 + T)) & 1u);
+		}
+		return Out;
+	}
 	auto In = [](uint32 Rect, int32 I, int32 J) { return I >= int32(Rect & 255u) && I < int32((Rect >> 8) & 255u) && J >= int32((Rect >> 16) & 255u) && J < int32(Rect >> 24); };
 	const uint32 Clips[3] = { Rows[2].X, Rows[2].Z, Rows[3].X };
 	const uint32 Ranges[3] = { Rows[2].Y, Rows[2].W, Rows[3].Y };
@@ -1801,10 +1893,14 @@ FFacadeMassing CSCityFacade_Massing(const FUintVector4* Rows)
 }
 
 // A write's buildings as the passes take them: each with a box, relative to Origin. Its grid and storeys are the GPU's to round (with the
-// kit of the bank its walls vote for), and its threads the bank scan's to count.
-void CSCityFacade_Inputs(TConstArrayView<FFacadeBuilding> Buildings, const FVector& Origin, FFacadeJob& Job)
+// kit of the bank its walls vote for), and its threads the bank scan's to count. CityBitmapLayout_Plan.md step 2: with Cells (where the
+// shapes are), a building with a shape (not an air block) is drawn, the drawn ones numbered in the write's order (FacadeMaxDrawn at most:
+// those past them put together as ever).
+void CSCityFacade_Inputs(TConstArrayView<FFacadeBuilding> Buildings, const FVector& Origin, const FFacadeCellsIn& Cells, FFacadeJob& Job)
 {
 	Job.Origin = Origin;
+	Job.CellsIn = Cells;
+	Job.NumDrawn = 0u;
 	Job.BuildingsF.Reserve(Buildings.Num() * 3);
 	Job.BuildingsU.Reserve(Buildings.Num());
 	for (const FFacadeBuilding& Building : Buildings)
@@ -1818,9 +1914,13 @@ void CSCityFacade_Inputs(TConstArrayView<FFacadeBuilding> Buildings, const FVect
 		Job.BuildingsF.Add(FVector4f(float(Block.Width), float(Block.Depth), float(Building.FrontRoom), float(Building.DoorAt)));
 		// What it asks for, as CSCityFacadeShared.ush lays the word out (ASKED_*); an air block with the storey it starts at.
 		const uint32 Airborne = Building.bAirborne ? (1u << ASKED_AIR_SHIFT) | (uint32(FMath::Clamp(Building.AirStorey, 0, int32(ASKED_STOREY_MASK))) << ASKED_STOREY_SHIFT) : 0u;
-		const uint32 Asked = (uint32(Building.Shape) << ASKED_SHAPE_SHIFT) | (uint32(Building.Stack) << ASKED_STACK_SHIFT) | (uint32(Building.Overhang) << ASKED_OVERHANG_SHIFT)
-			| (Building.bLockMassing ? 1u << ASKED_LOCKED_SHIFT : 0u) | (uint32(Building.CornerStyle) << ASKED_STYLE_SHIFT) | Airborne;
-		Job.BuildingsU.Add(FUintVector4(Building.Seed, FMath::AsUInt(float(Block.Height)), Asked, 0u));
+		// A shape asked for as drawn is Auto (only a massing read back is drawn); a drawn building's index among them + 1, its shape in w.
+		const ECSCityMassShape Shape = Building.Shape == ECSCityMassShape::Drawn ? ECSCityMassShape::Auto : Building.Shape;
+		const bool bDrawn = Cells.IsOn() && Building.Cells != 0u && !Building.bAirborne && Job.NumDrawn < FacadeMaxDrawn;
+		if (bDrawn) Job.NumDrawn++;
+		const uint32 Asked = (uint32(Shape) << ASKED_SHAPE_SHIFT) | (uint32(Building.Stack) << ASKED_STACK_SHIFT) | (uint32(Building.Overhang) << ASKED_OVERHANG_SHIFT)
+			| (Building.bLockMassing ? 1u << ASKED_LOCKED_SHIFT : 0u) | (uint32(Building.CornerStyle) << ASKED_STYLE_SHIFT) | Airborne | (bDrawn ? Job.NumDrawn << ASKED_DRAWN_SHIFT : 0u);
+		Job.BuildingsU.Add(FUintVector4(Building.Seed, FMath::AsUInt(float(Block.Height)), Asked, bDrawn ? Building.Cells : 0u));
 	}
 }
 
@@ -1949,7 +2049,7 @@ void FFacadeJob::Land()
 	if (bLatest && Job.OnMassing && Job.Mass.Num() > 0)
 	{
 		TArray<FFacadeMassing> Massing;
-		for (int32 Row = 0; Row + 4 <= Job.Mass.Num(); Row += 4) Massing.Add(CSCityFacade_Massing(&Job.Mass[Row]));
+		for (int32 Row = 0; Row + 4 <= Job.Mass.Num(); Row += 4) Massing.Add(CSCityFacade_Massing(&Job.Mass[Row], Job.MassCells));
 		Job.OnMassing(Massing);
 	}
 }
@@ -2205,6 +2305,7 @@ FFacadeBuilding LotBuilding(const FLot& Lot)
 	Building.DropX = Lot.DropX;
 	Building.DropY = Lot.DropY;
 	Building.FrontRoom = Lot.FrontRoom;
+	Building.Cells = Lot.Cells;
 	return Building;
 }
 
@@ -2219,10 +2320,11 @@ namespace
 {
 // A job that puts Buildings together with Banks (a kit's tables a bank, the write's own kit first), relative to the origin, for whoever
 // waits for it (tests, tools): nothing lands anywhere.
-TSharedRef<FFacadeJob> CSCityFacade_WaitedJob(TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field)
+TSharedRef<FFacadeJob> CSCityFacade_WaitedJob(TConstArrayView<TSharedRef<const FFacadeKitTables>> Banks, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field,
+	const FFacadeCellsIn& Cells = FFacadeCellsIn())
 {
 	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
-	CSCityFacade_Inputs(Buildings, FVector::ZeroVector, *Job);
+	CSCityFacade_Inputs(Buildings, FVector::ZeroVector, Cells, *Job);
 	Job->SetBanks(Banks);
 	Job->Field = Field;
 	Job->Gpu = MakeShared<FFacadeGpu>();
@@ -2309,7 +2411,7 @@ TArray<FFacadeMassing> CSCityFacade_BankMassing(const FFacadeJob& Job, TConstArr
 		if (!FacadeTakes(Block)) continue;
 		if (Row + 4 <= Job.Mass.Num())
 		{
-			Out[Index] = CSCityFacade_Massing(&Job.Mass[Row]);
+			Out[Index] = CSCityFacade_Massing(&Job.Mass[Row], Job.MassCells);
 			if (StyleKits > 0 && Out[Index].Style != StyleBank) Out[Index].Tiers.Reset();
 		}
 		Row += 4;
@@ -2319,14 +2421,14 @@ TArray<FFacadeMassing> CSCityFacade_BankMassing(const FFacadeJob& Job, TConstArr
 }
 
 FFacadeLayout LayoutFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Building, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits,
-	TConstArrayView<FFacadeBuilding> Others)
+	TConstArrayView<FFacadeBuilding> Others, const FFacadeCellsIn& Cells)
 {
 	FFacadeLayout Out;
 	TArray<FFacadeBuilding> All;
 	All.Add(Building);
 	All.Append(Others.GetData(), Others.Num());
 	const TArray<TSharedRef<const FFacadeKitTables>> Banks = CSCityFacade_SameKit(Kit, StyleKits);
-	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, All, Field);
+	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, All, Field, Cells);
 	if (Job->NumBuildings() == 0) return Out;
 	const int32 Bank = FMath::Clamp(StyleBank, 0, Banks.Num() - 1);
 	Job->ReadBank = Bank;
@@ -2414,10 +2516,11 @@ FFacadeMassing MassFacade(const FFacadeKitShape& Kit, const FFacadeBuilding& Bui
 	return Massing.Num() > 0 ? Massing[0] : FFacadeMassing();
 }
 
-TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits)
+TArray<FFacadeMassing> MassFacades(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const TSharedPtr<FFacadeFieldGpu>& Field, int32 StyleBank, int32 StyleKits,
+	const FFacadeCellsIn& Cells)
 {
 	const TArray<TSharedRef<const FFacadeKitTables>> Banks = CSCityFacade_SameKit(Kit, StyleKits);
-	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, Buildings, Field);
+	const TSharedRef<FFacadeJob> Job = CSCityFacade_WaitedJob(Banks, Buildings, Field, Cells);
 	// Only the massing: the count graph draws it and reads it back; nothing is written.
 	CSCityFacade_RunWaited(Job, /*bModules*/ false);
 	return CSCityFacade_BankMassing(*Job, Buildings, FMath::Clamp(StyleBank, 0, Banks.Num() - 1), Banks.Num() - 1);
@@ -2437,6 +2540,52 @@ TArray<FFacadeBankResult> FacadeBanksForTest(TConstArrayView<FFacadeKitShape> Ba
 	CSCityFacade_RunWaited(Job, /*bModules*/ false);
 	if (OutMassing) *OutMassing = CSCityFacade_BankMassing(*Job, Buildings, 0, 0);
 	return Job->Results;
+}
+
+void FacadeShapesForTest(const FFacadeKitShape& Kit, TConstArrayView<FFacadeBuilding> Buildings, const FFacadeShapesOut& Shapes, const FFacadeCellsIn& Cells)
+{
+	WriteFacadeShapes(nullptr, FVector::ZeroVector, CSCityFacade_SameKit(Kit, 0), Buildings, Shapes, Cells);
+	FlushRenderingCommands();
+}
+
+// A test's shapes on the GPU (FacadeCellsForTest), let go on the render thread.
+struct FFacadeCellsForTestPool
+{
+	TRefCountPtr<FRDGPooledBuffer> Buffer;
+	uint32 Words = 0;
+
+	~FFacadeCellsForTestPool()
+	{
+		// ENQUEUE_RENDER_COMMAND declares its tag first: a statement of its own, never an if's body.
+		if (!Buffer.IsValid() || IsInRenderingThread()) return;
+		ENQUEUE_RENDER_COMMAND(CSCityFacadeCellsForTestRelease)([Gone = MoveTemp(Buffer)](FRHICommandListImmediate&) mutable { Gone.SafeRelease(); });
+	}
+};
+
+FFacadeCellsIn FacadeCellsForTest(TArray<uint32>&& Words, const FVector2D& Origin, double Storey)
+{
+	const TSharedRef<FFacadeCellsForTestPool> Held = MakeShared<FFacadeCellsForTestPool>();
+	ENQUEUE_RENDER_COMMAND(CSCityFacadeCellsForTest)([Held, Words = MoveTemp(Words)](FRHICommandListImmediate& RHICmdList)
+	{
+		if (Words.Num() == 0) return;
+		FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("CSCityFacade.CellsForTest"));
+		const FRDGBufferRef Pool = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), uint32(Words.Num())), TEXT("CSCityFacade.CellsForTest"));
+		GraphBuilder.QueueBufferUpload(Pool, Words.GetData(), Words.Num() * sizeof(uint32));
+		GraphBuilder.QueueBufferExtraction(Pool, &Held->Buffer);
+		Held->Words = uint32(Words.Num());
+		GraphBuilder.Execute();
+	});
+	FlushRenderingCommands();
+	FFacadeCellsIn Out;
+	Out.Origin = Origin;
+	Out.Storey = Storey;
+	Out.Get = [Held](TRefCountPtr<FRDGPooledBuffer>& OutCells, uint32& OutWords)
+	{
+		OutCells = Held->Buffer;
+		OutWords = Held->Words;
+		return OutCells.IsValid() && OutWords > 0u;
+	};
+	return Out;
 }
 
 int64 FacadePreparesForTest()
@@ -2501,20 +2650,20 @@ TArray<FFacadeFamilyForTest> FacadePageFamiliesForTest(const FFacadePage& Page)
 }
 
 void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> KitBanks, TConstArrayView<FFacadeBuilding> Buildings,
-	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing, const FFacadeShapesOut& Shapes)
+	TFunction<void(TConstArrayView<FFacadeMassing>)> OnMassing, const FFacadeShapesOut& Shapes, const FFacadeCellsIn& Cells)
 {
 	AActor* Owner = Page.Setup.Owner.Get();
 	if (Page.bReleased || Page.bRetired || KitBanks.Num() == 0 || !IsValid(Owner))
 	{
 		// CityEditGpu item 15: the ground floors asked for are written all the same (their room in the pool is these plots' now).
-		if (KitBanks.Num() > 0) WriteFacadeShapes(IsValid(Owner) ? Owner->GetWorld() : nullptr, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, KitBanks, Buildings, Shapes);
+		if (KitBanks.Num() > 0) WriteFacadeShapes(IsValid(Owner) ? Owner->GetWorld() : nullptr, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, KitBanks, Buildings, Shapes, Cells);
 		return;
 	}
 	FFacadePage::FKey& Held = Page.Keys.FindOrAdd(Key);
 	const int32 Banks = FMath::Min(KitBanks.Num(), FacadeMaxBanks);
 	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
 	// Several keys: every key's rows are relative to the page's origin.
-	CSCityFacade_Inputs(Buildings, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, *Job);
+	CSCityFacade_Inputs(Buildings, Page.Setup.bManyKeys ? Page.Setup.Origin : Origin, Cells, *Job);
 	Job->SetBanks(KitBanks.Slice(0, Banks));
 	if (const ACSCityFieldActor* Field = ACSCityFieldActor::Find(Owner->GetWorld())) Job->Field = Field->GpuField();
 	Job->Gpu = Held.Gpu;
@@ -2548,11 +2697,11 @@ void WriteFacade(FFacadePage& Page, const FIntPoint& Key, const FVector& Origin,
 }
 
 void WriteFacadeShapes(const UWorld* World, const FVector& Origin, TConstArrayView<TSharedRef<const FFacadeKitTables>> KitBanks, TConstArrayView<FFacadeBuilding> Buildings,
-	const FFacadeShapesOut& Shapes)
+	const FFacadeShapesOut& Shapes, const FFacadeCellsIn& Cells)
 {
 	if (!Shapes.Pool || Shapes.Count == 0u || KitBanks.Num() == 0) return;
 	const TSharedRef<FFacadeJob> Job = MakeShared<FFacadeJob>();
-	CSCityFacade_Inputs(Buildings, Origin, *Job);
+	CSCityFacade_Inputs(Buildings, Origin, Cells, *Job);
 	if (Job->NumBuildings() == 0) return;
 	Job->SetBanks(KitBanks.Slice(0, FMath::Min(KitBanks.Num(), FacadeMaxBanks)));
 	if (const ACSCityFieldActor* Field = World ? ACSCityFieldActor::Find(World) : nullptr) Job->Field = Field->GpuField();

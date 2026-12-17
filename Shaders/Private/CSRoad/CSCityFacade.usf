@@ -9,6 +9,8 @@
 // kit's storey heights (what the other buildings' cover queries read). No grid is stored: FacadeAt answers from those. It also merges
 // the box its modules may fill into its bank's (FacadeBankStatsRW, atomics), which the CPU gives each bank's components, and (CityEditGpu
 // item 15) writes a plot's ground floor into its network's pool when asked (FacadeShapesOut, CSCityLotShape.ush), for the ground props.
+// A drawn building (CityBitmapLayout_Plan.md step 2) has its massing follow the storeys drawn on it instead (FacadeDrawnPrepare): a byte a
+// bay in the write's mass cells, which FacadeAt reads.
 //
 // FacadeBankScanCS, a thread per bank: lists the bank's buildings in the write's order with the thread each one's first bay is (a
 // running sum) and sets the bank's dispatch, so that every pass after it runs the bank's threads only (indirect in the count graph,
@@ -105,7 +107,7 @@
 #define ATTACH_DROPPED 3u
 
 StructuredBuffer<float4> FacadeBuildingsF;  // 3 per building: (base xyz relative to the origin, ground drop), (front xy, drop per x, drop per y), (width, depth, room in front, door along the front)
-StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, its box's height (cm, as a float's bits), asked for (CSCityFacadeShared.ush's ASKED_*), 0
+StructuredBuffer<uint4> FacadeBuildingsU;   // 1 per building: seed, its box's height (cm, as a float's bits), asked for (CSCityFacadeShared.ush's ASKED_*), its drawn shape (FacadeCells; 0: none)
 StructuredBuffer<uint> FacadeFieldTable;    // a page's index + 1 (0: nothing painted there), row by row
 StructuredBuffer<uint> FacadeFieldPages;    // 16 x 16 cells of 1 byte a page, 4 to the uint: 2 bits of overhang (1 never, 2 always), 3 of corner style
 StructuredBuffer<uint> FacadeFieldStyles;   // the same cells' building styles (0: none), laid out as the pages
@@ -149,8 +151,15 @@ RWStructuredBuffer<uint4> FacadeMassOut;
 RWStructuredBuffer<uint4> FacadeShapesOut;  // CityEditGpu item 15: the first FacadeShapesCount buildings' ground floors (CSCityLotShape.ush),
 uint FacadeShapesFirst;                     // each at FacadeShapesFirst + its index: a network's pool (CSCityFacade.h's FFacadeShapePool)
 uint FacadeShapesCount;                     // 0: none written
+uint FacadeShapesDrawn;                     // the drawn ones whose masks have room after those (LOT_SHAPE_MASK_ROWS rows each)
+RWStructuredBuffer<uint> FacadeMassCellsOut; // the drawn buildings' bays, FACADE_DRAWN_WORDS each (CSCityFacadeShared.ush; FacadeAt)
+StructuredBuffer<uint> FacadeCells;         // the network's drawn shapes (CSCityLotCells.ush): FacadeBuildingsU's .w names a building's
+uint FacadeCellsWords;                      // how many words they have (0: none, no building drawn)
+float2 FacadeCellsOffset;                   // the origin less theirs: what a point relative to the origin is relative to theirs
+float FacadeDrawnStorey;                    // the storey their storeys are drawn in (cm)
 #else
 StructuredBuffer<uint4> FacadeMass;         // 4 per building, as FacadePrepareCS writes them
+StructuredBuffer<uint> FacadeMassCells;     // the drawn buildings' bays, as FacadePrepareCS writes them (FacadeMassCellsOut)
 #endif
 
 // A bank's stats, FACADE_BANK_STATS words: its buildings, their bays (its threads), then its box: min x, y, z (each the complement of
@@ -259,6 +268,14 @@ RWBuffer<float4> FacadeRows4;
 #elif FACADE_MASS_DROPPED <= FACADE_CORNER_PLAIN + 1 || FACADE_MASS_DROPPED > 7
 #error FACADE_MASS_DROPPED must lie past the corner styles + 1, in 3 bits
 #endif
+// The rows C++ makes room for after a write's ground floors for each drawn one's masks (CSCityFacade.cpp's FacadeShapeMaskRows), as
+// CSCityLotShape.ush lays them out; and the bays a mask's rows have, as a drawn building's grid has them at most.
+#if !defined(FACADE_SHAPE_MASK_ROWS) || FACADE_SHAPE_MASK_ROWS != LOT_SHAPE_MASK_ROWS
+#error FACADE_SHAPE_MASK_ROWS comes from CSCityFacade.cpp, as CSCityLotShape.ush's LOT_SHAPE_MASK_ROWS
+#endif
+#if LOT_SHAPE_MASK_SIDE != FACADE_MAX_BAYS || FACADE_DRAWN_WORDS * 4u != FACADE_MAX_BAYS * FACADE_MAX_BAYS
+#error a drawn building's bays: FACADE_MAX_BAYS a side, a byte each, in its mass cells and its ground floor's masks
+#endif
 
 static const int FacadeOutX[4] = { 0, 1, 0, -1 };
 static const int FacadeOutY[4] = { 1, 0, -1, 0 };
@@ -328,7 +345,10 @@ static uint GCut0;
 static uint GCut1;
 static int GTiers;
 static uint GClip[3];
-static uint GRange[3];
+// Each tier's storeys: the first | past the last << 16 (FACADE_MAX_TIERS for a drawn building, else 3 at most).
+static uint GRange[FACADE_MAX_TIERS];
+// A drawn building (SHAPE_DRAWN): its region of the mass cells + 1 (0: none), which its tiers' bays are (FacadeAt), not GClip and the cuts.
+static uint GDrawn;
 static uint GFaces;
 static int GOverhangDepth;
 static int GFrontRow;
@@ -494,6 +514,18 @@ FFacadeInput FacadeInputOf(uint B)
 	return In;
 }
 
+// A drawn building's tiers' tops (FacadeDrawnPrepare: its mass row 2's .xy, a byte a tier, .x the first four) and tier T's storeys from them:
+// the first | past the last << 16, each tier from the top of the one under it.
+uint FacadeDrawnTop(uint2 Tops, int T)
+{
+	return T < 0 ? 0u : ((T < 4 ? Tops.x : Tops.y) >> (uint(T & 3) * 8u)) & 255u;
+}
+
+uint FacadeDrawnRange(uint2 Tops, int T)
+{
+	return FacadeDrawnTop(Tops, T - 1) | (FacadeDrawnTop(Tops, T) << 16);
+}
+
 #if FACADE_PASS != FACADE_PASS_MASS
 // A building's mass rows (FacadeMass, as FacadePrepareCS writes them; row 0 as CSCityFacadeShared.ush lays it out): its grid, never under
 // a bay, and storeys; the style its corners were made to take, + 1 (0: none; FACADE_MASS_DROPPED: it was dropped); its tiers (0: its
@@ -517,6 +549,10 @@ struct FFacadeMassRows
 	uint Range[3];
 	float Storey;
 	float Ground;
+	// A drawn building (SHAPE_DRAWN, FacadeDrawnPrepare): its region of the mass cells + 1 (0: none), its row 1's .x, and its tiers' tops, its
+	// row 2's .xy (FacadeDrawnRange), with how many tiers there are in its .z; no rectangles or cuts.
+	uint Drawn;
+	uint2 Tops;
 };
 
 FFacadeMassRows FacadeMassOf(uint B)
@@ -546,6 +582,21 @@ FFacadeMassRows FacadeMassOf(uint B)
 	M.Range[2] = R3.y;
 	M.Storey = asfloat(R3.z);
 	M.Ground = asfloat(R3.w);
+	M.Drawn = 0u;
+	M.Tops = uint2(0u, 0u);
+	if (((R0.x >> MASS_SHAPE_SHIFT) & MASS_KIND_MASK) == SHAPE_DRAWN)
+	{
+		M.Drawn = R1.x + 1u;
+		M.Tops = R2.xy;
+		M.Tiers = min(int(R2.z), FACADE_MAX_TIERS);
+		M.Cut0 = 0u;
+		M.Cut1 = 0u;
+		for (int T = 0; T < 3; T++)
+		{
+			M.Clip[T] = 0u;
+			M.Range[T] = 0u;
+		}
+	}
 	return M;
 }
 
@@ -733,8 +784,27 @@ bool FacadeOnBase(int I, int J)
 	return !FacadeInRect(GCut0, I, J) && !FacadeInRect(GCut1, I, J);
 }
 
+// A drawn building's bays (CSCityFacadeShared.ush's FACADE_DRAWN_WORDS): the word of its region of the mass cells holding bay (I, J), and the
+// bay's byte, the tiers standing on it a bit each (FacadeDrawnPrepare writes them).
+#if FACADE_PASS == FACADE_PASS_MASS
+#define FACADE_MASS_CELLS FacadeMassCellsOut
+#else
+#define FACADE_MASS_CELLS FacadeMassCells
+#endif
+
+uint FacadeDrawnWord(uint Region, int I, int J)
+{
+	return Region * FACADE_DRAWN_WORDS + uint(J) * uint(FACADE_MAX_BAYS / 4) + (uint(I) >> 2);
+}
+
+uint FacadeDrawnByteOf(uint Region, int I, int J)
+{
+	return (FACADE_MASS_CELLS[FacadeDrawnWord(Region, I, J)] >> ((uint(I) & 3u) * 8u)) & 255u;
+}
+
 bool FacadeAt(int Tier, int I, int J)
 {
+	if (GDrawn != 0u) return Tier >= 0 && Tier < GTiers && I >= 0 && J >= 0 && I < GNX && J < GNY && ((FacadeDrawnByteOf(GDrawn - 1u, I, J) >> uint(Tier)) & 1u) != 0u;
 	return Tier >= 0 && Tier < GTiers && I >= 0 && J >= 0 && I < GNX && J < GNY && FacadeInRect(GClip[Tier], I, J) && FacadeOnBase(I, J);
 }
 
@@ -1185,12 +1255,656 @@ uint MassUsualStyle()
 	return GAskedStyle < uint(FACADE_STYLES) && MassCorner(GAskedStyle) > 0.0 ? GAskedStyle : 0u;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// A drawn building (CityBitmapLayout_Plan.md step 2, the user's rulings of 2026-12-16): its massing is the storeys drawn on its plot
+// (CSCityLotCells.ush), a byte a bay of its grid in its region of the mass cells (FacadeAt), not the kit's draws: no L, U, T or courtyard,
+// no setback, podium or tower. Only the faces the field wants out (an overhang) and the corner styles are as ever. FacadeDrawnPrepare:
+// each bay takes the storeys drawn under it (FacadeDrawnSample), in the kit's storeys; at most FACADE_DRAWN_LEVELS heights are kept (the
+// nearest merged), each a tier of the bays as high or higher; the tiers' walls are straightened until each keeps its bays as a box's do
+// (FacadeDrawnStraighten, FACADE_MIN_WALL), else every corner takes the fallback style and they are straightened again; what is left
+// stands, never a box in its place (a wall still short is built as it is). A bay as it is drawn: a courtyard's walls are walls, its corners
+// inner ones, and the door goes in the front row.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#define LOT_CELLS_WORD(I) FacadeCells[I]
+#include "/Plugin/PCGPlugins/Shaders/Private/CSRoad/CSCityLotCells.ush"
+
+// The most moves FacadeDrawnStraighten makes on a building, every tier's together, and the moves it keeps in mind as tried on a tier.
+#define FACADE_DRAWN_STEPS 128
+#define FACADE_DRAWN_TRIED 16
+
+// Which storeys the drawn building's bays have (FacadeDrawnPrepare: a bit a number of the kit's storeys, 0 none), and the moves tried on the
+// tier being straightened (FacadeDrawnStraighten: the last FACADE_DRAWN_TRIED, as FacadeDrawnMoveKey packs them).
+static uint GPresent[8];
+static uint GTried[FACADE_DRAWN_TRIED];
+static uint GTriedCount;
+
+// A drawn building's bay (I, J) set to Byte (the tiers on it, a bit each).
+void FacadeDrawnSet(int I, int J, uint Byte)
+{
+	const uint Word = FacadeDrawnWord(GDrawn - 1u, I, J);
+	const uint Shift = (uint(I) & 3u) * 8u;
+	FacadeMassCellsOut[Word] = (FacadeMassCellsOut[Word] & ~(255u << Shift)) | ((Byte & 255u) << Shift);
+}
+
+uint FacadeDrawnByte(int I, int J)
+{
+	return FacadeDrawnByteOf(GDrawn - 1u, I, J);
+}
+
+// The storeys drawn under bay (I, J) of the grid (entry G's, in its storeys): the middle one of 5 by 5 points spread over the bay, a point off
+// the drawing 0, so that a bay is built where most of it is drawn and, where it is drawn to different heights, as high as the middle of them.
+uint FacadeDrawnSample(FLotCellsGrid G, int I, int J)
+{
+	const float2 AxisX = float2(GFront.y, -GFront.x);
+	uint V[25];
+	[loop] for (int K = 0; K < 25; K++)
+	{
+		const float X = GX0 + (float(I) + (float(K % 5) + 0.5) * 0.2) * GCX;
+		const float Y = GY0 + (float(J) + (float(K / 5) + 0.5) * 0.2) * GCY;
+		const float2 Cell = floor(LotCellsLocal(G, GBase.xy + AxisX * X + GFront * Y + FacadeCellsOffset));
+		const uint Value = LotCellsAt(G, FacadeToInt(Cell.x, -1, int(LOT_CELLS_MAX_SIDE)), FacadeToInt(Cell.y, -1, int(LOT_CELLS_MAX_SIDE)));
+		int At = K;
+		for (; At > 0 && V[At - 1] > Value; At--) V[At] = V[At - 1];
+		V[At] = Value;
+	}
+	return V[12];
+}
+
+// Storeys drawn in the shapes' storey (FacadeDrawnStorey) as the kit's (rounded as the box's height is: FacadeRoundCount), no more than the
+// box has (its height is the highest drawn: CSCityLots.usf); none stay none.
+uint FacadeDrawnStoreys(uint Drawn)
+{
+	return Drawn == 0u ? 0u : uint(min(FacadeRoundCount(float(Drawn) * FacadeDrawnStorey, MStorey, 1, FACADE_MAX_STOREYS), GS));
+}
+
+// How many numbers GPresent has, and the least or (bHigh) the most of them (0: none).
+uint FacadeDrawnLevels()
+{
+	uint Count = 0u;
+	for (uint Word = 0u; Word < 8u; Word++) Count += countbits(GPresent[Word]);
+	return Count;
+}
+
+uint FacadeDrawnEnd(bool bHigh)
+{
+	for (uint K = 0u; K < 8u; K++)
+	{
+		const uint Word = bHigh ? 7u - K : K;
+		if (GPresent[Word] != 0u) return Word * 32u + (bHigh ? firstbithigh(GPresent[Word]) : firstbitlow(GPresent[Word]));
+	}
+	return 0u;
+}
+
+// Every bay's storeys (the bytes as FacadeDrawnPrepare first writes them): From made To (GPresent follows).
+void FacadeDrawnReplace(uint From, uint To)
+{
+	[loop] for (int J = 0; J < GNY; J++) for (int I = 0; I < GNX; I++) if (FacadeDrawnByte(I, J) == From) FacadeDrawnSet(I, J, To);
+	GPresent[From >> 5] &= ~(1u << (From & 31u));
+	GPresent[To >> 5] |= 1u << (To & 31u);
+}
+
+// The same rounded to 16 numbers at most, Step apart from the least (Low) up to the most (Low + Range): the nearest, halves up (GPresent
+// counted again).
+void FacadeDrawnRound(uint Low, uint Range, uint Step)
+{
+	for (uint Word = 0u; Word < 8u; Word++) GPresent[Word] = 0u;
+	[loop] for (int J = 0; J < GNY; J++)
+	{
+		[loop] for (int I = 0; I < GNX; I++)
+		{
+			const uint Byte = FacadeDrawnByte(I, J);
+			if (Byte == 0u) continue;
+			const uint Rounded = Low + min((Byte - Low + Step / 2u) / Step * Step, Range);
+			GPresent[Rounded >> 5] |= 1u << (Rounded & 31u);
+			if (Rounded != Byte) FacadeDrawnSet(I, J, Rounded);
+		}
+	}
+}
+
+// The same made the tiers each bay stands on: the bits under the place of its storeys among the tops Tops has (every one of them).
+void FacadeDrawnTiers(uint2 Tops)
+{
+	[loop] for (int J = 0; J < GNY; J++)
+	{
+		[loop] for (int I = 0; I < GNX; I++)
+		{
+			const uint Byte = FacadeDrawnByte(I, J);
+			if (Byte == 0u) continue;
+			uint Rank = 0u;
+			for (int T = 0; T < GTiers && Rank == 0u; T++) if (FacadeDrawnTop(Tops, T) == Byte) Rank = uint(T) + 1u;
+			FacadeDrawnSet(I, J, (1u << Rank) - 1u);
+		}
+	}
+}
+
+// How many bays have Storeys (the bytes as FacadeDrawnPrepare first writes them).
+uint FacadeDrawnCount(uint Storeys)
+{
+	uint Count = 0u;
+	[loop] for (int J = 0; J < GNY; J++) for (int I = 0; I < GNX; I++) Count += FacadeDrawnByte(I, J) == Storeys ? 1u : 0u;
+	return Count;
+}
+
+// A move FacadeDrawnStraighten makes: the rectangle of bays it fills or cuts (first and past-last column, then row) and whether it fills, in
+// a uint (never 0).
+uint FacadeDrawnMoveKey(int I0, int I1, int J0, int J1, bool bFill)
+{
+	return uint(I0) | (uint(I1) << 7) | (uint(J0) << 14) | (uint(J1) << 21) | (bFill ? 1u << 28 : 0u);
+}
+
+bool FacadeDrawnTried(uint Key)
+{
+	for (uint K = 0u; K < min(GTriedCount, uint(FACADE_DRAWN_TRIED)); K++) if (GTried[K] == Key) return true;
+	return false;
+}
+
+void FacadeDrawnTry(uint Key)
+{
+	GTried[GTriedCount % uint(FACADE_DRAWN_TRIED)] = Key;
+	GTriedCount++;
+}
+
+// Which side of edge K of grid line Line tier Tier stands on (bAlongX: the line between rows Line - 1 and Line, else between columns), as
+// FacadeLineWalled reads it: 1 the side after the line only, -1 the side before it only, 0 both or neither (no wall).
+int FacadeDrawnFacing(int Tier, int Line, int K, bool bAlongX)
+{
+	const bool bBefore = bAlongX ? FacadeAt(Tier, K, Line - 1) : FacadeAt(Tier, Line - 1, K);
+	const bool bAfter = bAlongX ? FacadeAt(Tier, K, Line) : FacadeAt(Tier, Line, K);
+	return bBefore == bAfter ? 0 : bAfter ? 1 : -1;
+}
+
+// How long the wall across grid line Line is at its vertex V (the wall along the line across the other axis's line V), from there up that
+// line (Dir 1) or down it: its edges the side its first one is on stands on, as FacadeLineWalled's walls run.
+int FacadeDrawnAcross(int Tier, int Line, int V, int Dir, bool bAlongX)
+{
+	const int Edges = bAlongX ? GNY : GNX;
+	int K = Dir > 0 ? Line : Line - 1;
+	if (K < 0 || K >= Edges) return 0;
+	const int Facing = FacadeDrawnFacing(Tier, V, K, !bAlongX);
+	if (Facing == 0) return 0;
+	int Length = 0;
+	[loop] for (; K >= 0 && K < Edges && FacadeDrawnFacing(Tier, V, K, !bAlongX) == Facing; K += Dir) Length++;
+	return Length;
+}
+
+// The cheapest move (into Best and BestKey) that straightens a wall of tier Tier on grid line Line (bAlongX as FacadeDrawnFacing has it) short
+// of what FacadeLineWalled asks of it (lot_builder.gd's straighten, at the kit's bays): for such a wall, from vertex V0 of the line to vertex K,
+// the wall across it at either end moved along it onto its other end, which fills what it sweeps, or cuts it off where the bay it moves into
+// stands on the tier; it costs the bays it sweeps, a quarter of one less when it fills. The wall across runs from the end into the short
+// wall's bays at an outer corner, out of them at an inner one. A move tried on the tier (FacadeDrawnTried) is not made again.
+void FacadeDrawnLineMoves(int Tier, int Line, bool bAlongX, inout float Best, inout uint BestKey)
+{
+	const int Edges = min(bAlongX ? GNX : GNY, FACADE_MAX_BAYS);
+	const float Cell = bAlongX ? GCX : GCY;
+	int Facing = 0;
+	int Run = 0;
+	[loop] for (int K = 0; K <= Edges; K++)
+	{
+		const int Now = K < Edges ? FacadeDrawnFacing(Tier, Line, K, bAlongX) : 0;
+		if (Now != Facing)
+		{
+			if (Facing != 0)
+			{
+				const int V0 = K - Run;
+				int Ends = 0;
+				uint Kinds = 0u;
+				[loop] for (int End = 0; End < 2; End++)
+				{
+					const int V = End == 0 ? V0 : K;
+					const int VX = bAlongX ? V : Line;
+					const int VY = bAlongX ? Line : V;
+					const uint Kind = FacadeCornerKind(Tier, VX, VY);
+					Kinds |= Kind << uint(End * 2);
+					if (Kind == CORNER_OUTER) Ends += MassEat(MassVertexStyle(VX, VY), Cell);
+				}
+				if (Run < FACADE_MIN_WALL + Ends)
+				{
+					[loop] for (int End = 0; End < 2; End++)
+					{
+						const uint Kind = (Kinds >> uint(End * 2)) & 3u;
+						if (Kind == CORNER_NONE) continue;
+						const int Dir = (Kind == CORNER_OUTER) == (Facing > 0) ? 1 : -1;
+						const int Length = FacadeDrawnAcross(Tier, Line, End == 0 ? V0 : K, Dir, bAlongX);
+						if (Length <= 0) continue;
+						const int A0 = Dir > 0 ? Line : Line - Length;
+						const int Along = End == 0 ? V0 : K - 1;
+						const int Across = Dir > 0 ? Line + Length / 2 : Line - (Length + 1) / 2;
+						const bool bFill = !(bAlongX ? FacadeAt(Tier, Along, Across) : FacadeAt(Tier, Across, Along));
+						const uint Key = bAlongX ? FacadeDrawnMoveKey(V0, K, A0, A0 + Length, bFill) : FacadeDrawnMoveKey(A0, A0 + Length, V0, K, bFill);
+						const float Cost = float(Run * Length) - (bFill ? 0.25 : 0.0);
+						if (Cost < Best && !FacadeDrawnTried(Key))
+						{
+							Best = Cost;
+							BestKey = Key;
+						}
+					}
+				}
+			}
+			Facing = Now;
+			Run = 0;
+		}
+		Run++;
+	}
+}
+
+// Makes move Key (FacadeDrawnLineMoves) on tier Tier: filling, the bays in its rectangle that stand on the tier under it and no higher are
+// raised onto Tier; cutting, those on Tier are cut down to the tier under it. Whether any bay changed.
+bool FacadeDrawnApply(int Tier, uint Key)
+{
+	const int I0 = int(Key & 127u);
+	const int I1 = int((Key >> 7) & 127u);
+	const int J0 = int((Key >> 14) & 127u);
+	const int J1 = int((Key >> 21) & 127u);
+	const bool bFill = (Key >> 28) != 0u;
+	const uint Below = (1u << uint(Tier)) - 1u;
+	bool bChanged = false;
+	[loop] for (int J = J0; J < min(J1, GNY); J++)
+	{
+		[loop] for (int I = I0; I < min(I1, GNX); I++)
+		{
+			const uint Byte = FacadeDrawnByte(I, J);
+			uint To = Byte;
+			if (bFill && Byte == Below) To = (Below << 1) | 1u;
+			else if (!bFill && ((Byte >> uint(Tier)) & 1u) != 0u) To = Below;
+			if (To == Byte) continue;
+			FacadeDrawnSet(I, J, To);
+			bChanged = true;
+		}
+	}
+	return bChanged;
+}
+
+// Straightens the drawn building's tiers, the lowest first (lot_builder.gd's straighten): while a tier has a wall short of what
+// FacadeLineWalled asks, the cheapest move not tried on it (FacadeDrawnLineMoves) is made, and it is tried, its opposite too when it changed
+// a bay. At most 8 moves a bay round the grid's sides on a tier, Steps (what is left of FACADE_DRAWN_STEPS) in all. A tier's bays stay
+// each a bay of the tier under it, so a bay's byte stays its lowest bits.
+void FacadeDrawnStraighten(inout int Steps)
+{
+	const int Lines = GNX + GNY + 2;
+	[loop] for (int Tier = 0; Tier < GTiers; Tier++)
+	{
+		GTriedCount = 0u;
+		[loop] for (int Step = 0; Step < 8 * (GNX + GNY) && Steps > 0; Step++)
+		{
+			float Best = 1e30;
+			uint BestKey = 0u;
+			[loop] for (int L = 0; L < Lines; L++)
+			{
+				const bool bAlongX = L <= GNY;
+				FacadeDrawnLineMoves(Tier, bAlongX ? L : L - GNY - 1, bAlongX, Best, BestKey);
+			}
+			if (BestKey == 0u) break;
+			Steps--;
+			FacadeDrawnTry(BestKey);
+			if (FacadeDrawnApply(Tier, BestKey)) FacadeDrawnTry(BestKey ^ (1u << 28));
+		}
+	}
+}
+
+// The drawn building's tiers made the fewest that keep its bays' heights (after FacadeDrawnStraighten, a bay's tiers its lowest bits): a tier
+// no bay has as its top is one with the tier over it, and those no bay stands on go. Its tiers' tops then (GTiers set).
+uint2 FacadeDrawnCompact(uint2 Tops)
+{
+	uint Seen = 0u;
+	[loop] for (int J = 0; J < GNY; J++)
+	{
+		[loop] for (int I = 0; I < GNX; I++)
+		{
+			const uint Byte = FacadeDrawnByte(I, J);
+			if (Byte != 0u) Seen |= 1u << firstbithigh(Byte);
+		}
+	}
+	uint2 Kept = uint2(0u, 0u);
+	int Tiers = 0;
+	for (int T = 0; T < GTiers; T++)
+	{
+		if (((Seen >> uint(T)) & 1u) == 0u) continue;
+		const uint Top = FacadeDrawnTop(Tops, T);
+		if (Tiers < 4) Kept.x |= Top << (uint(Tiers) * 8u);
+		else Kept.y |= Top << (uint(Tiers - 4) * 8u);
+		Tiers++;
+	}
+	// A bay's tiers counted again: the tops kept up to its own.
+	if (Seen != (1u << uint(Tiers)) - 1u)
+	{
+		[loop] for (int J = 0; J < GNY; J++)
+		{
+			[loop] for (int I = 0; I < GNX; I++)
+			{
+				const uint Byte = FacadeDrawnByte(I, J);
+				if (Byte != 0u) FacadeDrawnSet(I, J, (1u << countbits(Seen & Byte)) - 1u);
+			}
+		}
+	}
+	GTiers = Tiers;
+	return Kept;
+}
+
+// Whether every wall of every tier of the drawn building keeps what FacadeLineWalled asks: every grid line walked, its tiers' outlines
+// running along any of them.
+bool FacadeDrawnWalled()
+{
+	const int Lines = GNX + GNY + 2;
+	[loop] for (int Tier = 0; Tier < GTiers; Tier++)
+	{
+		[loop] for (int L = 0; L < Lines; L++)
+		{
+			const bool bAlongX = L <= GNY;
+			if (!FacadeLineWalled(Tier, bAlongX ? L : L - GNY - 1, bAlongX)) return false;
+		}
+	}
+	return true;
+}
+
+// Marks (bit 7) the drawn building's lowest tier's bays that stand back under an overhang on Faces (1 << side), Bays of them deep: along
+// each column the front and back, along each row the right and left side, as the box's base loses them (FacadePrepareCS): the last run of
+// the lowest tier's bays loses its front ones and the first its back ones (the right and left likewise), where it keeps a bay past them;
+// a run losing both ends keeps one past both, else only the front goes (and neither side). The faces that lost bays.
+uint FacadeDrawnErode(uint Faces, int Bays)
+{
+	uint Lost = 0u;
+	[loop] for (int Axis = 0; Axis < 2; Axis++)
+	{
+		const bool bColumns = Axis == 0;
+		const bool bHigh = (Faces & (bColumns ? 1u : 2u)) != 0u;
+		const bool bLow = (Faces & (bColumns ? 4u : 8u)) != 0u;
+		if (!bHigh && !bLow) continue;
+		const int Lines = bColumns ? GNX : GNY;
+		const int Cells = bColumns ? GNY : GNX;
+		[loop] for (int L = 0; L < Lines; L++)
+		{
+			int FirstStart = -1;
+			int FirstLength = 0;
+			int LastStart = -1;
+			int LastLength = 0;
+			int Start = -1;
+			[loop] for (int K = 0; K <= Cells; K++)
+			{
+				const bool bIn = K < Cells && (FacadeDrawnByte(bColumns ? L : K, bColumns ? K : L) & 1u) != 0u;
+				if (bIn && Start < 0) Start = K;
+				if (bIn || Start < 0) continue;
+				if (FirstStart < 0)
+				{
+					FirstStart = Start;
+					FirstLength = K - Start;
+				}
+				LastStart = Start;
+				LastLength = K - Start;
+				Start = -1;
+			}
+			if (FirstStart < 0) continue;
+			bool bHighEnd = bHigh && LastLength > Bays;
+			bool bLowEnd = bLow && FirstLength > Bays;
+			if (FirstStart == LastStart && bHighEnd && bLowEnd && FirstLength <= 2 * Bays)
+			{
+				bLowEnd = false;
+				if (!bColumns) bHighEnd = false;
+			}
+			[loop] for (int End = 0; End < 2; End++)
+			{
+				if (End == 0 ? !bHighEnd : !bLowEnd) continue;
+				const int From = End == 0 ? LastStart + LastLength - Bays : FirstStart;
+				for (int K = From; K < From + Bays; K++)
+				{
+					const int I = bColumns ? L : K;
+					const int J = bColumns ? K : L;
+					FacadeDrawnSet(I, J, FacadeDrawnByte(I, J) | 128u);
+				}
+				Lost |= (End == 0 ? 1u : 4u) << (bColumns ? 0u : 1u);
+			}
+		}
+	}
+	return Lost;
+}
+
+// Lifts the drawn building's tiers a tier up (bUp: over a base, its lowest tier's bays less those FacadeDrawnErode marked), or takes that
+// back.
+void FacadeDrawnLift(bool bUp)
+{
+	[loop] for (int J = 0; J < GNY; J++)
+	{
+		[loop] for (int I = 0; I < GNX; I++)
+		{
+			const uint Byte = FacadeDrawnByte(I, J);
+			const uint Tiers = Byte & 127u;
+			if (Byte != 0u) FacadeDrawnSet(I, J, bUp ? (Tiers << 1) | ((Byte & 129u) == 1u ? 1u : 0u) : Byte >> 1);
+		}
+	}
+}
+
+// A drawn building's massing (FacadePrepareCS for a building whose plot is drawn, its grid rounded and its box merged, Style its bank,
+// Index its place among the write's drawn buildings, Cells its plot's drawn shape; bDropped: MassLeastGrid dropped it as too narrow), into
+// its region of the mass cells and its mass rows, as FacadeMassOf reads a drawn one's: its row 0 with shape SHAPE_DRAWN, no tiers and its
+// highest tier's top for its storeys; row 1 its region, its bank and its kit's parapet; row 2 its tiers' tops (FacadeDrawnRange) and how
+// many tiers it has; row 3 its kit's storey heights. Its ground floor too (CSCityLotShape.ush: the rectangle round its lowest tier's bays
+// and the masks after the write's ground floors, where C++ made room for them, else the rectangle alone). A building left with no bays is
+// dropped (FACADE_MASS_DROPPED; not counted in its bank's stats, which count those too narrow).
+void FacadeDrawnPrepare(uint Building, uint Style, uint Index, FLotCellsGrid Cells, bool bDropped)
+{
+	GDrawn = Index + 1u;
+	const int NX = GNX;
+	const int NY = GNY;
+	GCut0 = 0u;
+	GCut1 = 0u;
+	GTiers = 0;
+	GFaces = 0u;
+	GOverhangDepth = 0;
+	uint2 Tops = uint2(0u, 0u);
+	uint Stack = STACK_NONE;
+	for (uint Word = 0u; Word < 8u; Word++) GPresent[Word] = 0u;
+	if (!bDropped)
+	{
+		// The storeys drawn under each bay, as the kit's, a word at a time (the bytes past the grid none).
+		[loop] for (int J = 0; J < NY; J++)
+		{
+			[loop] for (int W = 0; W < (NX + 3) / 4; W++)
+			{
+				uint Word = 0u;
+				for (int K = 0; K < 4; K++)
+				{
+					const int I = W * 4 + K;
+					if (I >= NX) break;
+					const uint Storeys = FacadeDrawnStoreys(FacadeDrawnSample(Cells, I, J));
+					Word |= Storeys << (uint(K) * 8u);
+					if (Storeys != 0u) GPresent[Storeys >> 5] |= 1u << (Storeys & 31u);
+				}
+				FacadeMassCellsOut[FacadeDrawnWord(Index, W * 4, J)] = Word;
+			}
+		}
+		// At most FACADE_DRAWN_LEVELS heights: more than 16 rounded to 16 steps first, then the two nearest (the lowest two of a tie) made one,
+		// as high as the one more bays have (the higher of a tie), until no more are left.
+		uint Levels = FacadeDrawnLevels();
+		if (Levels > 16u)
+		{
+			const uint Low = FacadeDrawnEnd(false);
+			const uint Range = FacadeDrawnEnd(true) - Low;
+			FacadeDrawnRound(Low, Range, (Range + 14u) / 15u);
+			Levels = FacadeDrawnLevels();
+		}
+		[loop] for (int Merge = 0; Merge < 16 && Levels > uint(FACADE_DRAWN_LEVELS); Merge++)
+		{
+			uint Previous = 0u;
+			uint Lower = 0u;
+			uint Upper = 0u;
+			uint Gap = 0xFFFFFFFFu;
+			for (uint Word = 0u; Word < 8u; Word++)
+			{
+				[loop] for (uint Bits = GPresent[Word]; Bits != 0u; Bits &= Bits - 1u)
+				{
+					const uint Value = Word * 32u + firstbitlow(Bits);
+					if (Previous != 0u && Value - Previous < Gap)
+					{
+						Gap = Value - Previous;
+						Lower = Previous;
+						Upper = Value;
+					}
+					Previous = Value;
+				}
+			}
+			const bool bLowerGoes = FacadeDrawnCount(Lower) <= FacadeDrawnCount(Upper);
+			FacadeDrawnReplace(bLowerGoes ? Lower : Upper, bLowerGoes ? Upper : Lower);
+			Levels--;
+		}
+		// The heights kept, the lowest first: the tiers' tops. Each bay then the tiers it stands on.
+		for (uint Word = 0u; Word < 8u; Word++)
+		{
+			[loop] for (uint Bits = GPresent[Word]; Bits != 0u && GTiers < FACADE_DRAWN_LEVELS; Bits &= Bits - 1u)
+			{
+				const uint Value = Word * 32u + firstbitlow(Bits);
+				if (GTiers < 4) Tops.x |= Value << (uint(GTiers) * 8u);
+				else Tops.y |= Value << (uint(GTiers - 4) * 8u);
+				GTiers++;
+			}
+		}
+		FacadeDrawnTiers(Tops);
+		// Straightened; with walls still short, every corner the fallback style and straightened again; what is left stands.
+		int Steps = FACADE_DRAWN_STEPS;
+		FacadeDrawnStraighten(Steps);
+		Tops = FacadeDrawnCompact(Tops);
+		if (GTiers > 0 && !FacadeDrawnWalled())
+		{
+			GForcedStyle = MassFallbackStyle() + 1u;
+			FacadeDrawnStraighten(Steps);
+			Tops = FacadeDrawnCompact(Tops);
+		}
+		// The faces the field wants out stand out over a base Podium storeys high (as the box's, FacadeDraw(16) of 1 or 2, under the lowest
+		// tier's top), unless the massing was set by hand; not where a wall would come out short.
+		const bool bLocked = ((GAsked >> ASKED_LOCKED_SHIFT) & 1u) != 0u;
+		const int Lowest = int(FacadeDrawnTop(Tops, 0));
+		const int Bays = int(min(MOverhangBays, uint(FACADE_MAX_OVERHANG_BAYS)));
+		if (!bLocked && GTiers > 0 && GTiers < FACADE_MAX_TIERS && Lowest >= 2 && Bays > 0)
+		{
+			uint Force;
+			uint Forbid;
+			FacadeFaceVotes(Force, Forbid);
+			const int Podium = clamp(FacadeDrawRange(16u, 1, 2), 1, Lowest - 1);
+			GFaces = Force != 0u ? FacadeDrawnErode(Force, Bays) : 0u;
+			if (GFaces != 0u)
+			{
+				FacadeDrawnLift(true);
+				Tops = uint2((Tops.x << 8) | uint(Podium), (Tops.y << 8) | (Tops.x >> 24));
+				GTiers++;
+				GOverhangDepth = Bays;
+				Stack = STACK_OVERHANG;
+				if (!FacadeDrawnWalled())
+				{
+					FacadeDrawnLift(false);
+					Tops = uint2((Tops.x >> 8) | (Tops.y << 24), Tops.y >> 8);
+					GTiers--;
+					GFaces = 0u;
+					GOverhangDepth = 0;
+					Stack = STACK_NONE;
+				}
+			}
+		}
+	}
+	const bool bGone = bDropped || GTiers == 0;
+
+	// The door goes in the lowest tier's front row, in its bay nearest the one asked for.
+	int FrontRow = NY - 1;
+	for (; FrontRow > 0; FrontRow--)
+	{
+		bool bRow = false;
+		for (int I = 0; I < NX && !bRow; I++) bRow = FacadeAt(0, I, FrontRow);
+		if (bRow) break;
+	}
+	int DoorI = -1;
+	if (MassHas(MASS_HAS_DOOR) && GDoorAt >= 0.0)
+	{
+		const int Asked = clamp(int(floor(GDoorAt * float(NX))), 0, NX - 1);
+		[loop] for (int D = 0; D < NX && DoorI < 0; D++)
+		{
+			if (Asked - D >= 0 && FacadeAt(0, Asked - D, FrontRow)) DoorI = Asked - D;
+			else if (Asked + D < NX && FacadeAt(0, Asked + D, FrontRow)) DoorI = Asked + D;
+		}
+	}
+
+	const uint Out = Building * 4u;
+	const uint Corners = bGone ? uint(FACADE_MASS_DROPPED) : GForcedStyle;
+	const uint Top = GTiers > 0 ? max(FacadeDrawnTop(Tops, GTiers - 1), 1u) : uint(GS);
+	FacadeMassOut[Out] = uint4(uint(NX) | (uint(NY) << MASS_GRID_Y_SHIFT) | (SHAPE_DRAWN << MASS_SHAPE_SHIFT) | (Stack << MASS_STACK_SHIFT) | (uint(FrontRow) << MASS_FRONT_SHIFT) | (Corners << MASS_CORNERS_SHIFT), Top, GFaces | (uint(GOverhangDepth) << MASS_DEPTH_SHIFT), uint(DoorI + 1));
+	FacadeMassOut[Out + 1u] = uint4(Index, 0u, Style, asuint(MParapet));
+	FacadeMassOut[Out + 2u] = uint4(Tops, uint(GTiers), 0u);
+	FacadeMassOut[Out + 3u] = uint4(0u, 0u, asuint(MStorey), asuint(MGround));
+	if (Building >= FacadeShapesCount) return;
+
+	// Its ground floor (CSCityLotShape.ush): the rectangle round its lowest tier's bays, and an overhang's room under the lowest tier standing
+	// on a bay the lowest does not (as FacadePrepareCS works it out for a box's).
+	int4 Box = int4(NX, 0, NY, 0);
+	int Lifted = FACADE_MAX_TIERS;
+	if (!bGone)
+	{
+		[loop] for (int J = 0; J < NY; J++)
+		{
+			[loop] for (int I = 0; I < NX; I++)
+			{
+				const uint Byte = FacadeDrawnByte(I, J);
+				if ((Byte & 1u) != 0u) Box = int4(min(Box.x, I), max(Box.y, I + 1), min(Box.z, J), max(Box.w, J + 1));
+				else if (Byte != 0u) Lifted = min(Lifted, int(firstbitlow(Byte)));
+			}
+		}
+	}
+	uint Over = 0u;
+	if (Lifted < GTiers)
+	{
+		const float Room = MassStoreyBase(int(FacadeDrawnRange(Tops, Lifted) & 0xFFFFu)) - FacadeBanks[Style * FACADE_BANK_F + 4u].z;
+		Over = LOT_SHAPE_OVERHANG | ((Room > 0.0 ? uint(min(floor(Room), float(LOT_SHAPE_CLEAR_MAX))) : 0u) << LOT_SHAPE_CLEAR_SHIFT);
+	}
+	const uint Rect = Box.y > Box.x ? FacadeRect(Box.x, Box.y, Box.z, Box.w) : 0u;
+	const bool bMasks = !bGone && Index < FacadeShapesDrawn;
+	const uint Place = FacadeShapesFirst + FacadeShapesCount + Index * LOT_SHAPE_MASK_ROWS;
+	FacadeShapesOut[FacadeShapesFirst + Building] = uint4(Rect, bMasks ? Place : 0u, bMasks ? LOT_SHAPE_DRAWN_Z : 0u, uint(NX) | (uint(NY) << 8) | LOT_SHAPE_SET | (bGone ? LOT_SHAPE_DROPPED : 0u) | Over);
+	if (!bMasks) return;
+	// Its masks: its lowest tier's bays, then every tier's, two rows of the grid a row of the pool (LotShapeMaskBit).
+	[loop] for (uint Row = 0u; Row < LOT_SHAPE_MASK_ROWS / 2u; Row++)
+	{
+		uint4 Lowest = uint4(0u, 0u, 0u, 0u);
+		uint4 All = uint4(0u, 0u, 0u, 0u);
+		[loop] for (int Half = 0; Half < 2; Half++)
+		{
+			const int J = int(Row) * 2 + Half;
+			if (J >= NY) break;
+			uint2 LowestBits = uint2(0u, 0u);
+			uint2 AllBits = uint2(0u, 0u);
+			[loop] for (int I = 0; I < NX; I++)
+			{
+				const uint Byte = FacadeDrawnByte(I, J);
+				const uint Bit = 1u << (uint(I) & 31u);
+				if (I < 32)
+				{
+					if ((Byte & 1u) != 0u) LowestBits.x |= Bit;
+					if (Byte != 0u) AllBits.x |= Bit;
+				}
+				else
+				{
+					if ((Byte & 1u) != 0u) LowestBits.y |= Bit;
+					if (Byte != 0u) AllBits.y |= Bit;
+				}
+			}
+			if (Half == 0)
+			{
+				Lowest.xy = LowestBits;
+				All.xy = AllBits;
+			}
+			else
+			{
+				Lowest.zw = LowestBits;
+				All.zw = AllBits;
+			}
+		}
+		FacadeShapesOut[Place + Row] = Lowest;
+		FacadeShapesOut[Place + LOT_SHAPE_MASK_ROWS / 2u + Row] = All;
+	}
+}
+
 [numthreads(64, 1, 1)]
 void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex)
 {
 	const uint Building = FacadeThreadIndex(GroupId, GroupIndex);
 	if (Building >= FacadeNumBuildings) return;
 	FacadeLoadBuilding(Building);
+	GDrawn = 0u;
 	const float BaseZ = GBase.z;
 
 	// Its bank: the style its walls vote for (a bank a style kit, 0 the write's own kit; none with no style kits). It is put together
@@ -1205,6 +1919,16 @@ void FacadePrepareCS(uint3 GroupId : SV_GroupID, uint GroupIndex : SV_GroupIndex
 	FacadeSetGrid(FacadeRoundCount(GWidth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(GDepth, MBay, 1, FACADE_MAX_BAYS), FacadeRoundCount(Height, MStorey, 1, FACADE_MAX_STOREYS), MGround, MStorey);
 	const bool bDropped = MassLeastGrid(Style);
 	if (!bDropped) FacadeMergeBox(Style, BaseZ);
+	// A drawn building (CityBitmapLayout_Plan.md step 2: its index among the write's drawn ones + 1 in what it asks for, its shape in its
+	// FacadeBuildingsU's .w): its massing is what is drawn (FacadeDrawnPrepare), none of the draws below. One whose shape is not whole in the
+	// pool (none bound) is put together as ever.
+	FLotCellsGrid Cells;
+	const uint DrawnPlus = (GAsked >> ASKED_DRAWN_SHIFT) & ASKED_DRAWN_MASK;
+	if (DrawnPlus != 0u && GAirborne == 0u && LotCellsGridOf(FacadeBuildingsU[Building].w, FacadeCellsWords, Cells))
+	{
+		FacadeDrawnPrepare(Building, Style, DrawnPlus - 1u, Cells, bDropped);
+		return;
+	}
 	const int NX = GNX;
 	const int NY = GNY;
 	const int S = GS;
@@ -1478,11 +2202,13 @@ void FacadeLoadMass(uint Building)
 	GDoorI = M.DoorI;
 	GCut0 = M.Cut0;
 	GCut1 = M.Cut1;
+	GDrawn = M.Drawn;
 	for (int T = 0; T < 3; T++)
 	{
 		GClip[T] = M.Clip[T];
 		GRange[T] = M.Range[T];
 	}
+	if (GDrawn != 0u) for (int T = 0; T < FACADE_MAX_TIERS; T++) GRange[T] = FacadeDrawnRange(M.Tops, T);
 }
 
 int FacadeTierFirst(int Tier) { return min(int(GRange[Tier] & 0xFFFFu), FACADE_MAX_STOREYS); }
@@ -1554,6 +2280,16 @@ float2 FacadeOtherSpanAt(FFacadeOther O, float2 P)
 	if (O.Mass.Tiers == 0) return float2(Under, O.Floor + FacadeOtherStoreyBase(O, O.Mass.Storeys) + O.Mass.Parapet);
 	const int I = FacadeToInt(floor(X * float(O.Mass.NX) / O.In.Width), 0, O.Mass.NX - 1);
 	const int J = FacadeToInt(floor(Y * float(O.Mass.NY) / O.In.Depth), 0, O.Mass.NY - 1);
+	// A drawn building: the tiers its bay there has (FacadeDrawnPrepare), from the lowest of them, each on the one under it but an overhang's.
+	if (O.Mass.Drawn != 0u)
+	{
+		const uint Tiers = FacadeDrawnByteOf(O.Mass.Drawn - 1u, I, J) & ((2u << uint(clamp(O.Mass.Tiers, 1, FACADE_MAX_TIERS) - 1)) - 1u);
+		if (Tiers == 0u) return None;
+		const int Low = int(firstbitlow(Tiers));
+		const int High = int(firstbithigh(Tiers));
+		return float2(Low == 0 ? Under : O.Floor + FacadeOtherStoreyBase(O, int(FacadeDrawnRange(O.Mass.Tops, Low) & 0xFFFFu)),
+			O.Floor + FacadeOtherStoreyBase(O, int(FacadeDrawnRange(O.Mass.Tops, High) >> 16)) + O.Mass.Parapet);
+	}
 	if (FacadeInRect(O.Mass.Cut0, I, J) || FacadeInRect(O.Mass.Cut1, I, J)) return None;
 	float2 Span = None;
 	for (int T = 0; T < O.Mass.Tiers; T++)
@@ -2058,7 +2794,9 @@ uint FacadeColumnTraits(int Tier, int I, int J, FFacadeWall W, int Side)
 	const float Chance = Side == 0 ? FacadeWindowChance : Side == 2 ? FacadeBackWindowChance : FacadeSideWindowChance;
 	if (FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) / max(FacadeColumnGroup, 1u) + 0x51u)) < Chance) Traits |= 1u;
 	if (FacadeUnit(GSeed ^ FacadeHash(uint(Side) * 0x10000u + uint(Column) + 0x6Fu)) < FacadeGroundWindowChance) Traits |= 2u;
-	if (Tier == 0 && Side == 0 && J == GFrontRow && GDoorI >= 0 && I == FacadeDoorIn(W)) Traits |= 4u;
+	// A drawn building's front row may have more than one wall (FacadeDrawnPrepare): the door is in the one its cell is in.
+	const bool bDoorWall = GDrawn == 0u || (GDoorI >= W.FirstI && GDoorI < W.FirstI + W.Count);
+	if (Tier == 0 && Side == 0 && J == GFrontRow && GDoorI >= 0 && bDoorWall && I == FacadeDoorIn(W)) Traits |= 4u;
 	return Traits;
 }
 
@@ -2343,11 +3081,11 @@ void FacadeColumns(int Tier, int I, int J, uint Key)
 	}
 }
 
-// The front cell with the door, or -1: where FacadeWallCell puts it.
+// The front cell with the door, or -1: where FacadeWallCell puts it (a drawn building's in the wall its cell is in: FacadeColumnTraits).
 int FacadeDoorColumn()
 {
 	if (GDoorI < 0) return -1;
-	for (int I = 0; I < GNX; I++)
+	for (int I = GDrawn != 0u ? GDoorI : 0; I < GNX; I++)
 	{
 		if (!FacadeEdge(0, I, GFrontRow, 0)) continue;
 		const FFacadeWall W = FacadeWallOf(0, I, GFrontRow, 0);

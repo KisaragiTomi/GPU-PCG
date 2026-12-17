@@ -114,6 +114,8 @@ enum class ECSCityMassShape : uint8
 	T,
 	/** A courtyard in the middle, open to the sky. */
 	Courtyard,
+	/** Its plot's drawn shape (CityBitmapLayout_Plan.md step 2): only a massing read back says so; asked of a building, it is Auto. */
+	Drawn UMETA(Hidden),
 };
 
 /** How a building's upper storeys sit on its lower ones. */

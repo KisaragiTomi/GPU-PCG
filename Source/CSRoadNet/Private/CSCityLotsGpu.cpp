@@ -3,6 +3,7 @@
 #include "Algo/Unique.h"
 #include "CSCityAirLotsGpu.h"
 #include "ComputeShaderGenerateHelper.h"
+#include "CSCityFacade.h"
 #include "CSCityFieldBuildingMaps.h"
 #include "CSCityGpuWrite.h"
 #include "CSCityGround.h"
@@ -1737,6 +1738,21 @@ FLotsCurrentSet FLotsGpu::CurrentSet() const
 	Set.Origin = Frame.Origin;
 	Set.Data = Data;
 	return Set;
+}
+
+FFacadeCellsIn FLotsGpu::CellsSource(double StoreyHeight) const
+{
+	FFacadeCellsIn Source;
+	Source.Origin = Frame.Origin;
+	Source.Storey = StoreyHeight;
+	Source.Get = [Held = TSharedPtr<FLotsGpuData>(Data)](TRefCountPtr<FRDGPooledBuffer>& OutCells, uint32& OutWords)
+	{
+		if (!Held->Cells.IsValid() || Held->CellsWords == 0u) return false;
+		OutCells = Held->Cells;
+		OutWords = Held->CellsWords;
+		return true;
+	};
+	return Source;
 }
 
 bool FLotsCurrentSet::Get(TRefCountPtr<FRDGPooledBuffer>& OutDerived, uint32& OutRows) const

@@ -475,6 +475,50 @@ float GroundLotDist(uint L, float2 P)
 	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);
 }
 
+// Whether bay (I, J) of a drawn building's ground floor (CSCityLotShape.ush; its masks from Place in the pool) stands in mask Plane (0: its lowest
+// tier's bays, 1: every tier's).
+bool GroundLotDrawnAt(uint Place, uint Plane, int I, int J)
+{
+	const uint3 At = LotShapeMaskBit(Plane, uint(I), uint(J));
+	const uint4 Row = GroundLotShapes[Place + At.x];
+	const uint Word = At.y == 0u ? Row.x : At.y == 1u ? Row.y : At.y == 2u ? Row.z : Row.w;
+	return ((Word >> At.z) & 1u) != 0u;
+}
+
+// CityBitmapLayout_Plan.md step 2: how far a point is from a drawn building's ground floor (negative in it): Local in the plot's frame, Half its
+// half width and depth; bAbove, as LotShapeDist's: every tier's bays, else its lowest tier's. Exact over the bays round the point's, two each
+// way; past them the distance is a lower bound (the rectangle round its bays, or two bays), and inside no deeper than they reach (only the sign
+// is kept to there). Its rectangle alone where its masks lie past the pool's end; 1e9 for a building dropped.
+float GroundLotDrawnDist(float2 Local, float2 Half, uint4 Shape, bool bAbove)
+{
+	const uint2 Grid = uint2(Shape.w & 255u, (Shape.w >> 8) & 255u);
+	if ((Shape.w & LOT_SHAPE_DROPPED) != 0u || Shape.x == 0u || Grid.x == 0u || Grid.y == 0u) return 1e9;
+	const float2 Cell = 2.0 * Half / float2(Grid);
+	float2 Lo;
+	float2 Hi;
+	LotShapeRect(bAbove ? (Grid.x << 8) | (Grid.y << 24) : Shape.x, Half, Cell, false, Grid, Lo, Hi);
+	const float Box = LotShapeBoxDist(Local, Lo, Hi);
+	// No bay past the two round the point's is nearer than this.
+	const float Reach = 2.0 * min(Cell.x, Cell.y);
+	if (Box > Reach || Shape.y > GroundLotShapesSize || GroundLotShapesSize - Shape.y < LOT_SHAPE_MASK_ROWS || Grid.x > LOT_SHAPE_MASK_SIDE || Grid.y > LOT_SHAPE_MASK_SIDE) return Box;
+	const int2 At = int2(floor((Local + Half) / Cell));
+	float Out = 1e9;
+	float In = Reach;
+	for (int DJ = -2; DJ <= 2; DJ++)
+	{
+		for (int DI = -2; DI <= 2; DI++)
+		{
+			const int2 Bay = At + int2(DI, DJ);
+			const float2 BayLo = -Half + float2(Bay) * Cell;
+			const float D = LotShapeBoxDist(Local, BayLo, BayLo + Cell);
+			if (Bay.x >= 0 && Bay.y >= 0 && Bay.x < int(Grid.x) && Bay.y < int(Grid.y) && GroundLotDrawnAt(Shape.y, bAbove ? 1u : 0u, Bay.x, Bay.y)) Out = min(Out, D);
+			else In = min(In, D);
+		}
+	}
+	if (Out > 0.0) return min(Out, max(Box, Reach));
+	return -max(In, 0.0);
+}
+
 // CityEditGpu item 15 (2026-12-14): how far a point is from what stands on a plot (negative in it), as the ground props keep off and face it:
 // its building's ground floor where the pool has it written (CSCityLotShape.ush: a notch, a courtyard, the room under an overhang and a
 // building dropped as too narrow are free ground), else the plot's rectangle. The ground's own passes keep to the rectangle (GroundAt).
@@ -490,7 +534,11 @@ float GroundLotWallDist(uint L, float2 P, float Top)
 	if (Place > 0u && Place <= GroundLotShapesSize)
 	{
 		const uint4 Shape = GroundLotShapes[Place - 1u];
-		if ((Shape.w & LOT_SHAPE_SET) != 0u) return LotShapeDist(Local, L1.xy, Shape, LotShapeAbove(Shape, L1.w, Top));
+		if ((Shape.w & LOT_SHAPE_SET) != 0u)
+		{
+			if (Shape.z == LOT_SHAPE_DRAWN_Z) return GroundLotDrawnDist(Local, L1.xy, Shape, LotShapeAbove(Shape, L1.w, Top));
+			return LotShapeDist(Local, L1.xy, Shape, LotShapeAbove(Shape, L1.w, Top));
+		}
 	}
 	const float2 Q = abs(Local) - L1.xy;
 	return length(max(Q, 0.0)) + min(max(Q.x, Q.y), 0.0);

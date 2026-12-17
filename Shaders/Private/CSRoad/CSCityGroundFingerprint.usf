@@ -192,7 +192,9 @@ uint2 FpKind(uint Kind, StructuredBuffer<uint4> Data, StructuredBuffer<uint> Ent
 // it before CityEditGpu item 15 (a record of 2, its first constant: the second, its ground floor's place in the pool and its building's base,
 // is no input of the ground's, and a place given again never writes the ground again); and into the props', with that term, its ground floor
 // as the props read it (CSCityGroundQuery.ush's GroundLotWallDist: a row there not written, or none, as all zeros: the plot's rectangle) and,
-// where that has an overhang, its building's base, which the room under it is measured from (LotShapeAbove; read nowhere else).
+// where that has an overhang, its building's base, which the room under it is measured from (LotShapeAbove; read nowhere else). A drawn
+// building's (CityBitmapLayout_Plan.md step 2: CSCityLotShape.ush's LOT_SHAPE_DRAWN_Z) with its masks instead of where they lie, which a
+// tile's room moving in the pool changes and nothing else.
 void FpLots(uint First, uint Count, int2 Key, uint Thread, inout uint2 Ground, inout uint2 Props)
 {
 	for (uint I = Thread; I < Count; I += FP_THREADS)
@@ -207,7 +209,12 @@ void FpLots(uint First, uint Count, int2 Key, uint Thread, inout uint2 Ground, i
 		const uint Place = uint(max(asfloat(FpData0[Record + 2u].x), 0.0));
 		uint4 Shape = Place > 0u && Place <= FpLotShapesSize ? FpLotShapes[Place - 1u] : uint4(0u, 0u, 0u, 0u);
 		if ((Shape.w & LOT_SHAPE_SET) == 0u) Shape = uint4(0u, 0u, 0u, 0u);
-		Props += FpMix4(FpMix(FpMix(FpStart(FP_SALT_SHAPE), H.x), H.y), Shape);
+		const bool bDrawn = Shape.z == LOT_SHAPE_DRAWN_Z;
+		const uint Masks = Shape.y;
+		if (bDrawn) Shape.y = 0u;
+		uint2 Floor = FpMix4(FpMix(FpMix(FpStart(FP_SALT_SHAPE), H.x), H.y), Shape);
+		if (bDrawn && Masks <= FpLotShapesSize && FpLotShapesSize - Masks >= LOT_SHAPE_MASK_ROWS) for (uint Row = 0u; Row < LOT_SHAPE_MASK_ROWS; Row++) Floor = FpMix4(Floor, FpLotShapes[Masks + Row]);
+		Props += Floor;
 		if ((Shape.w & LOT_SHAPE_OVERHANG) != 0u) Props += FpMix(FpMix(FpMix(FpStart(FP_SALT_LOT_BASE), H.x), H.y), FpData0[Record + 2u].y);
 	}
 }

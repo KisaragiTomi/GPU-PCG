@@ -13,6 +13,12 @@
 // corner style's roof piece), whole cm rounded down. What reaches that high keeps off what stands up there as well (LotShapeAbove): the whole
 // grid less the cuts, which is all the tiers stand on together (the whole grid is the lowest tier's rectangle, or the overhanging tier's; no
 // tier reaches past it; the cuts are cut out of every tier).
+//
+// A drawn building (CityBitmapLayout_Plan.md step 2, CSCityFacade.usf's SHAPE_DRAWN), whose bays need not make rectangles: its row's .x is the
+// rectangle round its lowest tier's bays, .y where its masks start in the pool, .z LOT_SHAPE_DRAWN_Z (which no cut ever is), .w as above (the
+// room under an overhang: under the tier standing out past its base). Its masks, LOT_SHAPE_MASK_ROWS rows the prepare pass writes after the
+// write's ground floors (CSCityFacade.h's FFacadeShapesOut::Drawn): its lowest tier's bays a bit each, then every tier's together, each
+// mask half the rows (LotShapeMaskBit). CSCityGroundQuery.ush's GroundLotWallDist reads them.
 
 #pragma once
 
@@ -21,6 +27,17 @@
 #define LOT_SHAPE_OVERHANG (1u << 18)   // a tier stands out past the ground floor (an overhang): the room under it in the bits below
 #define LOT_SHAPE_CLEAR_SHIFT 19u       // from this bit: the room under the overhang, whole cm over the building's base, rounded down
 #define LOT_SHAPE_CLEAR_MAX 8191u       // the most those 13 bits hold
+#define LOT_SHAPE_DRAWN_Z 0xFFFFFFFFu   // .z of a drawn building's ground floor
+#define LOT_SHAPE_MASK_ROWS 64u         // a drawn building's masks (CSCityFacade.h's FacadeShapeMaskRows, which C++ makes room for)
+#define LOT_SHAPE_MASK_SIDE 64u         // a mask's bays a row of the grid (CSCityFacadeShared.ush's FACADE_MAX_BAYS)
+
+// Where bay (I, J)'s bit of a drawn building's mask Plane (0: its lowest tier's, 1: every tier's) lies: its row after the first, its word in the
+// row and its bit there.
+uint3 LotShapeMaskBit(uint Plane, uint I, uint J)
+{
+	const uint Bit = J * LOT_SHAPE_MASK_SIDE + I;
+	return uint3(Plane * (LOT_SHAPE_MASK_ROWS / 2u) + (Bit >> 7), (Bit >> 5) & 3u, Bit & 31u);
+}
 
 // How far P is from the box Lo to Hi (negative in it). Sides at +-1e9 stand for none: only the nearer side of each axis is ever taken.
 float LotShapeBoxDist(float2 P, float2 Lo, float2 Hi)

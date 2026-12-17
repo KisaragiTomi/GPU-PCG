@@ -270,6 +270,7 @@ class FTerraceFieldGpu;
 class FFacadeFieldGpu;
 class FBuildingMapsGpu;
 class FLotsGpuData;
+struct FFacadeCellsIn;
 struct FGroundPath;
 struct FAirLotsPlan;
 
@@ -515,6 +516,9 @@ public:
 	const FBox2D& BaseWorldBounds() const { return BaseBounds; }
 	// The current set, to be read on the render thread (FLotsCurrentSet::Get).
 	FLotsCurrentSet CurrentSet() const;
+	// CityBitmapLayout_Plan.md step 2: the drawn shapes' pool as a write of the plots' buildings takes it (CSCityFacade.h's FFacadeCellsIn), its
+	// storeys StoreyHeight cm each (the derives'), read on the render thread as it is when the write's passes run.
+	FFacadeCellsIn CellsSource(double StoreyHeight) const;
 	// CityLotEdit: a count of the passes that may have written the current set (a layout, a reslot, a relist, a derive), each counted when it is
 	// started: whoever reads the current set on the GPU after a change reads it again (the plots' handles, CSCityLotHandles.h).
 	uint32 CurrentSerial() const { return CurrentWrites; }
